@@ -1,0 +1,1019 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `NodeService` and `PisasuService` gRPC implementations backed by Cedar PEP and `tecus`.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use quatiara::policy::{Action, PolicyEvaluator, RequestContext, TargetResource};
+use quatiara::v0::aron_service_client::AronServiceClient;
+use quatiara::v0::node_service_server::NodeService;
+use quatiara::v0::pisasu_service_client::PisasuServiceClient;
+use quatiara::v0::pisasu_service_server::PisasuService;
+use quatiara::v0::{
+    CommitUpdateRequest, CommitUpdateResponse, ConfirmBootHealthRequest, ConfirmBootHealthResponse,
+    GetClockReadinessRequest, GetHealthRequest, GetHealthResponse, GetNodeInfoRequest,
+    GetNodeInfoResponse, GetSagaStatusRequest, GetSagaStatusResponse, GetSlotStatusRequest,
+    GetSlotStatusResponse, HealthState, HealthStatus, ListSystemCotesRequest,
+    ListSystemCotesResponse, RebootRequest, RebootResponse, RollbackUpdateRequest,
+    RollbackUpdateResponse, ShutdownRequest, ShutdownResponse, SlotId, SlotMetadata,
+    StageUpdateRequest, StageUpdateResponse, SystemCotisStatus,
+};
+use tecus::{SagaRunner, SagaStep};
+use tonic::{Request, Response, Status};
+
+use crate::auth::authorize_request_with_context;
+use crate::backend::{BackendEndpoints, connect_uds_channel};
+
+/// How `NodeState` obtains kernel, hardware RoT, and PID 1 telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryMode {
+    /// Deterministic synthetic baseline used by unit and in-process integration tests.
+    Synthetic,
+    /// Live inspection of `/proc`, `/sys`, and `/dev/tpmrm0` on a running IbitusOS node.
+    Live,
+}
+
+/// Snapshot of node kernel, Root-of-Trust, `dm-verity`, and `ipisd` memory metrics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeTelemetry {
+    /// Kernel release string reported via `/proc/sys/kernel/osrelease` or OS fallback.
+    pub kernel_release: String,
+    /// Whether UEFI Secure Boot variable indicates enforcement mode.
+    pub secure_boot_enabled: bool,
+    /// Whether TPM 2.0 resource manager (`/dev/tpmrm0`) is present.
+    pub tpm_ready: bool,
+    /// Whether `/` is mounted read-only as `erofs` over a `dm-verity` (`/dev/dm-*`) block device.
+    pub dm_verity_enforced: bool,
+    /// Resident Set Size (`VmRSS`) in bytes of PID 1 (`ipisd`).
+    pub ipisd_rss_bytes: u64,
+}
+
+impl RuntimeTelemetry {
+    /// Returns the deterministic synthetic baseline for offline unit/integration tests.
+    #[must_use]
+    pub fn synthetic_default() -> Self {
+        Self {
+            kernel_release: std::env::consts::OS.to_owned(),
+            secure_boot_enabled: true,
+            tpm_ready: true,
+            dm_verity_enforced: true,
+            ipisd_rss_bytes: 0,
+        }
+    }
+
+    /// Probes the running Linux host filesystem (`/proc`, `/sys`, `/dev`) for live telemetry.
+    #[must_use]
+    pub fn probe_live() -> Self {
+        Self::probe_from_sysroot(Path::new("/"))
+    }
+
+    /// Probes live telemetry under an arbitrary sysroot directory (allowing deterministic testing).
+    #[must_use]
+    pub fn probe_from_sysroot(root: &Path) -> Self {
+        let kernel_release = fs::read_to_string(root.join("proc/sys/kernel/osrelease"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| std::env::consts::OS.to_owned());
+
+        let tpm_ready = root.join("dev/tpmrm0").exists();
+
+        let secure_boot_enabled = fs::read(
+            root.join("sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"),
+        )
+        .ok()
+        .is_some_and(|bytes| bytes.len() >= 5 && bytes[4] == 1);
+
+        let dm_verity_enforced = fs::read_to_string(root.join("proc/mounts"))
+            .ok()
+            .is_some_and(|mounts| parse_proc_mounts_dm_verity(&mounts))
+            || fs::read_to_string(root.join("proc/self/mountinfo"))
+                .ok()
+                .and_then(|info| parse_mountinfo_root_erofs_dev(&info))
+                .is_some_and(|dev_id| sysfs_has_dm_verity_device(&root.join("sys/block"), &dev_id));
+
+        let ipisd_rss_bytes = fs::read_to_string(root.join("proc/1/status"))
+            .ok()
+            .and_then(|status| parse_proc_status_vm_rss_bytes(&status))
+            .or_else(|| {
+                fs::read_to_string(root.join("sys/fs/cgroup/init.scope/memory.current"))
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(0);
+
+        Self {
+            kernel_release,
+            secure_boot_enabled,
+            tpm_ready,
+            dm_verity_enforced,
+            ipisd_rss_bytes,
+        }
+    }
+}
+
+/// Parses `/proc/mounts` content and returns `true` if `/` is mounted read-only on `erofs`
+/// backed by a device-mapper device (`/dev/dm-*`).
+#[must_use]
+pub fn parse_proc_mounts_dm_verity(mounts: &str) -> bool {
+    mounts.lines().any(|line| {
+        let mut cols = line.split_whitespace();
+        let (Some(source), Some(mountpoint), Some(fstype), Some(options)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            return false;
+        };
+        source.starts_with("/dev/dm-")
+            && mountpoint == "/"
+            && fstype == "erofs"
+            && options.split(',').any(|opt| opt == "ro")
+    })
+}
+
+/// Parses `/proc/self/mountinfo` and returns `major:minor` for a read-only `erofs` mount at `/`.
+///
+/// This handles initramfs-free `dm-mod.create` boots where `/proc/mounts` lists `/dev/root`
+/// while `/proc/self/mountinfo` records the underlying `dm-*` device `major:minor`.
+#[must_use]
+pub fn parse_mountinfo_root_erofs_dev(mountinfo: &str) -> Option<String> {
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut left_cols = left.split_whitespace();
+        let Some(dev_id) = left_cols.nth(2) else {
+            continue;
+        };
+        let Some(mountpoint) = left_cols.nth(1) else {
+            continue;
+        };
+        let Some(options) = left_cols.next() else {
+            continue;
+        };
+        let Some(fstype) = right.split_whitespace().next() else {
+            continue;
+        };
+        if mountpoint == "/"
+            && fstype == "erofs"
+            && options.split(',').any(|opt| opt == "ro")
+            && !dev_id.is_empty()
+        {
+            return Some(dev_id.to_owned());
+        }
+    }
+    None
+}
+
+fn sysfs_has_dm_verity_device(sys_block_dir: &Path, expected_dev: &str) -> bool {
+    let Ok(entries) = fs::read_dir(sys_block_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with("dm-") {
+            continue;
+        }
+        let dir = entry.path();
+        let dev_matches = fs::read_to_string(dir.join("dev"))
+            .ok()
+            .is_some_and(|v| v.trim() == expected_dev);
+        let ro_enforced = fs::read_to_string(dir.join("ro"))
+            .ok()
+            .is_some_and(|v| v.trim() == "1");
+        let name_is_verity = fs::read_to_string(dir.join("dm/name"))
+            .ok()
+            .is_some_and(|v| v.contains("verity"));
+        if dev_matches && ro_enforced && name_is_verity {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts `VmRSS` in bytes from `/proc/<pid>/status` content (converting reported `kB` to bytes).
+#[must_use]
+pub fn parse_proc_status_vm_rss_bytes(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("VmRSS:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let num_str = parts.next()?;
+        let unit = parts.next()?;
+        if unit != "kB" {
+            return None;
+        }
+        let kb = num_str.parse::<u64>().ok()?;
+        return kb.checked_mul(1024);
+    }
+    None
+}
+
+/// Shared node runtime state served by `oquenad`.
+pub struct NodeState {
+    /// Sovereign node identifier.
+    pub node_id: String,
+    /// SPIFFE trust domain configured for this node.
+    pub trust_domain: String,
+    /// Immutable OS release string.
+    pub os_version: String,
+    /// Currently booted A/B slot.
+    pub active_slot: SlotId,
+    /// Boot confirmation flag toggled by `ConfirmBootHealth`.
+    pub boot_confirmed: AtomicBool,
+    /// Transactional saga runner for A/B and lifecycle operations.
+    pub saga_runner: SagaRunner,
+    /// Validated default-deny Cedar evaluator.
+    pub evaluator: PolicyEvaluator,
+    /// Start instant for reporting uptime.
+    pub started_at: Instant,
+    /// Fallback baseline status snapshot of compartmentalized System Cotes.
+    pub system_cotes: Vec<SystemCotisStatus>,
+    /// Telemetry acquisition mode (`Synthetic` for unit tests, `Live` for booted node).
+    pub telemetry_mode: TelemetryMode,
+    /// Optional local UDS backend sockets and host power control flags.
+    pub backends: BackendEndpoints,
+}
+
+impl NodeState {
+    /// Constructs a synthetic baseline `NodeState` for deterministic unit and integration tests.
+    pub fn new(
+        node_id: impl Into<String>,
+        trust_domain: impl Into<String>,
+        saga_runner: SagaRunner,
+    ) -> Result<Self, quatiara::policy::PolicyError> {
+        Self::with_telemetry_mode(
+            node_id,
+            trust_domain,
+            saga_runner,
+            TelemetryMode::Synthetic,
+            BackendEndpoints::empty(),
+        )
+    }
+
+    /// Constructs a live `NodeState` reading kernel, TPM 2.0, `dm-verity`, and PID 1 telemetry.
+    pub fn new_live(
+        node_id: impl Into<String>,
+        trust_domain: impl Into<String>,
+        saga_runner: SagaRunner,
+    ) -> Result<Self, quatiara::policy::PolicyError> {
+        Self::with_telemetry_mode(
+            node_id,
+            trust_domain,
+            saga_runner,
+            TelemetryMode::Live,
+            BackendEndpoints::empty(),
+        )
+    }
+
+    /// Constructs a `NodeState` with explicit UDS backend routing and telemetry mode.
+    pub fn with_backends(
+        node_id: impl Into<String>,
+        trust_domain: impl Into<String>,
+        saga_runner: SagaRunner,
+        telemetry_mode: TelemetryMode,
+        backends: BackendEndpoints,
+    ) -> Result<Self, quatiara::policy::PolicyError> {
+        Self::with_telemetry_mode(node_id, trust_domain, saga_runner, telemetry_mode, backends)
+    }
+
+    fn with_telemetry_mode(
+        node_id: impl Into<String>,
+        trust_domain: impl Into<String>,
+        saga_runner: SagaRunner,
+        telemetry_mode: TelemetryMode,
+        backends: BackendEndpoints,
+    ) -> Result<Self, quatiara::policy::PolicyError> {
+        let evaluator = PolicyEvaluator::new_default()?;
+        let system_cotes = ["arond", "oquenad", "ocad", "pisand", "maiand", "pisasud"]
+            .into_iter()
+            .map(|name| SystemCotisStatus {
+                name: name.to_owned(),
+                running: matches!(name, "oquenad"),
+                pid: if name == "oquenad" {
+                    std::process::id()
+                } else {
+                    0
+                },
+                restart_count: 0,
+                memory_current_bytes: 0,
+                health: Some(HealthStatus {
+                    state: HealthState::Healthy as i32,
+                    message: "initialized".to_owned(),
+                }),
+            })
+            .collect();
+
+        Ok(Self {
+            node_id: node_id.into(),
+            trust_domain: trust_domain.into(),
+            os_version: env!("CARGO_PKG_VERSION").to_owned(),
+            active_slot: SlotId::A,
+            boot_confirmed: AtomicBool::new(false),
+            saga_runner,
+            evaluator,
+            started_at: Instant::now(),
+            system_cotes,
+            telemetry_mode,
+            backends,
+        })
+    }
+
+    fn telemetry(&self) -> RuntimeTelemetry {
+        match self.telemetry_mode {
+            TelemetryMode::Synthetic => RuntimeTelemetry::synthetic_default(),
+            TelemetryMode::Live => RuntimeTelemetry::probe_live(),
+        }
+    }
+
+    fn node_target(&self) -> TargetResource {
+        TargetResource::node(&self.node_id)
+    }
+
+    fn authorize_node(
+        &self,
+        ext: &tonic::Extensions,
+        action: Action,
+    ) -> Result<crate::tls::PeerIdentity, Status> {
+        authorize_request_with_context(
+            &self.evaluator,
+            ext,
+            action,
+            &self.node_target(),
+            RequestContext::default(),
+            self.backends.audit_log.as_deref(),
+        )
+    }
+}
+
+/// Probes `<sysroot>/sys/fs/cgroup/system/<name>/{cgroup.procs,memory.current}` for all six
+/// compartmentalized System Cotes.
+#[must_use]
+pub fn probe_system_cotes_from_sysroot(root: &Path) -> Vec<SystemCotisStatus> {
+    ["arond", "oquenad", "ocad", "pisand", "maiand", "pisasud"]
+        .into_iter()
+        .map(|name| {
+            let cg_dir = root.join("sys/fs/cgroup/system").join(name);
+            let pid = fs::read_to_string(cg_dir.join("cgroup.procs"))
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .filter_map(|line| line.trim().parse::<u32>().ok())
+                        .find(|p| *p > 0)
+                })
+                .or_else(|| (name == "oquenad").then(std::process::id))
+                .unwrap_or(0);
+            let memory_current_bytes = fs::read_to_string(cg_dir.join("memory.current"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let running = pid > 0;
+            SystemCotisStatus {
+                name: name.to_owned(),
+                running,
+                pid,
+                restart_count: 0,
+                memory_current_bytes,
+                health: Some(HealthStatus {
+                    state: if running {
+                        HealthState::Healthy as i32
+                    } else {
+                        HealthState::Unhealthy as i32
+                    },
+                    message: if running {
+                        "running".to_owned()
+                    } else {
+                        "stopped".to_owned()
+                    },
+                }),
+            }
+        })
+        .collect()
+}
+
+/// gRPC implementation of `ibitus.v0.NodeService`.
+#[derive(Clone)]
+pub struct OquenadNodeService {
+    state: Arc<NodeState>,
+}
+
+impl OquenadNodeService {
+    /// Creates a new `OquenadNodeService` sharing `state`.
+    #[must_use]
+    pub fn new(state: Arc<NodeState>) -> Self {
+        Self { state }
+    }
+}
+
+struct LifecycleIntentStep {
+    name: &'static str,
+}
+
+impl SagaStep<()> for LifecycleIntentStep {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tonic::async_trait]
+impl NodeService for OquenadNodeService {
+    async fn get_node_info(
+        &self,
+        request: Request<GetNodeInfoRequest>,
+    ) -> Result<Response<GetNodeInfoResponse>, Status> {
+        self.state
+            .authorize_node(request.extensions(), Action::NodeRead)?;
+
+        let telemetry = self.state.telemetry();
+        Ok(Response::new(GetNodeInfoResponse {
+            node_id: self.state.node_id.clone(),
+            trust_domain: self.state.trust_domain.clone(),
+            architecture: std::env::consts::ARCH.to_owned(),
+            kernel_release: telemetry.kernel_release,
+            os_version: self.state.os_version.clone(),
+            active_slot: self.state.active_slot as i32,
+            uptime_seconds: self.state.started_at.elapsed().as_secs(),
+            secure_boot_enabled: telemetry.secure_boot_enabled,
+            tpm_ready: telemetry.tpm_ready,
+        }))
+    }
+
+    async fn get_health(
+        &self,
+        request: Request<GetHealthRequest>,
+    ) -> Result<Response<GetHealthResponse>, Status> {
+        self.state
+            .authorize_node(request.extensions(), Action::NodeRead)?;
+
+        let telemetry = self.state.telemetry();
+        let clock_synchronized = if self.state.backends.arond.is_some() {
+            match tokio::time::timeout(
+                Duration::from_millis(500),
+                connect_uds_channel(&self.state.backends.arond, "arond"),
+            )
+            .await
+            {
+                Ok(Ok(ch)) => {
+                    let mut client = AronServiceClient::new(ch);
+                    client
+                        .get_clock_readiness(GetClockReadinessRequest {})
+                        .await
+                        .is_ok_and(|r| r.into_inner().synchronized)
+                }
+                _ => false,
+            }
+        } else {
+            true
+        };
+
+        Ok(Response::new(GetHealthResponse {
+            overall: Some(HealthStatus {
+                state: HealthState::Healthy as i32,
+                message: "node control plane operational".to_owned(),
+            }),
+            clock_synchronized,
+            dm_verity_enforced: telemetry.dm_verity_enforced,
+            ipisd_rss_bytes: telemetry.ipisd_rss_bytes,
+        }))
+    }
+
+    async fn list_system_cotes(
+        &self,
+        request: Request<ListSystemCotesRequest>,
+    ) -> Result<Response<ListSystemCotesResponse>, Status> {
+        self.state
+            .authorize_node(request.extensions(), Action::NodeRead)?;
+
+        let system_cotes = match self.state.telemetry_mode {
+            TelemetryMode::Synthetic => self.state.system_cotes.clone(),
+            TelemetryMode::Live => probe_system_cotes_from_sysroot(Path::new("/")),
+        };
+
+        Ok(Response::new(ListSystemCotesResponse { system_cotes }))
+    }
+
+    async fn reboot(
+        &self,
+        request: Request<RebootRequest>,
+    ) -> Result<Response<RebootResponse>, Status> {
+        self.state
+            .authorize_node(request.extensions(), Action::NodeAdmin)?;
+
+        let step = LifecycleIntentStep {
+            name: "record_reboot_intent",
+        };
+        let mut ctx = ();
+        let outcome = self
+            .state
+            .saga_runner
+            .execute("node_reboot", &[&step], &mut ctx)
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        schedule_host_power_request(&self.state.backends, "reboot");
+
+        Ok(Response::new(RebootResponse {
+            accepted: true,
+            saga_id: outcome.saga_id.to_string(),
+        }))
+    }
+
+    async fn shutdown(
+        &self,
+        request: Request<ShutdownRequest>,
+    ) -> Result<Response<ShutdownResponse>, Status> {
+        self.state
+            .authorize_node(request.extensions(), Action::NodeAdmin)?;
+
+        let step = LifecycleIntentStep {
+            name: "record_shutdown_intent",
+        };
+        let mut ctx = ();
+        let outcome = self
+            .state
+            .saga_runner
+            .execute("node_shutdown", &[&step], &mut ctx)
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        schedule_host_power_request(&self.state.backends, "poweroff");
+
+        Ok(Response::new(ShutdownResponse {
+            accepted: true,
+            saga_id: outcome.saga_id.to_string(),
+        }))
+    }
+}
+
+fn schedule_host_power_request(backends: &BackendEndpoints, cmd: &'static str) {
+    if !backends.allow_host_reboot {
+        return;
+    }
+    let path = backends.power_request_path.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("tmp");
+        if fs::write(&tmp, format!("{cmd}\n")).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    });
+}
+
+/// gRPC implementation of `ibitus.v0.PisasuService` backed by `tecus::SagaRunner`.
+#[derive(Clone)]
+pub struct OquenadPisasuService {
+    state: Arc<NodeState>,
+}
+
+impl OquenadPisasuService {
+    /// Creates a new `OquenadPisasuService` sharing `state`.
+    #[must_use]
+    pub fn new(state: Arc<NodeState>) -> Self {
+        Self { state }
+    }
+}
+
+struct MarkBootConfirmedStep<'a> {
+    flag: &'a AtomicBool,
+    previous: bool,
+}
+
+impl SagaStep<()> for MarkBootConfirmedStep<'_> {
+    fn name(&self) -> &'static str {
+        "mark_slot_boot_confirmed"
+    }
+
+    fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+        self.flag.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+        self.flag.store(self.previous, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tonic::async_trait]
+impl PisasuService for OquenadPisasuService {
+    async fn get_slot_status(
+        &self,
+        request: Request<GetSlotStatusRequest>,
+    ) -> Result<Response<GetSlotStatusResponse>, Status> {
+        self.state
+            .authorize_node(request.extensions(), Action::PisasuRead)?;
+
+        if self.state.backends.pisasud.is_some() {
+            let ch = connect_uds_channel(&self.state.backends.pisasud, "pisasud").await?;
+            return PisasuServiceClient::new(ch)
+                .get_slot_status(request.into_inner())
+                .await;
+        }
+
+        let confirmed = self.state.boot_confirmed.load(Ordering::SeqCst);
+        Ok(Response::new(GetSlotStatusResponse {
+            active_slot: self.state.active_slot as i32,
+            boot_confirmed: confirmed,
+            slots: vec![
+                SlotMetadata {
+                    slot: SlotId::A as i32,
+                    active: true,
+                    bootable: true,
+                    os_version: self.state.os_version.clone(),
+                    verity_root_hash: "pending-monangar-manifest".to_owned(),
+                    boot_attempts_remaining: if confirmed { 3 } else { 2 },
+                },
+                SlotMetadata {
+                    slot: SlotId::B as i32,
+                    active: false,
+                    bootable: false,
+                    os_version: String::new(),
+                    verity_root_hash: String::new(),
+                    boot_attempts_remaining: 0,
+                },
+            ],
+        }))
+    }
+
+    async fn stage_update(
+        &self,
+        request: Request<StageUpdateRequest>,
+    ) -> Result<Response<StageUpdateResponse>, Status> {
+        self.state
+            .authorize_node(request.extensions(), Action::PisasuUpdate)?;
+        if self.state.backends.pisasud.is_some() {
+            let ch = connect_uds_channel(&self.state.backends.pisasud, "pisasud").await?;
+            return PisasuServiceClient::new(ch)
+                .stage_update(request.into_inner())
+                .await;
+        }
+        Err(Status::unimplemented(
+            "Phase 1 fallback: pisasud UDS endpoint not configured",
+        ))
+    }
+
+    async fn commit_update(
+        &self,
+        request: Request<CommitUpdateRequest>,
+    ) -> Result<Response<CommitUpdateResponse>, Status> {
+        self.state
+            .authorize_node(request.extensions(), Action::PisasuUpdate)?;
+        if self.state.backends.pisasud.is_some() {
+            let ch = connect_uds_channel(&self.state.backends.pisasud, "pisasud").await?;
+            return PisasuServiceClient::new(ch)
+                .commit_update(request.into_inner())
+                .await;
+        }
+        Err(Status::unimplemented(
+            "Phase 1 fallback: pisasud UDS endpoint not configured",
+        ))
+    }
+
+    async fn rollback_update(
+        &self,
+        request: Request<RollbackUpdateRequest>,
+    ) -> Result<Response<RollbackUpdateResponse>, Status> {
+        self.state
+            .authorize_node(request.extensions(), Action::PisasuUpdate)?;
+        if self.state.backends.pisasud.is_some() {
+            let ch = connect_uds_channel(&self.state.backends.pisasud, "pisasud").await?;
+            return PisasuServiceClient::new(ch)
+                .rollback_update(request.into_inner())
+                .await;
+        }
+        Err(Status::unimplemented(
+            "Phase 1 fallback: pisasud UDS endpoint not configured",
+        ))
+    }
+
+    async fn confirm_boot_health(
+        &self,
+        request: Request<ConfirmBootHealthRequest>,
+    ) -> Result<Response<ConfirmBootHealthResponse>, Status> {
+        self.state
+            .authorize_node(request.extensions(), Action::PisasuUpdate)?;
+        if self.state.backends.pisasud.is_some() {
+            let ch = connect_uds_channel(&self.state.backends.pisasud, "pisasud").await?;
+            return PisasuServiceClient::new(ch)
+                .confirm_boot_health(request.into_inner())
+                .await;
+        }
+
+        let previous = self.state.boot_confirmed.load(Ordering::SeqCst);
+        let step = MarkBootConfirmedStep {
+            flag: &self.state.boot_confirmed,
+            previous,
+        };
+        let mut ctx = ();
+        let outcome = self
+            .state
+            .saga_runner
+            .execute("confirm_boot_health", &[&step], &mut ctx)
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        Ok(Response::new(ConfirmBootHealthResponse {
+            confirmed_slot: self.state.active_slot as i32,
+            saga_id: outcome.saga_id.to_string(),
+            confirmed: true,
+        }))
+    }
+
+    async fn get_saga_status(
+        &self,
+        request: Request<GetSagaStatusRequest>,
+    ) -> Result<Response<GetSagaStatusResponse>, Status> {
+        self.state
+            .authorize_node(request.extensions(), Action::PisasuRead)?;
+        if self.state.backends.pisasud.is_some() {
+            let ch = connect_uds_channel(&self.state.backends.pisasud, "pisasud").await?;
+            return PisasuServiceClient::new(ch)
+                .get_saga_status(request.into_inner())
+                .await;
+        }
+
+        let saga_id = tecus::SagaId::from_string(request.into_inner().saga_id);
+        let record = self
+            .state
+            .saga_runner
+            .get_record(&saga_id)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found(format!("unknown saga_id '{saga_id}'")))?;
+
+        Ok(Response::new(GetSagaStatusResponse {
+            saga_id: record.saga_id.to_string(),
+            state: record.state.to_string(),
+            completed_steps: record.completed_steps,
+            last_error: record.last_error.unwrap_or_default(),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn parses_proc_mounts_for_ro_erofs_dm_verity_root() {
+        let valid = "\
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n\
+/dev/dm-0 / erofs ro,relatime,user_xattr,acl 0 0\n\
+tmpfs /run tmpfs rw,nosuid,nodev,mode=0755 0 0\n";
+        assert!(parse_proc_mounts_dm_verity(valid));
+
+        // Each failure case flips exactly one required condition.
+        assert!(!parse_proc_mounts_dm_verity(
+            "/dev/vda2 / erofs ro,relatime 0 0\n"
+        ));
+        assert!(!parse_proc_mounts_dm_verity(
+            "/dev/dm-0 /mnt erofs ro,relatime 0 0\n"
+        ));
+        assert!(!parse_proc_mounts_dm_verity(
+            "/dev/dm-0 / ext4 ro,relatime 0 0\n"
+        ));
+        assert!(!parse_proc_mounts_dm_verity(
+            "/dev/dm-0 / erofs rw,relatime 0 0\n"
+        ));
+        assert!(!parse_proc_mounts_dm_verity("incomplete-line\n"));
+    }
+
+    #[test]
+    fn parses_proc_status_vm_rss_bytes() {
+        let valid = "Name:\tipisd\nVmPeak:\t   4096 kB\nVmRSS:\t   1536 kB\nThreads:\t1\n";
+        assert_eq!(parse_proc_status_vm_rss_bytes(valid), Some(1536 * 1024));
+        assert_eq!(
+            parse_proc_status_vm_rss_bytes("Name:\tipisd\nThreads:\t1\n"),
+            None
+        );
+        assert_eq!(
+            parse_proc_status_vm_rss_bytes("VmRSS:\tnotanumber kB\n"),
+            None
+        );
+        assert_eq!(parse_proc_status_vm_rss_bytes("VmRSS:\t1024 MB\n"), None);
+        assert_eq!(
+            parse_proc_status_vm_rss_bytes("VmRSS:\t18446744073709551615 kB\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn probes_synthetic_sysroot_and_live_host_safely() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("proc/sys/kernel")).unwrap();
+        fs::write(root.join("proc/sys/kernel/osrelease"), "6.12.121-ibitus\n").unwrap();
+        fs::write(
+            root.join("proc/mounts"),
+            "/dev/dm-0 / erofs ro,relatime 0 0\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("proc/1")).unwrap();
+        fs::write(
+            root.join("proc/1/status"),
+            "Name:\tipisd\nVmRSS:\t2048 kB\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("dev")).unwrap();
+        fs::write(root.join("dev/tpmrm0"), "").unwrap();
+        fs::create_dir_all(root.join("sys/firmware/efi/efivars")).unwrap();
+        fs::write(
+            root.join("sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"),
+            [0x06, 0x00, 0x00, 0x00, 0x01],
+        )
+        .unwrap();
+
+        let probed = RuntimeTelemetry::probe_from_sysroot(root);
+        assert_eq!(probed.kernel_release, "6.12.121-ibitus");
+        assert!(probed.tpm_ready);
+        assert!(probed.secure_boot_enabled);
+        assert!(probed.dm_verity_enforced);
+        assert_eq!(probed.ipisd_rss_bytes, 2048 * 1024);
+
+        // Fallback to cgroup memory.current when /proc/1/status lacks VmRSS, and SecureBoot=0.
+        fs::write(root.join("proc/1/status"), "Name:\tipisd\n").unwrap();
+        fs::create_dir_all(root.join("sys/fs/cgroup/init.scope")).unwrap();
+        fs::write(
+            root.join("sys/fs/cgroup/init.scope/memory.current"),
+            "3145728\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"),
+            [0x06, 0x00, 0x00, 0x00, 0x00],
+        )
+        .unwrap();
+        let fallback = RuntimeTelemetry::probe_from_sysroot(root);
+        assert_eq!(fallback.ipisd_rss_bytes, 3_145_728);
+        assert!(!fallback.secure_boot_enabled);
+
+        let live = RuntimeTelemetry::probe_live();
+        assert!(!live.kernel_release.is_empty());
+
+        let store = Arc::new(tecus::InMemorySagaStore::new());
+        let state = NodeState::new_live("live-node", "ibitus.internal", SagaRunner::new(store))
+            .expect("builds live NodeState");
+        assert_eq!(state.telemetry_mode, TelemetryMode::Live);
+        assert!(!state.telemetry().kernel_release.is_empty());
+    }
+
+    #[test]
+    fn parses_mountinfo_and_sysfs_dm_verity_for_initramfs_free_root_boot() {
+        let valid = "26 1 254:0 / / ro,relatime shared:1 - erofs /dev/root ro\n";
+        assert_eq!(
+            parse_mountinfo_root_erofs_dev(valid),
+            Some("254:0".to_owned())
+        );
+
+        // Single-condition negative checks.
+        assert_eq!(
+            parse_mountinfo_root_erofs_dev("26 1 254:0 / /boot ro,relatime - erofs /dev/vda1 ro\n"),
+            None
+        );
+        assert_eq!(
+            parse_mountinfo_root_erofs_dev("26 1 254:0 / / rw,relatime - erofs /dev/root rw\n"),
+            None
+        );
+        assert_eq!(
+            parse_mountinfo_root_erofs_dev("26 1 254:0 / / ro,relatime - ext4 /dev/root ro\n"),
+            None
+        );
+        assert_eq!(
+            parse_mountinfo_root_erofs_dev("26 1 254:0 / / ro,relatime erofs /dev/root ro\n"),
+            None
+        );
+        assert_eq!(
+            parse_mountinfo_root_erofs_dev("26 1 - erofs /dev/root ro\n"),
+            None
+        );
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("proc/self")).unwrap();
+        fs::write(
+            root.join("proc/mounts"),
+            "/dev/root / erofs ro,relatime 0 0\n",
+        )
+        .unwrap();
+        fs::write(root.join("proc/self/mountinfo"), valid).unwrap();
+
+        // Non-dm block device must not satisfy dm-verity check.
+        fs::create_dir_all(root.join("sys/block/loop0/dm")).unwrap();
+        fs::write(root.join("sys/block/loop0/dev"), "254:0\n").unwrap();
+        fs::write(root.join("sys/block/loop0/ro"), "1\n").unwrap();
+        fs::write(root.join("sys/block/loop0/dm/name"), "verity-root\n").unwrap();
+        assert!(!RuntimeTelemetry::probe_from_sysroot(root).dm_verity_enforced);
+
+        // Matching dm-0 with ro=1 and verity-root succeeds.
+        let dm0 = root.join("sys/block/dm-0");
+        fs::create_dir_all(dm0.join("dm")).unwrap();
+        fs::write(dm0.join("dev"), "254:0\n").unwrap();
+        fs::write(dm0.join("ro"), "1\n").unwrap();
+        fs::write(dm0.join("dm/name"), "verity-root\n").unwrap();
+        assert!(RuntimeTelemetry::probe_from_sysroot(root).dm_verity_enforced);
+
+        // Each negative condition flips only one sysfs property.
+        fs::write(dm0.join("ro"), "0\n").unwrap();
+        assert!(!RuntimeTelemetry::probe_from_sysroot(root).dm_verity_enforced);
+        fs::write(dm0.join("ro"), "1\n").unwrap();
+
+        fs::write(dm0.join("dev"), "254:1\n").unwrap();
+        assert!(!RuntimeTelemetry::probe_from_sysroot(root).dm_verity_enforced);
+        fs::write(dm0.join("dev"), "254:0\n").unwrap();
+
+        fs::write(dm0.join("dm/name"), "crypt-root\n").unwrap();
+        assert!(!RuntimeTelemetry::probe_from_sysroot(root).dm_verity_enforced);
+    }
+
+    #[test]
+    fn exercises_saga_steps_and_system_cotes_pids() {
+        let intent = LifecycleIntentStep {
+            name: "record_reboot_intent",
+        };
+        assert_eq!(intent.name(), "record_reboot_intent");
+        intent.execute(&mut ()).unwrap();
+        intent.compensate(&mut ()).unwrap();
+
+        let confirmed = AtomicBool::new(false);
+        let mark_step = MarkBootConfirmedStep {
+            flag: &confirmed,
+            previous: false,
+        };
+        assert_eq!(mark_step.name(), "mark_slot_boot_confirmed");
+        mark_step.execute(&mut ()).unwrap();
+        assert!(confirmed.load(Ordering::SeqCst));
+        mark_step.compensate(&mut ()).unwrap();
+        assert!(!confirmed.load(Ordering::SeqCst));
+
+        let store = Arc::new(tecus::InMemorySagaStore::new());
+        let state = NodeState::new("node-1", "ibitus.internal", SagaRunner::new(store)).unwrap();
+        let oq = state
+            .system_cotes
+            .iter()
+            .find(|c| c.name == "oquenad")
+            .unwrap();
+        let ar = state
+            .system_cotes
+            .iter()
+            .find(|c| c.name == "arond")
+            .unwrap();
+        assert_eq!(oq.pid, std::process::id());
+        assert_eq!(ar.pid, 0);
+
+        let dir = tempdir().unwrap();
+        let cg = dir.path().join("sys/fs/cgroup/system/arond");
+        fs::create_dir_all(&cg).unwrap();
+        fs::write(cg.join("cgroup.procs"), "0\n4321\n").unwrap();
+        fs::write(cg.join("memory.current"), "65536\n").unwrap();
+        let cotes = probe_system_cotes_from_sysroot(dir.path());
+        let probed_arond = cotes.iter().find(|c| c.name == "arond").unwrap();
+        assert!(probed_arond.running);
+        assert_eq!(probed_arond.pid, 4321);
+        assert_eq!(probed_arond.memory_current_bytes, 65536);
+
+        let probed_oq = cotes.iter().find(|c| c.name == "oquenad").unwrap();
+        assert!(probed_oq.running);
+        assert_eq!(probed_oq.pid, std::process::id());
+
+        let probed_pisasud = cotes.iter().find(|c| c.name == "pisasud").unwrap();
+        assert!(!probed_pisasud.running);
+        assert_eq!(probed_pisasud.pid, 0);
+        assert_eq!(probed_pisasud.health.as_ref().unwrap().message, "stopped");
+    }
+
+    #[tokio::test]
+    async fn schedules_host_power_request_into_nested_parent_dir() {
+        let dir = tempdir().unwrap();
+        let power_path = dir.path().join("nested/power/power.request");
+        let backends = BackendEndpoints {
+            allow_host_reboot: true,
+            power_request_path: power_path.clone(),
+            ..BackendEndpoints::default()
+        };
+        schedule_host_power_request(&backends, "reboot");
+        for _ in 0..40 {
+            if power_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(fs::read_to_string(&power_path).unwrap(), "reboot\n");
+    }
+}

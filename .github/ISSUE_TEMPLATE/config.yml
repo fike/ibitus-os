@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/fike/ibitus-os/security/advisories/new
+    about: Please DO NOT report security vulnerabilities in public issues. Report them privately via GitHub Security Advisories per SECURITY.md.
+  - name: Contracts & Architecture (Quatiara)
+    url: https://github.com/fike/quatiara/tree/main/docs
+    about: Review Quatiara contracts, Threat Model, and ADRs before proposing control-plane changes.

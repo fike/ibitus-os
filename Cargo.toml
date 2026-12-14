@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+[workspace]
+resolver = "2"
+members = [
+    "crates/tecus",
+    "crates/ipisd",
+    "crates/pisasud",
+    "crates/arond",
+    "crates/pisand",
+    "crates/ocad",
+    "crates/maiand",
+    "crates/oquenad",
+    "crates/ibctl",
+]
+exclude = [
+    "ebpf/raicus",
+    "fuzz",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+repository = "https://github.com/fike/ibitus-os"
+authors = ["Fernando Ike and the IbitusOS Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+todo = "warn"
+
+[workspace.dependencies]
+quatiara = { path = "../quatiara", version = "0.1.0" }
+tecus = { path = "crates/tecus", version = "0.1.0" }
+oquenad = { path = "crates/oquenad", version = "0.1.0" }
+
+aws-lc-rs = "1.20"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+prost = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+rustix = { version = "1.1", features = ["event", "fs", "mount", "net", "process", "system", "thread", "time"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std"] }
+rustls-pki-types = "1.16"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.20"
+thiserror = "2.0"
+tokio = { version = "1.45", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+toml = "1.2"
+tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "transport"] }
+tower = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+ulid = { version = "3.0", features = ["serde"] }
+x509-parser = "0.18"

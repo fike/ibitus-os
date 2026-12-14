@@ -1,0 +1,92 @@
+# How to Prepare OSS Governance & Launch the Public Repositories
+
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+Every IbitusOS repository follows **OpenSSF Best Practices**, **Apache License 2.0**, and **Developer Certificate of Origin (DCO)** sign-off (`git commit -s`). This guide covers pre-publish verification, the mandatory creation order across the four sibling repositories, GitHub security hardening, and cutting verifiable SemVer releases.
+
+## 1. Pre-Publish Governance Checklist (All Four Repositories)
+
+Before publishing or tagging any repository (`quatiara`, `ibitus-os`, `monangar`, `boasaba`), verify that all baseline governance artifacts and automated checks pass locally:
+
+- **Legal & Governance Files:** `LICENSE` (`Apache-2.0`), `NOTICE`, `SECURITY.md`, `GOVERNANCE.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `.github/CODEOWNERS`.
+- **Supply-Chain & Policy Manifests:** `deny.toml` (Rust license/advisory allowlists in `quatiara`, `ibitus-os`, `boasaba`) and `uirapia.toml` (`fail_on = "medium"` across all four repositories).
+- **Automated Steward & Harness:** Every repository includes `.agents/subagents/release-governance-steward.md` and `.agents/skills/oss-governance-and-release/SKILL.md`, projected cleanly via `./scripts/test-sync-agents.sh`.
+- **DCO & Verifiable Release Workflows:** All repositories ship `.github/workflows/dco.yml`, `.github/workflows/ci.yml`, `.github/workflows/codeql.yml`, `.github/workflows/scorecard.yml`, and `.github/workflows/release.yml` with actions pinned to 40-character commit SHAs and minimal `permissions`.
+
+Run the unified pre-PR and pre-release gates per repository:
+
+```bash
+# In quatiara, ibitus-os, monangar, and boasaba:
+./scripts/verify.sh --strict
+./scripts/release-check.sh --tag v0.1.0
+```
+
+Look up per-check details in `AGENTS.md` and `.sumex/pipeline.ts` (`pre_pr` -> `release` -> `scheduled` stages).
+
+## 2. Mandatory Public Launch Order (`quatiara` First)
+
+The GitHub Actions workflows in `ibitus-os` (`.github/workflows/ci.yml`) and `boasaba` check out the sibling repository `fike/quatiara` during CI and release builds. Attempting to initialize `ibitus-os` or `boasaba` before `quatiara` exists on GitHub causes immediate first-push CI failures.
+
+Always create and push repositories in exact dependency order:
+
+1. `fike/quatiara`
+2. `fike/ibitus-os`
+3. `fike/monangar`
+4. `fike/boasaba`
+
+## 3. Running `bootstrap-github-repos.sh` Safely
+
+`ibitus-os/scripts/bootstrap-github-repos.sh` automates ordered creation, branch protection, and GitHub security posture setup. It defaults to `--dry-run` (making zero GitHub API calls or git remote mutations) and refuses `--execute` if any repository has uncommitted changes or lacks a `Signed-off-by:` trailer on `HEAD`.
+
+1. **Inspect the full pre-flight audit and launch plan (`--dry-run`):**
+
+   ```bash
+   cd ibitus-os
+   ./scripts/bootstrap-github-repos.sh --dry-run
+   ```
+
+2. **Execute creation and hardening when ready to publish (`--execute`):**
+
+   ```bash
+   cd ibitus-os
+   ./scripts/bootstrap-github-repos.sh --execute
+   ```
+
+## 4. Applied GitHub Security & Repository Hardening
+
+When executed, `./scripts/bootstrap-github-repos.sh --execute` configures the following controls idempotently across all four repositories:
+
+- **Repository Policy:** Public visibility, wikis/projects disabled, automatic branch deletion on merge, squash/rebase merges allowed (merge commits disabled), and curated discovery topics.
+- **`main` Branch Protection:** Requires pull requests with `CODEOWNERS` approval, dismissed stale reviews, conversation resolution, linear history, `Verify DCO Signed-off-by`, the repository's primary CI status check, and blocks force-pushes and deletions.
+- **Security Alerts & Disclosures:** Enables Dependabot vulnerability alerts, Dependabot automated security updates, Private Vulnerability Reporting (matching `SECURITY.md`), and secret scanning with push protection.
+- **GitHub Pages (`ibitus-os`):** Dispatches `.github/workflows/docs.yml` to build `site/` + `mdBook` `/docs/` and enables GitHub Pages serving from `gh-pages`.
+
+## 5. Cutting a Verifiable SemVer Release (`vX.Y.Z`)
+
+1. Move validated `[Unreleased]` items into `## [X.Y.Z] - YYYY-MM-DD` in `CHANGELOG.md` and commit with `git commit -s`.
+2. Run the unified pre-release parity gate (validates `verify.sh --strict`, OpenSSF files, workflow pinning/injection, DCO commit history, relative links, SemVer/tag parity, coverage `>= 80%`, SARIF 2.1.0 via `uirapia scan . --format sarif`, and CycloneDX 1.6 SBOM via `uirapia sbom` when `uirapia >= 0.2.0` is installed):
+
+   ```bash
+   ./scripts/release-check.sh --tag v0.1.0
+   ```
+
+   To inspect a standalone CycloneDX 1.6 SBOM directly (requires `uirapia >= 0.2.0`):
+
+   ```bash
+   uirapia sbom . --format cyclonedx --output .site-dist/sbom.cdx.json
+   ```
+
+3. Tag and push the SemVer release (`vX.Y.Z`) in dependency order (`quatiara` first when bumping contracts):
+
+   ```bash
+   git tag -a v0.1.0 -m "IbitusOS v0.1.0"
+   git push origin v0.1.0
+   ```
+
+4. Wait for `.github/workflows/release.yml` to publish the deterministic release archive, `SHA256SUMS.txt`, GitHub **SLSA Build Provenance** attestation, and keyless **Sigstore Cosign** bundle (`SHA256SUMS.txt.sigstore.json`, with automatic failover to Sigstore Rekor v2 + TSA). Verify downloaded artifacts locally:
+
+   ```bash
+   sha256sum -c SHA256SUMS.txt
+   gh attestation verify SHA256SUMS.txt --repo fike/ibitus-os
+   cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
+   ```

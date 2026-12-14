@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Feature or Enhancement Proposal
+description: Propose a new daemon capability, PoC validation improvement, or CLI feature in ibitus-os.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Control-plane contract changes must be ratified in **Quatiara** before implementation in `ibitus-os`.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement & Roadmap Phase
+      description: Describe the target phase and hypothesis (H1–H5).
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Implementation
+      description: Describe affected crates, cgroup/isolation mechanics, and verification strategy.
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Security & Isolation Considerations
+      description: Confirm PID 1 isolation, zero-shell boundaries, and mTLS/Cedar enforcement remain intact.
+    validations:
+      required: true

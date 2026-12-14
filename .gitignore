@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/settings.json
+
+# Local environment / temporary outputs
+.env
+.env.*
+*.sarif
+*.sarif.tmp
+.uirapia-advisories.json
+mutants.out/
+mutants.out.old/
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/.sumex-data*/
+/.site-dist/

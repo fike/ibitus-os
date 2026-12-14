@@ -1,0 +1,27 @@
+# STRIDE Threat Model & Root-Elimination Controls
+
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+Canonical threat definitions live in `quatiara/docs/security/threat-model.md`. This reference summarizes the trust boundaries and active defense-in-depth mitigations applied across the host kernel, userspace Cotes, and external bridges.
+
+## Trust Boundaries
+
+1. **Hardware & Boot Root (`UEFI` + `TPM 2.0` + `UKI`):** Signed UKI embeds an immutable `.cmdline` ignoring external bootloader overrides; sections measure into TPM PCR 11/12 (with encrypted LUKS2 `/state` partition PCR policies planned for full fleet deployment).
+2. **PID 1 Supervisor (`ipisd`):** Synchronous `rustix` supervisor migrated into `init.scope` cgroup v2 leaf; exempts Linux kernel threads (`Kthread: 1`) while enforcing `memory.max` and `pids.max` caps on every System Cotis.
+3. **API Gateway (`oquenad`):** Exposes all remote/UDS RPCs behind PQ-TLS 1.3 mTLS and Cedar default-deny policies (`default-deny.cedar`), logging transitions to crash-safe `tecus` WAL files.
+4. **Workload & Debug Cotes:** Tiered isolation (`youki` OCI for trusted code only, KVM MicroVMs for untrusted/stateful/`io_uring` workloads, WASI 0.3 for zero-ambient-authority components) plus hard Cedar `forbid` rules barring Debug Cotes from System Cotes, host root, or `> 900 s` TTLs.
+
+## Root-Elimination Matrix
+
+| Threat / Attack Surface | Mandatory Control | Mechanism & Status |
+| :--- | :--- | :--- |
+| **UID 0 container escape to host** | User namespaces + zero SUID/SGID + `PR_SET_NO_NEW_PRIVS` | `monangar` rejects `/6000` bits at build time (**Active**); `ocad` enforces `NoNewPrivs` + UTS/IPC/Mount isolation + cgroup v2 caps on Tier 1 containers (**Dogfood Active**; `youki` rootless UserNS mapping **Phase 3**). |
+| **`io_uring` kernel exploits** | `kernel.io_uring_disabled=2` + KVM isolation (`Tier 2`) | Enforced by `cmdline.txt` and `ipisd::bootstrap` (**Active**); `ocad::policy` and `boasaba::TierMapper` block `io_uring` from Tier 1 OCI & Tier 3 WASI (**Active**). |
+| **Cgroup v1 `release_agent` escape** | Cgroup v1 compiled out (`# CONFIG_CGROUP_V1 is not set`) + `cgroup_no_v1=all` + `nsdelegate` | Verified in `linux-6.12-kspp.config`, `cmdline.txt`, and `ipisd::bootstrap` (**Active**). |
+| **Host filesystem & kernel tampering** | EROFS + `dm-verity` (`ro`) + `lockdown=integrity` + `tmpfs` `/etc` + Landlock LSM | Verified in live PoC-1 & Dogfood QEMU boots (**Active**). |
+| **Unauthorized API callers / lateral movement** | Mandatory TLS 1.3 PQ-mTLS + strict single-URI `spiffe://` SAN + Cedar default-deny | Enforced by `oquenad` across UDS and TCP listeners (**Active**); local Factotum ES256 JWT minting + clock-skew block active in `arond`, while dual-SPIRE HA `SO_PEERCRED` attestation remains **Phase 2**. |
+| **MicroVM silent data loss / snapshot clock freeze** | `DiskCacheMode::Writeback` floor + post-restore clock resync (`ADR-0006`) | Enforced fail-closed by `quatiara`, `ocad::policy`, and `boasaba::TierMapper` (**Active**); Firecracker/Cloud Hypervisor `ocad-guest` VMMs (**Phase 3**). |
+
+## Vulnerability Disclosure
+
+Report security issues confidentially following [`SECURITY.md`](https://github.com/fike/ibitus-os/blob/main/SECURITY.md) or GitHub Private Vulnerability Reporting.

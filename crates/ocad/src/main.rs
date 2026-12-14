@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Entrypoint for `ocad` System Cotis and its self-re-exec Tier 1 isolation trampoline.
+
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::process::ExitCode;
+
+use clap::Parser;
+use ocad::server::{OcadArgs, run_cli};
+use ocad::trampoline::run_trampoline_args;
+
+fn main() -> ExitCode {
+    let raw_args: Vec<String> = env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("--cotis-trampoline") {
+        if let Err(err) = run_trampoline_args(&raw_args[2..]) {
+            eprintln!("ocad trampoline error: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    tracing_subscriber::fmt::init();
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("ocad runtime error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let args = OcadArgs::parse_from(raw_args);
+    if let Err(err) = rt.block_on(run_cli(args)) {
+        eprintln!("ocad fatal error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}

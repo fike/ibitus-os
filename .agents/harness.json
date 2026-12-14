@@ -1,0 +1,7 @@
+{
+  "repo": "ibitus-os",
+  "scoped_rule_path": "crates/AGENTS.md",
+  "cursor_rule_file": ".cursor/rules/rust-crates.mdc",
+  "cursor_rule_glob": "crates/**/*.rs,crates/**/Cargo.toml",
+  "cursor_rule_desc": "IbitusOS Rust 2024 PID 1, mTLS/Cedar, saga WAL, and mutation-testing rules"
+}

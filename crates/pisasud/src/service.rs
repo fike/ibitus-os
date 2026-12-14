@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: Apache-2.0
+//! gRPC `PisasuService` and `StorageService` implementations for `pisasud`.
+
+use std::sync::Arc;
+
+use quatiara::v0::pisasu_service_server::PisasuService;
+use quatiara::v0::storage_service_server::StorageService;
+use quatiara::v0::{
+    CommitUpdateRequest, CommitUpdateResponse, ConfirmBootHealthRequest, ConfirmBootHealthResponse,
+    CreateVolumeRequest, CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse,
+    GetSagaStatusRequest, GetSagaStatusResponse, GetSlotStatusRequest, GetSlotStatusResponse,
+    GetStatePartitionStatusRequest, GetStatePartitionStatusResponse, ImageRecord,
+    ListImagesRequest, ListImagesResponse, ListVolumesRequest, ListVolumesResponse,
+    PruneImagesRequest, PruneImagesResponse, PullImageRequest, PullImageResponse,
+    RollbackUpdateRequest, RollbackUpdateResponse, SlotId, SlotMetadata, StageUpdateRequest,
+    StageUpdateResponse, VolumeRecord,
+};
+use tecus::SagaStep;
+use tonic::{Request, Response, Status};
+
+use crate::state::{PisasuState, SlotState, StateError, atomic_write_json, validate_verity_hash};
+
+/// `PisasuService` handler backed by durable `slots.json` and `tecus::SagaRunner`.
+#[derive(Clone)]
+pub struct PisasudUpdateService {
+    state: Arc<PisasuState>,
+}
+
+impl PisasudUpdateService {
+    /// Creates a `PisasudUpdateService` sharing `state`.
+    #[must_use]
+    pub fn new(state: Arc<PisasuState>) -> Self {
+        Self { state }
+    }
+}
+
+/// `StorageService` handler managing persistent state partition, volumes, and OCI images.
+#[derive(Clone)]
+pub struct PisasudStorageService {
+    state: Arc<PisasuState>,
+}
+
+impl PisasudStorageService {
+    /// Creates a `PisasudStorageService` sharing `state`.
+    #[must_use]
+    pub fn new(state: Arc<PisasuState>) -> Self {
+        Self { state }
+    }
+}
+
+struct PersistSlotMutationStep<'a, F> {
+    name: &'static str,
+    state: &'a PisasuState,
+    mutate: F,
+}
+
+impl<F> SagaStep<Option<SlotState>> for PersistSlotMutationStep<'_, F>
+where
+    F: Fn(&mut SlotState) -> Result<(), String> + Send + Sync,
+{
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn execute(&self, prev_snapshot: &mut Option<SlotState>) -> Result<(), String> {
+        let mut guard = self.state.slots.lock().map_err(|e| e.to_string())?;
+        let snapshot = guard.clone();
+        let mut next = snapshot.clone();
+        (self.mutate)(&mut next)?;
+        atomic_write_json(&self.state.slots_path(), &next).map_err(|e| e.to_string())?;
+        *guard = next;
+        *prev_snapshot = Some(snapshot);
+        Ok(())
+    }
+
+    fn compensate(&self, prev_snapshot: &mut Option<SlotState>) -> Result<(), String> {
+        if let Some(prev) = prev_snapshot.take() {
+            let mut guard = self.state.slots.lock().map_err(|e| e.to_string())?;
+            atomic_write_json(&self.state.slots_path(), &prev).map_err(|e| e.to_string())?;
+            *guard = prev;
+        }
+        Ok(())
+    }
+}
+
+#[tonic::async_trait]
+impl PisasuService for PisasudUpdateService {
+    async fn get_slot_status(
+        &self,
+        _request: Request<GetSlotStatusRequest>,
+    ) -> Result<Response<GetSlotStatusResponse>, Status> {
+        let guard = self
+            .state
+            .slots
+            .lock()
+            .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Response::new(GetSlotStatusResponse {
+            active_slot: guard.active_slot,
+            boot_confirmed: guard.boot_confirmed,
+            slots: guard.slots.iter().map(SlotMetadata::from).collect(),
+        }))
+    }
+
+    async fn stage_update(
+        &self,
+        request: Request<StageUpdateRequest>,
+    ) -> Result<Response<StageUpdateResponse>, Status> {
+        let req = request.into_inner();
+        if req.tuf_target.trim().is_empty() {
+            return Err(Status::invalid_argument("tuf_target must not be empty"));
+        }
+        validate_verity_hash(&req.expected_verity_root_hash).map_err(map_state_err)?;
+
+        let inactive_slot = {
+            let guard = self
+                .state
+                .slots
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            opposite_slot(guard.active_slot)
+        };
+
+        if req.dry_run {
+            let step = PersistSlotMutationStep {
+                name: "dry_run_stage_check",
+                state: &self.state,
+                mutate: |_: &mut SlotState| Ok(()),
+            };
+            let mut ctx = None;
+            let outcome = self
+                .state
+                .saga_runner
+                .execute("stage_update_dry_run", &[&step], &mut ctx)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            return Ok(Response::new(StageUpdateResponse {
+                saga_id: outcome.saga_id.to_string(),
+                target_slot: inactive_slot,
+                staged: false,
+            }));
+        }
+
+        let verity = req.expected_verity_root_hash;
+        let version = req.tuf_target;
+        let step = PersistSlotMutationStep {
+            name: "write_staged_slot_metadata",
+            state: &self.state,
+            mutate: move |slots: &mut SlotState| {
+                let target_idx = slot_index(opposite_slot(slots.active_slot));
+                slots.slots[target_idx].bootable = true;
+                slots.slots[target_idx].os_version.clone_from(&version);
+                slots.slots[target_idx].verity_root_hash.clone_from(&verity);
+                slots.slots[target_idx].boot_attempts_remaining = 3;
+                slots.staged_slot = slots.slots[target_idx].slot;
+                Ok(())
+            },
+        };
+        let mut ctx = None;
+        let outcome = self
+            .state
+            .saga_runner
+            .execute("stage_update", &[&step], &mut ctx)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        if let Some(cause) = outcome.failure_cause {
+            return Err(Status::failed_precondition(cause));
+        }
+
+        Ok(Response::new(StageUpdateResponse {
+            saga_id: outcome.saga_id.to_string(),
+            target_slot: inactive_slot,
+            staged: true,
+        }))
+    }
+
+    async fn commit_update(
+        &self,
+        _request: Request<CommitUpdateRequest>,
+    ) -> Result<Response<CommitUpdateResponse>, Status> {
+        let step = PersistSlotMutationStep {
+            name: "switch_active_slot_next_boot",
+            state: &self.state,
+            mutate: |slots: &mut SlotState| {
+                let target_slot = if slots.staged_slot != 0 {
+                    slots.staged_slot
+                } else {
+                    opposite_slot(slots.active_slot)
+                };
+                let target_idx = slot_index(target_slot);
+                if !slots.slots[target_idx].bootable {
+                    return Err("target slot is not staged/bootable".to_owned());
+                }
+                for entry in &mut slots.slots {
+                    entry.active = entry.slot == target_slot;
+                }
+                slots.active_slot = target_slot;
+                slots.staged_slot = 0;
+                slots.boot_confirmed = false;
+                Ok(())
+            },
+        };
+
+        let mut ctx = None;
+        let outcome = self
+            .state
+            .saga_runner
+            .execute("commit_update", &[&step], &mut ctx)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        if let Some(cause) = outcome.failure_cause {
+            return Err(Status::failed_precondition(cause));
+        }
+        let next_slot = self
+            .state
+            .slots
+            .lock()
+            .map_err(|e| Status::internal(e.to_string()))?
+            .active_slot;
+
+        Ok(Response::new(CommitUpdateResponse {
+            saga_id: outcome.saga_id.to_string(),
+            next_boot_slot: next_slot,
+            committed: true,
+        }))
+    }
+
+    async fn rollback_update(
+        &self,
+        _request: Request<RollbackUpdateRequest>,
+    ) -> Result<Response<RollbackUpdateResponse>, Status> {
+        let step = PersistSlotMutationStep {
+            name: "rollback_active_slot",
+            state: &self.state,
+            mutate: |slots: &mut SlotState| {
+                let target_slot = opposite_slot(slots.active_slot);
+                let target_idx = slot_index(target_slot);
+                if !slots.slots[target_idx].bootable {
+                    return Err("previous slot is not bootable".to_owned());
+                }
+                for entry in &mut slots.slots {
+                    entry.active = entry.slot == target_slot;
+                }
+                slots.active_slot = target_slot;
+                slots.boot_confirmed = true;
+                Ok(())
+            },
+        };
+
+        let mut ctx = None;
+        let outcome = self
+            .state
+            .saga_runner
+            .execute("rollback_update", &[&step], &mut ctx)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        if let Some(cause) = outcome.failure_cause {
+            return Err(Status::failed_precondition(cause));
+        }
+        let restored = self
+            .state
+            .slots
+            .lock()
+            .map_err(|e| Status::internal(e.to_string()))?
+            .active_slot;
+
+        Ok(Response::new(RollbackUpdateResponse {
+            saga_id: outcome.saga_id.to_string(),
+            restored_slot: restored,
+            rolled_back: true,
+        }))
+    }
+
+    async fn confirm_boot_health(
+        &self,
+        _request: Request<ConfirmBootHealthRequest>,
+    ) -> Result<Response<ConfirmBootHealthResponse>, Status> {
+        let step = PersistSlotMutationStep {
+            name: "mark_slot_boot_confirmed",
+            state: &self.state,
+            mutate: |slots: &mut SlotState| {
+                slots.boot_confirmed = true;
+                let idx = slot_index(slots.active_slot);
+                slots.slots[idx].boot_attempts_remaining = 3;
+                slots.slots[idx].active = true;
+                slots.slots[idx].bootable = true;
+                Ok(())
+            },
+        };
+
+        let mut ctx = None;
+        let outcome = self
+            .state
+            .saga_runner
+            .execute("confirm_boot_health", &[&step], &mut ctx)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        if let Some(cause) = outcome.failure_cause {
+            return Err(Status::failed_precondition(cause));
+        }
+        let active = self
+            .state
+            .slots
+            .lock()
+            .map_err(|e| Status::internal(e.to_string()))?
+            .active_slot;
+
+        Ok(Response::new(ConfirmBootHealthResponse {
+            confirmed_slot: active,
+            saga_id: outcome.saga_id.to_string(),
+            confirmed: true,
+        }))
+    }
+
+    async fn get_saga_status(
+        &self,
+        request: Request<GetSagaStatusRequest>,
+    ) -> Result<Response<GetSagaStatusResponse>, Status> {
+        let saga_id = tecus::SagaId::from_string(request.into_inner().saga_id);
+        let record = self
+            .state
+            .saga_runner
+            .get_record(&saga_id)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found(format!("unknown saga_id '{saga_id}'")))?;
+
+        Ok(Response::new(GetSagaStatusResponse {
+            saga_id: record.saga_id.to_string(),
+            state: record.state.to_string(),
+            completed_steps: record.completed_steps,
+            last_error: record.last_error.unwrap_or_default(),
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl StorageService for PisasudStorageService {
+    async fn get_state_partition_status(
+        &self,
+        _request: Request<GetStatePartitionStatusRequest>,
+    ) -> Result<Response<GetStatePartitionStatusResponse>, Status> {
+        let info = self.state.probe_state_partition().map_err(map_state_err)?;
+        Ok(Response::new(GetStatePartitionStatusResponse {
+            encrypted: info.encrypted,
+            tpm_pcr_sealed: info.tpm_pcr_sealed,
+            total_bytes: info.total_bytes,
+            free_bytes: info.free_bytes,
+            filesystem: info.filesystem,
+        }))
+    }
+
+    async fn pull_image(
+        &self,
+        request: Request<PullImageRequest>,
+    ) -> Result<Response<PullImageResponse>, Status> {
+        let req = request.into_inner();
+        let entry = self
+            .state
+            .pull_image(&req.image_ref, &req.expected_digest_sha256)
+            .map_err(map_state_err)?;
+        Ok(Response::new(PullImageResponse {
+            image: Some(ImageRecord::from(&entry)),
+        }))
+    }
+
+    async fn list_images(
+        &self,
+        _request: Request<ListImagesRequest>,
+    ) -> Result<Response<ListImagesResponse>, Status> {
+        let images = self.state.list_images().map_err(map_state_err)?;
+        Ok(Response::new(ListImagesResponse {
+            images: images.iter().map(ImageRecord::from).collect(),
+        }))
+    }
+
+    async fn prune_images(
+        &self,
+        request: Request<PruneImagesRequest>,
+    ) -> Result<Response<PruneImagesResponse>, Status> {
+        let (removed_count, reclaimed_bytes) = self
+            .state
+            .prune_images(request.into_inner().unused_only)
+            .map_err(map_state_err)?;
+        Ok(Response::new(PruneImagesResponse {
+            reclaimed_bytes,
+            removed_count,
+        }))
+    }
+
+    async fn create_volume(
+        &self,
+        request: Request<CreateVolumeRequest>,
+    ) -> Result<Response<CreateVolumeResponse>, Status> {
+        let req = request.into_inner();
+        let vol = self
+            .state
+            .create_volume(&req.volume_id, req.size_bytes)
+            .map_err(map_state_err)?;
+        Ok(Response::new(CreateVolumeResponse {
+            volume: Some(VolumeRecord::from(&vol)),
+        }))
+    }
+
+    async fn delete_volume(
+        &self,
+        request: Request<DeleteVolumeRequest>,
+    ) -> Result<Response<DeleteVolumeResponse>, Status> {
+        let deleted = self
+            .state
+            .delete_volume(&request.into_inner().volume_id)
+            .map_err(map_state_err)?;
+        Ok(Response::new(DeleteVolumeResponse { deleted }))
+    }
+
+    async fn list_volumes(
+        &self,
+        _request: Request<ListVolumesRequest>,
+    ) -> Result<Response<ListVolumesResponse>, Status> {
+        let vols = self.state.list_volumes().map_err(map_state_err)?;
+        Ok(Response::new(ListVolumesResponse {
+            volumes: vols.iter().map(VolumeRecord::from).collect(),
+        }))
+    }
+}
+
+const fn opposite_slot(slot: i32) -> i32 {
+    if slot == SlotId::B as i32 {
+        SlotId::A as i32
+    } else {
+        SlotId::B as i32
+    }
+}
+
+const fn slot_index(slot: i32) -> usize {
+    if slot == SlotId::B as i32 { 1 } else { 0 }
+}
+
+fn map_state_err(err: StateError) -> Status {
+    match err {
+        StateError::InvalidIdentifier(_) | StateError::InvalidDigest(_) => {
+            Status::invalid_argument(err.to_string())
+        }
+        StateError::PreconditionFailed(_) => Status::failed_precondition(err.to_string()),
+        StateError::AlreadyExists(_) => Status::already_exists(err.to_string()),
+        StateError::NotFound(_) => Status::not_found(err.to_string()),
+        StateError::Io(_) => Status::internal(err.to_string()),
+    }
+}

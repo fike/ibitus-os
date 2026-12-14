@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Workspace (`tecus`, `ipisd`, `oquenad`, `ibctl`)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout ibitus-os
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ibitus-os
+          persist-credentials: false
+
+      - name: Checkout sibling quatiara contracts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fike/quatiara
+          path: quatiara
+          persist-credentials: false
+
+      - name: Install protoc and cmake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Install cargo-llvm-cov and cargo-deny
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-llvm-cov,cargo-deny
+
+      - name: Check shell scripts and multi-agent harness parity
+        working-directory: ibitus-os
+        run: |
+          shellcheck scripts/bootstrap-github-repos.sh scripts/build-site.sh scripts/release-check.sh scripts/sync-agents.sh scripts/test-sync-agents.sh scripts/verify.sh
+          ./scripts/bootstrap-github-repos.sh --help >/dev/null
+          ./scripts/test-sync-agents.sh
+
+      - name: Check formatting
+        working-directory: ibitus-os
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        working-directory: ibitus-os
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check fuzz targets compile cleanly
+        working-directory: ibitus-os
+        run: cargo clippy --manifest-path fuzz/Cargo.toml --bins -- -D warnings
+
+      - name: Run locked workspace tests
+        working-directory: ibitus-os
+        run: cargo test --workspace --locked
+
+      - name: Supply-chain and license check
+        working-directory: ibitus-os
+        run: cargo deny check
+
+      - name: Verify rustdoc builds without warnings
+        working-directory: ibitus-os
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
+      - name: Enforce >= 80% statement coverage
+        working-directory: ibitus-os
+        run: cargo llvm-cov --workspace --summary-only --fail-under-lines 80

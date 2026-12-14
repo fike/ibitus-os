@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Bug Report
+description: Report a reproducible crash, mTLS/Cedar defect, saga recovery bug, or CLI issue in ibitus-os.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve **IbitusOS**! Please write bug reports in **English**.
+        If this involves a security vulnerability, stop and use **Private Vulnerability Reporting** per `SECURITY.md`.
+  - type: dropdown
+    id: crate
+    attributes:
+      label: Affected Crate / Subsystem
+      options:
+        - crates/tecus (Transactional saga engine & WAL)
+        - crates/ipisd (Minimalist PID 1 supervisor)
+        - crates/oquenad (TLS 1.3 mTLS gRPC gateway & Cedar PEP)
+        - crates/ibctl (Remote operator CLI)
+        - ebpf/raicus (Isolated eBPF boundary)
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction Steps
+      description: Commands, test case, or manifest triggering the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Include logs or failure output (redact any sensitive details).
+    validations:
+      required: true
+  - type: checkboxes
+    id: triage_checks
+    attributes:
+      label: Preflight Checks
+      options:
+        - label: I confirmed this is NOT an undisclosed security vulnerability (otherwise report privately per SECURITY.md).
+          required: true

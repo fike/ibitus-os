@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: Apache-2.0
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! End-to-end UDS integration test for `ocad` (`CotisService` + real trampoline child process).
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hyper_util::rt::TokioIo;
+use ocad::runtime::{OcadRuntime, workload_log_path};
+use ocad::server::serve_uds_with_shutdown;
+use quatiara::v0::cotis_service_client::CotisServiceClient;
+use quatiara::v0::{
+    AllocateCotisRequest, AttachDebugCotisRequest, CotisSpec, CotisState, CotisTier, DiskCacheMode,
+    FreeCotisRequest, FreezeCotisRequest, GetCotisRequest, HotplugResourcesRequest,
+    ListCotesRequest, ResourceLimits, RestoreCotisRequest, SnapshotCotisRequest, StartCotisRequest,
+    StopCotisRequest, ThawCotisRequest,
+};
+use tecus::{JsonlSagaStore, SagaRunner};
+use tempfile::tempdir;
+use tokio::net::{UnixListener, UnixStream};
+use tonic::Code;
+use tonic::transport::Endpoint;
+use tower::service_fn;
+
+async fn connect_uds(path: PathBuf) -> tonic::transport::Channel {
+    Endpoint::from_shared("http://localhost")
+        .unwrap()
+        .connect_with_connector(service_fn(move |_| {
+            let path = path.clone();
+            async move {
+                let stream = UnixStream::connect(&path).await?;
+                Ok::<_, std::io::Error>(TokioIo::new(stream))
+            }
+        }))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
+    let ocad_bin = PathBuf::from(env!("CARGO_BIN_EXE_ocad"));
+    let probe_bin = PathBuf::from(env!("CARGO_BIN_EXE_ibitus-cotis-probe"));
+
+    let dir = tempdir().unwrap();
+    let wal = dir.path().join("tecus/ocad.jsonl");
+    let cg_root = dir.path().join("cgroup");
+    fs::create_dir_all(cg_root.join("workloads")).unwrap();
+    let audit_log = dir.path().join("audit.jsonl");
+
+    let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
+    let runtime = Arc::new(
+        OcadRuntime::new(
+            dir.path(),
+            &cg_root,
+            ocad_bin,
+            false,
+            Some(audit_log.clone()),
+            SagaRunner::new(store),
+        )
+        .unwrap(),
+    );
+
+    let uds = dir.path().join("ocad.sock");
+    let listener = UnixListener::bind(&uds).unwrap();
+    let handle = serve_uds_with_shutdown(listener, runtime.clone(), std::future::pending());
+    let mut client = CotisServiceClient::new(connect_uds(uds).await);
+
+    // Reject untrusted Tier 1 OCI & ADR-0006 dirty-disk restore & shell binary.
+    assert_eq!(
+        client
+            .allocate_cotis(AllocateCotisRequest {
+                spec: Some(CotisSpec {
+                    cotis_id: "untrusted-app".to_owned(),
+                    tier: CotisTier::Oci as i32,
+                    image_ref: "oci://local/bad".to_owned(),
+                    command: vec![probe_bin.display().to_string()],
+                    trusted_workload: false,
+                    limits: Some(ResourceLimits {
+                        memory_max_bytes: 32 * 1024 * 1024,
+                        cpu_quota_micros: 100_000,
+                        cpu_period_micros: 100_000,
+                        pids_max: 16,
+                        io_weight: 100,
+                    }),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    assert_eq!(
+        client
+            .restore_cotis(RestoreCotisRequest {
+                cotis_id: "vm-01".to_owned(),
+                snapshot_id: "snap-1".to_owned(),
+                allow_dirty_disk_restore: true,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+
+    assert_eq!(
+        client
+            .restore_cotis(RestoreCotisRequest {
+                cotis_id: "vm-01".to_owned(),
+                snapshot_id: "snap-1".to_owned(),
+                allow_dirty_disk_restore: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unimplemented
+    );
+    assert_eq!(
+        client
+            .allocate_cotis(AllocateCotisRequest { spec: None })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    // Allocate & reject duplicate allocation or non-Tier1 start.
+    let wasi_alloc = client
+        .allocate_cotis(AllocateCotisRequest {
+            spec: Some(CotisSpec {
+                cotis_id: "wasi-01".to_owned(),
+                tier: CotisTier::WasiCapability as i32,
+                image_ref: "wasi://local/mod.wasm".to_owned(),
+                command: vec!["/usr/libexec/ibitus/ibitus-cotis-probe".to_owned()],
+                trusted_workload: true,
+                limits: Some(ResourceLimits {
+                    memory_max_bytes: 16 * 1024 * 1024,
+                    cpu_quota_micros: 100_000,
+                    cpu_period_micros: 100_000,
+                    pids_max: 8,
+                    io_weight: 100,
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    assert_eq!(wasi_alloc.state, CotisState::Allocated as i32);
+    assert_eq!(
+        client
+            .start_cotis(StartCotisRequest {
+                cotis_id: "wasi-01".to_owned()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unimplemented
+    );
+    assert_eq!(
+        client
+            .allocate_cotis(AllocateCotisRequest {
+                spec: wasi_alloc.spec
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::AlreadyExists
+    );
+    assert!(
+        client
+            .free_cotis(FreeCotisRequest {
+                cotis_id: "wasi-01".to_owned()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .removed
+    );
+
+    // Unknown ID & invalid state transitions.
+    assert_eq!(
+        client
+            .start_cotis(StartCotisRequest {
+                cotis_id: "missing".to_owned()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        client
+            .freeze_cotis(FreezeCotisRequest {
+                cotis_id: "missing".to_owned()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        client
+            .get_cotis(GetCotisRequest {
+                cotis_id: "missing".to_owned()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        client
+            .free_cotis(FreeCotisRequest {
+                cotis_id: "missing".to_owned()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        client
+            .hotplug_resources(HotplugResourcesRequest {
+                cotis_id: "missing".to_owned(),
+                updated_limits: Some(ResourceLimits {
+                    memory_max_bytes: 1024,
+                    cpu_quota_micros: 1000,
+                    cpu_period_micros: 1000,
+                    pids_max: 2,
+                    io_weight: 100,
+                }),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        client
+            .hotplug_resources(HotplugResourcesRequest {
+                cotis_id: "missing".to_owned(),
+                updated_limits: Some(ResourceLimits {
+                    memory_max_bytes: 0,
+                    cpu_quota_micros: 0,
+                    cpu_period_micros: 0,
+                    pids_max: 0,
+                    io_weight: 0,
+                }),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        client
+            .thaw_cotis(ThawCotisRequest {
+                cotis_id: "missing".to_owned()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        client
+            .stop_cotis(StopCotisRequest {
+                cotis_id: "missing".to_owned(),
+                grace_seconds: 1
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        client
+            .attach_debug_cotis(AttachDebugCotisRequest {
+                target_cotis_id: "missing".to_owned(),
+                debug_image_ref: "oci://dbg".to_owned(),
+                ttl_seconds: 10,
+                ebpf_profiles: vec![],
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        client
+            .attach_debug_cotis(AttachDebugCotisRequest {
+                target_cotis_id: "oquenad".to_owned(),
+                debug_image_ref: "oci://dbg".to_owned(),
+                ttl_seconds: 10,
+                ebpf_profiles: vec![],
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    // Allocate & run real Tier 1 workload via --cotis-trampoline + ibitus-cotis-probe.
+    let alloc = client
+        .allocate_cotis(AllocateCotisRequest {
+            spec: Some(CotisSpec {
+                cotis_id: "probe-01".to_owned(),
+                tier: CotisTier::Oci as i32,
+                image_ref: "oci://local/probe".to_owned(),
+                command: vec![probe_bin.display().to_string()],
+                trusted_workload: true,
+                requires_io_uring: false,
+                disk_cache_mode: DiskCacheMode::Unspecified as i32,
+                limits: Some(ResourceLimits {
+                    memory_max_bytes: 32 * 1024 * 1024,
+                    cpu_quota_micros: 100_000,
+                    cpu_period_micros: 100_000,
+                    pids_max: 16,
+                    io_weight: 100,
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    assert_eq!(alloc.state, CotisState::Allocated as i32);
+
+    let started = client
+        .start_cotis(StartCotisRequest {
+            cotis_id: "probe-01".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    assert_eq!(started.state, CotisState::Running as i32);
+    assert!(started.pid > 0);
+    // Duplicate start and thaw while Running must fail precondition.
+    assert_eq!(
+        client
+            .start_cotis(StartCotisRequest {
+                cotis_id: "probe-01".to_owned()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        client
+            .thaw_cotis(ThawCotisRequest {
+                cotis_id: "probe-01".to_owned()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        client
+            .hotplug_resources(HotplugResourcesRequest {
+                cotis_id: "probe-01".to_owned(),
+                updated_limits: None,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let log_output = fs::read_to_string(workload_log_path(dir.path(), "probe-01")).unwrap();
+    assert!(
+        log_output.contains("no_new_privs=1 ready"),
+        "unexpected workload output: {log_output}"
+    );
+
+    let listed = client
+        .list_cotes(ListCotesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.cotes.len(), 1);
+
+    let frozen = client
+        .freeze_cotis(FreezeCotisRequest {
+            cotis_id: "probe-01".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    assert_eq!(frozen.state, CotisState::Frozen as i32);
+    assert_eq!(
+        client
+            .freeze_cotis(FreezeCotisRequest {
+                cotis_id: "probe-01".to_owned()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+
+    let thawed = client
+        .thaw_cotis(ThawCotisRequest {
+            cotis_id: "probe-01".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    assert_eq!(thawed.state, CotisState::Running as i32);
+
+    let hot = client
+        .hotplug_resources(HotplugResourcesRequest {
+            cotis_id: "probe-01".to_owned(),
+            updated_limits: Some(ResourceLimits {
+                memory_max_bytes: 64 * 1024 * 1024,
+                cpu_quota_micros: 200_000,
+                cpu_period_micros: 100_000,
+                pids_max: 32,
+                io_weight: 200,
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    assert_eq!(hot.spec.unwrap().limits.unwrap().pids_max, 32);
+
+    let dbg = client
+        .attach_debug_cotis(AttachDebugCotisRequest {
+            target_cotis_id: "probe-01".to_owned(),
+            debug_image_ref: "oci://local/nettrace".to_owned(),
+            ttl_seconds: 1,
+            ebpf_profiles: vec!["tcp-drop".to_owned()],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!dbg.debug_cotis_id.is_empty());
+
+    assert_eq!(
+        client
+            .free_cotis(FreeCotisRequest {
+                cotis_id: "probe-01".to_owned()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+
+    let stopped = client
+        .stop_cotis(StopCotisRequest {
+            cotis_id: "probe-01".to_owned(),
+            grace_seconds: 1,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    assert_eq!(stopped.state, CotisState::Stopped as i32);
+
+    let got = client
+        .get_cotis(GetCotisRequest {
+            cotis_id: "probe-01".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    assert_eq!(got.state, CotisState::Stopped as i32);
+
+    // Confirm ephemeral debug TTL reaper removed session after ~1s.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(runtime.debug_sessions.lock().unwrap().is_empty());
+
+    assert!(
+        client
+            .free_cotis(FreeCotisRequest {
+                cotis_id: "probe-01".to_owned()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .removed
+    );
+
+    assert_eq!(
+        client
+            .snapshot_cotis(SnapshotCotisRequest {
+                cotis_id: "x".to_owned(),
+                snapshot_id: "s".to_owned()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unimplemented
+    );
+    assert!(
+        fs::read_to_string(&audit_log)
+            .unwrap()
+            .contains("RestoreCotis")
+    );
+
+    handle.shutdown().await.unwrap();
+}

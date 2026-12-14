@@ -1,0 +1,36 @@
+# Empirical Precedents, Failure Modes & Benchmark Protocol
+
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+Rather than layering hardening scripts onto a general-purpose POSIX Linux distribution, IbitusOS removes entire attack surfaces at origin (`/bin/sh`, `sshd`, `sudo`, mutable package managers, DRM/sound/Bluetooth subsystems) while explicitly engineering around documented failure modes from modern cloud operating systems and 2025–2026 benchmarks.
+
+## Precedent Matrix
+
+| Reference System | Key Strength Adopted | Real Limitation / Failure Explicitly Avoided |
+| :--- | :--- | :--- |
+| **Aurae** | Rust control plane, `.proto` contracts, SPIFFE mTLS over UDS, *Principle of Least Awareness*, Cotes | Embedding Deno JavaScript runtime directly on the host raises attack surface; keep interpreters off host. |
+| **Plan 9** | Private per-process namespaces (`rfork`, `bind`), `factotum(4)` key separation, no distributed `root` | Synchronous lockstep `9P2000.L` (217.4 s vs 4.83 s `virtio-fs` in 1,500-file SQLite/WAL benchmarks) and untyped `/dev/ctl` files. |
+| **Talos Linux** | Deterministic UKI + A/B boot, zero-SSH API diagnostics (`talosctl`) | Kubernetes coupling; reconciliation memory/goroutine leaks inside PID 1 (`machined` `#12822`). |
+| **AWS Bottlerocket** | EROFS/`dm-verity` root integrity, TUF-signed A/B updates, `tmpfs` `/etc` | Admin container (`sheltie`) reintroducing unconstrained host root shells. |
+| **IncusOS** | UEFI Secure Boot, TPM 2.0 automated state encryption, VLAN/OVS/NVMe server focus | Heavy `systemd` + Debian userland coupling and single hypervisor lock-in. |
+| **Oxide Helios / Omicron** | Hardware RoT integration, structured Sagas (`steno`), typed observability & `usdt` probes | Proprietary rack hardware (`Gimlet`/`Tofino`) and `illumos` kernel coupling. |
+
+## Empirical Data Grounding Multi-Tier Isolation (`ocad` Design)
+
+Engineering data published across 2025–2026 demonstrates why no single isolation mechanism dominates boot latency, memory footprint, syscall breadth, and `p99` tail latency:
+
+- **Shared-Kernel Containers vs. MicroVMs:** Layerbase (November 2026) measured native container PostgreSQL host cost at `0.79 ms/tx` vs. `4.15–5.68 ms/tx` in MicroVMs, making `youki` ideal for trusted first-party code while barring untrusted or `io_uring` code (`kernel.io_uring_disabled=2`, since `io_uring` accounted for recent kernel UAF/LPE CVE chains).
+- **Firecracker vs. Cloud Hypervisor Tail Latency:** Firecracker restores snapshots in `49–97 ms` at `< 5 MiB` overhead (ideal for ephemeral sandboxes and CI runners), yet degraded under sustained concurrency to `490–754 ms` p99 (Next.js) and `1,026–1,367 ms` p99 (PostgreSQL) where **Cloud Hypervisor** maintained **`11.9–12.3 ms`** and **`69–83 ms`** p99 alongside zero-drop live vCPU/RAM hotplug.
+- **Four Documented MicroVM Snapshot Pitfalls Enforced by Contract (`ADR-0006`):**
+  1. Monotonic/wall clock freeze upon snapshot resume -> guest init resynchronizes clock before serving.
+  2. Cloud Hypervisor `--landlock` + `--restore` + `--kernel` silent fallback to cold boot -> validated explicitly in PoC-3.
+  3. Firecracker `cache_type = Unsafe` silent committed-write loss -> strictly forbidden in `quatiara` (`Writeback` minimum).
+  4. Reusing a memory snapshot across a post-crash dirty block device -> strictly forbidden.
+
+## Benchmark Rigor Protocol
+
+All IbitusOS system benchmarks (`monangar/benchmarks/README.md`) enforce four mandatory rules:
+1. Pin CPU `scaling_governor=performance`, disable turbo variance in sub-microsecond IPC tests, run `>= 1,000 ms` warmup, and record physical/SMT core affinity.
+2. Report *(a)* cold start, *(b)* snapshot restore, and *(c)* steady-state saturation (`40–100` concurrent Cotes) separately across `p50`, `p95`, `p99`, `p99.9`, and `max`.
+3. Compare equivalent distroless roots including setup, networking, and steady/peak RSS (`EROFS` vs `SquashFS` including Merkle trees).
+4. Execute abrupt `SIGKILL` crash-consistency checks (`0` lost commits) before publishing any stateful throughput metric.

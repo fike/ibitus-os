@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release Artifacts & Attestations
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attest (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Release Binaries (x86_64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout ibitus-os
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ibitus-os
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Checkout sibling quatiara contracts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fike/quatiara
+          path: quatiara
+          persist-credentials: false
+
+      - name: Install protoc and musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler musl-tools
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Build static-pie daemons and CLI
+        working-directory: ibitus-os
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p ipisd -p oquenad
+          cargo build --release --locked -p ibctl
+
+      - name: Smoke-test ibctl CLI
+        working-directory: ibitus-os
+        run: ./target/release/ibctl --help > /dev/null
+
+      - name: Package deterministic release archive
+        working-directory: ibitus-os
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+.*$ ]]; then
+            echo "Invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          STAGE_NAME="ibitus-os-${RELEASE_TAG}-x86_64-linux"
+          mkdir -p "dist/${STAGE_NAME}"
+          cp \
+            target/x86_64-unknown-linux-musl/release/ipisd \
+            target/x86_64-unknown-linux-musl/release/oquenad \
+            target/release/ibctl \
+            LICENSE NOTICE README.md \
+            "dist/${STAGE_NAME}/"
+          tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
+            -C dist -czf "dist/${STAGE_NAME}.tar.gz" "${STAGE_NAME}"
+          rm -rf "dist/${STAGE_NAME}"
+          ls -lh dist/
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ibitus-os-release-x86_64
+          path: ibitus-os/dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Attest, Sign & Upload Assets to GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS
+        shell: bash
+        run: |
+          cd artifacts
+          sha256sum ibitus-os-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: artifacts/SHA256SUMS.txt
+
+      - name: Install Sigstore Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign SHA256SUMS and upload to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+.*$ ]]; then
+            echo "Invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          cd artifacts
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" ibitus-os-* SHA256SUMS.txt --clobber
+          else
+            gh release create "$RELEASE_TAG" ibitus-os-* SHA256SUMS.txt --title "IbitusOS ${RELEASE_TAG}" --generate-notes
+          fi
+
+          if ! cosign sign-blob --yes --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt; then
+            echo "Default Rekor v1 signing failed; failing over to Sigstore Rekor v2 + Timestamp Authority..." >&2
+            SIGNING_CFG="${RUNNER_TEMP}/rekor-v2-signing-config.json"
+            cat > "$SIGNING_CFG" <<'EOF'
+          {
+            "mediaType": "application/vnd.dev.sigstore.signingconfig.v0.2+json",
+            "caUrls": [
+              {
+                "url": "https://fulcio.sigstore.dev",
+                "majorApiVersion": 1,
+                "validFor": { "start": "2022-04-13T20:06:15.000Z" },
+                "operator": "sigstore.dev"
+              }
+            ],
+            "oidcUrls": [
+              {
+                "url": "https://oauth2.sigstore.dev/auth",
+                "majorApiVersion": 1,
+                "validFor": { "start": "2022-04-13T20:06:15.000Z" },
+                "operator": "sigstore.dev"
+              }
+            ],
+            "rekorTlogUrls": [
+              {
+                "url": "https://log2025-1.rekor.sigstore.dev",
+                "majorApiVersion": 2,
+                "validFor": { "start": "2025-09-23T00:00:00Z" },
+                "operator": "sigstore.dev"
+              }
+            ],
+            "tsaUrls": [
+              {
+                "url": "https://timestamp.sigstore.dev/api/v1/timestamp",
+                "majorApiVersion": 1,
+                "validFor": { "start": "2025-07-04T00:00:00Z" },
+                "operator": "sigstore.dev"
+              }
+            ],
+            "rekorTlogConfig": { "selector": "ANY" },
+            "tsaConfig": { "selector": "ANY" }
+          }
+          EOF
+            cosign sign-blob --yes --signing-config "$SIGNING_CFG" --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
+          fi
+
+          gh release upload "$RELEASE_TAG" SHA256SUMS.txt.sigstore.json --clobber

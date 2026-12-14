@@ -1,0 +1,23 @@
+# Architecture Synthesis & Two-Horizon Evolution
+
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+**IbitusOS** resolves a long-standing systems design tension: **Plan 9** pioneered clean per-process private namespaces and `factotum(4)` credential custody, yet suffered severe metadata/latency penalties from synchronous 9P lockstep transport and lacked statically typed RPC contracts. Conversely, **Aurae** brought Rust safety, SPIFFE/mTLS down to UDS, and Protobuf control contracts, yet left multi-tier microVM/WASI isolation and kernel-free evolution unresolved.
+
+![IbitusOS Compartmentalized Control Plane and Two-Horizon Substrate](../assets/architecture-control-plane.svg)
+
+## The Four Synthesis Pillars
+
+1. **"Everything is a File" -> "Everything is a Typed Resource in a Private Namespace":** Retain private per-Cotis mount/network/PID/IPC/cgroup views while separating control paths (gRPC/Protobuf via `quatiara` and `oquenad`), local high-frequency paths (non-forgeable handles / zero-copy IPC), and VM file trees (`virtio-fs` DAX replacing `virtio-9p`).
+2. **Identity Without Global `root` (`arond` + Cedar):** Today `arond` probes `/dev/tpmrm0` directly via pure-Rust CRB commands, enforces a fail-closed clock-skew gate, and keeps ES256 Factotum keys (`0600`) confined inside its System Cotis; full dual-SPIRE HA server clusters and UDS `SO_PEERCRED` workload bootstrap land in **Phase 2**. Remote and inter-daemon TLS 1.3 mTLS flows through `oquenad`, layering Cedar *default-deny* RBAC over SPIFFE provenance.
+3. **Empirically Tiered POSIX Conciliation (`ocad`):** Avoid forcing hostile multi-tenant code into shared kernels or forcing first-party low-CPU workloads into hypervisors. `ocad` enforces fail-closed `CotisSpec` validation (`policy.rs`) and Tier 1 OCI namespace/no-new-privs/cgroup v2 execution (`trampoline.rs`) with bounded-TTL Debug Cotes today in the Dogfood MVP alongside `quatiara` and `boasaba::TierMapper`/`BoasabaClient`. Hardware **Tier 2A Firecracker**, **Tier 2B Cloud Hypervisor**, and **Tier 3 WASI 0.3** runtime engines remain **Planned (Phases 2–3)**.
+4. **Programmatic Control Without Host Interpreters (`ibctl`, SDKs, `tecus`):** Unlike embedding Deno in PID 1 on the node, IbitusOS bans script runtimes from the host EROFS image. Typed CLIs (`ibctl`) and external SDKs drive `oquenad` over PQ-mTLS backed by durable `tecus` compensation sagas.
+
+## Two-Horizon Kernel Strategy (H1)
+
+- **Horizon 1 (Production Foundation — Verified in PoC-1):** Anchored on hardened Linux `6.12+` LTS (KSPP profile, `lockdown=integrity`, `kernel.io_uring_disabled=2`, pure cgroup v2 without v1) because pure microkernels (`seL4`/`LionsOS` static embedded topology, `Zircon`/`Starnix` translation overhead, `Redox` IPC/KVM maturity) do not yet sustain high-density multi-tenant datacenter orchestration.
+- **Horizon 2 (Structural Evolution — Phase 4 Research):** Because `quatiara` contracts, `ipisd`, and all System Cotes adhere to standard Linux ABI and strict RPC traits, IbitusOS preserves an additive migration path toward a **Rust Framekernel** (Asterinas/OSTD architecture, USENIX ATC 2025) once bare-metal multi-socket scalability and driver coverage reach datacenter parity.
+
+## Compartmentalized PID 1 (`ipisd`) Rationale (H2)
+
+Production telemetry from Talos Linux (`machined` issue `#12822`, 2026) showed how placing network clients, reconciliation loops, TLS certificate reloading, and heap allocations directly inside PID 1 turns application leaks into unrecoverable PID 1 heap exhaustion or kernel panics. `ipisd` executes zero async runtimes, TLS stacks, or network listeners—measuring **`0.79 MiB` RSS** in live QEMU PoC-1 runs while isolating API, identity, network, observability, and update loops inside restartable cgroup-capped System Cotes.

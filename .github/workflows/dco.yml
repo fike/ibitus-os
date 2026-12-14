@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+name: DCO Sign-Off
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  dco:
+    name: Verify DCO Signed-off-by
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify Signed-off-by trailer on all commits
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          zero_sha = "0" * 40
+
+          if event_name == "pull_request":
+              rev_spec = f"{os.environ['PR_BASE']}..{os.environ['PR_HEAD']}"
+          else:
+              before = os.environ.get("PUSH_BEFORE", "")
+              after = os.environ.get("PUSH_AFTER", "HEAD")
+              if not before or before == zero_sha:
+                  rev_spec = after
+              else:
+                  rev_spec = f"{before}..{after}"
+
+          commits = subprocess.check_output(
+              ["git", "rev-list", "--no-merges", rev_spec],
+              text=True,
+          ).splitlines()
+
+          dco_re = re.compile(r"^Signed-off-by:\s+.+\s+<[^@\s]+@[^@\s]+>\s*$", re.MULTILINE)
+          missing = []
+          for sha in commits:
+              body = subprocess.check_output(["git", "show", "-s", "--format=%B", sha], text=True)
+              if not dco_re.search(body):
+                  subject = subprocess.check_output(["git", "show", "-s", "--format=%s", sha], text=True).strip()
+                  missing.append(f"{sha[:12]} {subject}")
+
+          if missing:
+              print("ERROR: Missing valid DCO 'Signed-off-by: Name <email>' trailer on:", file=sys.stderr)
+              for item in missing:
+                  print(f"  - {item}", file=sys.stderr)
+              raise SystemExit(1)
+
+          print(f"PASS: Verified DCO Signed-off-by on {len(commits)} commit(s).")
+          PY

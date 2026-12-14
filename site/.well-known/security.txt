@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# IbitusOS Coordinated Vulnerability Disclosure (RFC 9116)
+Contact: https://github.com/fike/ibitus-os/security/advisories/new
+Expires: 2027-12-01T00:00:00.000Z
+Preferred-Languages: en, pt
+Canonical: https://fike.github.io/ibitus-os/.well-known/security.txt
+Policy: https://github.com/fike/ibitus-os/blob/main/SECURITY.md

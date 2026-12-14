@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Atomic A/B slot state, `tecus` saga execution, and persistent volume/image storage (`pisasud`).
+
+#![forbid(unsafe_code)]
+
+pub mod server;
+pub mod service;
+pub mod state;

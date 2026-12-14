@@ -1,0 +1,90 @@
+# Quickstart: Boot IbitusOS PoC-1 in QEMU/KVM
+
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+This tutorial walks through running the complete Phase 1 / PoC-1 pipeline on an Ubuntu `x86_64` host: compiling a hardened Linux `6.12.121` kernel, building `static-pie` `musl` binaries of `ipisd` and `oquenad`, packing a deterministic zero-shell EROFS + `dm-verity` root filesystem inside a signed Unified Kernel Image (UKI), booting it under QEMU/KVM + OVMF UEFI + `swtpm` TPM 2.0, and executing authenticated `ibctl` calls over post-quantum TLS 1.3 mTLS.
+
+## Prerequisites
+
+All four sibling repositories should sit under the same parent directory (`quatiara/`, `ibitus-os/`, `monangar/`, `boasaba/`), with `/dev/kvm` accessible and `rustup` installed:
+
+```bash
+sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+  erofs-utils systemd-ukify systemd-boot-efi ovmf qemu-system-x86 \
+  swtpm swtpm-tools mtools dosfstools cryptsetup-bin sbsigntool \
+  gdisk fdisk bison flex libelf-dev libssl-dev bc zstd musl-tools \
+  cmake python3-pefile protobuf-compiler
+rustup target add x86_64-unknown-linux-musl
+```
+
+Verify every host dependency resolves cleanly:
+
+```bash
+cd monangar
+./toolchain/check-host-deps.sh
+./image/verify-manifest.sh
+```
+
+Expected check footer:
+
+```text
+==> Check complete (0 optional host tools delegated to container toolchain).
+PASS: All kernel KSPP, cmdline, A/B partition, and rootfs manifest checks succeeded.
+```
+
+## Run the End-to-End PoC-1 Pipeline
+
+Execute the orchestrator script inside `monangar/`:
+
+```bash
+./scripts/run-poc1-functional.sh
+```
+
+What the pipeline executes automatically:
+
+1. **Kernel build (`scripts/build-kernel.sh`):** Downloads Linux `6.12.121` from `cdn.kernel.org`, verifies its SHA-256 digest against `sha256sums.asc`, merges `x86_64_defconfig` with `kernel/linux-6.12-kspp.config`, asserts critical KSPP flags (`CONFIG_DM_INIT=y`, `CONFIG_EROFS_FS=y`, `CONFIG_DM_VERITY=y`, `CONFIG_CGROUP_SCHED=y`, `# CONFIG_DRM is not set`, `# CONFIG_CGROUP_V1 is not set`), and builds `cache/vmlinuz-6.12.121-ibitus` (cached on subsequent runs).
+2. **Static musl daemons + host CLI:** Builds `ipisd` and `oquenad` in `../ibitus-os` targeting `x86_64-unknown-linux-musl` (`CC_x86_64_unknown_linux_musl=musl-gcc`) so the guest rootfs needs zero dynamic shared libraries, and builds host `ibctl`.
+3. **Ephemeral PKI + zero-shell staging:** Generates an ephemeral EC P-256 CA, `oquenad` server SVID, authorized operator SVID, untrusted workload SVID, and UEFI dev signing key under `out/poc1-pki/`. Stages binaries, `/usr/lib/ibitus/certs/*`, `/etc/ibitus/system-cotes.toml`, and empty mount directories (`/proc`, `/sys`, `/dev`, `/run`, `/etc`, `/tmp`, `/var`).
+4. **EROFS + `dm-verity` + signed UKI + GPT A/B disk (`scripts/build-erofs-verity.sh`, `scripts/build-uki-disk.sh`):** Verifies zero SUID/SGID bits and zero forbidden shells (`/bin/sh`, `sshd`, `sudo`), creates deterministic `zstd` EROFS + SHA-256 `dm-verity` Merkle tree, embeds `dm-mod.create="verity-root,..."` in the UKI `.cmdline`, signs with `sbsign`/`sbverify`, and writes `ESP`, `root-a`, and `verity-a` rootlessly into `out/ibitus-disk.img`.
+5. **QEMU/KVM + OVMF + `swtpm` boot + verification (`scripts/run-qemu-poc1.sh`):** Boots QEMU (`q35,smm=on,accel=kvm`), forwards host `127.0.0.1:17443` to guest `:7443`, polls `ibctl` over HTTPS PQ-mTLS, asserts PoC-1 gates, checks `pisasu confirm-boot`, verifies Cedar denies the untrusted SPIFFE ID, and inspects serial logs (`out/poc1-serial.log`).
+
+## Observed Reference Output
+
+A reference run measured on Linux `x86_64` produces output matching:
+
+```text
+PASS [PoC-1 JSON gates]: boot=6.182s (<10s), kernel=6.12.121, tpm_ready=True, dm_verity_enforced=True, ipisd_rss=0.79 MiB (<8 MiB), oquenad_pid=82, saga_id=01M9R8VDFQ19B5SFDN86WKM07G
+PASS [PoC-1 negative authz]: untrusted SPIFFE ID denied -> ibctl error: gRPC error: code: 'The caller does not have permission to execute the specified operation', message: "SPIFFE principal 'spiffe://ibitus.internal/workload/untrusted' denied by Cedar policy"
+PASS [PoC-1 serial log]: clean PID 1 + oquenad boot with zero kernel panics.
+PASS: Full PoC-1 end-to-end functional test succeeded!
+```
+
+## Manual Inspection Inside Your Terminal
+
+If you want to run `ibctl` interactively against an already running `run-qemu-poc1.sh` VM, pass explicit mTLS flags pointing to the ephemeral test PKI:
+
+```bash
+../ibitus-os/target/release/ibctl \
+  --endpoint https://127.0.0.1:17443 \
+  --server-name localhost \
+  --ca-cert out/poc1-pki/ca.pem \
+  --client-cert out/poc1-pki/operator.pem \
+  --client-key out/poc1-pki/operator.key \
+  --output json node health
+```
+
+## Run the 6-Cotis Dogfood E2E Suite (Persistent `ext4` + Reboot)
+
+To verify all six compartmentalized System Cotes (`oquenad`, `pisasud`, `arond`, `pisand`, `ocad`, `maiand`), `/dev/vda6` `ext4` state persistence, Tier 1 `ibitus-cotis-probe` execution, sanitized POSIX `ustar` support bundle extraction, and warm QEMU reboot via `ibctl node reboot`:
+
+```bash
+cd monangar
+./scripts/run-dogfood-e2e.sh
+```
+
+A reference run boots cleanly in `6.163 s` (`< 10 s`), holds `ipisd` at `0.79 MiB` RSS (`< 8 MiB`), verifies `6/6` running System Cotes, and confirms `dogfood-vol` and `boot_confirmed = true` survive a warm QEMU reboot.
+
+## Next Steps
+
+- Review [PQ-mTLS & Cedar Authorization](../how-to/cedar-spiffe-authorization.md) to see how `oquenad` extracts SPIFFE IDs and evaluates Cedar policies.
+- Read [Architecture & Two-Horizon Evolution](../explanation/architecture-and-two-horizons.md) to understand why `ipisd` runs without async runtimes or TLS stacks.

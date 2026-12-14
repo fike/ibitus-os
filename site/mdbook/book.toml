@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[book]
+authors = ["IbitusOS Contributors"]
+language = "en"
+src = "../../docs"
+title = "IbitusOS Documentation"
+
+[build]
+build-dir = "../../.site-dist/docs"
+create-missing = false
+
+[output.html]
+site-url = "/ibitus-os/docs/"
+default-theme = "light"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/fike/ibitus-os"
+edit-url-template = "https://github.com/fike/ibitus-os/edit/main/docs/{path}"
+additional-css = ["theme/ibitus-book.css"]
+additional-js = ["theme/ibitus-book.js"]

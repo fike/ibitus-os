@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Early PID 1 filesystem mounts and KSPP sysctl hardening plan (`ipisd`).
+
+use std::ffi::CString;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
+use rustix::system::{RebootCommand, reboot};
+use thiserror::Error;
+
+/// Declarative mount entry executed by `ipisd` during early PID 1 bootstrap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountSpec {
+    /// Filesystem source label (`proc`, `sysfs`, `cgroup2`, `tmpfs`).
+    pub source: &'static str,
+    /// Absolute mountpoint target inside the root namespace.
+    pub target: &'static str,
+    /// Filesystem type string.
+    pub fstype: &'static str,
+    /// Mount flags (using `NOSUID`/`NODEV`/`NOEXEC` where appropriate).
+    pub no_suid: bool,
+    /// Disallow device nodes on mountpoint.
+    pub no_dev: bool,
+    /// Disallow binary execution on mountpoint.
+    pub no_exec: bool,
+    /// Optional mount options string (e.g. `nsdelegate` for cgroup2).
+    pub options: Option<&'static str>,
+}
+
+/// Hardened sysctl key-value pair enforced at boot before starting System Cotes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SysctlEntry {
+    /// Dotted sysctl key (e.g. `kernel.io_uring_disabled`).
+    pub key: &'static str,
+    /// Expected string value written to `/proc/sys/...`.
+    pub value: &'static str,
+}
+
+/// Complete sysctl baseline protecting the Horizon 1 Linux kernel surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SysctlPlan {
+    /// Ordered sysctl hardening entries.
+    pub entries: Vec<SysctlEntry>,
+}
+
+impl Default for SysctlPlan {
+    fn default() -> Self {
+        Self {
+            entries: vec![
+                // Disable io_uring globally for host/Tier-1 workloads (ADR-0006 / Threat Model).
+                SysctlEntry {
+                    key: "kernel.io_uring_disabled",
+                    value: "2",
+                },
+                SysctlEntry {
+                    key: "kernel.kptr_restrict",
+                    value: "2",
+                },
+                SysctlEntry {
+                    key: "kernel.dmesg_restrict",
+                    value: "1",
+                },
+                SysctlEntry {
+                    key: "kernel.unprivileged_bpf_disabled",
+                    value: "1",
+                },
+                SysctlEntry {
+                    key: "fs.protected_hardlinks",
+                    value: "1",
+                },
+                SysctlEntry {
+                    key: "fs.protected_symlinks",
+                    value: "1",
+                },
+                SysctlEntry {
+                    key: "kernel.sysrq",
+                    value: "0",
+                },
+            ],
+        }
+    }
+}
+
+/// Complete early bootstrap specification for `ipisd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootPlan {
+    /// Virtual filesystems mounted immediately upon PID 1 entry.
+    pub mounts: Vec<MountSpec>,
+    /// Sysctl hardening settings applied prior to spawning any System Cotis.
+    pub sysctls: SysctlPlan,
+}
+
+impl Default for BootPlan {
+    fn default() -> Self {
+        Self {
+            mounts: vec![
+                MountSpec {
+                    source: "proc",
+                    target: "/proc",
+                    fstype: "proc",
+                    no_suid: true,
+                    no_dev: true,
+                    no_exec: true,
+                    options: Some("hidepid=invisible"),
+                },
+                MountSpec {
+                    source: "sysfs",
+                    target: "/sys",
+                    fstype: "sysfs",
+                    no_suid: true,
+                    no_dev: true,
+                    no_exec: true,
+                    options: None,
+                },
+                MountSpec {
+                    source: "cgroup2",
+                    target: "/sys/fs/cgroup",
+                    fstype: "cgroup2",
+                    no_suid: true,
+                    no_dev: true,
+                    no_exec: true,
+                    options: Some("nsdelegate"),
+                },
+                MountSpec {
+                    source: "tmpfs",
+                    target: "/run",
+                    fstype: "tmpfs",
+                    no_suid: true,
+                    no_dev: true,
+                    no_exec: false,
+                    options: Some("mode=0755,size=64m"),
+                },
+                MountSpec {
+                    source: "tmpfs",
+                    target: "/etc",
+                    fstype: "tmpfs",
+                    no_suid: true,
+                    no_dev: true,
+                    no_exec: true,
+                    options: Some("mode=0755,size=16m"),
+                },
+            ],
+            sysctls: SysctlPlan::default(),
+        }
+    }
+}
+
+/// Errors encountered while applying early boot mounts or sysctl values.
+#[derive(Debug, Error)]
+pub enum BootError {
+    /// Failed to mount a kernel/tmpfs filesystem via `rustix::mount::mount`.
+    #[error("mount failed for {target} ({fstype}): {message}")]
+    Mount {
+        /// Target mountpoint.
+        target: String,
+        /// Filesystem type.
+        fstype: String,
+        /// Diagnostic message.
+        message: String,
+    },
+    /// Invalid sysctl key format.
+    #[error("invalid sysctl key '{0}'")]
+    InvalidSysctlKey(String),
+    /// Failed to write sysctl parameter under `/proc/sys`.
+    #[error("failed writing sysctl {path}: {source}")]
+    SysctlIo {
+        /// Target `/proc/sys/...` path.
+        path: PathBuf,
+        /// OS error.
+        source: std::io::Error,
+    },
+}
+
+/// Converts a dotted sysctl key (e.g. `kernel.io_uring_disabled`) to its relative path under `proc_sys_root`.
+pub fn sysctl_path(proc_sys_root: &Path, key: &str) -> Result<PathBuf, BootError> {
+    if key.is_empty() || key.contains('/') || key.contains("..") {
+        return Err(BootError::InvalidSysctlKey(key.to_owned()));
+    }
+    let mut path = proc_sys_root.to_path_buf();
+    for segment in key.split('.') {
+        if segment.is_empty() {
+            return Err(BootError::InvalidSysctlKey(key.to_owned()));
+        }
+        path.push(segment);
+    }
+    Ok(path)
+}
+
+/// Writes all sysctl parameters in `plan` under `proc_sys_root` (e.g. `/proc/sys` or tempdir in tests).
+pub fn apply_sysctls_to_root(proc_sys_root: &Path, plan: &SysctlPlan) -> Result<(), BootError> {
+    for entry in &plan.entries {
+        let target = sysctl_path(proc_sys_root, entry.key)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|source| BootError::SysctlIo {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        fs::write(&target, format!("{}\n", entry.value)).map_err(|source| BootError::SysctlIo {
+            path: target,
+            source,
+        })?;
+    }
+    Ok(())
+}
+
+/// Returns `true` when the current process is Linux PID 1.
+#[must_use]
+pub fn is_pid_one() -> bool {
+    rustix::process::getpid().is_init()
+}
+
+/// Executes kernel and tmpfs mounts declared in `plan` using safe `rustix::mount`.
+pub fn execute_mounts(plan: &BootPlan) -> Result<(), BootError> {
+    for spec in &plan.mounts {
+        if !Path::new(spec.target).exists() {
+            fs::create_dir_all(spec.target).map_err(|e| BootError::Mount {
+                target: spec.target.to_owned(),
+                fstype: spec.fstype.to_owned(),
+                message: e.to_string(),
+            })?;
+        }
+        let mut flags = MountFlags::empty();
+        if spec.no_suid {
+            flags |= MountFlags::NOSUID;
+        }
+        if spec.no_dev {
+            flags |= MountFlags::NODEV;
+        }
+        if spec.no_exec {
+            flags |= MountFlags::NOEXEC;
+        }
+        let data_cstr =
+            spec.options
+                .map(CString::new)
+                .transpose()
+                .map_err(|err| BootError::Mount {
+                    target: spec.target.to_owned(),
+                    fstype: spec.fstype.to_owned(),
+                    message: err.to_string(),
+                })?;
+        mount(
+            spec.source,
+            spec.target,
+            spec.fstype,
+            flags,
+            data_cstr.as_deref(),
+        )
+        .map_err(|err| BootError::Mount {
+            target: spec.target.to_owned(),
+            fstype: spec.fstype.to_owned(),
+            message: err.to_string(),
+        })?;
+    }
+    Ok(())
+}
+
+/// Outcome recorded when mounting the node persistent state partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateMountOutcome {
+    /// Mounted persistent block device formatted as `ext4`.
+    Ext4,
+    /// Mounted ephemeral `tmpfs` fallback because no writable block device was attached.
+    TmpfsFallback,
+    /// Target directory does not exist in the immutable rootfs (PoC-1 stateless compatibility).
+    Skipped,
+}
+
+/// Requested PID 1 host power state transition read from `/run/ibitus/power.request`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAction {
+    /// Gracefully stop System Cotes, sync disks, and invoke `LINUX_REBOOT_CMD_RESTART`.
+    Reboot,
+    /// Gracefully stop System Cotes, sync disks, and invoke `LINUX_REBOOT_CMD_POWER_OFF`.
+    PowerOff,
+}
+
+/// Mounts the persistent state partition (`ext4` on `device`) onto `target`, falling back
+/// safely to `tmpfs` if `device` is absent or unformatted, or skipping when `target` is absent.
+pub fn mount_state_partition(device: &Path, target: &Path) -> Result<StateMountOutcome, BootError> {
+    if !target.exists() {
+        return Ok(StateMountOutcome::Skipped);
+    }
+
+    let flags = MountFlags::NOSUID | MountFlags::NODEV;
+    if device.exists() && mount(device, target, "ext4", flags, None).is_ok() {
+        return Ok(StateMountOutcome::Ext4);
+    }
+
+    let opts = CString::new("mode=0755,size=128m").map_err(|err| BootError::Mount {
+        target: target.display().to_string(),
+        fstype: "tmpfs".to_owned(),
+        message: err.to_string(),
+    })?;
+    mount("tmpfs", target, "tmpfs", flags, Some(opts.as_c_str())).map_err(|err| {
+        BootError::Mount {
+            target: target.display().to_string(),
+            fstype: "tmpfs".to_owned(),
+            message: err.to_string(),
+        }
+    })?;
+    Ok(StateMountOutcome::TmpfsFallback)
+}
+
+/// Creates expected runtime directories under `run_root` and writable subdirectories under `state_root`.
+pub fn ensure_runtime_dirs(run_root: &Path, state_root: &Path) -> Result<(), BootError> {
+    for rel in ["ibitus", "ibitus/tecus"] {
+        let dir = run_root.join(rel);
+        fs::create_dir_all(&dir).map_err(|source| BootError::SysctlIo { path: dir, source })?;
+    }
+
+    if state_root.exists() {
+        for sub in [
+            "pisasu", "pisan", "aron", "cotes", "volumes", "images", "tecus",
+        ] {
+            let dir = state_root.join(sub);
+            fs::create_dir_all(&dir).map_err(|source| BootError::SysctlIo { path: dir, source })?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Reads and unlinks a pending power transition command (`reboot` or `poweroff`) at `request_path`.
+#[must_use]
+pub fn check_power_request(request_path: &Path) -> Option<PowerAction> {
+    let raw = fs::read_to_string(request_path).ok()?;
+    let _ = fs::remove_file(request_path);
+    match raw.trim() {
+        "reboot" => Some(PowerAction::Reboot),
+        "poweroff" | "shutdown" => Some(PowerAction::PowerOff),
+        _ => None,
+    }
+}
+
+/// Synchronizes filesystems, unmounts `state_mount`, and issues the kernel reboot syscall.
+pub fn execute_host_power_action(action: PowerAction, state_mount: &Path) -> Result<(), String> {
+    rustix::fs::sync();
+    if state_mount.exists() {
+        let _ = unmount(state_mount, UnmountFlags::empty());
+    }
+    rustix::fs::sync();
+
+    let cmd = match action {
+        PowerAction::Reboot => RebootCommand::Restart,
+        PowerAction::PowerOff => RebootCommand::PowerOff,
+    };
+    reboot(cmd).map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn default_boot_plan_enforces_cgroup_nsdelegate_and_io_uring_lockdown() {
+        let plan = BootPlan::default();
+        assert!(plan.mounts.iter().any(|m| {
+            m.target == "/sys/fs/cgroup" && m.fstype == "cgroup2" && m.options == Some("nsdelegate")
+        }));
+        assert!(plan.mounts.iter().any(|m| m.target == "/run" && m.no_suid));
+        assert!(
+            plan.sysctls
+                .entries
+                .iter()
+                .any(|e| { e.key == "kernel.io_uring_disabled" && e.value == "2" })
+        );
+    }
+
+    #[test]
+    fn applies_sysctls_into_target_proc_sys_tree() {
+        let dir = tempdir().unwrap();
+        let plan = SysctlPlan::default();
+        apply_sysctls_to_root(dir.path(), &plan).expect("writes sysctl tree");
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join("kernel/io_uring_disabled")).unwrap(),
+            "2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("kernel/unprivileged_bpf_disabled")).unwrap(),
+            "1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("fs/protected_symlinks")).unwrap(),
+            "1\n"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_sysctl_keys_and_reports_non_init_pid() {
+        let dir = tempdir().unwrap();
+        assert!(matches!(
+            sysctl_path(dir.path(), "kernel..bad"),
+            Err(BootError::InvalidSysctlKey(_))
+        ));
+        assert!(matches!(
+            sysctl_path(dir.path(), "../escape"),
+            Err(BootError::InvalidSysctlKey(_))
+        ));
+        // Unit test process runs as regular PID, never PID 1.
+        assert!(!is_pid_one());
+    }
+
+    #[test]
+    fn mounts_skip_when_missing_creates_runtime_dirs_and_consumes_power_requests() {
+        let dir = tempdir().unwrap();
+        let missing_target = dir.path().join("absent-state");
+        assert_eq!(
+            mount_state_partition(Path::new("/dev/nonexistent"), &missing_target).unwrap(),
+            StateMountOutcome::Skipped
+        );
+
+        let run_root = dir.path().join("run");
+        let state_root = dir.path().join("state");
+        fs::create_dir_all(&run_root).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+        ensure_runtime_dirs(&run_root, &state_root).unwrap();
+        assert!(run_root.join("ibitus/tecus").is_dir());
+        assert!(state_root.join("pisasu").is_dir());
+        assert!(state_root.join("volumes").is_dir());
+
+        let power_file = run_root.join("ibitus/power.request");
+        assert_eq!(check_power_request(&power_file), None);
+
+        fs::write(&power_file, "reboot\n").unwrap();
+        assert_eq!(check_power_request(&power_file), Some(PowerAction::Reboot));
+        assert!(!power_file.exists());
+
+        fs::write(&power_file, "poweroff\n").unwrap();
+        assert_eq!(
+            check_power_request(&power_file),
+            Some(PowerAction::PowerOff)
+        );
+
+        fs::write(&power_file, "invalid\n").unwrap();
+        assert_eq!(check_power_request(&power_file), None);
+
+        // Unprivileged mount attempt on existing dir hits expected EPERM BootError::Mount.
+        assert!(matches!(
+            mount_state_partition(Path::new("/dev/nonexistent"), &state_root),
+            Err(BootError::Mount { .. })
+        ));
+    }
+}
