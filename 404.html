@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("color-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <title>404 — Route Not Found · IbitusOS</title>
+  <link rel="icon" type="image/svg+xml" href="/ibitus-os/assets/favicon.svg">
+  <link rel="stylesheet" href="/ibitus-os/styles/main.css?v=87c7ad2e6265">
+  <script type="module" src="/ibitus-os/scripts/main.js?v=fcd263d00b1b"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="site-logo" href="/ibitus-os/">
+        <img src="/ibitus-os/assets/favicon.svg" alt="" width="28" height="28">
+        <span>IbitusOS</span>
+        <span class="logo-version">v0.1.0</span>
+      </a>
+      <div class="header-controls">
+        <nav class="site-nav" aria-label="Primary">
+          <button
+            class="menu-button"
+            type="button"
+            popovertarget="site-menu"
+            popovertargetaction="toggle"
+            aria-controls="site-menu"
+            aria-expanded="false"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"/>
+            </svg>
+            <span>Menu</span>
+          </button>
+
+          <ul id="site-menu" class="site-menu" popover="auto">
+            <li><a href="/ibitus-os/">Home</a></li>
+            <li><a href="/ibitus-os/docs/">Documentation</a></li>
+            <li><a href="https://github.com/fike/ibitus-os">GitHub</a></li>
+          </ul>
+        </nav>
+
+        <button id="theme-toggle" class="theme-toggle" type="button">
+          <span class="icon-to-dark">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+            </svg>
+            <span class="visually-hidden">Switch to dark color scheme</span>
+          </span>
+          <span class="icon-to-light">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            </svg>
+            <span class="visually-hidden">Switch to light color scheme</span>
+          </span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="dossier-hero">
+    <div class="container">
+      <div class="calibration-plate">
+        <div class="plate-header">
+          <span class="plate-title">HTTP 404 · TARGET ROUTE NOT FOUND</span>
+          <span class="plate-status plate-status-signal">QUATIARA · UNKNOWN ROUTE</span>
+        </div>
+        <div class="not-found-body">
+          <h1>Page not found in this node dossier.</h1>
+          <p>The requested documentation route or asset path does not exist at this URL. Return to the IbitusOS overview or browse the Di&aacute;taxis documentation hub.</p>
+          <div class="hero-actions">
+            <a class="btn-primary" href="/ibitus-os/">Return to IbitusOS Home</a>
+            <a class="btn-secondary" href="/ibitus-os/docs/">Open Documentation Hub</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>IbitusOS — Open-source under <a href="https://github.com/fike/ibitus-os/blob/main/LICENSE">Apache License 2.0</a>.</p>
+      <ul class="footer-links">
+        <li><a href="/ibitus-os/">Home</a></li>
+        <li><a href="/ibitus-os/docs/">Docs</a></li>
+        <li><a href="https://github.com/fike/ibitus-os">GitHub</a></li>
+      </ul>
+    </div>
+  </footer>
+</body>
+</html>

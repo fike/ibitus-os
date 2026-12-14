@@ -1,0 +1,424 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+@font-face {
+  font-family: "Bricolage Grotesque";
+  font-style: normal;
+  font-weight: 600 800;
+  font-display: swap;
+  src: url("../../assets/fonts/bricolage-grotesque-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Bricolage Grotesque";
+  font-style: normal;
+  font-weight: 600 800;
+  font-display: swap;
+  src: url("../../assets/fonts/bricolage-grotesque-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Work Sans";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("../../assets/fonts/work-sans-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Work Sans";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("../../assets/fonts/work-sans-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("../../assets/fonts/jetbrains-mono-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("../../assets/fonts/jetbrains-mono-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  --ibitus-font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --ibitus-font-body: "Work Sans", ui-sans-serif, system-ui, sans-serif;
+  --ibitus-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --mono-font: var(--ibitus-font-mono);
+}
+
+html.light,
+html.rust {
+  color-scheme: light;
+  --ibitus-rule-strong: #18202c;
+  --ibitus-control-border: #646f7e;
+  --ibitus-backdrop: rgb(12 15 20 / 0.74);
+  --ibitus-code-bg: #e8e6df;
+  --bg: #f4f3ef;
+  --fg: #14181f;
+  --sidebar-bg: #e8e6df;
+  --sidebar-fg: #14181f;
+  --sidebar-non-existant: #3f4956;
+  --sidebar-active: #0d5c75;
+  --sidebar-spacer: #c8c6bd;
+  --scrollbar: #646f7e;
+  --icons: #3f4956;
+  --icons-hover: #0d5c75;
+  --links: #0d5c75;
+  --inline-code-color: #0d5c75;
+  --theme-popup-bg: #fcfbf8;
+  --theme-popup-border: #18202c;
+  --theme-hover: #dff1f7;
+  --quote-bg: #fcfbf8;
+  --quote-border: #0d5c75;
+  --table-border-color: #c8c6bd;
+  --table-header-bg: #e8e6df;
+  --table-alternate-bg: #fcfbf8;
+  --searchbar-border-color: #646f7e;
+  --searchbar-bg: #fcfbf8;
+  --searchbar-fg: #14181f;
+  --searchbar-shadow-color: transparent;
+  --searchresults-header-fg: #0d5c75;
+  --searchresults-border-color: #c8c6bd;
+  --searchresults-li-bg: #fcfbf8;
+  --search-mark-bg: #dff1f7;
+}
+
+html.coal,
+html.navy,
+html.ayu {
+  color-scheme: dark;
+  --ibitus-rule-strong: #ced6e2;
+  --ibitus-control-border: #63738a;
+  --ibitus-backdrop: rgb(6 8 12 / 0.84);
+  --ibitus-code-bg: #1b2230;
+  --bg: #0c0f14;
+  --fg: #edf0f5;
+  --sidebar-bg: #141922;
+  --sidebar-fg: #edf0f5;
+  --sidebar-non-existant: #8d9bb0;
+  --sidebar-active: #48c6e8;
+  --sidebar-spacer: #273142;
+  --scrollbar: #63738a;
+  --icons: #9aa7b8;
+  --icons-hover: #48c6e8;
+  --links: #48c6e8;
+  --inline-code-color: #48c6e8;
+  --theme-popup-bg: #141922;
+  --theme-popup-border: #ced6e2;
+  --theme-hover: #0e2a36;
+  --quote-bg: #141922;
+  --quote-border: #48c6e8;
+  --table-border-color: #273142;
+  --table-header-bg: #1b2230;
+  --table-alternate-bg: #141922;
+  --searchbar-border-color: #63738a;
+  --searchbar-bg: #141922;
+  --searchbar-fg: #edf0f5;
+  --searchbar-shadow-color: transparent;
+  --searchresults-header-fg: #48c6e8;
+  --searchresults-border-color: #273142;
+  --searchresults-li-bg: #141922;
+  --search-mark-bg: #0e2a36;
+}
+
+#mdbook-theme-list li:has(#mdbook-theme-rust),
+#mdbook-theme-list li:has(#mdbook-theme-navy),
+#mdbook-theme-list li:has(#mdbook-theme-ayu),
+#theme-list li:has(#rust),
+#theme-list li:has(#navy),
+#theme-list li:has(#ayu),
+#mdbook-theme-rust,
+#mdbook-theme-navy,
+#mdbook-theme-ayu,
+#rust,
+#navy,
+#ayu {
+  display: none;
+}
+
+#mdbook-searchbar,
+#searchbar,
+#mdbook-help-popup,
+ul#mdbook-searchresults li,
+.theme-popup,
+pre > code,
+pre > .buttons button,
+.nav-chapters,
+.mobile-nav-chapters,
+blockquote {
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+blockquote {
+  padding: 0.85rem 1.25rem;
+}
+
+blockquote > :first-child {
+  margin-top: 0;
+}
+
+blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+body {
+  font-family: var(--ibitus-font-body);
+}
+
+h1,
+h2,
+h3,
+h4,
+.menu-title {
+  font-family: var(--ibitus-font-display);
+  letter-spacing: -0.02em;
+}
+
+.menu-title {
+  font-weight: 700;
+}
+
+code,
+pre {
+  font-family: var(--ibitus-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+:not(pre) > .hljs,
+p code,
+li code,
+td code,
+th code {
+  background-color: var(--ibitus-code-bg);
+  color: var(--inline-code-color);
+  border-radius: 0;
+}
+
+.ibitus-home-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45ch;
+  min-block-size: 3.6rem;
+  padding: 0.4rem 0.9rem;
+  margin-inline-end: 0.6rem;
+  border: 1px solid var(--ibitus-control-border);
+  font-family: var(--ibitus-font-mono);
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: var(--links);
+  text-decoration: none;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.ibitus-home-link:hover {
+  background: var(--theme-hover);
+  border-color: var(--links);
+}
+
+.ibitus-home-link:focus-visible {
+  outline: 2px solid var(--links);
+  outline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+  .ibitus-home-full {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .ibitus-home-link {
+    min-block-size: 4.4rem;
+  }
+}
+
+.ibitus-chart-figure {
+  margin: 2.4rem 0;
+  border: 1px solid var(--ibitus-rule-strong);
+  background: var(--theme-popup-bg);
+}
+
+.ibitus-chart-figure:hover {
+  border-color: var(--links);
+}
+
+.ibitus-chart-trigger {
+  display: block;
+  inline-size: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+  text-align: start;
+}
+
+.ibitus-chart-trigger img {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+  margin: 0;
+}
+
+.ibitus-chart-trigger:focus-visible {
+  outline: 2px solid var(--links);
+  outline-offset: 2px;
+}
+
+.ibitus-chart-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem 1.6rem;
+  padding: 0.9rem 1.35rem;
+  border-block-start: 1px solid var(--sidebar-spacer);
+  background: var(--sidebar-bg);
+  font-family: var(--ibitus-font-mono);
+  font-size: 1.25rem;
+  color: var(--icons);
+}
+
+.ibitus-chart-hint {
+  color: var(--links);
+  font-weight: 600;
+}
+
+.ibitus-zoom-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.ibitus-zoom-dialog::backdrop {
+  background: var(--ibitus-backdrop);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.ibitus-zoom-dialog {
+  inline-size: min(95dvw, 112rem);
+  max-inline-size: 112rem;
+  max-block-size: 92dvh;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--ibitus-rule-strong);
+  background: var(--theme-popup-bg);
+  color: var(--fg);
+}
+
+.ibitus-zoom-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.ibitus-zoom-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem 1.6rem;
+  padding: 1.2rem 1.6rem;
+  border-block-end: 1px solid var(--sidebar-spacer);
+  background: var(--sidebar-bg);
+}
+
+.ibitus-zoom-title {
+  margin: 0;
+  font-family: var(--ibitus-font-mono);
+  font-size: 1.4rem;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.ibitus-zoom-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.8rem;
+  margin-inline-start: auto;
+}
+
+.ibitus-zoom-close-form {
+  margin: 0;
+}
+
+.ibitus-zoom-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 4.4rem;
+  min-block-size: 4.4rem;
+  padding: 0.5rem 1.1rem;
+  border: 1px solid var(--ibitus-control-border);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--ibitus-font-mono);
+  font-size: 1.25rem;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.ibitus-zoom-btn:hover {
+  border-color: var(--ibitus-rule-strong);
+  background: var(--theme-hover);
+}
+
+.ibitus-zoom-btn[aria-pressed="true"] {
+  border-color: var(--links);
+  background: var(--theme-hover);
+  color: var(--links);
+}
+
+.ibitus-zoom-btn:focus-visible {
+  outline: 2px solid var(--links);
+  outline-offset: 2px;
+}
+
+.ibitus-zoom-stage {
+  overflow: auto;
+  flex: 1 1 auto;
+  padding: 1.6rem;
+  background: var(--bg);
+  cursor: zoom-in;
+}
+
+.ibitus-zoom-stage[data-magnified="true"] {
+  cursor: zoom-out;
+}
+
+.ibitus-zoom-img {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+  margin: 0 auto;
+}
+
+.ibitus-zoom-stage[data-magnified="true"] .ibitus-zoom-img {
+  inline-size: 150%;
+  max-inline-size: none;
+}
+
+@media (forced-colors: active) {
+  .ibitus-chart-figure,
+  .ibitus-zoom-dialog,
+  .ibitus-zoom-btn,
+  .ibitus-home-link {
+    border-color: ButtonText;
+  }
+}
