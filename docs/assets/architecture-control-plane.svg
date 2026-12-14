@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 500" role="img" aria-labelledby="arch-title arch-desc">
   <!-- SPDX-License-Identifier: Apache-2.0 -->
   <title id="arch-title">IbitusOS Compartmentalized Control Plane and Two-Horizon Substrate</title>
-  <desc id="arch-desc">Architectural separation of IbitusOS: remote ibctl (PoC-1) or future external boasaba orchestrators (Phase 3 RPC wire) authenticate via TLS 1.3 PQ-mTLS and SPIFFE IDs to oquenad (Cedar PEP + tecus WAL); ipisd PID 1 remains minimal and synchronous under cgroup v2 init.scope and supervises compartmentalized System Cotes above the Horizon 1 hardened Linux 6.12.121 KSPP kernel with EROFS dm-verity and Horizon 2 optional Rust Framekernel path.</desc>
+  <desc id="arch-desc">Architectural separation of IbitusOS: remote ibctl and boasaba external orchestrators authenticate via TLS 1.3 PQ-mTLS and SPIFFE IDs to oquenad (Cedar PEP + tecus WAL); ipisd PID 1 remains minimal and synchronous under cgroup v2 init.scope and supervises all six System Cotes (oquenad, arond, pisand, ocad, maiand, pisasud) above Horizon 1 hardened Linux 6.12.121 KSPP with EROFS dm-verity and ext4 state, while raicus eBPF, asoium L4 mTLS proxy, Tier 2/3 VMMs and WASI, and Horizon 2 Asterinas Framekernel remain planned Phases 2-4 items.</desc>
   <style>
     :root {
       --bg: #f4f3ef;

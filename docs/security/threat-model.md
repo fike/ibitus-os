@@ -4,6 +4,8 @@
 
 Canonical threat definitions live in `quatiara/docs/security/threat-model.md`. This reference summarizes the trust boundaries and active defense-in-depth mitigations applied across the host kernel, userspace Cotes, and external bridges.
 
+![IbitusOS PQ-mTLS Gateway, Cedar Default-Deny Engine, and arond Factotum Custody](../assets/authz-mtls-cedar-arond.svg)
+
 ## Trust Boundaries
 
 1. **Hardware & Boot Root (`UEFI` + `TPM 2.0` + `UKI`):** Signed UKI embeds an immutable `.cmdline` ignoring external bootloader overrides; sections measure into TPM PCR 11/12 (with encrypted LUKS2 `/state` partition PCR policies planned for full fleet deployment).

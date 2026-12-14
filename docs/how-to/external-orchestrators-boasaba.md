@@ -4,6 +4,8 @@
 
 In strict compliance with the **Principle of Least Awareness** (ADR-0001), node components in `ibitus-os` and `quatiara` know nothing about Kubernetes, Nomad, or cluster schedulers. Orchestrator integration lives solely in the sibling repository `boasaba`, which imports **only** `quatiara` (plus `serde` and `thiserror`) under `#![forbid(unsafe_code)]`.
 
+![IbitusOS Fail-Closed Multi-Tier Cotis Admission and Isolation Architecture](../assets/multi-tier-cotis-isolation.svg)
+
 ## Fail-Closed `RuntimeClass` Mapping (`TierMapper::map`)
 
 `boasaba::TierMapper::map(&RuntimeClassRequest)` enforces strict trust, `io_uring`, and storage durability boundaries before emitting a `quatiara::v0::AllocateCotisRequest`:
