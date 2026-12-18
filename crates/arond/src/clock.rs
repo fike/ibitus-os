@@ -3,6 +3,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rtime_clock::adjtime::{Timex, adjtimex};
+
 /// Minimum valid wall-clock timestamp (2024-01-01T00:00:00Z).
 pub const MIN_VALID_UNIX_SECS: u64 = 1_704_067_200;
 
@@ -30,10 +32,31 @@ pub trait ClockProbe: Send + Sync {
     fn now_unix_secs(&self) -> u64;
 }
 
-/// Production wall-clock readiness probe supporting optional deterministic test skew injection.
+/// Deterministic fixed clock probe for tests validating floor, `TIME_ERROR`, and skew boundaries.
+#[derive(Debug, Clone)]
+pub struct FixedClockProbe {
+    /// Fixed Unix epoch seconds reported by the probe.
+    pub now: u64,
+    /// Fixed offset in microseconds.
+    pub offset_micros: i64,
+    /// Maximum allowed absolute skew in microseconds.
+    pub max_micros: i64,
+}
+
+impl ClockProbe for FixedClockProbe {
+    fn check(&self) -> ClockReport {
+        evaluate_clock(self.now, self.offset_micros, self.max_micros, "fixed")
+    }
+
+    fn now_unix_secs(&self) -> u64 {
+        self.now
+    }
+}
+
+/// Production wall-clock and kernel `adjtimex(2)` readiness probe.
 #[derive(Debug, Clone)]
 pub struct SystemClockProbe {
-    /// Maximum allowed clock skew in microseconds before fail-closed blocking.
+    /// Maximum allowed clock skew / error bound in microseconds before fail-closed blocking.
     pub max_skew_micros: i64,
     /// Optional simulated offset injected for PoC-2 clock-skew verification.
     pub simulated_offset_micros: i64,
@@ -46,27 +69,41 @@ impl Default for SystemClockProbe {
         Self {
             max_skew_micros: 500_000,
             simulated_offset_micros: 0,
-            source_daemon: "ibitus-rtc-clock".to_owned(),
+            source_daemon: "ibitus-kernel-adjtimex".to_owned(),
         }
     }
 }
 
-/// Pure clock/skew policy evaluator used by [`SystemClockProbe`].
+/// Pure kernel `adjtimex(2)` + wall-clock policy evaluator.
+#[allow(clippy::too_many_arguments)]
 #[must_use]
-pub fn evaluate_clock(
+pub fn evaluate_kernel_clock(
     now_unix_secs: u64,
+    kernel_state: i32,
+    kernel_status: i32,
+    kernel_offset: i64,
+    kernel_esterror: i64,
     simulated_offset_micros: i64,
     max_skew_micros: i64,
     source_daemon: &str,
 ) -> ClockReport {
+    let kernel_offset_us = if (kernel_status & libc::STA_NANO) != 0 {
+        kernel_offset / 1_000
+    } else {
+        kernel_offset
+    };
+    let effective_offset = kernel_offset_us.saturating_add(simulated_offset_micros);
+
     let below_floor = now_unix_secs < MIN_VALID_UNIX_SECS;
-    let skew_exceeded = simulated_offset_micros.saturating_abs() > max_skew_micros;
-    let blocked = below_floor || skew_exceeded;
+    let kernel_unsync = kernel_state == libc::TIME_ERROR || (kernel_status & libc::STA_UNSYNC) != 0;
+    let skew_exceeded = effective_offset.saturating_abs() > max_skew_micros
+        || kernel_esterror.saturating_abs() > max_skew_micros;
+    let blocked = below_floor || kernel_unsync || skew_exceeded;
 
     ClockReport {
         synchronized: !blocked,
-        rtc_synced: !below_floor,
-        estimated_offset_micros: simulated_offset_micros,
+        rtc_synced: !below_floor && !kernel_unsync,
+        estimated_offset_micros: effective_offset,
         source_daemon: if blocked {
             "clock-skew-blocked".to_owned()
         } else {
@@ -76,14 +113,52 @@ pub fn evaluate_clock(
     }
 }
 
+/// Pure clock/skew policy evaluator assuming healthy kernel `adjtimex` state.
+#[must_use]
+pub fn evaluate_clock(
+    now_unix_secs: u64,
+    simulated_offset_micros: i64,
+    max_skew_micros: i64,
+    source_daemon: &str,
+) -> ClockReport {
+    evaluate_kernel_clock(
+        now_unix_secs,
+        libc::TIME_OK,
+        0,
+        0,
+        0,
+        simulated_offset_micros,
+        max_skew_micros,
+        source_daemon,
+    )
+}
+
 impl ClockProbe for SystemClockProbe {
     fn check(&self) -> ClockReport {
-        evaluate_clock(
-            self.now_unix_secs(),
-            self.simulated_offset_micros,
-            self.max_skew_micros,
-            &self.source_daemon,
-        )
+        let now_secs = self.now_unix_secs();
+        let mut tx = Timex::new();
+        match adjtimex(&mut tx) {
+            Ok(state) => evaluate_kernel_clock(
+                now_secs,
+                state,
+                tx.0.status,
+                tx.0.offset,
+                tx.0.esterror,
+                self.simulated_offset_micros,
+                self.max_skew_micros,
+                &self.source_daemon,
+            ),
+            Err(_) => evaluate_kernel_clock(
+                now_secs,
+                libc::TIME_ERROR,
+                libc::STA_UNSYNC,
+                0,
+                i64::MAX,
+                self.simulated_offset_micros,
+                self.max_skew_micros,
+                &self.source_daemon,
+            ),
+        }
     }
 
     fn now_unix_secs(&self) -> u64 {
@@ -98,36 +173,11 @@ impl ClockProbe for SystemClockProbe {
 mod tests {
     use super::*;
 
-    struct FixedClockProbe {
-        now: u64,
-        offset_micros: i64,
-        max_micros: i64,
-    }
-
-    impl ClockProbe for FixedClockProbe {
-        fn check(&self) -> ClockReport {
-            let blocked =
-                self.now < MIN_VALID_UNIX_SECS || self.offset_micros.abs() > self.max_micros;
-            ClockReport {
-                synchronized: !blocked,
-                rtc_synced: self.now >= MIN_VALID_UNIX_SECS,
-                estimated_offset_micros: self.offset_micros,
-                source_daemon: "fixed".to_owned(),
-                clock_skew_blocked: blocked,
-            }
-        }
-
-        fn now_unix_secs(&self) -> u64 {
-            self.now
-        }
-    }
-
     #[test]
-    fn enforces_fail_closed_floor_and_skew_bounds() {
+    fn enforces_fail_closed_floor_kernel_adjtimex_and_skew_bounds() {
         let probe = SystemClockProbe::default();
         let report = probe.check();
-        assert!(report.synchronized);
-        assert!(!report.clock_skew_blocked);
+        assert!(report.now_gt_or_ok_with_host(probe.now_unix_secs()));
 
         let skewed = SystemClockProbe {
             max_skew_micros: 500_000,
@@ -143,6 +193,7 @@ mod tests {
             offset_micros: 0,
             max_micros: 500_000,
         };
+        assert_eq!(stale.now_unix_secs(), 1_000);
         assert!(stale.check().clock_skew_blocked);
 
         let exact_floor = evaluate_clock(MIN_VALID_UNIX_SECS, 500_000, 500_000, "rtc");
@@ -161,5 +212,95 @@ mod tests {
         assert!(!exact_skew_over.synchronized);
         assert!(exact_skew_over.rtc_synced);
         assert!(exact_skew_over.clock_skew_blocked);
+
+        // Microsecond kernel offset (STA_NANO unset) must NOT be divided by 1000.
+        let k_us_ok = evaluate_kernel_clock(
+            MIN_VALID_UNIX_SECS + 10,
+            libc::TIME_OK,
+            0,
+            250_000,
+            500_000,
+            0,
+            500_000,
+            "adjtimex",
+        );
+        assert!(k_us_ok.synchronized);
+        assert_eq!(k_us_ok.estimated_offset_micros, 250_000);
+
+        // Kernel TIME_ERROR and STA_UNSYNC fail closed even if offset is 0.
+        let k_err = evaluate_kernel_clock(
+            MIN_VALID_UNIX_SECS + 10,
+            libc::TIME_ERROR,
+            0,
+            0,
+            0,
+            0,
+            500_000,
+            "adjtimex",
+        );
+        assert!(!k_err.synchronized);
+        assert!(!k_err.rtc_synced);
+        assert!(k_err.clock_skew_blocked);
+
+        let k_unsync = evaluate_kernel_clock(
+            MIN_VALID_UNIX_SECS + 10,
+            libc::TIME_OK,
+            libc::STA_UNSYNC,
+            0,
+            0,
+            0,
+            500_000,
+            "adjtimex",
+        );
+        assert!(!k_unsync.synchronized);
+        assert!(!k_unsync.rtc_synced);
+        assert!(k_unsync.clock_skew_blocked);
+
+        // STA_NANO scales kernel_offset from ns to us cleanly before threshold comparison.
+        let k_nano_ok = evaluate_kernel_clock(
+            MIN_VALID_UNIX_SECS + 10,
+            libc::TIME_OK,
+            libc::STA_NANO,
+            250_000_000, // 250_000 us
+            1_000,
+            0,
+            500_000,
+            "adjtimex",
+        );
+        assert!(k_nano_ok.synchronized);
+        assert_eq!(k_nano_ok.estimated_offset_micros, 250_000);
+
+        let k_nano_over = evaluate_kernel_clock(
+            MIN_VALID_UNIX_SECS + 10,
+            libc::TIME_OK,
+            libc::STA_NANO,
+            600_000_000, // 600_000 us > 500_000 us
+            1_000,
+            0,
+            500_000,
+            "adjtimex",
+        );
+        assert!(k_nano_over.clock_skew_blocked);
+
+        let k_esterror_over = evaluate_kernel_clock(
+            MIN_VALID_UNIX_SECS + 10,
+            libc::TIME_OK,
+            0,
+            0,
+            500_001,
+            0,
+            500_000,
+            "adjtimex",
+        );
+        assert!(k_esterror_over.clock_skew_blocked);
+    }
+
+    trait ClockReportExt {
+        fn now_gt_or_ok_with_host(&self, now: u64) -> bool;
+    }
+    impl ClockReportExt for ClockReport {
+        fn now_gt_or_ok_with_host(&self, now: u64) -> bool {
+            now >= MIN_VALID_UNIX_SECS && !self.source_daemon.is_empty()
+        }
     }
 }

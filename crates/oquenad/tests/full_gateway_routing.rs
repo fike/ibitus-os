@@ -165,7 +165,8 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
             Arc::new(MockTpmDevice::healthy()),
             Arc::new(SystemClockProbe::default()),
         )
-        .unwrap(),
+        .unwrap()
+        .with_attested_gateway_uids(vec![arond::service::current_euid()]),
     );
     let h_aron = arond::server::serve_uds_with_shutdown(
         UnixListener::bind(&aron_uds).unwrap(),
@@ -325,6 +326,16 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
             .into_inner()
             .token
             .is_empty()
+    );
+    assert_eq!(
+        aron.mint_jwt_svid(MintJwtSvidRequest {
+            audience: vec!["svc".to_owned()],
+            subject_cotis_id: "oquenad".to_owned(),
+        })
+        .await
+        .unwrap_err()
+        .code(),
+        tonic::Code::PermissionDenied
     );
     assert_eq!(
         pisan

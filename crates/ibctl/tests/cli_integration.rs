@@ -250,7 +250,8 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
                 Arc::new(MockTpmDevice::healthy()),
                 Arc::new(SystemClockProbe::default()),
             )
-            .unwrap(),
+            .unwrap()
+            .with_attested_gateway_uids(vec![arond::service::current_euid()]),
         ),
         std::future::pending(),
     );

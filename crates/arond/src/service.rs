@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! gRPC `AronService` implementation backed by TPM 2.0 CRB, clock gate, and Factotum ES256 signer.
+//! gRPC `AronService` implementation backed by TPM 2.0 CRB, clock gate, `SO_PEERCRED` attestation, and Factotum ES256 signer.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use aws_lc_rs::digest;
+use ibitus_cotis_rt::PeerCredentials;
 use quatiara::spiffe::SpiffeId;
 use quatiara::v0::aron_service_server::AronService;
 use quatiara::v0::{
@@ -13,13 +15,31 @@ use quatiara::v0::{
     GetClockReadinessResponse, GetTrustBundleRequest, GetTrustBundleResponse, MintJwtSvidRequest,
     MintJwtSvidResponse, SpireEndpointHealth,
 };
+use rustix::process::geteuid;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
+use tokio::net::{TcpStream, UnixStream};
 use tonic::{Request, Response, Status};
+use x509_parser::parse_x509_certificate;
 
 use crate::clock::ClockProbe;
 use crate::jwt::{DEFAULT_JWT_TTL_SECS, FactotumSigner};
 use crate::tpm::TpmBackend;
+
+/// Metadata header propagated by an attested `oquenad` gateway identifying the mTLS caller SPIFFE ID.
+pub const ATTESTED_CALLER_HEADER: &str = "x-ibitus-attested-caller";
+
+/// Reserved System Cotis and control-plane role names that can never be minted as workload JWT-SVIDs.
+pub const RESERVED_SYSTEM_SUBJECTS: &[&str] = &[
+    "ipisd", "arond", "oquenad", "ocad", "pisand", "maiand", "pisasud", "system", "node", "host",
+    "root", "admin", "operator", "viewer",
+];
+
+/// Returns the current process's effective UID for gateway attestation configuration in tests and CLI.
+#[must_use]
+pub fn current_euid() -> u32 {
+    geteuid().as_raw()
+}
 
 /// Shared identity & attestation state owned by `arond`.
 pub struct AronState {
@@ -29,7 +49,15 @@ pub struct AronState {
     pub trust_domain: String,
     /// Path to PEM trust bundle CA certificate(s).
     pub ca_cert_path: PathBuf,
-    /// Optional dual-SPIRE HA server endpoint names (`spire-server-a`, `spire-server-b`).
+    /// Optional path to this node's active X.509 SVID PEM used for `svid_expires_unix_ms`.
+    pub svid_cert_path: Option<PathBuf>,
+    /// Public JWKS JSON output path (`<state_dir>/jwks.json`).
+    pub jwks_path: PathBuf,
+    /// UDS UIDs authorized as attested gateways (`oquenad`) for `MintJwtSvid` forwarding.
+    pub attested_gateway_uids: Vec<u32>,
+    /// Optional required cgroup v2 path substring for gateway UDS callers.
+    pub attested_gateway_cgroup: Option<String>,
+    /// Optional dual-SPIRE HA server endpoint addresses (`host:port` or `unix:///...`).
     pub spire_endpoints: Vec<String>,
     /// Hardware `/dev/tpmrm0` (or test mock) backend.
     pub tpm: Arc<dyn TpmBackend>,
@@ -40,7 +68,8 @@ pub struct AronState {
 }
 
 impl AronState {
-    /// Constructs a new `AronState` loading/generating the confined ES256 Factotum key under `state_dir`.
+    /// Constructs a new `AronState` loading/generating the TPM-sealed (when available) ES256 Factotum key
+    /// under `<state_dir>/aron/` and publishing `<state_dir>/jwks.json`.
     pub fn new(
         node_id: impl Into<String>,
         trust_domain: impl Into<String>,
@@ -50,16 +79,47 @@ impl AronState {
         tpm: Arc<dyn TpmBackend>,
         clock: Arc<dyn ClockProbe>,
     ) -> Result<Self, String> {
-        let signer = FactotumSigner::load_or_generate(state_dir).map_err(|e| e.to_string())?;
+        let signer = FactotumSigner::load_or_generate_with_tpm(state_dir, tpm.as_ref())
+            .map_err(|e| e.to_string())?;
+        let jwks_path = state_dir.join("jwks.json");
+        signer
+            .write_jwks_file(&jwks_path)
+            .map_err(|e| e.to_string())?;
+
         Ok(Self {
             node_id: node_id.into(),
             trust_domain: trust_domain.into(),
             ca_cert_path: ca_cert_path.into(),
+            svid_cert_path: None,
+            jwks_path,
+            attested_gateway_uids: Vec::new(),
+            attested_gateway_cgroup: None,
             spire_endpoints,
             tpm,
             clock,
             signer,
         })
+    }
+
+    /// Configures UID(s) permitted to forward attested `MintJwtSvid` requests on behalf of `oquenad`.
+    #[must_use]
+    pub fn with_attested_gateway_uids(mut self, uids: Vec<u32>) -> Self {
+        self.attested_gateway_uids = uids;
+        self
+    }
+
+    /// Restricts attested gateway forwarding further to callers whose cgroup matches `pattern`.
+    #[must_use]
+    pub fn with_attested_gateway_cgroup(mut self, pattern: impl Into<String>) -> Self {
+        self.attested_gateway_cgroup = Some(pattern.into());
+        self
+    }
+
+    /// Configures the PEM certificate file used to report real X.509 `notAfter` in `GetAttestationStatus`.
+    #[must_use]
+    pub fn with_svid_cert_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.svid_cert_path = Some(path.into());
+        self
     }
 }
 
@@ -74,6 +134,127 @@ impl ArondServiceImpl {
     #[must_use]
     pub fn new(state: Arc<AronState>) -> Self {
         Self { state }
+    }
+}
+
+/// Verifies caller attestation for `MintJwtSvid` using kernel `SO_PEERCRED` UID + cgroup v2 and optional gateway identity.
+pub fn authorize_mint_caller(
+    creds: &PeerCredentials,
+    subject_cotis_id: &str,
+    trust_domain: &str,
+    attested_caller_header: Option<&str>,
+    gateway_uids: &[u32],
+    gateway_cgroup: Option<&str>,
+) -> Result<(), Status> {
+    if let Some(cg_id) = creds
+        .cgroup_path
+        .as_deref()
+        .and_then(extract_workload_cgroup_id)
+    {
+        if cg_id != subject_cotis_id {
+            return Err(Status::permission_denied(format!(
+                "workload cgroup '{cg_id}' cannot mint JWT-SVID for '{subject_cotis_id}'"
+            )));
+        }
+        return Ok(());
+    }
+
+    if gateway_uids.contains(&creds.uid) {
+        if let Some(pattern) = gateway_cgroup
+            && !creds
+                .cgroup_path
+                .as_deref()
+                .is_some_and(|cg| cg.contains(pattern))
+        {
+            return Err(Status::permission_denied(
+                "gateway UDS peer failed attested cgroup check",
+            ));
+        }
+        if let Some(uri) = attested_caller_header {
+            let parsed = SpiffeId::parse(uri).map_err(|e| {
+                Status::permission_denied(format!("invalid {ATTESTED_CALLER_HEADER}: {e}"))
+            })?;
+            if parsed.trust_domain() != trust_domain {
+                return Err(Status::permission_denied(format!(
+                    "{ATTESTED_CALLER_HEADER} trust domain mismatch"
+                )));
+            }
+            if let Some(wl_id) = parsed.path().strip_prefix("/workload/")
+                && wl_id != subject_cotis_id
+            {
+                return Err(Status::permission_denied(format!(
+                    "attested workload caller '{wl_id}' cannot mint JWT-SVID for '{subject_cotis_id}'"
+                )));
+            }
+            if parsed.path().starts_with("/system/") {
+                return Err(Status::permission_denied(
+                    "System Cotis callers cannot mint workload JWT-SVIDs via gateway forwarding",
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    Err(Status::permission_denied(format!(
+        "UDS peer uid={} is not attested for subject '{subject_cotis_id}'",
+        creds.uid
+    )))
+}
+
+fn extract_workload_cgroup_id(cg: &str) -> Option<&str> {
+    let (_, rest) = cg.split_once("/workloads/")?;
+    let id = rest.split('/').next().unwrap_or("");
+    if id.is_empty() { None } else { Some(id) }
+}
+
+fn read_svid_not_after_unix_ms(path: Option<&Path>) -> u64 {
+    let Some(cert_path) = path else {
+        return 0;
+    };
+    let Ok(pem) = fs::read(cert_path) else {
+        return 0;
+    };
+    let Some(Ok(der)) = CertificateDer::pem_slice_iter(&pem).next() else {
+        return 0;
+    };
+    let Ok((_, cert)) = parse_x509_certificate(der.as_ref()) else {
+        return 0;
+    };
+    let secs = cert.validity().not_after.timestamp();
+    u64::try_from(secs).unwrap_or(0).saturating_mul(1000)
+}
+
+async fn probe_spire_endpoint(ep: &str, now_ms: u64) -> SpireEndpointHealth {
+    let timeout = Duration::from_millis(300);
+    let trimmed = ep.trim();
+    let reachable = if trimmed.is_empty() {
+        false
+    } else if let Some(uds_path) = trimmed.strip_prefix("unix://").or_else(|| {
+        if trimmed.starts_with('/') {
+            Some(trimmed)
+        } else {
+            None
+        }
+    }) {
+        tokio::time::timeout(timeout, UnixStream::connect(uds_path))
+            .await
+            .is_ok_and(|res| res.is_ok())
+    } else {
+        let target = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or(trimmed);
+        tokio::time::timeout(timeout, TcpStream::connect(target))
+            .await
+            .is_ok_and(|res| res.is_ok())
+    };
+
+    SpireEndpointHealth {
+        server_name: ep.to_owned(),
+        reachable,
+        bundle_signature_valid: false,
+        allowlist_in_sync: false,
+        last_sync_unix_ms: if reachable { now_ms } else { 0 },
     }
 }
 
@@ -129,26 +310,19 @@ impl AronService for ArondServiceImpl {
         ))
         .map_err(|e| Status::internal(e.to_string()))?;
 
-        // Only report configured external Bottom Turtle SPIRE endpoints; an empty list honestly
-        // reflects local TPM attestation without a remote HA SPIRE cluster configured.
-        let spire_servers = self
-            .state
-            .spire_endpoints
-            .iter()
-            .map(|ep| SpireEndpointHealth {
-                server_name: ep.clone(),
-                reachable: false,
-                bundle_signature_valid: false,
-                allowlist_in_sync: false,
-                last_sync_unix_ms: 0,
-            })
-            .collect();
+        let mut spire_servers = Vec::with_capacity(self.state.spire_endpoints.len());
+        for ep in &self.state.spire_endpoints {
+            spire_servers.push(probe_spire_endpoint(ep, now_ms).await);
+        }
+
+        let svid_expires_unix_ms =
+            read_svid_not_after_unix_ms(self.state.svid_cert_path.as_deref());
 
         Ok(Response::new(GetAttestationStatusResponse {
             node_spiffe_id: Some(node_spiffe.to_proto()),
             tpm_resource_manager_ok: tpm_ok,
             spire_servers,
-            svid_expires_unix_ms: now_ms.saturating_add(3_600_000),
+            svid_expires_unix_ms,
         }))
     }
 
@@ -156,24 +330,59 @@ impl AronService for ArondServiceImpl {
         &self,
         request: Request<MintJwtSvidRequest>,
     ) -> Result<Response<MintJwtSvidResponse>, Status> {
+        let creds = request
+            .extensions()
+            .get::<PeerCredentials>()
+            .cloned()
+            .ok_or_else(|| {
+                Status::unauthenticated("missing verified SO_PEERCRED peer credentials")
+            })?;
+
         let clock = self.state.clock.check();
-        if clock.clock_skew_blocked {
+        if !clock.synchronized || clock.clock_skew_blocked {
             return Err(Status::failed_precondition(
                 "clock skew gate blocked JWT-SVID minting (fail-closed)",
             ));
         }
+        if self.state.tpm.probe_manufacturer().is_err() {
+            return Err(Status::failed_precondition(
+                "TPM resource manager gate blocked JWT-SVID minting (fail-closed)",
+            ));
+        }
+
+        let attested_caller = request
+            .metadata()
+            .get(ATTESTED_CALLER_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
 
         let req = request.into_inner();
-        let cotis_id = if req.subject_cotis_id.trim().is_empty() {
-            "default".to_owned()
-        } else {
-            validate_cotis_segment(&req.subject_cotis_id)?;
-            req.subject_cotis_id
-        };
+        let subject_id = req.subject_cotis_id.trim();
+        if subject_id.is_empty() || subject_id != req.subject_cotis_id {
+            return Err(Status::invalid_argument(
+                "subject_cotis_id must be a non-empty valid Cotis identifier",
+            ));
+        }
+        validate_cotis_segment(subject_id)?;
+        let normalized = subject_id.to_ascii_lowercase();
+        if RESERVED_SYSTEM_SUBJECTS.contains(&normalized.as_str()) {
+            return Err(Status::permission_denied(format!(
+                "reserved System Cotis subject '{subject_id}' cannot be minted via MintJwtSvid"
+            )));
+        }
+
+        authorize_mint_caller(
+            &creds,
+            subject_id,
+            &self.state.trust_domain,
+            attested_caller.as_deref(),
+            &self.state.attested_gateway_uids,
+            self.state.attested_gateway_cgroup.as_deref(),
+        )?;
 
         let spiffe = SpiffeId::parse(&format!(
-            "spiffe://{}/workload/{}",
-            self.state.trust_domain, cotis_id
+            "spiffe://{}/workload/{subject_id}",
+            self.state.trust_domain
         ))
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let subject_uri = spiffe.to_string();
@@ -211,7 +420,8 @@ impl AronService for ArondServiceImpl {
 }
 
 fn validate_cotis_segment(segment: &str) -> Result<(), Status> {
-    if segment.len() <= 64
+    if !segment.is_empty()
+        && segment.len() <= 64
         && segment
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')

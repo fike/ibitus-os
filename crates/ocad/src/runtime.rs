@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Cotis process supervision, cgroup v2 resource controls, and ephemeral debug TTL registry (`ocad`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -11,6 +12,8 @@ use quatiara::v0::{CotisRecord, CotisSpec, CotisState, ResourceLimits};
 use rustix::process::{Pid, Signal, kill_process};
 use serde::{Deserialize, Serialize};
 use tecus::SagaRunner;
+
+use crate::trampoline::{TrampolineBindMount, TrampolineConfig};
 
 /// Runtime bookkeeping for a single allocated Workload Cotis.
 pub struct ManagedWorkload {
@@ -127,27 +130,37 @@ impl OcadRuntime {
         self.cgroup_root.join("workloads").join(cotis_id)
     }
 
-    /// Provisions or updates `memory.max`, `pids.max`, and `cpu.max` on the workload cgroup if writable.
-    pub fn apply_cgroup_limits(&self, cotis_id: &str, limits: &ResourceLimits) {
-        let dir = self.workload_cgroup_dir(cotis_id);
+    /// Provisions or updates `memory.max`, `pids.max`, and `cpu.max` on the workload cgroup fail-closed.
+    pub fn apply_cgroup_limits(
+        &self,
+        cotis_id: &str,
+        limits: &ResourceLimits,
+    ) -> Result<PathBuf, String> {
         let workloads_parent = self.cgroup_root.join("workloads");
         if !workloads_parent.exists() {
-            return;
+            return Err(format!(
+                "cgroup workloads hierarchy missing at '{}'",
+                workloads_parent.display()
+            ));
         }
-        if fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let _ = fs::write(
+        let dir = self.workload_cgroup_dir(cotis_id);
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("create workload cgroup '{}': {e}", dir.display()))?;
+        fs::write(
             dir.join("memory.max"),
             format!("{}\n", limits.memory_max_bytes),
-        );
-        let _ = fs::write(dir.join("pids.max"), format!("{}\n", limits.pids_max));
+        )
+        .map_err(|e| format!("write memory.max '{}': {e}", dir.display()))?;
+        fs::write(dir.join("pids.max"), format!("{}\n", limits.pids_max))
+            .map_err(|e| format!("write pids.max '{}': {e}", dir.display()))?;
         if limits.cpu_quota_micros > 0 && limits.cpu_period_micros > 0 {
-            let _ = fs::write(
+            fs::write(
                 dir.join("cpu.max"),
                 format!("{} {}\n", limits.cpu_quota_micros, limits.cpu_period_micros),
-            );
+            )
+            .map_err(|e| format!("write cpu.max '{}': {e}", dir.display()))?;
         }
+        Ok(dir)
     }
 
     /// Persists lightweight metadata under `<state_dir>/cotes/<id>/meta.json`.
@@ -165,11 +178,13 @@ impl OcadRuntime {
         fs::write(dir.join("meta.json"), bytes).map_err(|e| e.to_string())
     }
 
-    /// Spawns a Tier 1 isolated workload via `--cotis-trampoline`.
+    /// Spawns a Tier 1 isolated workload via `--cotis-trampoline --config-stdin` with an empty pre-isolation env.
     pub fn spawn_tier1_workload(&self, spec: &CotisSpec) -> Result<Child, String> {
-        if let Some(limits) = spec.limits.as_ref() {
-            self.apply_cgroup_limits(&spec.cotis_id, limits);
-        }
+        let limits = spec
+            .limits
+            .as_ref()
+            .ok_or_else(|| "missing ResourceLimits for Tier 1 workload".to_owned())?;
+        let cg_dir = self.apply_cgroup_limits(&spec.cotis_id, limits)?;
 
         let cotis_dir = self.state_dir.join("cotes").join(&spec.cotis_id);
         fs::create_dir_all(&cotis_dir).map_err(|e| e.to_string())?;
@@ -180,38 +195,55 @@ impl OcadRuntime {
             .map_err(|e| format!("open workload log: {e}"))?;
         let stderr_file = log_file.try_clone().map_err(|e| e.to_string())?;
 
-        let cg_dir = self.workload_cgroup_dir(&spec.cotis_id);
-        let mut cmd = Command::new(&self.trampoline_bin);
-        cmd.arg("--cotis-trampoline");
-        if cg_dir.exists() {
-            cmd.arg("--cgroup-dir").arg(&cg_dir);
-        }
-        cmd.arg("--isolate-namespaces")
-            .arg(if self.isolate_namespaces {
-                "true"
-            } else {
-                "false"
-            });
-        for m in &spec.mounts {
-            let flag = if m.read_only {
-                "--bind-ro"
-            } else {
-                "--bind-rw"
-            };
-            cmd.arg(flag).arg(format!("{}:{}", m.source, m.destination));
-        }
-        cmd.arg("--").args(&spec.command);
+        let cfg = TrampolineConfig {
+            cgroup_dir: Some(cg_dir),
+            rootfs_dir: Some(cotis_dir.join("rootfs")),
+            isolate_namespaces: self.isolate_namespaces,
+            use_user_namespace: false,
+            uid: 65534,
+            gid: 65534,
+            bind_mounts: spec
+                .mounts
+                .iter()
+                .map(|m| TrampolineBindMount {
+                    source: PathBuf::from(&m.source),
+                    destination: PathBuf::from(&m.destination),
+                    read_only: m.read_only,
+                })
+                .collect(),
+            env: spec
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<BTreeMap<_, _>>(),
+            command: spec.command.clone(),
+        };
+        let cfg_bytes =
+            serde_json::to_vec(&cfg).map_err(|e| format!("serialize trampoline config: {e}"))?;
 
-        cmd.env_clear();
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
-        cmd.stdin(Stdio::null())
+        let mut cmd = Command::new(&self.trampoline_bin);
+        cmd.arg("--cotis-trampoline")
+            .arg("--config-stdin")
+            .env_clear()
+            .stdin(Stdio::piped())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(stderr_file));
 
-        cmd.spawn()
-            .map_err(|e| format!("spawn tier1 workload: {e}"))
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("spawn tier1 workload: {e}"))?;
+        if let Some(mut stdin_pipe) = child.stdin.take() {
+            if let Err(err) = stdin_pipe.write_all(&cfg_bytes) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("write trampoline config to stdin: {err}"));
+            }
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("missing piped stdin on tier1 trampoline child".to_owned());
+        }
+        Ok(child)
     }
 
     /// Freezes or thaws a running Tier 1 workload using cgroup v2 `cgroup.freeze` (or signal fallback).
@@ -308,7 +340,7 @@ mod tests {
             pids_max: 24,
             io_weight: 100,
         };
-        rt.apply_cgroup_limits("app-cg", &limits);
+        rt.apply_cgroup_limits("app-cg", &limits).unwrap();
         let wl_cg = rt.workload_cgroup_dir("app-cg");
         assert_eq!(
             fs::read_to_string(wl_cg.join("memory.max")).unwrap(),

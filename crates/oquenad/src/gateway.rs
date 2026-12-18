@@ -46,6 +46,10 @@ use crate::backend::connect_uds_channel;
 use crate::service::NodeState;
 
 const SYSTEM_COTIS_NAMES: &[&str] = &["arond", "oquenad", "ocad", "pisand", "maiand", "pisasud"];
+const RESERVED_MINT_SUBJECTS: &[&str] = &[
+    "ipisd", "arond", "oquenad", "ocad", "pisand", "maiand", "pisasud", "system", "node", "host",
+    "root", "admin", "operator", "viewer",
+];
 
 fn authz_node(state: &NodeState, ext: &tonic::Extensions, action: Action) -> Result<(), Status> {
     authorize_request_with_context(
@@ -320,11 +324,45 @@ impl AronService for OquenadAronService {
         &self,
         request: Request<MintJwtSvidRequest>,
     ) -> Result<Response<MintJwtSvidResponse>, Status> {
-        authz_node(&self.state, request.extensions(), Action::AronMintJwt)?;
-        self.client()
-            .await?
-            .mint_jwt_svid(request.into_inner())
-            .await
+        let peer = authorize_request_with_context(
+            &self.state.evaluator,
+            request.extensions(),
+            Action::AronMintJwt,
+            &TargetResource::node(&self.state.node_id, &self.state.trust_domain),
+            RequestContext::none(),
+            self.state.backends.audit_log.as_deref(),
+        )?;
+        let req = request.into_inner();
+        let subject = req.subject_cotis_id.trim();
+        if subject.is_empty() || subject != req.subject_cotis_id {
+            return Err(Status::invalid_argument(
+                "subject_cotis_id must be a non-empty valid Cotis identifier",
+            ));
+        }
+        let normalized = subject.to_ascii_lowercase();
+        if RESERVED_MINT_SUBJECTS.contains(&normalized.as_str()) {
+            return Err(Status::permission_denied(format!(
+                "reserved System Cotis subject '{subject}' cannot be minted via MintJwtSvid"
+            )));
+        }
+        if let Some(caller_wl) = peer.spiffe_id.path().strip_prefix("/workload/")
+            && caller_wl != subject
+        {
+            return Err(Status::permission_denied(format!(
+                "workload caller '{caller_wl}' cannot mint JWT-SVID for '{subject}'"
+            )));
+        }
+        if peer.spiffe_id.path().starts_with("/system/") {
+            return Err(Status::permission_denied(
+                "System Cotis principals cannot mint workload JWT-SVIDs over oquenad",
+            ));
+        }
+
+        let mut fwd = Request::new(req);
+        if let Ok(val) = tonic::metadata::MetadataValue::try_from(peer.spiffe_id.to_string()) {
+            fwd.metadata_mut().insert("x-ibitus-attested-caller", val);
+        }
+        self.client().await?.mint_jwt_svid(fwd).await
     }
 
     async fn get_clock_readiness(
