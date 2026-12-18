@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! UDS listener wiring and CLI startup for `pisand`.
 
-use std::fs;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
+use ibitus_cotis_rt::{
+    CotisServerHandle, PeerAuthPolicy, bind_secure_uds, parse_socket_mode,
+    serve_router_with_shutdown, shutdown_signal,
+};
 use quatiara::v0::pisan_service_server::PisanServiceServer;
 use tokio::net::UnixListener;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
-use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::Server;
 
 use crate::netlink::LinuxNetlinkDriver;
@@ -31,25 +31,35 @@ pub struct PisandArgs {
     /// Persistent node state directory storing WireGuard peer configuration.
     #[arg(long, default_value = "/var/lib/ibitus")]
     pub state_dir: PathBuf,
+
+    /// Allowed `SO_PEERCRED` peer UID(s) permitted to connect (defaults to current UID when empty).
+    #[arg(long = "allowed-peer-uid")]
+    pub allowed_peer_uids: Vec<u32>,
+
+    /// Hardened UDS permissions (`0600` or `0660`).
+    #[arg(long, default_value = "0600")]
+    pub socket_mode: String,
 }
 
 /// Handle controlling a background `pisand` UDS server.
-pub struct PisandHandle {
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    join_handle: JoinHandle<Result<(), tonic::transport::Error>>,
+pub type PisandHandle = CotisServerHandle;
+
+/// Starts `PisanService` over `listener` enforcing `policy` until `shutdown` resolves.
+pub fn serve_uds_with_policy<F>(
+    listener: UnixListener,
+    state: Arc<PisanState>,
+    policy: PeerAuthPolicy,
+    shutdown: F,
+) -> PisandHandle
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let svc = PisandServiceImpl::new(state);
+    let router = Server::builder().add_service(PisanServiceServer::new(svc));
+    serve_router_with_shutdown(listener, policy, router, shutdown)
 }
 
-impl PisandHandle {
-    /// Signals graceful server shutdown and awaits completion.
-    pub async fn shutdown(mut self) -> Result<(), tonic::transport::Error> {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        self.join_handle.await.unwrap_or(Ok(()))
-    }
-}
-
-/// Starts `PisanService` over `listener` until `shutdown` resolves.
+/// Starts `PisanService` over `listener` allowing the current UID until `shutdown` resolves.
 pub fn serve_uds_with_shutdown<F>(
     listener: UnixListener,
     state: Arc<PisanState>,
@@ -58,75 +68,89 @@ pub fn serve_uds_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let svc = PisandServiceImpl::new(state);
-    let incoming = UnixListenerStream::new(listener);
-
-    let join_handle = tokio::spawn(async move {
-        Server::builder()
-            .add_service(PisanServiceServer::new(svc))
-            .serve_with_incoming_shutdown(incoming, async move {
-                tokio::select! {
-                    _ = shutdown => {}
-                    _ = shutdown_rx => {}
-                }
-            })
-            .await
-    });
-
-    PisandHandle {
-        shutdown_tx: Some(shutdown_tx),
-        join_handle,
-    }
+    serve_uds_with_policy(
+        listener,
+        state,
+        PeerAuthPolicy::allow_current_uid(),
+        shutdown,
+    )
 }
 
-/// Starts `pisand` UDS listener until Ctrl-C shutdown.
+/// Starts `pisand` UDS listener until `SIGTERM` or `SIGINT`.
 pub async fn run_cli(args: PisandArgs) -> Result<(), String> {
-    if args.uds.as_os_str().is_empty() {
-        return Err("--uds must not be empty".to_owned());
-    }
+    let (sock_mode, parent_mode) =
+        parse_socket_mode(&args.socket_mode).map_err(|e| e.to_string())?;
+    let policy = PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids);
+    let listener = bind_secure_uds(&args.uds, sock_mode, parent_mode).map_err(|e| e.to_string())?;
+
     let netlink = Arc::new(LinuxNetlinkDriver);
     let state = Arc::new(PisanState::new(&args.state_dir, netlink)?);
 
-    if args.uds.exists() {
-        let _ = fs::remove_file(&args.uds);
-    }
-    if let Some(parent) = args.uds.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-
-    let listener = UnixListener::bind(&args.uds).map_err(|e| e.to_string())?;
-    let handle = serve_uds_with_shutdown(listener, state, async {
-        let _ = tokio::signal::ctrl_c().await;
-    });
+    let handle = serve_uds_with_policy(listener, state, policy, shutdown_signal());
+    tracing::info!(uds = %args.uds.display(), socket_mode = %args.socket_mode, "pisand ready");
     println!("pisand: ready (uds={})", args.uds.display());
-    handle
-        .join_handle
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    handle.wait().await.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    use hyper_util::rt::TokioIo;
+    use quatiara::v0::GetMeshStatusRequest;
+    use quatiara::v0::pisan_service_client::PisanServiceClient;
     use tempfile::tempdir;
+    use tokio::net::UnixStream;
+    use tonic::transport::Endpoint;
+    use tower::service_fn;
+
+    use crate::netlink::MockNetlinkDriver;
 
     use super::*;
 
     #[tokio::test]
-    async fn parses_defaults_and_rejects_empty_uds() {
+    async fn parses_defaults_rejects_empty_uds_and_unauthorized_peercred() {
         let parsed = PisandArgs::try_parse_from(["pisand"]).unwrap();
         assert_eq!(parsed.uds, PathBuf::from("/run/ibitus/pisand.sock"));
+        assert_eq!(parsed.socket_mode, "0600");
 
         let dir = tempdir().unwrap();
         let err = run_cli(PisandArgs {
             uds: PathBuf::new(),
             state_dir: dir.path().to_path_buf(),
+            allowed_peer_uids: vec![],
+            socket_mode: "0600".to_owned(),
         })
         .await
         .unwrap_err();
         assert!(err.contains("--uds"));
+
+        let sock = dir.path().join("sec/pisand.sock");
+        let listener = bind_secure_uds(&sock, 0o600, 0o700).unwrap();
+        let state =
+            Arc::new(PisanState::new(dir.path(), Arc::new(MockNetlinkDriver::default())).unwrap());
+        let handle = serve_uds_with_policy(
+            listener,
+            state,
+            PeerAuthPolicy::allow_uids(vec![u32::MAX - 1]),
+            std::future::pending(),
+        );
+        if let Ok(ch) = Endpoint::from_shared("http://localhost")
+            .unwrap()
+            .connect_with_connector(service_fn(move |_| {
+                let p = sock.clone();
+                async move {
+                    let s = UnixStream::connect(&p).await?;
+                    Ok::<_, std::io::Error>(TokioIo::new(s))
+                }
+            }))
+            .await
+        {
+            assert!(
+                PisanServiceClient::new(ch)
+                    .get_mesh_status(GetMeshStatusRequest {})
+                    .await
+                    .is_err()
+            );
+        }
+        handle.shutdown().await.unwrap();
     }
 }

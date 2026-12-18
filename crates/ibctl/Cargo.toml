@@ -12,7 +12,7 @@ description = "Remote mTLS operator CLI replacing SSH and interactive local shel
 [dependencies]
 clap.workspace = true
 hyper-util.workspace = true
-quatiara.workspace = true
+quatiara = { workspace = true, features = ["client-transport"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true

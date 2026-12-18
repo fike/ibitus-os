@@ -4,8 +4,8 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::{LogEntry, LsmEvent};
 use rustix::fs::{Mode, OFlags, open};
 use serde::Deserialize;
@@ -132,17 +132,6 @@ pub fn read_audit_events(path: &Path, cotis_filter: &str, denied_only: bool) -> 
         });
     }
     events
-}
-
-#[must_use]
-fn now_unix_ms() -> u64 {
-    u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

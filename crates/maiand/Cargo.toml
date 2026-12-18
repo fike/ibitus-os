@@ -12,6 +12,7 @@ description = "IbitusOS zero-SSH observability System Cotis (/proc, cgroup v2 st
 [dependencies]
 aws-lc-rs = { workspace = true }
 clap = { workspace = true }
+ibitus-cotis-rt = { workspace = true }
 quatiara = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }

@@ -332,7 +332,7 @@ impl NodeState {
     }
 
     fn node_target(&self) -> TargetResource {
-        TargetResource::node(&self.node_id)
+        TargetResource::node(&self.node_id, &self.trust_domain)
     }
 
     fn authorize_node(
@@ -345,7 +345,7 @@ impl NodeState {
             ext,
             action,
             &self.node_target(),
-            RequestContext::default(),
+            RequestContext::none(),
             self.backends.audit_log.as_deref(),
         )
     }

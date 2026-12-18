@@ -2,18 +2,18 @@
 //! UDS listener wiring and CLI startup for `ocad`.
 
 use std::env;
-use std::fs;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
+use ibitus_cotis_rt::{
+    CotisServerHandle, PeerAuthPolicy, bind_secure_uds, parse_socket_mode,
+    serve_router_with_shutdown, shutdown_signal,
+};
 use quatiara::v0::cotis_service_server::CotisServiceServer;
 use tecus::{JsonlSagaStore, SagaRunner};
 use tokio::net::UnixListener;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
-use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::Server;
 
 use crate::runtime::OcadRuntime;
@@ -42,25 +42,35 @@ pub struct OcadArgs {
     /// Enable Linux UTS/IPC/Mount namespace unsharing inside the Tier 1 trampoline.
     #[arg(long, default_value_t = true)]
     pub isolate_namespaces: bool,
+
+    /// Allowed `SO_PEERCRED` peer UID(s) permitted to connect (defaults to current UID when empty).
+    #[arg(long = "allowed-peer-uid")]
+    pub allowed_peer_uids: Vec<u32>,
+
+    /// Hardened UDS permissions (`0600` or `0660`).
+    #[arg(long, default_value = "0600")]
+    pub socket_mode: String,
 }
 
 /// Handle controlling a background `ocad` UDS server.
-pub struct OcadHandle {
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    join_handle: JoinHandle<Result<(), tonic::transport::Error>>,
+pub type OcadHandle = CotisServerHandle;
+
+/// Starts `CotisService` over `listener` enforcing `policy` until `shutdown` resolves.
+pub fn serve_uds_with_policy<F>(
+    listener: UnixListener,
+    runtime: Arc<OcadRuntime>,
+    policy: PeerAuthPolicy,
+    shutdown: F,
+) -> OcadHandle
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let svc = OcadServiceImpl::new(runtime);
+    let router = Server::builder().add_service(CotisServiceServer::new(svc));
+    serve_router_with_shutdown(listener, policy, router, shutdown)
 }
 
-impl OcadHandle {
-    /// Signals graceful server shutdown and awaits completion.
-    pub async fn shutdown(mut self) -> Result<(), tonic::transport::Error> {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        self.join_handle.await.unwrap_or(Ok(()))
-    }
-}
-
-/// Starts `CotisService` over `listener` until `shutdown` resolves.
+/// Starts `CotisService` over `listener` allowing the current UID until `shutdown` resolves.
 pub fn serve_uds_with_shutdown<F>(
     listener: UnixListener,
     runtime: Arc<OcadRuntime>,
@@ -69,33 +79,20 @@ pub fn serve_uds_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let svc = OcadServiceImpl::new(runtime);
-    let incoming = UnixListenerStream::new(listener);
-
-    let join_handle = tokio::spawn(async move {
-        Server::builder()
-            .add_service(CotisServiceServer::new(svc))
-            .serve_with_incoming_shutdown(incoming, async move {
-                tokio::select! {
-                    _ = shutdown => {}
-                    _ = shutdown_rx => {}
-                }
-            })
-            .await
-    });
-
-    OcadHandle {
-        shutdown_tx: Some(shutdown_tx),
-        join_handle,
-    }
+    serve_uds_with_policy(
+        listener,
+        runtime,
+        PeerAuthPolicy::allow_current_uid(),
+        shutdown,
+    )
 }
 
-/// Starts `ocad` UDS listener until Ctrl-C shutdown.
+/// Starts `ocad` UDS listener until `SIGTERM` or `SIGINT`.
 pub async fn run_cli(args: OcadArgs) -> Result<(), String> {
-    if args.uds.as_os_str().is_empty() {
-        return Err("--uds must not be empty".to_owned());
-    }
+    let (sock_mode, parent_mode) =
+        parse_socket_mode(&args.socket_mode).map_err(|e| e.to_string())?;
+    let policy = PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids);
+    let listener = bind_secure_uds(&args.uds, sock_mode, parent_mode).map_err(|e| e.to_string())?;
 
     let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let wal_path = args.state_dir.join("tecus/ocad.jsonl");
@@ -109,38 +106,31 @@ pub async fn run_cli(args: OcadArgs) -> Result<(), String> {
         SagaRunner::new(store),
     )?);
 
-    if args.uds.exists() {
-        let _ = fs::remove_file(&args.uds);
-    }
-    if let Some(parent) = args.uds.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-
-    let listener = UnixListener::bind(&args.uds).map_err(|e| e.to_string())?;
-    let handle = serve_uds_with_shutdown(listener, runtime, async {
-        let _ = tokio::signal::ctrl_c().await;
-    });
+    let handle = serve_uds_with_policy(listener, runtime, policy, shutdown_signal());
+    tracing::info!(uds = %args.uds.display(), socket_mode = %args.socket_mode, "ocad ready");
     println!("ocad: ready (uds={})", args.uds.display());
-    handle
-        .join_handle
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    handle.wait().await.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    use hyper_util::rt::TokioIo;
+    use quatiara::v0::ListCotesRequest;
+    use quatiara::v0::cotis_service_client::CotisServiceClient;
+    use tecus::InMemorySagaStore;
     use tempfile::tempdir;
+    use tokio::net::UnixStream;
+    use tonic::transport::Endpoint;
+    use tower::service_fn;
 
     use super::*;
 
     #[tokio::test]
-    async fn parses_default_args_and_rejects_empty_uds() {
+    async fn parses_default_args_rejects_empty_uds_and_unauthorized_peercred() {
         let parsed = OcadArgs::try_parse_from(["ocad"]).unwrap();
         assert_eq!(parsed.uds, PathBuf::from("/run/ibitus/ocad.sock"));
         assert!(parsed.isolate_namespaces);
+        assert_eq!(parsed.socket_mode, "0600");
 
         let dir = tempdir().unwrap();
         let err = run_cli(OcadArgs {
@@ -149,9 +139,50 @@ mod tests {
             cgroup_root: dir.path().join("cgroup"),
             audit_log: dir.path().join("audit.jsonl"),
             isolate_namespaces: false,
+            allowed_peer_uids: vec![],
+            socket_mode: "0600".to_owned(),
         })
         .await
         .unwrap_err();
         assert!(err.contains("--uds"));
+
+        let sock = dir.path().join("sec/ocad.sock");
+        let listener = bind_secure_uds(&sock, 0o600, 0o700).unwrap();
+        let runtime = Arc::new(
+            OcadRuntime::new(
+                dir.path(),
+                dir.path().join("cgroup"),
+                PathBuf::from("/usr/libexec/ibitus/ocad"),
+                false,
+                None,
+                SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+            )
+            .unwrap(),
+        );
+        let handle = serve_uds_with_policy(
+            listener,
+            runtime,
+            PeerAuthPolicy::allow_uids(vec![u32::MAX - 1]),
+            std::future::pending(),
+        );
+        if let Ok(ch) = Endpoint::from_shared("http://localhost")
+            .unwrap()
+            .connect_with_connector(service_fn(move |_| {
+                let p = sock.clone();
+                async move {
+                    let s = UnixStream::connect(&p).await?;
+                    Ok::<_, std::io::Error>(TokioIo::new(s))
+                }
+            }))
+            .await
+        {
+            assert!(
+                CotisServiceClient::new(ch)
+                    .list_cotes(ListCotesRequest {})
+                    .await
+                    .is_err()
+            );
+        }
+        handle.shutdown().await.unwrap();
     }
 }

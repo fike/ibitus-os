@@ -35,7 +35,7 @@ pub fn authorize_request(
         extensions,
         action,
         target,
-        RequestContext::default(),
+        RequestContext::none(),
         None,
     )
 }

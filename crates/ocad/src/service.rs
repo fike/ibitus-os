@@ -16,8 +16,10 @@ use quatiara::v0::{
 use tecus::SagaStep;
 use tonic::{Request, Response, Status};
 
+use ibitus_cotis_rt::now_unix_ms as current_unix_ms;
+
 use crate::policy::{append_audit_event, validate_cotis_spec, validate_debug_request};
-use crate::runtime::{DebugSession, ManagedWorkload, OcadRuntime, current_unix_ms};
+use crate::runtime::{DebugSession, ManagedWorkload, OcadRuntime};
 
 /// `CotisService` gRPC server handler backed by `OcadRuntime` and `tecus`.
 #[derive(Clone)]
