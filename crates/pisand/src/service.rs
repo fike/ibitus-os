@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! gRPC `PisanService` implementation managing interfaces, WireGuard peer config, and stats.
 
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -16,8 +18,9 @@ use tonic::{Request, Response, Status};
 
 use crate::netlink::NetlinkDriver;
 use crate::sysfs::{
-    NetworkValidationError, parse_cidr, probe_raicus_bpf_loaded, read_dropped_packets,
-    read_interfaces_from_sysfs, validate_iface_name, validate_mtu, validate_wg_pubkey,
+    NetworkValidationError, is_wireguard_interface, parse_cidr, probe_raicus_bpf_loaded,
+    read_dropped_packets, read_interfaces_from_sysfs, validate_endpoint, validate_iface_name,
+    validate_mtu, validate_wg_pubkey,
 };
 
 /// Persisted WireGuard peer configuration saved by `pisand`.
@@ -90,8 +93,26 @@ impl PisanState {
             serde_json::to_vec_pretty(peers).map_err(|e| Status::internal(e.to_string()))?;
         let p = self.peers_path();
         let tmp = p.with_extension("json.tmp");
-        fs::write(&tmp, encoded).map_err(|e| Status::internal(e.to_string()))?;
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            file.write_all(&encoded)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            file.sync_all()
+                .map_err(|e| Status::internal(e.to_string()))?;
+        }
         fs::rename(&tmp, &p).map_err(|e| Status::internal(e.to_string()))?;
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let dir = fs::File::open(parent).map_err(|e| Status::internal(e.to_string()))?;
+            dir.sync_all()
+                .map_err(|e| Status::internal(e.to_string()))?;
+        }
         Ok(())
     }
 }
@@ -115,7 +136,13 @@ impl PisandServiceImpl {
             .netlink
             .dump_addrs()
             .map_err(|e| Status::internal(e.to_string()))?;
-        Ok(read_interfaces_from_sysfs(&self.state.sys_net_root, &addrs))
+        let mut interfaces = read_interfaces_from_sysfs(&self.state.sys_net_root, &addrs);
+        for iface in &mut interfaces {
+            if let Some(mtu) = self.state.netlink.reported_mtu(iface.ifindex) {
+                iface.mtu = mtu;
+            }
+        }
+        Ok(interfaces)
     }
 }
 
@@ -137,6 +164,17 @@ impl PisanService for PisandServiceImpl {
         let req = request.into_inner();
         validate_iface_name(&req.name).map_err(map_val_err)?;
         validate_mtu(req.mtu).map_err(map_val_err)?;
+        if req.vlan_id > 4094 {
+            return Err(Status::invalid_argument(format!(
+                "invalid VLAN ID {} (must be 0 or 1..=4094)",
+                req.vlan_id
+            )));
+        }
+        if req.vlan_id != 0 {
+            return Err(Status::unimplemented(
+                "VLAN sub-interface creation is not yet supported by NETLINK_ROUTE driver",
+            ));
+        }
 
         let mut parsed_cidrs = Vec::with_capacity(req.cidr_addrs.len());
         for c in &req.cidr_addrs {
@@ -151,19 +189,17 @@ impl PisanService for PisandServiceImpl {
                 Status::not_found(format!("network interface '{}' not found", req.name))
             })?;
 
+        let admin_up = target.up || !parsed_cidrs.is_empty();
         self.state
             .netlink
-            .apply_interface(target.ifindex, req.mtu, true, &parsed_cidrs)
+            .apply_interface(target.ifindex, req.mtu, admin_up, &parsed_cidrs)
             .map_err(|e| Status::internal(e.to_string()))?;
 
-        let mut updated = self
+        let updated = self
             .current_interfaces()?
             .into_iter()
             .find(|i| i.name == req.name)
             .unwrap_or(target);
-        if req.mtu > 0 {
-            updated.mtu = req.mtu;
-        }
 
         Ok(Response::new(ConfigureInterfaceResponse {
             interface: Some(updated),
@@ -177,16 +213,14 @@ impl PisanService for PisandServiceImpl {
         let req = request.into_inner();
         validate_iface_name(&req.interface_name).map_err(map_val_err)?;
         let _ = validate_wg_pubkey(&req.peer_public_key_b64).map_err(map_val_err)?;
-        if !req.endpoint.is_empty() && !req.endpoint.contains(':') {
-            return Err(Status::invalid_argument(format!(
-                "invalid endpoint '{}' (expected host:port)",
-                req.endpoint
-            )));
+        if !req.endpoint.is_empty() {
+            validate_endpoint(&req.endpoint).map_err(map_val_err)?;
         }
         for cidr in &req.allowed_ips {
             let _ = parse_cidr(cidr).map_err(map_val_err)?;
         }
 
+        let iface_name = req.interface_name.clone();
         let _guard = self
             .state
             .lock
@@ -210,8 +244,11 @@ impl PisanService for PisandServiceImpl {
         }
         self.state.save_peers(&peers)?;
 
+        let kernel_wg_present = self.state.sys_net_root.join(&iface_name).is_dir()
+            && is_wireguard_interface(&self.state.sys_net_root, &iface_name);
+
         Ok(Response::new(ConfigureWireGuardPeerResponse {
-            configured: true,
+            configured: kernel_wg_present,
         }))
     }
 
@@ -219,15 +256,30 @@ impl PisanService for PisandServiceImpl {
         &self,
         _request: Request<GetMeshStatusRequest>,
     ) -> Result<Response<GetMeshStatusResponse>, Status> {
-        let peers = self.state.load_peers()?;
+        let peers = {
+            let _guard = self
+                .state
+                .lock
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            self.state.load_peers()?
+        };
         let ifaces = self.current_interfaces()?;
-        let wg_iface_up = ifaces.iter().any(|i| i.name.starts_with("wg") && i.up);
+        let active_wg_ifaces: HashSet<&str> = ifaces
+            .iter()
+            .filter(|i| i.up && is_wireguard_interface(&self.state.sys_net_root, &i.name))
+            .map(|i| i.name.as_str())
+            .collect();
+        let active_peers = peers
+            .iter()
+            .filter(|p| active_wg_ifaces.contains(p.interface_name.as_str()))
+            .count();
 
         Ok(Response::new(GetMeshStatusResponse {
-            wireguard_active: wg_iface_up || !peers.is_empty(),
+            wireguard_active: !active_wg_ifaces.is_empty(),
             asoium_l4_mtls_active: Path::new(&self.state.asoium_uds).exists(),
             raicus_sockmap_loaded: probe_raicus_bpf_loaded(&self.state.bpf_root),
-            active_peers: u32::try_from(peers.len()).unwrap_or(u32::MAX),
+            active_peers: u32::try_from(active_peers).unwrap_or(u32::MAX),
         }))
     }
 

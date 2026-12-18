@@ -1,34 +1,72 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Non-blocking Linux `/dev/kmsg` kernel log parser & bounded reader plus LSM JSONL audit reader.
 
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
 
 use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::{LogEntry, LsmEvent};
 use rustix::fs::{Mode, OFlags, open};
+use rustix::time::{ClockId, clock_gettime};
 use serde::Deserialize;
 
-/// Parses one Linux `/dev/kmsg` record (`<prio>,<seq>,<usec>,...;<msg>`) into a `LogEntry`.
+/// Maximum kernel log records returned by an unbounded snapshot read.
+pub const MAX_KMSG_SNAPSHOT_ENTRIES: usize = 4096;
+/// Maximum `read()` loop iterations when draining `/dev/kmsg`.
+pub const MAX_KMSG_READ_ITERATIONS: usize = 16_384;
+/// Maximum un-terminated remainder bytes retained for a single kmsg record.
+pub const MAX_KMSG_LINE_BYTES: usize = 64 * 1024;
+/// Maximum audit JSONL bytes read per query/bundle export (`4 MiB`).
+pub const MAX_AUDIT_READ_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum audit events buffered in memory per query/bundle export.
+pub const MAX_AUDIT_EVENTS: usize = 10_000;
+const MAX_EPIPE_RETRIES: usize = 8;
+
+/// Parsed `/dev/kmsg` record preserving kernel monotonic sequence number for deduplication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedKmsg {
+    /// Kernel `/dev/kmsg` sequence number when present in header.
+    pub seq: Option<u64>,
+    /// Normalized `LogEntry`.
+    pub entry: LogEntry,
+}
+
+/// Computes wall-clock epoch time of kernel boot (`now_unix_ms - CLOCK_BOOTTIME`).
 #[must_use]
-pub fn parse_kmsg_line(line: &str, boot_epoch_ms: u64) -> Option<LogEntry> {
+pub fn current_boot_epoch_ms() -> u64 {
+    let ts = clock_gettime(ClockId::Boottime);
+    let secs_ms = u64::try_from(ts.tv_sec).unwrap_or(0).saturating_mul(1000);
+    let sub_ms = u64::try_from(ts.tv_nsec / 1_000_000).unwrap_or(0);
+    now_unix_ms().saturating_sub(secs_ms.saturating_add(sub_ms))
+}
+
+/// Parses one Linux `/dev/kmsg` record (`<prio>,<seq>,<usec>,...;<msg>`), skipping leading-space continuations.
+#[must_use]
+pub fn parse_kmsg_record(line: &str, boot_epoch_ms: u64) -> Option<ParsedKmsg> {
+    if line.starts_with(' ') {
+        return None;
+    }
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
     }
     let Some((header, message)) = trimmed.split_once(';') else {
-        return Some(LogEntry {
-            timestamp_unix_ms: boot_epoch_ms,
-            severity: "info".to_owned(),
-            facility: "kernel".to_owned(),
-            message: trimmed.to_owned(),
+        return Some(ParsedKmsg {
+            seq: None,
+            entry: LogEntry {
+                timestamp_unix_ms: boot_epoch_ms,
+                severity: "info".to_owned(),
+                facility: "kernel".to_owned(),
+                message: trimmed.to_owned(),
+            },
         });
     };
 
     let mut cols = header.split(',');
     let prio = cols.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(6);
-    let _seq = cols.next();
+    let seq = cols.next().and_then(|s| s.trim().parse::<u64>().ok());
     let usec = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
 
     let level = prio & 0x07;
@@ -43,56 +81,116 @@ pub fn parse_kmsg_line(line: &str, boot_epoch_ms: u64) -> Option<LogEntry> {
         _ => "debug",
     };
 
-    Some(LogEntry {
-        timestamp_unix_ms: boot_epoch_ms.saturating_add(usec / 1000),
-        severity: severity.to_owned(),
-        facility: "kernel".to_owned(),
-        message: message.trim().to_owned(),
+    Some(ParsedKmsg {
+        seq,
+        entry: LogEntry {
+            timestamp_unix_ms: boot_epoch_ms.saturating_add(usec / 1000),
+            severity: severity.to_owned(),
+            facility: "kernel".to_owned(),
+            message: message.trim().to_owned(),
+        },
     })
 }
 
-/// Reads buffered kernel log entries non-blockingly from `path` (e.g. `/dev/kmsg` or synthetic log file).
-pub fn read_kmsg_tail(path: &Path, tail_lines: usize) -> Result<Vec<LogEntry>, String> {
-    let fd = open(path, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty())
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut file = File::from(fd);
+/// Parses one Linux `/dev/kmsg` record into a `LogEntry`.
+#[must_use]
+pub fn parse_kmsg_line(line: &str, boot_epoch_ms: u64) -> Option<LogEntry> {
+    parse_kmsg_record(line, boot_epoch_ms).map(|rec| rec.entry)
+}
 
-    let boot_epoch_ms = now_unix_ms();
-    let mut entries = Vec::new();
-    let mut buf = [0u8; 8192];
-    let mut remainder = String::new();
+/// Incremental non-blocking `/dev/kmsg` reader tracking kernel sequence numbers across live polls.
+pub struct KmsgReader {
+    file: File,
+    boot_epoch_ms: u64,
+    remainder: String,
+    last_seq: Option<u64>,
+}
 
-    // Bound total iterations so a noisy device cannot stall snapshot collection indefinitely.
-    for _ in 0..512 {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                remainder.push_str(&String::from_utf8_lossy(&buf[..n]));
-                while let Some(pos) = remainder.find('\n') {
-                    let line: String = remainder.drain(..=pos).collect();
-                    if let Some(entry) = parse_kmsg_line(&line, boot_epoch_ms) {
-                        entries.push(entry);
+impl KmsgReader {
+    /// Opens `path` non-blockingly (`O_RDONLY | O_NONBLOCK`) anchored to `current_boot_epoch_ms()`.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let fd = open(path, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty())
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        Ok(Self {
+            file: File::from(fd),
+            boot_epoch_ms: current_boot_epoch_ms(),
+            remainder: String::new(),
+            last_seq: None,
+        })
+    }
+
+    fn push_parsed(&mut self, rec: ParsedKmsg, ring: &mut VecDeque<LogEntry>, cap: usize) {
+        if let (Some(prev), Some(cur)) = (self.last_seq, rec.seq)
+            && cur <= prev
+        {
+            return;
+        }
+        if let Some(cur) = rec.seq {
+            self.last_seq = Some(cur);
+        }
+        if ring.len() >= cap {
+            ring.pop_front();
+        }
+        ring.push_back(rec.entry);
+    }
+
+    /// Drains currently available kernel records keeping at most the newest `max_keep` entries
+    /// (or `MAX_KMSG_SNAPSHOT_ENTRIES` when `max_keep == 0`), recovering from `EPIPE` ring overwrites.
+    pub fn drain_available(&mut self, max_keep: usize) -> Result<Vec<LogEntry>, String> {
+        let cap = if max_keep > 0 {
+            max_keep
+        } else {
+            MAX_KMSG_SNAPSHOT_ENTRIES
+        };
+        let mut ring = VecDeque::new();
+        let mut buf = [0u8; 8192];
+        let mut epipe_retries = 0usize;
+        let mut reached_eof = false;
+
+        for _ in 0..MAX_KMSG_READ_ITERATIONS {
+            match self.file.read(&mut buf) {
+                Ok(0) => {
+                    reached_eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    epipe_retries = 0;
+                    self.remainder.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    while let Some(pos) = self.remainder.find('\n') {
+                        let line: String = self.remainder.drain(..=pos).collect();
+                        if let Some(rec) = parse_kmsg_record(&line, self.boot_epoch_ms) {
+                            self.push_parsed(rec, &mut ring, cap);
+                        }
+                    }
+                    if self.remainder.len() > MAX_KMSG_LINE_BYTES {
+                        self.remainder.clear();
                     }
                 }
+                Err(err) if err.kind() == ErrorKind::BrokenPipe => {
+                    epipe_retries += 1;
+                    if epipe_retries > MAX_EPIPE_RETRIES {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) => return Err(format!("read kmsg: {err}")),
             }
-            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::BrokenPipe) => {
-                break;
-            }
-            Err(err) => return Err(format!("read {}: {err}", path.display())),
         }
-    }
 
-    if !remainder.trim().is_empty()
-        && let Some(entry) = parse_kmsg_line(&remainder, boot_epoch_ms)
-    {
-        entries.push(entry);
-    }
+        if reached_eof && !self.remainder.is_empty() {
+            let tail = std::mem::take(&mut self.remainder);
+            if let Some(rec) = parse_kmsg_record(&tail, self.boot_epoch_ms) {
+                self.push_parsed(rec, &mut ring, cap);
+            }
+        }
 
-    if tail_lines > 0 && entries.len() > tail_lines {
-        let start = entries.len() - tail_lines;
-        entries.drain(0..start);
+        Ok(ring.into_iter().collect())
     }
-    Ok(entries)
+}
+
+/// Reads the newest `tail_lines` kernel log entries non-blockingly from `path`.
+pub fn read_kmsg_tail(path: &Path, tail_lines: usize) -> Result<Vec<LogEntry>, String> {
+    KmsgReader::open(path)?.drain_available(tail_lines)
 }
 
 #[derive(Deserialize)]
@@ -105,48 +203,70 @@ struct RawAuditEvent {
     detail: String,
 }
 
-/// Reads persisted JSONL audit/LSM denial events recorded by `oquenad` / `ocad`.
+/// Reads bounded persisted JSONL audit/LSM denial events recorded by `oquenad` / `ocad`.
 #[must_use]
 pub fn read_audit_events(path: &Path, cotis_filter: &str, denied_only: bool) -> Vec<LsmEvent> {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(file) = File::open(path) else {
         return Vec::new();
     };
-    let mut events = Vec::new();
-    for line in raw.lines() {
-        let Ok(rec) = serde_json::from_str::<RawAuditEvent>(line) else {
-            continue;
-        };
-        if !cotis_filter.is_empty() && rec.cotis_id != cotis_filter {
-            continue;
+    let mut reader = BufReader::new(file.take(MAX_AUDIT_READ_BYTES));
+    let mut events = VecDeque::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let Ok(rec) = serde_json::from_str::<RawAuditEvent>(&line) else {
+                    continue;
+                };
+                if !cotis_filter.is_empty() && rec.cotis_id != cotis_filter {
+                    continue;
+                }
+                if denied_only && rec.allowed {
+                    continue;
+                }
+                if events.len() >= MAX_AUDIT_EVENTS {
+                    events.pop_front();
+                }
+                events.push_back(LsmEvent {
+                    timestamp_unix_ms: rec.timestamp_unix_ms,
+                    cotis_id: rec.cotis_id,
+                    hook: rec.hook,
+                    action: rec.action,
+                    allowed: rec.allowed,
+                    detail: rec.detail,
+                });
+            }
         }
-        if denied_only && rec.allowed {
-            continue;
-        }
-        events.push(LsmEvent {
-            timestamp_unix_ms: rec.timestamp_unix_ms,
-            cotis_id: rec.cotis_id,
-            hook: rec.hook,
-            action: rec.action,
-            allowed: rec.allowed,
-            detail: rec.detail,
-        });
     }
-    events
+    events.into_iter().collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
     use tempfile::tempdir;
 
     use super::*;
 
     #[test]
     fn parses_kmsg_priorities_tails_files_and_filters_audit_jsonl() {
+        assert!(current_boot_epoch_ms() <= now_unix_ms());
+        assert_eq!(parse_kmsg_line(" SUBSYSTEM=pci\n", 100), None);
+        assert_eq!(parse_kmsg_line(" DEVICE=+pci:0000:00:01.0\n", 100), None);
+
         let dir = tempdir().unwrap();
         let kmsg = dir.path().join("kmsg");
         fs::write(
             &kmsg,
-            "6,1,1200,-;Booting IbitusOS kernel\n3,2,2500,-;sample err line\n4,3,3500,-;sample warn\n",
+            "6,1,1200,-;Booting IbitusOS kernel\n\
+             SUBSYSTEM=pci\n\
+             DEVICE=+pci:0000:00:01.0\n\
+             3,2,2500,-;sample err line\n\
+             4,3,3500,-;sample warn\n",
         )
         .unwrap();
 
@@ -155,6 +275,26 @@ mod tests {
         assert_eq!(tail[0].severity, "err");
         assert_eq!(tail[1].severity, "warn");
         assert_eq!(tail[1].message, "sample warn");
+
+        // Verify KmsgReader keeps newest entries across >512 lines and streams only newly appended seqs.
+        let large_kmsg = dir.path().join("large-kmsg");
+        let content: String = (1..=700u64)
+            .map(|seq| format!("6,{seq},{},-;line-{seq}\n", seq * 1000))
+            .collect();
+        fs::write(&large_kmsg, content).unwrap();
+        let mut reader = KmsgReader::open(&large_kmsg).unwrap();
+        let initial = reader.drain_available(2).unwrap();
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[0].message, "line-699");
+        assert_eq!(initial[1].message, "line-700");
+
+        let mut append_f = OpenOptions::new().append(true).open(&large_kmsg).unwrap();
+        writeln!(append_f, "4,700,700000,-;duplicate-seq").unwrap();
+        writeln!(append_f, "4,701,701000,-;fresh-line").unwrap();
+        drop(append_f);
+        let streamed = reader.drain_available(0).unwrap();
+        assert_eq!(streamed.len(), 1);
+        assert_eq!(streamed[0].message, "fresh-line");
 
         assert!(read_kmsg_tail(&dir.path().join("absent"), 5).is_err());
         assert_eq!(parse_kmsg_line("   \n", 0), None);

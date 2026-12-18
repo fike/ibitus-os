@@ -262,6 +262,12 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     fs::write(sys_net.join("eth0/ifindex"), "2\n").unwrap();
     fs::write(sys_net.join("eth0/mtu"), "1500\n").unwrap();
     fs::write(sys_net.join("eth0/operstate"), "up\n").unwrap();
+    fs::create_dir_all(sys_net.join("wg0")).unwrap();
+    fs::write(sys_net.join("wg0/ifindex"), "3\n").unwrap();
+    fs::write(sys_net.join("wg0/mtu"), "1420\n").unwrap();
+    fs::write(sys_net.join("wg0/operstate"), "unknown\n").unwrap();
+    fs::write(sys_net.join("wg0/flags"), "0x91\n").unwrap();
+    fs::write(sys_net.join("wg0/uevent"), "DEVTYPE=wireguard\n").unwrap();
     let mut ps = PisanState::new(
         &state_dir,
         Arc::new(MockNetlinkDriver {

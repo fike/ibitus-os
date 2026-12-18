@@ -725,11 +725,14 @@ impl InspectService for OquenadInspectService {
             Action::InspectExportUnsanitized
         };
         authz_node(&self.state, request.extensions(), action)?;
-        let resp = self
-            .client()
-            .await?
-            .generate_support_bundle(request.into_inner())
-            .await?;
+        let mut fwd = Request::new(request.into_inner());
+        if action == Action::InspectExportUnsanitized {
+            fwd.metadata_mut().insert(
+                "x-ibitus-allow-unsanitized",
+                tonic::metadata::MetadataValue::from_static("true"),
+            );
+        }
+        let resp = self.client().await?.generate_support_bundle(fwd).await?;
         Ok(Response::new(proxy_stream(resp.into_inner())))
     }
 }

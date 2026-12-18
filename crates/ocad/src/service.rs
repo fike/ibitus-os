@@ -34,9 +34,9 @@ impl OcadServiceImpl {
         Self { runtime }
     }
 
-    fn record_lifecycle_saga(
+    async fn record_lifecycle_saga(
         &self,
-        saga_name: &str,
+        saga_name: &'static str,
         step_name: &'static str,
     ) -> Result<(), Status> {
         struct RecordLifecycleStep(&'static str);
@@ -51,11 +51,14 @@ impl OcadServiceImpl {
                 Ok(())
             }
         }
-        let step = RecordLifecycleStep(step_name);
-        let mut ctx = ();
         self.runtime
             .saga_runner
-            .execute(saga_name, &[&step], &mut ctx)
+            .execute_blocking(move |runner| {
+                let step = RecordLifecycleStep(step_name);
+                let mut ctx = ();
+                runner.execute(saga_name, &[&step], &mut ctx)
+            })
+            .await
             .map(|_| ())
             .map_err(|e| Status::internal(e.to_string()))
     }
@@ -138,8 +141,9 @@ impl CotisService for OcadServiceImpl {
             self.rollback_failed_allocation(&cotis_id);
             return Err(Status::internal(err));
         }
-        if let Err(status) =
-            self.record_lifecycle_saga("allocate_cotis", "validate_and_persist_spec")
+        if let Err(status) = self
+            .record_lifecycle_saga("allocate_cotis", "validate_and_persist_spec")
+            .await
         {
             self.rollback_failed_allocation(&cotis_id);
             return Err(status);
@@ -200,7 +204,10 @@ impl CotisService for OcadServiceImpl {
             }
         };
         let pid = child.id();
-        if let Err(status) = self.record_lifecycle_saga("start_cotis", "spawn_tier1_trampoline") {
+        if let Err(status) = self
+            .record_lifecycle_saga("start_cotis", "spawn_tier1_trampoline")
+            .await
+        {
             let _ = child.kill();
             let _ = tokio::task::spawn_blocking(move || child.wait()).await;
             self.clear_starting(&cotis_id);

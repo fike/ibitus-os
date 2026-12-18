@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 use base64::Engine as _;
@@ -31,10 +31,12 @@ pub enum NetworkValidationError {
     InvalidEndpoint(String),
 }
 
-/// Validates a Linux network interface identifier (`1..=15` ASCII `[A-Za-z0-9_.-]`).
+/// Validates a Linux network interface identifier (`1..=15` ASCII `[A-Za-z0-9_.-]`, excluding `.` and `..`).
 pub fn validate_iface_name(name: &str) -> Result<(), NetworkValidationError> {
     if name.is_empty()
         || name.len() > 15
+        || name == "."
+        || name == ".."
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
@@ -75,15 +77,117 @@ pub fn parse_cidr(cidr: &str) -> Result<(IpAddr, u8), NetworkValidationError> {
     Ok((ip, prefix))
 }
 
-/// Validates that `key_b64` decodes cleanly into an exact 32-byte Curve25519 key.
+const LOW_ORDER_X25519_POINTS: [[u8; 32]; 7] = [
+    [0u8; 32],
+    [
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ],
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    [
+        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+];
+
+/// Validates that `key_b64` is canonical Base64 for a non-low-order 32-byte Curve25519 key.
 pub fn validate_wg_pubkey(key_b64: &str) -> Result<[u8; 32], NetworkValidationError> {
+    if key_b64.is_empty() || key_b64 != key_b64.trim() {
+        return Err(NetworkValidationError::InvalidWireGuardKey);
+    }
     let bytes = STANDARD
-        .decode(key_b64.trim())
+        .decode(key_b64)
         .map_err(|_| NetworkValidationError::InvalidWireGuardKey)?;
     let arr: [u8; 32] = bytes
         .try_into()
         .map_err(|_| NetworkValidationError::InvalidWireGuardKey)?;
+    if STANDARD.encode(arr) != key_b64 {
+        return Err(NetworkValidationError::InvalidWireGuardKey);
+    }
+    let mut canonical = arr;
+    canonical[31] &= 0x7f;
+    if LOW_ORDER_X25519_POINTS.contains(&canonical) {
+        return Err(NetworkValidationError::InvalidWireGuardKey);
+    }
     Ok(arr)
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host.split('.').all(|lbl| {
+            !lbl.is_empty()
+                && lbl.len() <= 63
+                && !lbl.starts_with('-')
+                && !lbl.ends_with('-')
+                && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Validates a non-empty WireGuard UDP endpoint (`host:port` or `[ipv6]:port`) with port `1..=65535`.
+pub fn validate_endpoint(endpoint: &str) -> Result<(), NetworkValidationError> {
+    let err = || NetworkValidationError::InvalidEndpoint(endpoint.to_owned());
+    if endpoint.is_empty()
+        || endpoint != endpoint.trim()
+        || endpoint.chars().any(char::is_whitespace)
+    {
+        return Err(err());
+    }
+    let port_str = if let Some(after_bracket) = endpoint.strip_prefix('[') {
+        let Some((ip_str, p_str)) = after_bracket.split_once("]:") else {
+            return Err(err());
+        };
+        ip_str.parse::<Ipv6Addr>().map_err(|_| err())?;
+        p_str
+    } else {
+        let Some((host, p_str)) = endpoint.split_once(':') else {
+            return Err(err());
+        };
+        if host.is_empty() {
+            return Err(err());
+        }
+        if host.parse::<Ipv4Addr>().is_err() && !is_valid_hostname(host) {
+            return Err(err());
+        }
+        p_str
+    };
+
+    let port: u16 = port_str.parse().map_err(|_| err())?;
+    if port == 0 {
+        return Err(err());
+    }
+    Ok(())
+}
+
+/// Checks whether `<sys_net_root>/<name>` represents a WireGuard device (`DEVTYPE=wireguard`).
+#[must_use]
+pub fn is_wireguard_interface(sys_net_root: &Path, name: &str) -> bool {
+    fs::read_to_string(sys_net_root.join(name).join("uevent"))
+        .ok()
+        .is_some_and(|raw| raw.lines().any(|line| line.trim() == "DEVTYPE=wireguard"))
 }
 
 /// Discovers host interfaces from `<sys_net_root>` (`/sys/class/net`) enriched with netlink CIDRs.
@@ -108,9 +212,13 @@ pub fn read_interfaces_from_sysfs(
         let mtu = fs::read_to_string(dir.join("mtu"))
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(1500);
+            .unwrap_or(0);
         let operstate = fs::read_to_string(dir.join("operstate")).unwrap_or_default();
-        let up = matches!(operstate.trim(), "up" | "unknown");
+        let up = match operstate.trim() {
+            "up" => true,
+            "unknown" => read_iff_up_flag(&dir.join("flags")),
+            _ => false,
+        };
         let cidr_addrs = addrs_by_ifindex.get(&ifindex).cloned().unwrap_or_default();
         interfaces.push(NetworkInterface {
             name,
@@ -122,6 +230,18 @@ pub fn read_interfaces_from_sysfs(
     }
     interfaces.sort_by_key(|i| i.ifindex);
     interfaces
+}
+
+fn read_iff_up_flag(flags_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(flags_path) else {
+        return false;
+    };
+    let trimmed = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    u32::from_str_radix(trimmed, 16).is_ok_and(|f| (f & 1) != 0)
 }
 
 /// Parses `/proc/net/dev` to sum RX/TX packet drop counters across all interfaces.
@@ -166,6 +286,8 @@ mod tests {
         assert!(validate_iface_name("123456789012345").is_ok());
         assert!(validate_iface_name("1234567890123456").is_err());
         assert!(validate_iface_name("../bad").is_err());
+        assert!(validate_iface_name(".").is_err());
+        assert!(validate_iface_name("..").is_err());
         assert!(validate_iface_name("waytoolonginterfacename").is_err());
 
         assert!(validate_mtu(1500).is_ok());
@@ -179,7 +301,42 @@ mod tests {
 
         let valid_key = STANDARD.encode([7u8; 32]);
         assert!(validate_wg_pubkey(&valid_key).is_ok());
+        assert!(validate_wg_pubkey(&format!(" {valid_key} ")).is_err());
+        assert!(validate_wg_pubkey(&STANDARD.encode([0u8; 32])).is_err());
+        assert!(validate_wg_pubkey("AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").is_err());
         assert!(validate_wg_pubkey("dG9vLXNob3J0").is_err());
+
+        assert!(validate_endpoint("198.51.100.10:51820").is_ok());
+        assert!(validate_endpoint("wg-peer.ibitus.internal:51820").is_ok());
+        assert!(validate_endpoint("[::1]:51820").is_ok());
+        let too_long_label = format!("{}.example:51820", "a".repeat(64));
+        let too_long_host = format!(
+            "{}.{}.{}.{}.{}:51820",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60),
+            "e".repeat(20)
+        );
+        for bad_ep in [
+            "",
+            ":",
+            ":51820",
+            "fe80::1:51820",
+            "host:0",
+            "host:abc",
+            "[::1]",
+            ".host:51820",
+            "host.:51820",
+            "-host:51820",
+            "host-:51820",
+            "bad..host:51820",
+            " 1.2.3.4:5 ",
+            &too_long_label,
+            &too_long_host,
+        ] {
+            assert!(validate_endpoint(bad_ep).is_err(), "accepted {bad_ep}");
+        }
     }
 
     #[test]
@@ -192,12 +349,28 @@ mod tests {
         fs::write(eth0.join("mtu"), "1500\n").unwrap();
         fs::write(eth0.join("operstate"), "up\n").unwrap();
 
+        let wg0 = sys_net.join("wg0");
+        fs::create_dir_all(&wg0).unwrap();
+        fs::write(wg0.join("ifindex"), "3\n").unwrap();
+        fs::write(wg0.join("operstate"), "unknown\n").unwrap();
+        fs::write(wg0.join("flags"), "0x80\n").unwrap();
+        fs::write(wg0.join("uevent"), "DEVTYPE=wireguard\n").unwrap();
+
         let addrs = HashMap::from([(2u32, vec!["10.0.2.15/24".to_owned()])]);
         let ifaces = read_interfaces_from_sysfs(&sys_net, &addrs);
-        assert_eq!(ifaces.len(), 1);
+        assert_eq!(ifaces.len(), 2);
         assert_eq!(ifaces[0].name, "eth0");
         assert!(ifaces[0].up);
         assert_eq!(ifaces[0].cidr_addrs, vec!["10.0.2.15/24"]);
+        assert_eq!(ifaces[1].name, "wg0");
+        assert!(!ifaces[1].up);
+        assert_eq!(ifaces[1].mtu, 0);
+        assert!(is_wireguard_interface(&sys_net, "wg0"));
+        assert!(!is_wireguard_interface(&sys_net, "eth0"));
+
+        fs::write(wg0.join("flags"), "0x91\n").unwrap();
+        let ifaces_up = read_interfaces_from_sysfs(&sys_net, &addrs);
+        assert!(ifaces_up[1].up);
 
         let dev_path = dir.path().join("proc_net_dev");
         fs::write(

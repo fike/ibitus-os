@@ -59,7 +59,13 @@ async fn maiand_streams_kmsg_lsm_events_and_sanitized_tar_bundle() {
 
     fs::write(
         &kmsg_path,
-        "6,1,1000,-;Booting IbitusOS\n4,2,2000,-;Bearer topsecret-leak\n",
+        concat!(
+            "6,1,1000,-;Booting IbitusOS\n",
+            " SUBSYSTEM=pci\n",
+            "4,2,2000,-;Bearer \"quoted-secret-leak\" {\"jwt\":\"eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJhIn0.a25sig\"}\n",
+            "3,3,3000,-;-----BEGIN PRIVATE KEY-----\n",
+            "3,4,4000,-;UNCLOSED_KEY_LEAK\n",
+        ),
     )
     .unwrap();
     fs::write(
@@ -71,7 +77,7 @@ async fn maiand_streams_kmsg_lsm_events_and_sanitized_tar_bundle() {
     let cfg = Arc::new(MaiandConfig {
         proc_root,
         cgroup_root: cg_root,
-        kmsg_path,
+        kmsg_path: kmsg_path.clone(),
         audit_log_path: audit_log,
     });
 
@@ -112,7 +118,7 @@ async fn maiand_streams_kmsg_lsm_events_and_sanitized_tar_bundle() {
     while let Some(item) = kmsg_stream.message().await.unwrap() {
         logs.push(item);
     }
-    assert_eq!(logs.len(), 2);
+    assert_eq!(logs.len(), 4);
 
     let mut lsm_stream = client
         .stream_lsm_events(StreamLsmEventsRequest {
@@ -156,10 +162,30 @@ async fn maiand_streams_kmsg_lsm_events_and_sanitized_tar_bundle() {
     assert!(saw_eof);
     assert_eq!(&archive_bytes[257..262], b"ustar");
     let text = String::from_utf8_lossy(&archive_bytes);
-    assert!(!text.contains("topsecret-leak"));
+    assert!(!text.contains("quoted-secret-leak"));
+    assert!(!text.contains("a25sig"));
+    assert!(!text.contains("UNCLOSED_KEY_LEAK"));
     assert!(text.contains("Booting IbitusOS"));
 
-    // Exercise unsanitized bundle + invalid filter error paths + short follow cancellation.
+    // Fail-closed default: sanitize_secrets=false without x-ibitus-allow-unsanitized STILL sanitizes!
+    let mut default_bundle = client
+        .generate_support_bundle(GenerateSupportBundleRequest {
+            cotis_id: String::new(),
+            sanitize_secrets: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut default_tar = Vec::new();
+    while let Some(chunk) = default_bundle.message().await.unwrap() {
+        default_tar.extend_from_slice(&chunk.data);
+    }
+    let default_text = String::from_utf8_lossy(&default_tar);
+    assert!(!default_text.contains("quoted-secret-leak"));
+    assert!(!default_text.contains("a25sig"));
+    assert!(!default_text.contains("UNCLOSED_KEY_LEAK"));
+
+    // Exercise invalid filter error paths, explicit unsanitized header, and live follow streaming.
     assert_eq!(
         client
             .list_processes(ListProcessesRequest {
@@ -180,11 +206,16 @@ async fn maiand_streams_kmsg_lsm_events_and_sanitized_tar_bundle() {
             .code(),
         Code::NotFound
     );
+    let mut unsan_req = tonic::Request::new(GenerateSupportBundleRequest {
+        cotis_id: String::new(),
+        sanitize_secrets: false,
+    });
+    unsan_req.metadata_mut().insert(
+        "x-ibitus-allow-unsanitized",
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
     let mut unsanitized = client
-        .generate_support_bundle(GenerateSupportBundleRequest {
-            cotis_id: String::new(),
-            sanitize_secrets: false,
-        })
+        .generate_support_bundle(unsan_req)
         .await
         .unwrap()
         .into_inner();
@@ -192,7 +223,10 @@ async fn maiand_streams_kmsg_lsm_events_and_sanitized_tar_bundle() {
     while let Some(chunk) = unsanitized.message().await.unwrap() {
         raw_tar.extend_from_slice(&chunk.data);
     }
-    assert!(String::from_utf8_lossy(&raw_tar).contains("topsecret-leak"));
+    let raw_text = String::from_utf8_lossy(&raw_tar);
+    assert!(raw_text.contains("quoted-secret-leak"));
+    assert!(raw_text.contains("a25sig"));
+    assert!(raw_text.contains("UNCLOSED_KEY_LEAK"));
 
     let mut follow_stream = client
         .stream_kernel_logs(StreamKernelLogsRequest {
@@ -203,7 +237,21 @@ async fn maiand_streams_kmsg_lsm_events_and_sanitized_tar_bundle() {
         .unwrap()
         .into_inner();
     let first = follow_stream.message().await.unwrap().unwrap();
-    assert!(first.message.contains("topsecret-leak"));
+    assert!(first.message.contains("UNCLOSED_KEY_LEAK"));
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&kmsg_path)
+            .unwrap();
+        writeln!(f, "6,5,5000,-;live-follow-event").unwrap();
+    }
+    let second = tokio::time::timeout(std::time::Duration::from_secs(2), follow_stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.message, "live-follow-event");
     drop(follow_stream);
 
     handle.shutdown().await.unwrap();

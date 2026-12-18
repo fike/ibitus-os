@@ -414,9 +414,9 @@ impl OquenadNodeService {
         Self { state }
     }
 
-    fn record_power_transition(
+    async fn record_power_transition(
         &self,
-        saga_name: &str,
+        saga_name: &'static str,
         step_name: &'static str,
         power_cmd: &'static str,
     ) -> Result<String, Status> {
@@ -425,12 +425,15 @@ impl OquenadNodeService {
                 "host reboot/shutdown is disabled (--allow-host-reboot=false)",
             ));
         }
-        let step = LifecycleIntentStep { name: step_name };
-        let mut ctx = ();
         let outcome = self
             .state
             .saga_runner
-            .execute(saga_name, &[&step], &mut ctx)
+            .execute_blocking(move |runner| {
+                let step = LifecycleIntentStep { name: step_name };
+                let mut ctx = ();
+                runner.execute(saga_name, &[&step], &mut ctx)
+            })
+            .await
             .map_err(|e| Status::internal(e.to_string()))?;
         schedule_host_power_request(&self.state.backends, power_cmd);
         Ok(outcome.saga_id.to_string())
@@ -573,8 +576,9 @@ impl NodeService for OquenadNodeService {
         self.state
             .authorize_node(request.extensions(), Action::NodeAdmin)?;
 
-        let saga_id =
-            self.record_power_transition("node_reboot", "record_reboot_intent", "reboot")?;
+        let saga_id = self
+            .record_power_transition("node_reboot", "record_reboot_intent", "reboot")
+            .await?;
 
         Ok(Response::new(RebootResponse {
             accepted: true,
@@ -589,8 +593,9 @@ impl NodeService for OquenadNodeService {
         self.state
             .authorize_node(request.extensions(), Action::NodeAdmin)?;
 
-        let saga_id =
-            self.record_power_transition("node_shutdown", "record_shutdown_intent", "poweroff")?;
+        let saga_id = self
+            .record_power_transition("node_shutdown", "record_shutdown_intent", "poweroff")
+            .await?;
 
         Ok(Response::new(ShutdownResponse {
             accepted: true,
@@ -632,23 +637,25 @@ impl OquenadPisasuService {
     }
 }
 
-struct MarkBootConfirmedStep<'a> {
-    flag: &'a AtomicBool,
+struct MarkBootConfirmedStep {
+    state: Arc<NodeState>,
     previous: bool,
 }
 
-impl SagaStep<()> for MarkBootConfirmedStep<'_> {
+impl SagaStep<()> for MarkBootConfirmedStep {
     fn name(&self) -> &'static str {
         "mark_slot_boot_confirmed"
     }
 
     fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
-        self.flag.store(true, Ordering::SeqCst);
+        self.state.boot_confirmed.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
-        self.flag.store(self.previous, Ordering::SeqCst);
+        self.state
+            .boot_confirmed
+            .store(self.previous, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -774,15 +781,19 @@ impl PisasuService for OquenadPisasuService {
         }
 
         let previous = self.state.boot_confirmed.load(Ordering::SeqCst);
-        let step = MarkBootConfirmedStep {
-            flag: &self.state.boot_confirmed,
-            previous,
-        };
-        let mut ctx = ();
+        let node_state = Arc::clone(&self.state);
         let outcome = self
             .state
             .saga_runner
-            .execute("confirm_boot_health", &[&step], &mut ctx)
+            .execute_blocking(move |runner| {
+                let step = MarkBootConfirmedStep {
+                    state: node_state,
+                    previous,
+                };
+                let mut ctx = ();
+                runner.execute("confirm_boot_health", &[&step], &mut ctx)
+            })
+            .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
         Ok(Response::new(ConfirmBootHealthResponse {
@@ -803,7 +814,8 @@ impl PisasuService for OquenadPisasuService {
         if let Some(record) = self
             .state
             .saga_runner
-            .get_record(&saga_id)
+            .get_record_async(saga_id.clone())
+            .await
             .map_err(|e| Status::internal(e.to_string()))?
         {
             return Ok(Response::new(GetSagaStatusResponse {
@@ -1013,19 +1025,18 @@ tmpfs /run tmpfs rw,nosuid,nodev,mode=0755 0 0\n";
         intent.execute(&mut ()).unwrap();
         intent.compensate(&mut ()).unwrap();
 
-        let confirmed = AtomicBool::new(false);
+        let store = Arc::new(tecus::InMemorySagaStore::new());
+        let state =
+            Arc::new(NodeState::new("node-1", "ibitus.internal", SagaRunner::new(store)).unwrap());
         let mark_step = MarkBootConfirmedStep {
-            flag: &confirmed,
+            state: Arc::clone(&state),
             previous: false,
         };
         assert_eq!(mark_step.name(), "mark_slot_boot_confirmed");
         mark_step.execute(&mut ()).unwrap();
-        assert!(confirmed.load(Ordering::SeqCst));
+        assert!(state.boot_confirmed.load(Ordering::SeqCst));
         mark_step.compensate(&mut ()).unwrap();
-        assert!(!confirmed.load(Ordering::SeqCst));
-
-        let store = Arc::new(tecus::InMemorySagaStore::new());
-        let state = NodeState::new("node-1", "ibitus.internal", SagaRunner::new(store)).unwrap();
+        assert!(!state.boot_confirmed.load(Ordering::SeqCst));
         let oq = state
             .system_cotes
             .iter()
