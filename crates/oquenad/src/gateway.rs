@@ -36,9 +36,7 @@ use quatiara::v0::{
     StartPacketCaptureRequest, StopCotisRequest, StopCotisResponse, StreamKernelLogsRequest,
     StreamLsmEventsRequest, ThawCotisRequest, ThawCotisResponse,
 };
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
-use tokio_stream::{Stream, StreamExt};
+use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::auth::authorize_request_with_context;
@@ -111,17 +109,9 @@ fn authz_cotis(
 }
 
 fn proxy_stream<T: Send + 'static>(
-    mut upstream: Streaming<T>,
+    upstream: Streaming<T>,
 ) -> Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>> {
-    let (tx, rx) = mpsc::channel(64);
-    tokio::spawn(async move {
-        while let Some(item) = upstream.next().await {
-            if tx.send(item).await.is_err() {
-                break;
-            }
-        }
-    });
-    Box::pin(ReceiverStream::new(rx))
+    Box::pin(upstream)
 }
 
 /// Gateway proxy implementing `ibitus.v0.StorageService` -> `pisasud`.
