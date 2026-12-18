@@ -5,6 +5,7 @@ authors = ["IbitusOS Contributors"]
 language = "en"
 src = "../../docs"
 title = "IbitusOS Documentation"
+description = "IbitusOS Diátaxis documentation: zero-root API-first server OS, Quatiara gRPC/WIT/Cedar contracts, QEMU/KVM PoC-1 bring-up, and security assurance."
 
 [build]
 build-dir = "../../.site-dist/docs"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Builds static portal (site/) + zero-duplication mdBook docs (docs/) into .site-dist/
-# with deterministic asset cache-busting hashes and internal link verification.
+# with deterministic asset cache-busting hashes, themed SVG variants, and DOM/link verification.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,6 +53,39 @@ if [ ! -f "${MDBOOK_DIR}/book.toml" ]; then
     exit 1
 fi
 
+# Fail closed before `rm -rf`: validate OUT_DIR lives strictly inside REPO_ROOT or TMPDIR.
+if ! python3 - "${OUT_DIR}" "${REPO_ROOT}" <<'PY'
+import os, sys
+
+raw_out, repo_root = sys.argv[1:3]
+if not raw_out or not raw_out.strip():
+    raise SystemExit("ERROR: --out directory must not be empty")
+if ".." in raw_out.replace("\\", "/").split("/"):
+    raise SystemExit(f"ERROR: refusing --out path containing '..': {raw_out}")
+if os.path.islink(raw_out):
+    raise SystemExit(f"ERROR: refusing symlink --out target: {raw_out}")
+
+real_repo = os.path.realpath(repo_root)
+real_out = os.path.realpath(os.path.abspath(raw_out))
+home = os.path.realpath(os.path.expanduser("~"))
+tmp_roots = [os.path.realpath("/tmp")]
+if os.environ.get("TMPDIR"):
+    tmp_roots.append(os.path.realpath(os.environ["TMPDIR"]))
+
+if real_out in ("/", home, real_repo):
+    raise SystemExit(f"ERROR: refusing dangerous --out directory: {raw_out}")
+
+in_repo = real_out.startswith(real_repo + os.sep)
+in_tmp = any(real_out != t and real_out.startswith(t + os.sep) for t in tmp_roots)
+if not (in_repo or in_tmp):
+    raise SystemExit(
+        f"ERROR: --out must resolve strictly under {real_repo}/ or /tmp/: {raw_out}"
+    )
+PY
+then
+    exit 2
+fi
+
 rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
 
@@ -71,9 +104,12 @@ mdbook build "${MDBOOK_DIR}" -d "${DOCS_OUT}"
 
 python3 - "${SITE_DIR}" "${MDBOOK_DIR}" "${OUT_DIR}" "${DOCS_OUT}" "${REPO_ROOT}/docs" <<'PY'
 import hashlib
+import html
 import os
 import re
+import shutil
 import sys
+from html.parser import HTMLParser
 from urllib.parse import unquote
 
 site_dir, mdbook_dir, out_dir, docs_out, raw_docs_dir = sys.argv[1:6]
@@ -86,14 +122,14 @@ def short_hash(path: str) -> str:
 
 css_hash = short_hash(os.path.join(site_dir, "styles/main.css"))
 js_hash = short_hash(os.path.join(site_dir, "scripts/main.js"))
+theme_init_hash = short_hash(os.path.join(site_dir, "scripts/theme-init.js"))
 book_css_hash = short_hash(os.path.join(mdbook_dir, "theme/ibitus-book.css"))
 book_js_hash = short_hash(os.path.join(mdbook_dir, "theme/ibitus-book.js"))
 
 replacements_site = [
     ('./styles/main.css"', f'./styles/main.css?v={css_hash}"'),
     ('./scripts/main.js"', f'./scripts/main.js?v={js_hash}"'),
-    ('/ibitus-os/styles/main.css"', f'/ibitus-os/styles/main.css?v={css_hash}"'),
-    ('/ibitus-os/scripts/main.js"', f'/ibitus-os/scripts/main.js?v={js_hash}"'),
+    ('./scripts/theme-init.js"', f'./scripts/theme-init.js?v={theme_init_hash}"'),
 ]
 
 for name in ("index.html", "404.html"):
@@ -105,8 +141,63 @@ for name in ("index.html", "404.html"):
     with open(target, "w", encoding="utf-8") as fh:
         fh.write(text)
 
+# Generate explicit .light.svg and .dark.svg siblings for mdBook diagrams so Coal/Light toggle applies live.
+docs_assets_dir = os.path.join(docs_out, "assets")
+media_dark_re = re.compile(r"@media\s*\(\s*prefers-color-scheme:\s*dark\s*\)\s*\{")
+
+
+def split_dark_media(svg_text: str) -> tuple[str, str]:
+    m = media_dark_re.search(svg_text)
+    if not m:
+        return svg_text, svg_text
+    start = m.start()
+    brace_open = m.end() - 1
+    depth = 0
+    pos = brace_open
+    while pos < len(svg_text):
+        ch = svg_text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                inner = svg_text[brace_open + 1 : pos]
+                light_svg = svg_text[:start] + svg_text[pos + 1 :]
+                dark_svg = svg_text[:start] + inner + svg_text[pos + 1 :]
+                return light_svg, dark_svg
+        pos += 1
+    return svg_text, svg_text
+
+
+if os.path.isdir(docs_assets_dir):
+    for fn in sorted(os.listdir(docs_assets_dir)):
+        if not fn.endswith(".svg") or fn.endswith((".light.svg", ".dark.svg")):
+            continue
+        base_path = os.path.join(docs_assets_dir, fn)
+        with open(base_path, "r", encoding="utf-8") as fh:
+            raw_svg = fh.read()
+        light_text, dark_text = split_dark_media(raw_svg)
+        stem = fn[:-4]
+        with open(os.path.join(docs_assets_dir, f"{stem}.light.svg"), "w", encoding="utf-8") as fh:
+            fh.write(light_text)
+        with open(os.path.join(docs_assets_dir, f"{stem}.dark.svg"), "w", encoding="utf-8") as fh:
+            fh.write(dark_text)
+
+# Prune unused mdBook stock Open Sans / Source Code Pro bundle (~494.5 KiB) in favor of Work Sans / Bricolage / JetBrains Mono.
+shutil.rmtree(os.path.join(docs_out, "fonts"), ignore_errors=True)
+
 book_css_re = re.compile(r'theme/ibitus-book(?:-[0-9a-f]+)?\.css"')
 book_js_re = re.compile(r'theme/ibitus-book(?:-[0-9a-f]+)?\.js"')
+stock_font_link_re = re.compile(r'[ \t]*<link[^>]+href="[^"]*fonts/fonts[^"]*\.css"[^>]*>\s*\n?')
+title_re = re.compile(r"<title>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+empty_desc_re = re.compile(r'<meta\s+name="description"\s+content=""\s*/?>', re.IGNORECASE)
+charset_re = re.compile(r'(<meta\s+charset="UTF-8"\s*/?>)', re.IGNORECASE)
+docs_csp = (
+    '<meta http-equiv="Content-Security-Policy" '
+    'content="default-src \'self\'; script-src \'self\' \'unsafe-inline\'; '
+    'style-src \'self\' \'unsafe-inline\'; img-src \'self\' data:; font-src \'self\'; '
+    'object-src \'none\'; base-uri \'self\'; form-action \'self\'">'
+)
 edit_url_src = 'https://github.com/fike/ibitus-os/edit/main/docs/../../docs/'
 edit_url_dst = 'https://github.com/fike/ibitus-os/edit/main/docs/'
 
@@ -120,6 +211,14 @@ for walk_root, _, files in os.walk(docs_out):
         updated = text.replace(edit_url_src, edit_url_dst)
         updated = book_css_re.sub(lambda m: m.group(0)[:-1] + f'?v={book_css_hash}"', updated)
         updated = book_js_re.sub(lambda m: m.group(0)[:-1] + f'?v={book_js_hash}"', updated)
+        updated = stock_font_link_re.sub("", updated)
+        m_title = title_re.search(updated)
+        raw_title = html.unescape(m_title.group(1)).strip() if m_title else "IbitusOS Documentation"
+        clean_title = re.sub(r"\s+", " ", raw_title)
+        escaped_desc = html.escape(f"IbitusOS Documentation — {clean_title}.", quote=True)
+        updated = empty_desc_re.sub(f'<meta name="description" content="{escaped_desc}">', updated)
+        if 'http-equiv="Content-Security-Policy"' not in updated:
+            updated = charset_re.sub(r"\1\n        " + docs_csp, updated, count=1)
         if updated != text:
             with open(fp, "w", encoding="utf-8") as fh:
                 fh.write(updated)
@@ -127,12 +226,16 @@ for walk_root, _, files in os.walk(docs_out):
 required_outputs = [
     os.path.join(out_dir, "index.html"),
     os.path.join(out_dir, "404.html"),
+    os.path.join(out_dir, "scripts/theme-init.js"),
     os.path.join(docs_out, "index.html"),
     os.path.join(out_dir, ".well-known/security.txt"),
 ]
 for req in required_outputs:
     if not os.path.isfile(req):
         raise SystemExit(f"ERROR: site build incomplete, missing {req}")
+
+if os.path.exists(os.path.join(docs_out, "fonts")):
+    raise SystemExit("ERROR: stock mdBook fonts directory should have been removed")
 
 # Verify relative links in raw docs/*.md, index.html, 404.html, and CSS font URLs resolve.
 md_link_re = re.compile(r'\[[^\]]*\]\(([^)\s]+)\)')
@@ -159,7 +262,7 @@ for walk_root, _, files in os.walk(raw_docs_dir):
 html_attr_re = re.compile(r'(?:href|src)="([^"]+)"')
 
 
-def check_html_links(rel_name: str, strip_prefix: str = "") -> None:
+def check_html_links(rel_name: str) -> None:
     path = os.path.join(out_dir, rel_name)
     with open(path, "r", encoding="utf-8") as fh:
         html_text = fh.read()
@@ -168,8 +271,6 @@ def check_html_links(rel_name: str, strip_prefix: str = "") -> None:
         if url.startswith(("http://", "https://", "mailto:", "#")):
             continue
         clean = unquote(url.split("#", 1)[0].split("?", 1)[0])
-        if strip_prefix and clean.startswith(strip_prefix):
-            clean = clean[len(strip_prefix):]
         if not clean:
             resolved = os.path.join(out_dir, "index.html")
         else:
@@ -181,7 +282,7 @@ def check_html_links(rel_name: str, strip_prefix: str = "") -> None:
 
 
 check_html_links("index.html")
-check_html_links("404.html", strip_prefix="/ibitus-os/")
+check_html_links("404.html")
 
 css_url_re = re.compile(r'url\((["\']?)([^)"\'\s]+)\1\)')
 for css_base, css_path in (
@@ -202,8 +303,100 @@ for css_base, css_path in (
 if broken:
     raise SystemExit("ERROR: broken internal links detected:\n  - " + "\n  - ".join(broken))
 
+# HTML/DOM structure, meta description, CSP, and font hygiene check across built portal.
+VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+})
+
+
+class PortalDomValidator(HTMLParser):
+    def __init__(self, rel_path: str) -> None:
+        super().__init__(convert_charrefs=False)
+        self.rel_path = rel_path
+        self.stack: list[str] = []
+        self.svg_depth = 0
+        self.errors: list[str] = []
+        self.descriptions: list[str] = []
+        self.has_csp = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "meta":
+            if attr_map.get("name", "").lower() == "description":
+                self.descriptions.append(attr_map.get("content", ""))
+            if attr_map.get("http-equiv", "").lower() == "content-security-policy":
+                self.has_csp = True
+        if t in VOID_TAGS:
+            return
+        if t == "figure" and "p" in self.stack:
+            self.errors.append(f"{self.rel_path}: invalid <figure> nested inside <p>")
+        if t == "svg":
+            self.svg_depth += 1
+        self.stack.append(t)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "meta":
+            if attr_map.get("name", "").lower() == "description":
+                self.descriptions.append(attr_map.get("content", ""))
+            if attr_map.get("http-equiv", "").lower() == "content-security-policy":
+                self.has_csp = True
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in VOID_TAGS:
+            return
+        if not self.stack:
+            self.errors.append(f"{self.rel_path}: unexpected closing </{t}>")
+            return
+        if self.stack[-1] == t:
+            self.stack.pop()
+            if t == "svg" and self.svg_depth > 0:
+                self.svg_depth -= 1
+            return
+        # Allow HTML5 optional omitted </p> before block elements only in generated mdBook prose?
+        # Keep strict for landing & docs markup so unclosed <div class="plate-header"> always fails.
+        self.errors.append(
+            f"{self.rel_path}: mismatched </{t}> (expected </{self.stack[-1]}>)"
+        )
+
+    def finish(self) -> list[str]:
+        if self.stack:
+            self.errors.append(f"{self.rel_path}: unclosed element(s): {self.stack}")
+        if self.rel_path != "docs/toc.html" and (not self.descriptions or any(not d.strip() for d in self.descriptions)):
+            self.errors.append(f"{self.rel_path}: missing or empty <meta name=\"description\">")
+        if not self.has_csp:
+            self.errors.append(f"{self.rel_path}: missing Content-Security-Policy <meta>")
+        return self.errors
+
+
+dom_errors = []
+html_files = [os.path.join(out_dir, "index.html"), os.path.join(out_dir, "404.html")]
+for walk_root, _, files in os.walk(docs_out):
+    for fn in sorted(files):
+        if fn.endswith(".html"):
+            html_files.append(os.path.join(walk_root, fn))
+
+for fp in html_files:
+    rel = os.path.relpath(fp, out_dir)
+    with open(fp, "r", encoding="utf-8") as fh:
+        body = fh.read()
+    if "fonts/fonts-" in body:
+        dom_errors.append(f"{rel}: stale reference to removed stock fonts/fonts-*.css")
+    parser = PortalDomValidator(rel)
+    parser.feed(body)
+    parser.close()
+    dom_errors.extend(parser.finish())
+
+if dom_errors:
+    raise SystemExit("ERROR: HTML/DOM validation failed:\n  - " + "\n  - ".join(dom_errors))
+
 print(
     f"Verified build into {out_dir} "
-    f"(css={css_hash}, js={js_hash}, book_css={book_css_hash}, book_js={book_js_hash}, 0 broken links)."
+    f"(css={css_hash}, js={js_hash}, theme_init={theme_init_hash}, book_css={book_css_hash}, book_js={book_js_hash}, "
+    f"{len(html_files)} HTML pages validated, 0 broken links)."
 )
 PY

@@ -70,6 +70,7 @@ for cur_root, dirs, files in os.walk(root):
             or rel == ".sumex/pipeline.ts"
             or (fn.endswith(".sh") and rel.startswith(("scripts/", "image/", "toolchain/")))
             or (fn.endswith(".yml") and rel.startswith(".github/workflows/"))
+            or (rel.startswith("site/") and fn.endswith((".html", ".css", ".js")))
         )
         if not is_target:
             continue
@@ -123,6 +124,9 @@ if [[ -f Cargo.toml ]]; then
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
   if cargo deny --version >/dev/null 2>&1; then
     cargo deny check
+    if [[ -f fuzz/Cargo.toml ]]; then
+      cargo deny --manifest-path fuzz/Cargo.toml check
+    fi
   elif [[ "$STRICT" -eq 1 ]]; then
     echo "ERROR: cargo-deny not found on PATH (--strict)" >&2
     exit 1

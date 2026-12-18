@@ -13,7 +13,7 @@ on:
         default: "v0.1.0"
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 permissions: {}
@@ -40,24 +40,26 @@ jobs:
         with:
           repository: fike/quatiara
           path: quatiara
+          ref: ${{ inputs.tag || github.ref_name }}
           persist-credentials: false
 
-      - name: Install protoc and musl toolchain
+      - name: Install protoc, cmake, and musl toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler musl-tools
+          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake musl-tools
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-unknown-linux-musl
 
-      - name: Build static-pie daemons and CLI
+      - name: Build static-pie System Cotes and host CLI
         working-directory: ibitus-os
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
-          cargo build --release --locked --target x86_64-unknown-linux-musl -p ipisd -p oquenad
+          cargo build --release --locked --target x86_64-unknown-linux-musl \
+            -p ipisd -p oquenad -p pisasud -p arond -p pisand -p ocad -p maiand
           cargo build --release --locked -p ibctl
 
       - name: Smoke-test ibctl CLI
@@ -78,6 +80,12 @@ jobs:
           cp \
             target/x86_64-unknown-linux-musl/release/ipisd \
             target/x86_64-unknown-linux-musl/release/oquenad \
+            target/x86_64-unknown-linux-musl/release/pisasud \
+            target/x86_64-unknown-linux-musl/release/arond \
+            target/x86_64-unknown-linux-musl/release/pisand \
+            target/x86_64-unknown-linux-musl/release/ocad \
+            target/x86_64-unknown-linux-musl/release/ibitus-cotis-probe \
+            target/x86_64-unknown-linux-musl/release/maiand \
             target/release/ibctl \
             LICENSE NOTICE README.md \
             "dist/${STAGE_NAME}/"
@@ -160,7 +168,7 @@ jobs:
       - name: Install Sigstore Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      - name: Sign SHA256SUMS and upload to GitHub Release
+      - name: Sign SHA256SUMS and upload signed assets to GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -171,12 +179,6 @@ jobs:
             exit 1
           fi
           cd artifacts
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" ibitus-os-* SHA256SUMS.txt --clobber
-          else
-            gh release create "$RELEASE_TAG" ibitus-os-* SHA256SUMS.txt --title "IbitusOS ${RELEASE_TAG}" --generate-notes
-          fi
-
           if ! cosign sign-blob --yes --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt; then
             echo "Default Rekor v1 signing failed; failing over to Sigstore Rekor v2 + Timestamp Authority..." >&2
             SIGNING_CFG="${RUNNER_TEMP}/rekor-v2-signing-config.json"
@@ -222,4 +224,13 @@ jobs:
             cosign sign-blob --yes --signing-config "$SIGNING_CFG" --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
           fi
 
-          gh release upload "$RELEASE_TAG" SHA256SUMS.txt.sigstore.json --clobber
+          if [[ ! -s SHA256SUMS.txt.sigstore.json ]]; then
+            echo "ERROR: missing non-empty SHA256SUMS.txt.sigstore.json signature bundle" >&2
+            exit 1
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" ibitus-os-* SHA256SUMS.txt SHA256SUMS.txt.sigstore.json --clobber
+          else
+            gh release create "$RELEASE_TAG" ibitus-os-* SHA256SUMS.txt SHA256SUMS.txt.sigstore.json --title "IbitusOS ${RELEASE_TAG}" --generate-notes
+          fi

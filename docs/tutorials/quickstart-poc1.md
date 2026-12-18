@@ -55,7 +55,7 @@ What the pipeline executes automatically:
 A reference run measured on Linux `x86_64` produces output matching:
 
 ```text
-PASS [PoC-1 JSON gates]: boot=6.182s (<10s), kernel=6.12.121, tpm_ready=True, dm_verity_enforced=True, ipisd_rss=0.79 MiB (<8 MiB), oquenad_pid=82, saga_id=01M9R8VDFQ19B5SFDN86WKM07G
+PASS [PoC-1 JSON gates]: boot=6.211s (<10s), kernel=6.12.121, tpm_ready=True, dm_verity_enforced=True, ipisd_rss=0.75 MiB (<8 MiB), oquenad_pid=82, saga_id=01M9R8VDFQ19B5SFDN86WKM07G
 PASS [PoC-1 negative authz]: untrusted SPIFFE ID denied -> ibctl error: gRPC error: code: 'The caller does not have permission to execute the specified operation', message: "SPIFFE principal 'spiffe://ibitus.internal/workload/untrusted' denied by Cedar policy"
 PASS [PoC-1 serial log]: clean PID 1 + oquenad boot with zero kernel panics.
 PASS: Full PoC-1 end-to-end functional test succeeded!

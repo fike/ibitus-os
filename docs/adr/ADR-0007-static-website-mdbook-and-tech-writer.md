@@ -10,7 +10,7 @@
 
 IbitusOS spans four coordinated repositories (`quatiara`, `ibitus-os`, `monangar`, and `boasaba`) with strict zero-shell, Rust memory-safety (`#![forbid(unsafe_code)]`), and supply-chain verification rules (`uirapia`, `cargo-deny`, `cargo-mutants`, OpenSSF Scorecard). Publishing project documentation requires both:
 
-1. **Dual-Mode Experience (`Persuade` + `Read`):** Visitors evaluating IbitusOS need an immediate architectural landing bench showing verified PoC-1 latency/memory numbers (`6.182 s` cold boot, `0.79 MiB` PID 1 RSS, PQ-TLS 1.3 mTLS + Cedar PEP), while engineers adopting or contributing need a searchable **Diátaxis** portal (`tutorials/`, `how-to/`, `reference/`, `explanation/`, `security/`, `adr/`).
+1. **Dual-Mode Experience (`Persuade` + `Read`):** Visitors evaluating IbitusOS need an immediate architectural landing bench showing verified PoC-1/Dogfood latency and memory numbers (`6.211 s` PoC-1 / `6.163 s` Dogfood cold boot, `0.75–0.79 MiB` PID 1 RSS, PQ-TLS 1.3 mTLS + Cedar PEP), while engineers adopting or contributing need a searchable **Diátaxis** portal (`tutorials/`, `how-to/`, `reference/`, `explanation/`, `security/`, `adr/`).
 2. **Supply-Chain & Zero-Duplication Discipline:** Introducing Node.js documentation frameworks (`Docusaurus`, `VitePress`, `Astro`) or external runtime CDNs would add hundreds of transitive dependencies and conflict with the minimal zero-bloat engineering philosophy of IbitusOS.
 
 ## Considered Alternatives

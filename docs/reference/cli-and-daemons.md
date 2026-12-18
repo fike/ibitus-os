@@ -18,8 +18,10 @@ Replaces interactive SSH sessions and local shells. Connects exclusively over TL
 | `--ca-cert <PATH>` | `IBITUS_CA_CERT` | *(required)* | PEM-encoded SPIFFE trust bundle CA certificate(s) |
 | `--client-cert <PATH>` | `IBITUS_CLIENT_CERT` | *(required)* | PEM-encoded operator X.509-SVID certificate chain |
 | `--client-key <PATH>` | `IBITUS_CLIENT_KEY` | *(required)* | PEM-encoded operator private key |
-| `--server-name <NAME>` | — | `localhost` | TLS Server Name Indication (SNI) verified against server leaf |
-| `--output <FMT>` | — | `table` | Output formatter: `table` or `json` |
+| `--server-name <NAME>` | — | *(endpoint host, or `localhost` for UDS)* | Optional TLS Server Name Indication (SNI) verified against server leaf |
+| `--trust-domain <NAME>` | `IBITUS_TRUST_DOMAIN` | `ibitus.internal` | Expected SPIFFE trust domain verifying `spiffe://<trust_domain>/system/oquenad` |
+| `-o, --output <FMT>` | — | `table` | Output formatter: `table` or `json` |
+| `--timeout-secs <SECS>` | — | `30` | Per-RPC deadline in seconds (floor `3600` for streaming subcommands) |
 
 ### Subcommands
 
@@ -37,10 +39,10 @@ Replaces interactive SSH sessions and local shells. Connects exclusively over TL
 | `ibctl pisasu rollback [--reason <STR>]` | `PisasuService/RollbackUpdate` | `restored_slot`, `saga_id` |
 | `ibctl pisasu saga --id <ULID>` | `PisasuService/GetSagaStatus` | `saga_id`, `state`, `completed_steps` |
 | `ibctl storage {status,volumes,create-volume,delete-volume,images,pull-image,prune-images}` | `StorageService/*` | `statvfs`/mountinfo posture, volumes, image digest registry |
-| `ibctl pisan {interfaces,configure,wireguard-peer,mesh,stats}` | `PisanService/*` | Sysfs/`NETLINK_ROUTE` interfaces, MTU/CIDR mutations, WireGuard peer persistence, `/proc/net/dev` counters |
-| `ibctl aron {status,bundle,clock,mint-jwt}` | `AronService/*` | `/dev/tpmrm0` CRB manufacturer status, trust bundle metadata, clock skew gate, ES256 Factotum JWT-SVID |
-| `ibctl cotis {allocate,start,stop,freeze,thaw,free,get,list,hotplug,debug}` | `CotisService/*` | Multi-tier Cotis lifecycle (`oci`, `microvm-ephemeral`, `microvm-stateful`, `wasi`), live cgroup hotplug, bounded-TTL (`1..=900s`) Debug Cotes |
-| `ibctl inspect {processes,cgroup,kmsg,lsm,bundle}` | `InspectService/*` | `/proc` table, cgroup v2 stats, `/dev/kmsg`, Cedar/LSM JSONL events, redacted POSIX `ustar` support bundle `.tar` |
+| `ibctl pisan {interfaces,configure,wireguard-peer,mesh,stats}` | `PisanService/*` | Sysfs/`NETLINK_ROUTE` interfaces, MTU/CIDR mutations, WireGuard peers (`--peer-endpoint`), `/proc/net/dev` stats |
+| `ibctl aron {status,bundle,clock,mint-jwt}` | `AronService/*` | `/dev/tpmrm0` CRB status, trust bundle (`--bundle-trust-domain`), clock skew gate, ES256 Factotum JWT-SVID |
+| `ibctl cotis {allocate,start,stop,freeze,thaw,free,get,list,snapshot,restore,hotplug,debug}` | `CotisService/*` | Multi-tier Cotis lifecycle (`oci`, `microvm-*`, `wasi`), snapshots/restore (ADR-0006), hotplug, `<= 900s` Debug Cotes |
+| `ibctl inspect {processes,cgroup,kmsg,lsm,capture,bundle}` | `InspectService/*` | `/proc` table, cgroup v2 stats, live `--follow` `/dev/kmsg`, Cedar/LSM JSONL events, packet capture, `0600` redacted `ustar` `.tar` |
 
 ---
 
