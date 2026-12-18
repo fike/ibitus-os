@@ -34,10 +34,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-00650b1a.js";
+            window.path_to_searchindex_js = "../searchindex-eb594d00.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-ff701f43.js"></script>
+        <script src="../toc-49c1741e.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -267,7 +267,7 @@
 <h3 id="two-horizon-kernel-evolution"><a class="header" href="#two-horizon-kernel-evolution">Two-Horizon Kernel Evolution</a></h3>
 <ul>
 <li><strong>Horizon 1 (Production Foundation — <code>v0.1.0</code> Verified):</strong> Hardened Linux <code>6.12+</code> LTS (<code>KSPP</code>, <code>lockdown=integrity</code>, <code>kernel.io_uring_disabled = 2</code>, pure cgroup v2) delivers datacenter driver support, KVM hypervisors, and <code>dm-verity</code> today.</li>
-<li><strong>Horizon 2 (Research Path — Phase 4):</strong> Because <code>quatiara</code> contracts, <code>ipisd</code>, and all System Cotes adhere strictly to Linux ABI and typed RPCs, IbitusOS preserves an additive migration path toward a memory-safe <strong>Rust Framekernel</strong> (<code>Asterinas</code> / <code>OSTD</code>, isolating <code>unsafe</code> hardware primitives inside ~14% of the kernel) once datacenter parity matures.</li>
+<li><strong>Horizon 2 (Research Path — Phase 4):</strong> Because <code>quatiara</code> contracts and typed RPC boundaries remain decoupled from kernel internals, IbitusOS preserves an additive migration path toward a memory-safe <strong>Rust Framekernel</strong> (referencing <code>Asterinas</code> / <code>OSTD</code>, isolating <code>unsafe</code> hardware primitives inside a compact OS framework crate — ~14% of Asterinas’s VM-scope kernel LOC in the USENIX ATC 2025 evaluation). See <a href="./horizon-2-framekernel.html">Horizon 2: Rust Framekernel Evolution</a> for the exact <code>v0.1.0</code> crate coupling audit, incremental stages, and Go/No-Go gates.</li>
 </ul>
 <hr>
 <h2 id="4-quick-reference-glossary"><a class="header" href="#4-quick-reference-glossary">4. Quick-Reference Glossary</a></h2>
@@ -285,7 +285,7 @@
 <tr><td style="text-align: left"><strong>eBPF <code>sockmap</code> (<code>raicus</code>)</strong></td><td style="text-align: left">Planned Phase 2–3 kernel-space intra-node TCP short-circuiting and LSM/KRSI audit hooks (<code>aya</code>).</td><td style="text-align: left"><a href="./roadmap.html">Roadmap</a></td></tr>
 <tr><td style="text-align: left"><strong>EROFS</strong></td><td style="text-align: left">Read-only compressed (<code>zstd</code>) filesystem packed deterministically with fixed <code>SOURCE_DATE_EPOCH</code>.</td><td style="text-align: left"><a href="../how-to/reproducible-uki-erofs-images.html">UKI &amp; EROFS Guide</a></td></tr>
 <tr><td style="text-align: left"><strong>Factotum Custody</strong></td><td style="text-align: left">Plan 9 pattern keeping private keys and TPM access confined inside <code>arond</code>; workloads receive only short-lived tokens.</td><td style="text-align: left"><a href="./components-deep-dive.html"><code>arond</code> deep-dive</a></td></tr>
-<tr><td style="text-align: left"><strong>Framekernel (<code>OSTD</code>)</strong></td><td style="text-align: left">Rust kernel design isolating <code>unsafe</code> MMU/IOMMU primitives inside a minimal core (Horizon 2 research).</td><td style="text-align: left"><a href="./architecture-and-two-horizons.html">Two Horizons</a></td></tr>
+<tr><td style="text-align: left"><strong>Framekernel (<code>OSTD</code>)</strong></td><td style="text-align: left">Rust kernel design isolating <code>unsafe</code> MMU/IOMMU primitives inside a compact framework crate (Horizon 2 research).</td><td style="text-align: left"><a href="./horizon-2-framekernel.html">Horizon 2 Guide</a></td></tr>
 <tr><td style="text-align: left"><strong><code>init.scope</code></strong></td><td style="text-align: left">Cgroup v2 leaf housing <code>ipisd</code> (PID 1) so <code>+cpu +memory +io +pids</code> can be delegated cleanly to children.</td><td style="text-align: left"><a href="../reference/cli-and-daemons.html"><code>ipisd</code> reference</a></td></tr>
 <tr><td style="text-align: left"><strong>Least Awareness</strong></td><td style="text-align: left">Design rule ensuring nodes never store cluster-scheduler schemas; external control lives strictly in <code>boasaba</code>.</td><td style="text-align: left"><a href="../reference/taxonomy-and-repositories.html">Taxonomy &amp; Repos</a></td></tr>
 <tr><td style="text-align: left"><strong>ML-KEM (<code>--require-pq</code>)</strong></td><td style="text-align: left">Post-quantum hybrid TLS 1.3 key-exchange groups (<code>X25519MLKEM768</code>, <code>SECP256R1MLKEM768</code>) via <code>aws-lc-rs</code>.</td><td style="text-align: left"><a href="../how-to/cedar-spiffe-authorization.html">PQ-mTLS &amp; Cedar</a></td></tr>

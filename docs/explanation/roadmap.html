@@ -34,10 +34,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-00650b1a.js";
+            window.path_to_searchindex_js = "../searchindex-eb594d00.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-ff701f43.js"></script>
+        <script src="../toc-49c1741e.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -191,7 +191,7 @@
 <tr><td style="text-align: left"><strong>Phase 1: Immutable Substrate &amp; <code>ipisd</code></strong></td><td style="text-align: left">Bootable zero-shell OS &amp; PQ-mTLS gateway</td><td style="text-align: left">Hardened Linux <code>6.12.121</code> KSPP (<code>lockdown=integrity</code>, <code>io_uring_disabled=2</code>), synchronous <code>ipisd</code> PID 1, <code>oquenad</code> PQ-mTLS + <code>tecus</code> WAL, <code>pisasud</code> durable <code>ext4</code> slot/volume state + warm reboot, <code>ibctl</code> CLI, QEMU PoC-1 (<code>6.211 s</code> / <code>0.75 MiB</code>) &amp; Dogfood (<code>6.163 s</code> / <code>0.79 MiB</code>)</td><td style="text-align: left"><strong>Dogfood MVP Verified</strong> · <em>Remaining:</em> TUF remote download, UEFI 3-failure counter &amp; 24 h soak test.</td></tr>
 <tr><td style="text-align: left"><strong>Phase 2: Zero-Root Identity &amp; Data Plane</strong></td><td style="text-align: left">Eliminate static secrets &amp; enable mesh networking</td><td style="text-align: left"><strong>PoC-2 &amp; PoC-4:</strong> <code>arond</code> (<code>/dev/tpmrm0</code> CRB + ES256 Factotum JWT + clock gate implemented; <strong>Planned:</strong> dual-SPIRE HA server cluster, <code>ntpd-rs</code>, <code>SO_PEERCRED</code>), <code>pisand</code> (<code>NETLINK_ROUTE</code> + sysfs implemented; <strong>Planned:</strong> live WireGuard netlink + eBPF loader), <code>raicus</code> (<code>aya</code> <code>sockmap</code>/<code>connect*</code>), <code>asoium</code> L4 mTLS proxy</td><td style="text-align: left"><strong>Core Daemons Dogfood-Ready; HA SPIRE &amp; eBPF Planned</strong></td></tr>
 <tr><td style="text-align: left"><strong>Phase 3: Multi-Tier Engine &amp; Zero-SSH Obs</strong></td><td style="text-align: left">Full production workloads &amp; remote API debugging</td><td style="text-align: left"><strong>PoC-3 &amp; PoC-5:</strong> <code>ocad</code> (Tier 1 namespace/<code>NoNewPrivs</code>/cgroup v2 + <code>ibitus-cotis-probe</code> + Debug TTL implemented; <strong>Planned:</strong> <code>youki</code>, Firecracker, Cloud Hypervisor hotplug/<code>virtio-fs</code> DAX, Wasmtime WASI 0.3, <code>ocad-guest</code>), <code>maiand</code> (<code>/proc</code>/cgroup/<code>kmsg</code>/LSM/<code>ustar</code> bundles implemented; <strong>Planned:</strong> KRSI/USDT eBPF probes), live <code>boasaba</code> (<code>BoasabaClient</code> mTLS bridge verified)</td><td style="text-align: left"><strong>Tier 1 &amp; Zero-SSH Core Verified; VMMs/WASI/KRSI Planned</strong></td></tr>
-<tr><td style="text-align: left"><strong>Phase 4: Fleet Scale, Audit &amp; Framekernel</strong></td><td style="text-align: left">External audit, TEEs &amp; Horizon 2 evaluation</td><td style="text-align: left">External security review, AMD SEV-SNP / Intel TDX attestation integration, LUKS2 TPM PCR sealing, experimental <code>ipisd</code> + <code>oquenad</code> + Tier 1 evaluation on Rust Framekernel (Asterinas / OSTD)</td><td style="text-align: left"><strong>Planned (Additive Horizon 2)</strong></td></tr>
+<tr><td style="text-align: left"><strong>Phase 4: Fleet Scale, Audit &amp; Framekernel</strong></td><td style="text-align: left">External audit, TEEs &amp; Horizon 2 evaluation</td><td style="text-align: left">External security review, AMD SEV-SNP / Intel TDX attestation integration, LUKS2 TPM PCR sealing, experimental <code>ipisd</code> + <code>oquenad</code> + Tier 1 evaluation on Rust Framekernel (<a href="./horizon-2-framekernel.html">Horizon 2 guide</a>)</td><td style="text-align: left"><strong>Planned (Additive Horizon 2)</strong></td></tr>
 </tbody>
 </table>
 </div>

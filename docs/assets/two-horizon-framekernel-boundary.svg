@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 580" role="img" aria-labelledby="h2-title h2-desc">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="h2-title">Two-Horizon Kernel Strategy: Coupling Surface and Ring-0 TCB Cutaway</title>
+  <desc id="h2-desc">Three-layer cutaway comparing Horizon 1 hardened Linux 6.12.121 LTS KSPP against Planned Phase 4 Horizon 2 Rust Framekernel (Asterinas / OSTD model). Top layer shows the invariant node-sovereign control contract (quatiara, ibctl, boasaba, tecus). Middle layer audits actual ibitus-os v0.1.0 coupling: 4 existing OS-facing traits, hard-wired Linux ABI/procfs/sysfs surfaces without traits yet, and heavy datacenter bottlenecks (ocad, monangar, raicus). Bottom layer contrasts Linux's monolithic C Ring-0 TCB against a Framekernel splitting Ring 0 inside one address space into safe Rust services/drivers and a compact soundness-audited OSTD unsafe framework.</desc>
+  <style>
+    :root {
+      --bg: #f4f3ef;
+      --surface: #fcfbf8;
+      --surface-alt: #e8e6df;
+      --ink: #14181f;
+      --ink-muted: #3f4956;
+      --rule: #c8c6bd;
+      --rule-strong: #18202c;
+      --accent: #0d5c75;
+      --accent-tint: #dff1f7;
+      --signal: #a63a14;
+      --signal-tint: #f8e5dc;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0f14;
+        --surface: #141922;
+        --surface-alt: #1b2230;
+        --ink: #edf0f5;
+        --ink-muted: #9aa7b8;
+        --rule: #273142;
+        --rule-strong: #ced6e2;
+        --accent: #48c6e8;
+        --accent-tint: #0e2a36;
+        --signal: #f59669;
+        --signal-tint: #2e1912;
+      }
+    }
+    .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
+    .band { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .band-planned { fill: var(--surface-alt); stroke: var(--rule-strong); stroke-width: 1.1; stroke-dasharray: 5 3; }
+    .box { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .box-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.5; }
+    .box-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.5; }
+    .box-accent-planned { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.4; stroke-dasharray: 5 3; }
+    .box-signal-planned { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.4; stroke-dasharray: 5 3; }
+    .box-planned { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; stroke-dasharray: 5 3; }
+    .h1 { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 16px; font-weight: 700; fill: var(--ink); }
+    .h2 { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .h2-sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .label { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.3px; font-weight: 600; fill: var(--ink); }
+    .sub { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 10.6px; fill: var(--ink-muted); }
+    .mono-sub { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; fill: var(--ink-muted); }
+    .wire { stroke: var(--rule-strong); stroke-width: 1.4; fill: none; }
+    .wire-accent { stroke: var(--accent); stroke-width: 1.6; fill: none; }
+    .wire-planned { stroke: var(--signal); stroke-width: 1.5; stroke-dasharray: 4 3; fill: none; }
+  </style>
+
+  <rect x="1" y="1" width="1118" height="578" class="canvas"/>
+
+  <!-- Header -->
+  <rect x="1" y="1" width="1118" height="44" class="band"/>
+  <text x="24" y="28" class="h1">Two-Horizon Kernel Strategy: Coupling Surface &amp; Ring-0 TCB Cutaway</text>
+  <text x="1096" y="28" text-anchor="end" class="h2">HYPOTHESIS H1 · ADDITIVE EVOLUTION</text>
+
+  <!-- Layer 1: Shared Invariant Control Contract -->
+  <rect x="24" y="58" width="1072" height="78" class="band"/>
+  <rect x="38" y="68" width="1044" height="58" class="box-accent"/>
+  <text x="560" y="87" text-anchor="middle" class="label">Shared Node-Sovereign Control Contract (Unchanged Across Horizon 1 &amp; Horizon 2)</text>
+  <text x="560" y="104" text-anchor="middle" class="sub">quatiara (7 ibitus.v0 gRPC services, WIT ibitus:cotis@0.1.0, Cedar default-deny PEP) · ibctl · boasaba · tecus (WAL v1 sync_data())</text>
+  <text x="560" y="119" text-anchor="middle" class="mono-sub">Caveat: Linux-named v0 fields (dm_verity_enforced, raicus_sockmap_loaded, GetCgroupStats) map semantically or generalize additively in v1.</text>
+
+  <!-- Connectors Layer 1 -> Layer 2 -->
+  <path d="M206 136v18" class="wire-accent"/>
+  <polygon points="206,154 201,146 211,146" fill="var(--accent)"/>
+  <path d="M560 136v18" class="wire"/>
+  <polygon points="560,154 555,146 565,146" fill="var(--rule-strong)"/>
+  <path d="M914 136v18" class="wire-accent"/>
+  <polygon points="914,154 909,146 919,146" fill="var(--accent)"/>
+
+  <!-- Layer 2: Actual Crate Coupling Audit (3 Columns) -->
+  <rect x="24" y="154" width="1072" height="170" class="band"/>
+  <text x="38" y="174" class="h2">ACTUAL CRATE COUPLING AUDIT IN IBITUS-OS V0.1.0 (SOLID = VERIFIED CODE)</text>
+
+  <!-- Col 1: Trait-Abstracted Today -->
+  <rect x="38" y="185" width="336" height="126" class="box-accent"/>
+  <text x="50" y="205" class="label">1. Trait-Abstracted Today (4 traits)</text>
+  <text x="50" y="223" class="mono-sub">• ProcessDriver (ipisd::supervisor)</text>
+  <text x="50" y="239" class="mono-sub">• TpmBackend (arond::tpm, /dev/tpmrm0)</text>
+  <text x="50" y="255" class="mono-sub">• ClockProbe (arond::clock, adjtimex)</text>
+  <text x="50" y="271" class="mono-sub">• NetlinkDriver (pisand::netlink)</text>
+  <line x1="50" y1="281" x2="362" y2="281" stroke="var(--rule)" stroke-width="1"/>
+  <text x="50" y="298" class="sub">Pure: oquenad::{tls,auth}, ocad::policy, bundle</text>
+
+  <!-- Col 2: Hard-Wired Linux ABI (No Trait Yet) -->
+  <rect x="392" y="185" width="336" height="126" class="box"/>
+  <text x="404" y="205" class="label">2. Hard-Wired Linux ABI (No Trait Yet)</text>
+  <text x="404" y="223" class="sub">• ipisd: mounts, 6 req. sysctls, CgroupV2Manager,</text>
+  <text x="404" y="238" class="sub">  --cotis-exec (41 caps), Kthread: 1 exemption</text>
+  <text x="404" y="255" class="sub">• ibitus-cotis-rt: SO_PEERCRED, /proc cgroup, flock</text>
+  <text x="404" y="271" class="sub">• oquenad / pisasud: /proc, dm-*, efivars, statvfs</text>
+  <text x="404" y="287" class="sub">• maiand / pisand: /dev/kmsg, sysfs · musl PIE ELFs</text>
+
+  <!-- Col 3: Heavy Datacenter Bottlenecks -->
+  <rect x="746" y="185" width="336" height="126" class="box-signal"/>
+  <text x="758" y="205" class="label">3. Heavy Datacenter Bottlenecks</text>
+  <text x="758" y="223" class="sub">• ocad: 6 NS + CLONE_NEWUSER + pivot_root</text>
+  <text x="758" y="238" class="sub">  + 40-syscall seccomp-BPF + /dev/kvm &amp; VFIO (Ph. 3)</text>
+  <text x="758" y="255" class="sub">• monangar: initramfs-free dm-mod.create dm-verity,</text>
+  <text x="758" y="270" class="sub">  zstd EROFS, signed UKI, LUKS2 PCR (Ph. 2)</text>
+  <text x="758" y="287" class="sub">• raicus: eBPF sockmap / KRSI / TC / XDP (Ph. 2–3)</text>
+
+  <!-- Connectors Layer 2 -> Layer 3 -->
+  <path d="M273 324v18" class="wire"/>
+  <polygon points="273,342 268,334 278,334" fill="var(--rule-strong)"/>
+  <path d="M817 324v18" class="wire-planned"/>
+  <polygon points="817,342 812,334 822,334" fill="var(--signal)"/>
+
+  <!-- Layer 3 Left: Horizon 1 Linux 6.12.121 LTS KSPP -->
+  <rect x="24" y="342" width="498" height="176" class="band"/>
+  <text x="38" y="362" class="h2">HORIZON 1 · LINUX 6.12.121 LTS KSPP (VERIFIED)</text>
+  <rect x="38" y="372" width="470" height="132" class="box-signal"/>
+  <text x="50" y="393" class="label">Production Foundation — Monolithic C Ring-0 TCB</text>
+  <text x="50" y="411" class="sub">Millions of LOC in C sharing one privileged address space:</text>
+  <text x="50" y="430" class="sub">• VFS (EROFS / ext4 / dm-verity), TCP/IP, NETLINK_ROUTE</text>
+  <text x="50" y="447" class="sub">• Namespaces, cgroup v2, seccomp-BPF, eBPF verifier/JIT</text>
+  <text x="50" y="464" class="sub">• KVM / VFIO hypervisors &amp; bare-metal NVMe / NIC drivers</text>
+  <line x1="50" y1="476" x2="496" y2="476" stroke="var(--rule)" stroke-width="1"/>
+  <text x="50" y="492" class="mono-sub">Memory safety mitigated by hardening — permanent H1 fallback.</text>
+
+  <!-- Bridge connector H1 <-> H2 -->
+  <path d="M522 430h16" class="wire-planned"/>
+
+  <!-- Layer 3 Right: Horizon 2 Rust Framekernel -->
+  <rect x="538" y="342" width="558" height="176" class="band-planned"/>
+  <text x="552" y="362" class="h2-sig">HORIZON 2 · RUST FRAMEKERNEL (PLANNED PHASE 4)</text>
+
+  <!-- Upper sub-layer: Safe Rust Services & Drivers -->
+  <rect x="552" y="372" width="530" height="68" class="box-accent-planned"/>
+  <text x="564" y="392" class="label">Safe Rust Kernel Services &amp; Drivers (#![deny(unsafe_code)])</text>
+  <text x="564" y="409" class="sub">VFS (EROFS/ext4) · Net · Declarative Safe-Rust Hooks · Cgroups/NS · Virtio</text>
+  <text x="564" y="426" class="mono-sub">Same address space (zero microkernel IPC tax) · ~86% VM-scope (ATC '25)</text>
+
+  <!-- Lower sub-layer: Compact OSTD unsafe TCB -->
+  <rect x="552" y="448" width="530" height="56" class="box-signal-planned"/>
+  <text x="564" y="467" class="label">Compact Privileged Framework (OSTD unsafe TCB)</text>
+  <text x="564" y="483" class="sub">MMU/Page Tables · Traps/Context Switch · DMA/IOMMU · CPU/VMX (~14% VM-scope)</text>
+  <text x="564" y="497" class="mono-sub">Grows on bare metal; safe-API soundness audits matter more than raw % LOC.</text>
+
+  <!-- Bottom Incremental Entry Banner -->
+  <rect x="24" y="528" width="1072" height="38" class="box-planned"/>
+  <text x="560" y="551" text-anchor="middle" class="mono-sub">Step 2.1a: MicroVM guest (ocad-guest on H1 KVM/TEE)  -&gt;  2.1b: Lab/WASI host  -&gt;  2.2: PoC-1 parity  -&gt;  2.3: Hybrid H1+H2 fleet</text>
+</svg>

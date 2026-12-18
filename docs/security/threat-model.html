@@ -34,10 +34,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-00650b1a.js";
+            window.path_to_searchindex_js = "../searchindex-eb594d00.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-ff701f43.js"></script>
+        <script src="../toc-49c1741e.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -188,7 +188,7 @@
 <li><strong>Hardware &amp; Boot Root (<code>UEFI</code> + <code>TPM 2.0</code> + <code>UKI</code>):</strong> Signed UKI embeds an immutable <code>.cmdline</code> ignoring external bootloader overrides; sections measure into TPM PCR 11/12 (with encrypted LUKS2 <code>/state</code> partition PCR policies planned for full fleet deployment).</li>
 <li><strong>PID 1 Supervisor (<code>ipisd</code>):</strong> Synchronous <code>rustix</code> supervisor migrated into <code>init.scope</code> cgroup v2 leaf; exempts Linux kernel threads (<code>Kthread: 1</code>) while enforcing <code>memory.max</code> and <code>pids.max</code> caps on every System Cotis.</li>
 <li><strong>API Gateway (<code>oquenad</code>):</strong> Exposes all remote/UDS RPCs behind PQ-TLS 1.3 mTLS and Cedar default-deny policies (<code>default-deny.cedar</code>), logging transitions to crash-safe <code>tecus</code> WAL files.</li>
-<li><strong>Workload &amp; Debug Cotes:</strong> Tiered isolation (<code>youki</code> OCI for trusted code only, KVM MicroVMs for untrusted/stateful/<code>io_uring</code> workloads, WASI 0.3 for zero-ambient-authority components) plus hard Cedar <code>forbid</code> rules barring Debug Cotes from System Cotes, host root, or <code>&gt; 900 s</code> TTLs.</li>
+<li><strong>Workload &amp; Debug Cotes:</strong> Tiered isolation (active <code>ocad</code> 2-stage Tier 1 trampoline and planned Phase 3 <code>youki</code> for trusted code only, KVM MicroVMs for untrusted/stateful/<code>io_uring</code> workloads, WASI 0.3 for zero-ambient-authority components) plus hard Cedar <code>forbid</code> rules barring Debug Cotes from System Cotes, host root, or <code>&gt; 900 s</code> TTLs.</li>
 </ol>
 <h2 id="root-elimination-matrix"><a class="header" href="#root-elimination-matrix">Root-Elimination Matrix</a></h2>
 <div class="table-wrapper">
@@ -197,7 +197,7 @@
 <tr><th style="text-align: left">Threat / Attack Surface</th><th style="text-align: left">Mandatory Control</th><th style="text-align: left">Mechanism &amp; Status</th></tr>
 </thead>
 <tbody>
-<tr><td style="text-align: left"><strong>UID 0 container escape to host</strong></td><td style="text-align: left">User namespaces + zero SUID/SGID + <code>PR_SET_NO_NEW_PRIVS</code></td><td style="text-align: left"><code>monangar</code> rejects <code>/6000</code> bits at build time (<strong>Active</strong>); <code>ocad</code> enforces <code>NoNewPrivs</code> + UTS/IPC/Mount isolation + cgroup v2 caps on Tier 1 containers (<strong>Dogfood Active</strong>; <code>youki</code> rootless UserNS mapping <strong>Phase 3</strong>).</td></tr>
+<tr><td style="text-align: left"><strong>UID 0 container escape to host</strong></td><td style="text-align: left">User namespaces + zero SUID/SGID + <code>PR_SET_NO_NEW_PRIVS</code></td><td style="text-align: left"><code>monangar</code> rejects <code>/6000</code> bits at build time (<strong>Active</strong>); <code>ocad</code> enforces a 2-stage trampoline (6 namespaces + <code>pivot_root</code> + 40-syscall <code>seccomp-BPF</code> + <code>NoNewPrivs</code> + non-zero UID/GID + cgroup v2 caps) on Tier 1 containers (<strong>Dogfood Active</strong>; <code>youki</code> rootless UserNS mapping <strong>Phase 3</strong>).</td></tr>
 <tr><td style="text-align: left"><strong><code>io_uring</code> kernel exploits</strong></td><td style="text-align: left"><code>kernel.io_uring_disabled=2</code> + KVM isolation (<code>Tier 2</code>)</td><td style="text-align: left">Enforced by <code>cmdline.txt</code> and <code>ipisd::bootstrap</code> (<strong>Active</strong>); <code>ocad::policy</code> and <code>boasaba::TierMapper</code> block <code>io_uring</code> from Tier 1 OCI &amp; Tier 3 WASI (<strong>Active</strong>).</td></tr>
 <tr><td style="text-align: left"><strong>Cgroup v1 <code>release_agent</code> escape</strong></td><td style="text-align: left">Cgroup v1 compiled out (<code># CONFIG_CGROUP_V1 is not set</code>) + <code>cgroup_no_v1=all</code> + <code>nsdelegate</code></td><td style="text-align: left">Verified in <code>linux-6.12-kspp.config</code>, <code>cmdline.txt</code>, and <code>ipisd::bootstrap</code> (<strong>Active</strong>).</td></tr>
 <tr><td style="text-align: left"><strong>Host filesystem &amp; kernel tampering</strong></td><td style="text-align: left">EROFS + <code>dm-verity</code> (<code>ro</code>) + <code>lockdown=integrity</code> + <code>tmpfs</code> <code>/etc</code> + Landlock LSM</td><td style="text-align: left">Verified in live PoC-1 &amp; Dogfood QEMU boots (<strong>Active</strong>).</td></tr>
