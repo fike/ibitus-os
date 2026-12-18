@@ -4,9 +4,13 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use rustix::net::netlink::SocketAddrNetlink;
-use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketType, bind, recv, send, socket};
+use rustix::net::sockopt::{Timeout, set_socket_timeout};
+use rustix::net::{
+    AddressFamily, RecvFlags, SendFlags, SocketAddrAny, SocketType, bind, recvfrom, send, socket,
+};
 use thiserror::Error;
 
 const NLMSG_NOOP: u16 = 1;
@@ -31,6 +35,8 @@ const IFF_UP: u32 = 1;
 const AF_UNSPEC: u8 = 0;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
+const NETLINK_RECV_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SKIPPED_FRAMES: usize = 64;
 
 /// Errors raised while encoding, exchanging, or decoding `NETLINK_ROUTE` frames.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -59,6 +65,11 @@ pub trait NetlinkDriver: Send + Sync {
         admin_up: bool,
         cidrs: &[(IpAddr, u8)],
     ) -> Result<(), NetlinkError>;
+
+    /// Optional driver-reported MTU override (`None` on Linux where kernel sysfs is authoritative).
+    fn reported_mtu(&self, _ifindex: u32) -> Option<u32> {
+        None
+    }
 }
 
 /// Production `NETLINK_ROUTE` driver over safe `rustix::net` sockets.
@@ -68,17 +79,40 @@ pub struct LinuxNetlinkDriver;
 impl NetlinkDriver for LinuxNetlinkDriver {
     fn dump_addrs(&self) -> Result<HashMap<u32, Vec<String>>, NetlinkError> {
         let fd = open_route_socket()?;
-        let req = build_rtm_getaddr_request(1);
+        let dump_seq = 1u32;
+        let req = build_rtm_getaddr_request(dump_seq);
         send(&fd, &req, SendFlags::empty()).map_err(|e| NetlinkError::Socket(e.to_string()))?;
 
         let mut result: HashMap<u32, Vec<String>> = HashMap::new();
         let mut buf = vec![0u8; 32 * 1024];
+        let mut skipped = 0usize;
         loop {
-            let (n, _) = recv(&fd, &mut buf[..], RecvFlags::empty())
+            let (n, _full_len, addr) = recvfrom(&fd, &mut buf[..], RecvFlags::empty())
                 .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+            if !is_kernel_netlink_sender(addr) {
+                skipped += 1;
+                if skipped > MAX_SKIPPED_FRAMES {
+                    return Err(NetlinkError::Malformed(
+                        "exceeded non-kernel netlink frame limit during dump".to_owned(),
+                    ));
+                }
+                continue;
+            }
             let filled = &buf[..n.min(buf.len())];
             if filled.is_empty() {
                 break;
+            }
+            if filled.len() >= 16 {
+                let msg_seq = u32::from_ne_bytes([filled[8], filled[9], filled[10], filled[11]]);
+                if msg_seq != dump_seq {
+                    skipped += 1;
+                    if skipped > 4096 {
+                        return Err(NetlinkError::Malformed(
+                            "exceeded mismatched netlink sequence frames during dump".to_owned(),
+                        ));
+                    }
+                    continue;
+                }
             }
             let done = parse_rtm_getaddr_chunk(filled, &mut result)?;
             if done {
@@ -96,14 +130,15 @@ impl NetlinkDriver for LinuxNetlinkDriver {
         cidrs: &[(IpAddr, u8)],
     ) -> Result<(), NetlinkError> {
         let fd = open_route_socket()?;
-        let link_req = build_rtm_setlink_request(2, ifindex, mtu, admin_up);
-        send_and_expect_ack(&fd, &link_req)?;
+        let link_seq = 2u32;
+        let link_req = build_rtm_setlink_request(link_seq, ifindex, mtu, admin_up);
+        send_and_expect_ack(&fd, &link_req, link_seq)?;
 
         for (idx, (ip, prefix)) in cidrs.iter().enumerate() {
             let seq = u32::try_from(idx + 3).unwrap_or(u32::MAX);
             let addr_req = build_rtm_newaddr_request(seq, ifindex, *ip, *prefix);
             // Ignore EEXIST (-17) when re-applying identical IP configuration.
-            if let Err(err) = send_and_expect_ack(&fd, &addr_req)
+            if let Err(err) = send_and_expect_ack(&fd, &addr_req, seq)
                 && !matches!(err, NetlinkError::KernelErrno(-17))
             {
                 return Err(err);
@@ -143,28 +178,61 @@ impl NetlinkDriver for MockNetlinkDriver {
             m.insert(ifindex, mtu);
         }
         if let Ok(mut a) = self.addrs.lock() {
-            let formatted: Vec<String> = cidrs.iter().map(|(ip, p)| format!("{ip}/{p}")).collect();
-            if !formatted.is_empty() {
-                a.insert(ifindex, formatted);
+            let list = a.entry(ifindex).or_default();
+            for (ip, p) in cidrs {
+                let cidr = format!("{ip}/{p}");
+                if !list.contains(&cidr) {
+                    list.push(cidr);
+                }
             }
         }
         Ok(())
+    }
+
+    fn reported_mtu(&self, ifindex: u32) -> Option<u32> {
+        self.mtus.lock().ok().and_then(|m| m.get(&ifindex).copied())
     }
 }
 
 fn open_route_socket() -> Result<rustix::fd::OwnedFd, NetlinkError> {
     let fd = socket(AddressFamily::NETLINK, SocketType::RAW, None)
         .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+    set_socket_timeout(&fd, Timeout::Recv, Some(NETLINK_RECV_TIMEOUT))
+        .map_err(|e| NetlinkError::Socket(e.to_string()))?;
     bind(&fd, &SocketAddrNetlink::new(0, 0)).map_err(|e| NetlinkError::Socket(e.to_string()))?;
     Ok(fd)
 }
 
-fn send_and_expect_ack(fd: &rustix::fd::OwnedFd, req: &[u8]) -> Result<(), NetlinkError> {
+fn is_kernel_netlink_sender(addr: Option<SocketAddrAny>) -> bool {
+    addr.and_then(|a| SocketAddrNetlink::try_from(a).ok())
+        .is_some_and(|nl| nl.pid() == 0)
+}
+
+fn send_and_expect_ack(
+    fd: &rustix::fd::OwnedFd,
+    req: &[u8],
+    expected_seq: u32,
+) -> Result<(), NetlinkError> {
     send(fd, req, SendFlags::empty()).map_err(|e| NetlinkError::Socket(e.to_string()))?;
     let mut buf = vec![0u8; 8192];
-    let (n, _) = recv(fd, &mut buf[..], RecvFlags::empty())
-        .map_err(|e| NetlinkError::Socket(e.to_string()))?;
-    parse_netlink_ack(&buf[..n.min(buf.len())])
+    for _ in 0..MAX_SKIPPED_FRAMES {
+        let (n, _full_len, addr) = recvfrom(fd, &mut buf[..], RecvFlags::empty())
+            .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+        if !is_kernel_netlink_sender(addr) {
+            continue;
+        }
+        let pkt = &buf[..n.min(buf.len())];
+        if pkt.len() >= 12 {
+            let msg_seq = u32::from_ne_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+            if msg_seq != expected_seq {
+                continue;
+            }
+        }
+        return parse_netlink_ack_for_seq(pkt, Some(expected_seq));
+    }
+    Err(NetlinkError::Malformed(
+        "exceeded non-matching frames waiting for kernel netlink ACK".to_owned(),
+    ))
 }
 
 /// Builds an `RTM_GETADDR` (`AF_UNSPEC`, `NLM_F_DUMP`) request message.
@@ -185,7 +253,8 @@ pub fn build_rtm_setlink_request(seq: u32, ifindex: u32, mtu: u32, admin_up: boo
     push_nlmsghdr(&mut pkt, 0, RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK, seq);
 
     let flags = if admin_up { IFF_UP } else { 0 };
-    let change = if admin_up { IFF_UP } else { 0 };
+    // Always include IFF_UP in `ifi_change` so `admin_up == false` actually clears the UP flag.
+    let change = IFF_UP;
     // ifinfomsg (16 bytes): family(1), pad(1), type(2), index(i32), flags(u32), change(u32)
     pkt.extend_from_slice(&[AF_UNSPEC, 0, 0, 0]);
     pkt.extend_from_slice(&(ifindex as i32).to_ne_bytes());
@@ -229,8 +298,24 @@ pub fn build_rtm_newaddr_request(seq: u32, ifindex: u32, ip: IpAddr, prefix: u8)
 
 /// Parses an `NLMSG_ERROR` acknowledgement packet (`errno == 0` => `Ok(())`).
 pub fn parse_netlink_ack(buf: &[u8]) -> Result<(), NetlinkError> {
+    parse_netlink_ack_for_seq(buf, None)
+}
+
+/// Parses an `NLMSG_ERROR` acknowledgement packet and verifies `nlmsg_seq` when `expected_seq` is set.
+pub fn parse_netlink_ack_for_seq(
+    buf: &[u8],
+    expected_seq: Option<u32>,
+) -> Result<(), NetlinkError> {
     if buf.len() < 20 {
         return Err(NetlinkError::Malformed("netlink ACK truncated".to_owned()));
+    }
+    let msg_seq = u32::from_ne_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    if let Some(expected) = expected_seq
+        && msg_seq != expected
+    {
+        return Err(NetlinkError::Malformed(format!(
+            "netlink ACK seq mismatch: got {msg_seq}, expected {expected}"
+        )));
     }
     let msg_type = u16::from_ne_bytes([buf[4], buf[5]]);
     if msg_type != NLMSG_ERROR {
@@ -264,6 +349,11 @@ pub fn parse_rtm_getaddr_chunk(
             NLMSG_NOOP => {}
             NLMSG_DONE => return Ok(true),
             NLMSG_ERROR => {
+                if msg_body.len() >= 4 {
+                    let errno =
+                        i32::from_ne_bytes([msg_body[0], msg_body[1], msg_body[2], msg_body[3]]);
+                    return Err(NetlinkError::KernelErrno(errno));
+                }
                 return Err(NetlinkError::Malformed(
                     "unexpected error in dump".to_owned(),
                 ));
@@ -285,9 +375,16 @@ pub fn parse_rtm_getaddr_chunk(
 
         let aligned = align4(len);
         if aligned >= buf.len() {
+            buf = &[];
             break;
         }
         buf = &buf[aligned..];
+    }
+    if !buf.is_empty() {
+        return Err(NetlinkError::Malformed(format!(
+            "truncated trailing netlink header ({} bytes)",
+            buf.len()
+        )));
     }
     Ok(false)
 }
@@ -371,6 +468,15 @@ mod tests {
 
         let setlink = build_rtm_setlink_request(8, 2, 1500, true);
         assert!(setlink.len() >= 40);
+        let down_link = build_rtm_setlink_request(8, 2, 0, false);
+        assert_eq!(
+            u32::from_ne_bytes([down_link[24], down_link[25], down_link[26], down_link[27]]),
+            0
+        );
+        assert_eq!(
+            u32::from_ne_bytes([down_link[28], down_link[29], down_link[30], down_link[31]]),
+            IFF_UP
+        );
 
         let mut newaddr =
             build_rtm_newaddr_request(9, 2, IpAddr::V4(Ipv4Addr::new(10, 0, 2, 15)), 24);
@@ -428,5 +534,37 @@ mod tests {
             parse_rtm_getaddr_chunk(&bad_len, &mut map),
             Err(NetlinkError::Malformed(_))
         ));
+
+        // 1..15 trailing bytes must return Malformed instead of looping forever.
+        assert!(matches!(
+            parse_rtm_getaddr_chunk(&[1u8, 2, 3, 4, 5], &mut map),
+            Err(NetlinkError::Malformed(_))
+        ));
+        assert!(matches!(
+            parse_netlink_ack_for_seq(&ack, Some(99)),
+            Err(NetlinkError::Malformed(_))
+        ));
+        assert!(matches!(
+            parse_netlink_ack_for_seq(&ack, Some(1)),
+            Err(NetlinkError::KernelErrno(-1))
+        ));
+
+        // MockNetlinkDriver appends addresses idempotently and reports configured MTU.
+        let mock = MockNetlinkDriver {
+            addrs: Mutex::new(HashMap::from([(2u32, vec!["10.0.2.15/24".to_owned()])])),
+            mtus: Mutex::new(HashMap::new()),
+        };
+        mock.apply_interface(
+            2,
+            1420,
+            true,
+            &[(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 10)), 24)],
+        )
+        .unwrap();
+        assert_eq!(
+            mock.dump_addrs().unwrap().get(&2).unwrap(),
+            &vec!["10.0.2.15/24".to_owned(), "10.42.0.10/24".to_owned()]
+        );
+        assert_eq!(mock.reported_mtu(2), Some(1420));
     }
 }

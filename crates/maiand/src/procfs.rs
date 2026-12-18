@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Live `/proc` process table and cgroup v2 resource metrics readers (`maiand`).
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use quatiara::v0::{GetCgroupStatsResponse, ProcessSummary};
 use thiserror::Error;
+
+const MAX_PROC_READ_BYTES: u64 = 64 * 1024;
 
 /// Errors raised while inspecting procfs or cgroup v2 trees.
 #[derive(Debug, Error)]
@@ -13,6 +16,9 @@ pub enum InspectIoError {
     /// Invalid or path-traversal Cotis filter identifier.
     #[error("invalid cotis_id '{0}'")]
     InvalidCotisId(String),
+    /// Unsafe relative path or symlink escape rejected during canonical containment check.
+    #[error("unsafe relative path '{0}'")]
+    UnsafePath(String),
     /// Requested cgroup directory does not exist.
     #[error("cgroup for cotis '{0}' not found")]
     CgroupNotFound(String),
@@ -41,10 +47,10 @@ pub fn list_processes(
             continue;
         };
         let proc_dir = entry.path();
-        let Ok(status) = fs::read_to_string(proc_dir.join("status")) else {
+        let Ok(status) = read_bounded_to_string(&proc_dir.join("status")) else {
             continue;
         };
-        let cgroup_raw = fs::read_to_string(proc_dir.join("cgroup")).unwrap_or_default();
+        let cgroup_raw = read_bounded_to_string(&proc_dir.join("cgroup")).unwrap_or_default();
         let cotis_id = parse_cotis_from_cgroup(&cgroup_raw);
         if !cotis_filter.is_empty() && cotis_id != cotis_filter {
             continue;
@@ -85,18 +91,18 @@ pub fn read_cgroup_stats(
     };
 
     let memory_current_bytes = read_u64_file(&dir.join("memory.current")).unwrap_or(0);
-    let memory_max_bytes = match fs::read_to_string(dir.join("memory.max")) {
+    let memory_max_bytes = match read_bounded_to_string(&dir.join("memory.max")) {
         Ok(raw) if raw.trim() == "max" => u64::MAX,
         Ok(raw) => raw.trim().parse::<u64>().unwrap_or(0),
         Err(_) => 0,
     };
     let pids_current =
         u32::try_from(read_u64_file(&dir.join("pids.current")).unwrap_or(0)).unwrap_or(u32::MAX);
-    let cpu_usage_micros = fs::read_to_string(dir.join("cpu.stat"))
+    let cpu_usage_micros = read_bounded_to_string(&dir.join("cpu.stat"))
         .ok()
         .and_then(|s| parse_kv_u64(&s, "usage_usec"))
         .unwrap_or(0);
-    let oom_kills = fs::read_to_string(dir.join("memory.events"))
+    let oom_kills = read_bounded_to_string(&dir.join("memory.events"))
         .ok()
         .and_then(|s| parse_kv_u64(&s, "oom_kill"))
         .unwrap_or(0);
@@ -164,8 +170,19 @@ fn parse_kv_u64(text: &str, key: &str) -> Option<u64> {
     None
 }
 
+fn read_bounded_to_string(path: &Path) -> std::io::Result<String> {
+    let file = File::open(path)?;
+    let mut raw = String::new();
+    file.take(MAX_PROC_READ_BYTES).read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
 fn read_u64_file(path: &Path) -> Option<u64> {
-    fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+    read_bounded_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 fn is_valid_segment(s: &str) -> bool {
@@ -177,10 +194,51 @@ fn is_valid_segment(s: &str) -> bool {
         && s != ".."
 }
 
-/// Checks if a file path exists without following unsafe inputs (utility helper for bundle collection).
-#[must_use]
-pub fn safe_join_sub(base: &Path, sub: &str) -> PathBuf {
-    base.join(sub)
+/// Joins relative `sub` beneath `base` after enforcing lexical and canonical symlink containment.
+pub fn safe_join_sub(base: &Path, sub: &str) -> Result<PathBuf, InspectIoError> {
+    if sub.is_empty() || sub.contains('\0') {
+        return Err(InspectIoError::UnsafePath(sub.to_owned()));
+    }
+    let rel = Path::new(sub);
+    if rel.is_absolute() {
+        return Err(InspectIoError::UnsafePath(sub.to_owned()));
+    }
+
+    let canon_base = fs::canonicalize(base).map_err(|e| InspectIoError::Io(e.to_string()))?;
+    let mut cur = canon_base.clone();
+    let mut pushed_any = false;
+
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                cur.push(seg);
+                pushed_any = true;
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(InspectIoError::UnsafePath(sub.to_owned()));
+                        }
+                        let canon = fs::canonicalize(&cur)
+                            .map_err(|e| InspectIoError::Io(e.to_string()))?;
+                        if !canon.starts_with(&canon_base) {
+                            return Err(InspectIoError::UnsafePath(sub.to_owned()));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(InspectIoError::Io(err.to_string())),
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(InspectIoError::UnsafePath(sub.to_owned()));
+            }
+        }
+    }
+
+    if !pushed_any {
+        return Err(InspectIoError::UnsafePath(sub.to_owned()));
+    }
+    Ok(cur)
 }
 
 #[cfg(test)]
@@ -241,6 +299,31 @@ mod tests {
         assert!(matches!(
             read_cgroup_stats(&cg_root, "missing"),
             Err(InspectIoError::CgroupNotFound(_))
+        ));
+
+        let safe_root = dir.path().join("safe_root");
+        let outside = dir.path().join("outside.txt");
+        fs::create_dir_all(safe_root.join("nested")).unwrap();
+        fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, safe_root.join("escape")).unwrap();
+
+        let joined = safe_join_sub(&safe_root, "nested/new.log").unwrap();
+        assert!(joined.ends_with("nested/new.log"));
+        assert!(matches!(
+            safe_join_sub(&safe_root, "../outside.txt"),
+            Err(InspectIoError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            safe_join_sub(&safe_root, "/etc/passwd"),
+            Err(InspectIoError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            safe_join_sub(&safe_root, "escape"),
+            Err(InspectIoError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            safe_join_sub(&safe_root, ""),
+            Err(InspectIoError::UnsafePath(_))
         ));
     }
 }

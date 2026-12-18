@@ -50,13 +50,13 @@ impl PisasudStorageService {
     }
 }
 
-struct PersistSlotMutationStep<'a, F> {
+struct PersistSlotMutationStep<F> {
     name: &'static str,
-    state: &'a PisasuState,
+    state: Arc<PisasuState>,
     mutate: F,
 }
 
-impl<F> SagaStep<Option<SlotState>> for PersistSlotMutationStep<'_, F>
+impl<F> SagaStep<Option<SlotState>> for PersistSlotMutationStep<F>
 where
     F: Fn(&mut SlotState) -> Result<(), String> + Send + Sync,
 {
@@ -144,25 +144,29 @@ impl PisasuService for PisasudUpdateService {
 
         let verity = req.expected_verity_root_hash;
         let version = req.tuf_target;
-        let step = PersistSlotMutationStep {
-            name: "write_staged_slot_metadata",
-            state: &self.state,
-            mutate: move |slots: &mut SlotState| {
-                let target_idx = slot_index(opposite_slot(slots.active_slot));
-                slots.slots[target_idx].bootable = true;
-                slots.slots[target_idx].os_version.clone_from(&version);
-                slots.slots[target_idx].verity_root_hash.clone_from(&verity);
-                slots.slots[target_idx].boot_attempts_remaining = 3;
-                slots.staged_slot = slots.slots[target_idx].slot;
-                slots.staged_saga_id = None;
-                Ok(())
-            },
-        };
-        let mut ctx = None;
+        let st = Arc::clone(&self.state);
         let outcome = self
             .state
             .saga_runner
-            .execute("stage_update", &[&step], &mut ctx)
+            .execute_blocking(move |runner| {
+                let step = PersistSlotMutationStep {
+                    name: "write_staged_slot_metadata",
+                    state: st,
+                    mutate: move |slots: &mut SlotState| {
+                        let target_idx = slot_index(opposite_slot(slots.active_slot));
+                        slots.slots[target_idx].bootable = true;
+                        slots.slots[target_idx].os_version.clone_from(&version);
+                        slots.slots[target_idx].verity_root_hash.clone_from(&verity);
+                        slots.slots[target_idx].boot_attempts_remaining = 3;
+                        slots.staged_slot = slots.slots[target_idx].slot;
+                        slots.staged_saga_id = None;
+                        Ok(())
+                    },
+                };
+                let mut ctx = None;
+                runner.execute("stage_update", &[&step], &mut ctx)
+            })
+            .await
             .map_err(|e| Status::internal(e.to_string()))?;
         if let Some(cause) = outcome.failure_cause {
             return Err(Status::failed_precondition(cause));
@@ -199,39 +203,42 @@ impl PisasuService for PisasudUpdateService {
         }
         let expected_saga = req.saga_id.trim().to_owned();
 
-        let step = PersistSlotMutationStep {
-            name: "switch_active_slot_next_boot",
-            state: &self.state,
-            mutate: move |slots: &mut SlotState| {
-                if slots.staged_slot == 0 {
-                    return Err("no staged update pending commit".to_owned());
-                }
-                if !expected_saga.is_empty()
-                    && slots.staged_saga_id.as_deref() != Some(&expected_saga)
-                {
-                    return Err(format!("staged saga_id mismatch: '{expected_saga}'"));
-                }
-                let target_slot = slots.staged_slot;
-                let target_idx = slot_index(target_slot);
-                if !slots.slots[target_idx].bootable {
-                    return Err("target slot is not staged/bootable".to_owned());
-                }
-                for entry in &mut slots.slots {
-                    entry.active = entry.slot == target_slot;
-                }
-                slots.active_slot = target_slot;
-                slots.staged_slot = 0;
-                slots.staged_saga_id = None;
-                slots.boot_confirmed = false;
-                Ok(())
-            },
-        };
-
-        let mut ctx = None;
+        let st = Arc::clone(&self.state);
         let outcome = self
             .state
             .saga_runner
-            .execute("commit_update", &[&step], &mut ctx)
+            .execute_blocking(move |runner| {
+                let step = PersistSlotMutationStep {
+                    name: "switch_active_slot_next_boot",
+                    state: st,
+                    mutate: move |slots: &mut SlotState| {
+                        if slots.staged_slot == 0 {
+                            return Err("no staged update pending commit".to_owned());
+                        }
+                        if !expected_saga.is_empty()
+                            && slots.staged_saga_id.as_deref() != Some(&expected_saga)
+                        {
+                            return Err(format!("staged saga_id mismatch: '{expected_saga}'"));
+                        }
+                        let target_slot = slots.staged_slot;
+                        let target_idx = slot_index(target_slot);
+                        if !slots.slots[target_idx].bootable {
+                            return Err("target slot is not staged/bootable".to_owned());
+                        }
+                        for entry in &mut slots.slots {
+                            entry.active = entry.slot == target_slot;
+                        }
+                        slots.active_slot = target_slot;
+                        slots.staged_slot = 0;
+                        slots.staged_saga_id = None;
+                        slots.boot_confirmed = false;
+                        Ok(())
+                    },
+                };
+                let mut ctx = None;
+                runner.execute("commit_update", &[&step], &mut ctx)
+            })
+            .await
             .map_err(|e| Status::internal(e.to_string()))?;
         if let Some(cause) = outcome.failure_cause {
             return Err(Status::failed_precondition(cause));
@@ -263,42 +270,45 @@ impl PisasuService for PisasudUpdateService {
         let req = request.into_inner();
         let reason = (!req.reason.trim().is_empty()).then_some(req.reason);
 
-        let step = PersistSlotMutationStep {
-            name: "rollback_active_slot",
-            state: &self.state,
-            mutate: move |slots: &mut SlotState| {
-                slots.last_rollback_reason.clone_from(&reason);
-                if slots.staged_slot != 0 {
-                    // Abort uncommitted staging: clear staged slot without flipping active_slot!
-                    let staged_idx = slot_index(slots.staged_slot);
-                    slots.slots[staged_idx].bootable = false;
-                    slots.slots[staged_idx].os_version.clear();
-                    slots.slots[staged_idx].verity_root_hash.clear();
-                    slots.slots[staged_idx].boot_attempts_remaining = 0;
-                    slots.staged_slot = 0;
-                    slots.staged_saga_id = None;
-                    return Ok(());
-                }
-
-                let target_slot = opposite_slot(slots.active_slot);
-                let target_idx = slot_index(target_slot);
-                if !slots.slots[target_idx].bootable {
-                    return Err("previous slot is not bootable".to_owned());
-                }
-                for entry in &mut slots.slots {
-                    entry.active = entry.slot == target_slot;
-                }
-                slots.active_slot = target_slot;
-                slots.boot_confirmed = true;
-                Ok(())
-            },
-        };
-
-        let mut ctx = None;
+        let st = Arc::clone(&self.state);
         let outcome = self
             .state
             .saga_runner
-            .execute("rollback_update", &[&step], &mut ctx)
+            .execute_blocking(move |runner| {
+                let step = PersistSlotMutationStep {
+                    name: "rollback_active_slot",
+                    state: st,
+                    mutate: move |slots: &mut SlotState| {
+                        slots.last_rollback_reason.clone_from(&reason);
+                        if slots.staged_slot != 0 {
+                            // Abort uncommitted staging: clear staged slot without flipping active_slot!
+                            let staged_idx = slot_index(slots.staged_slot);
+                            slots.slots[staged_idx].bootable = false;
+                            slots.slots[staged_idx].os_version.clear();
+                            slots.slots[staged_idx].verity_root_hash.clear();
+                            slots.slots[staged_idx].boot_attempts_remaining = 0;
+                            slots.staged_slot = 0;
+                            slots.staged_saga_id = None;
+                            return Ok(());
+                        }
+
+                        let target_slot = opposite_slot(slots.active_slot);
+                        let target_idx = slot_index(target_slot);
+                        if !slots.slots[target_idx].bootable {
+                            return Err("previous slot is not bootable".to_owned());
+                        }
+                        for entry in &mut slots.slots {
+                            entry.active = entry.slot == target_slot;
+                        }
+                        slots.active_slot = target_slot;
+                        slots.boot_confirmed = true;
+                        Ok(())
+                    },
+                };
+                let mut ctx = None;
+                runner.execute("rollback_update", &[&step], &mut ctx)
+            })
+            .await
             .map_err(|e| Status::internal(e.to_string()))?;
         if let Some(cause) = outcome.failure_cause {
             return Err(Status::failed_precondition(cause));
@@ -324,25 +334,28 @@ impl PisasuService for PisasudUpdateService {
         let req = request.into_inner();
         let notes = (!req.notes.trim().is_empty()).then_some(req.notes);
 
-        let step = PersistSlotMutationStep {
-            name: "mark_slot_boot_confirmed",
-            state: &self.state,
-            mutate: move |slots: &mut SlotState| {
-                slots.boot_confirmed = true;
-                slots.last_health_notes.clone_from(&notes);
-                let idx = slot_index(slots.active_slot);
-                slots.slots[idx].boot_attempts_remaining = 3;
-                slots.slots[idx].active = true;
-                slots.slots[idx].bootable = true;
-                Ok(())
-            },
-        };
-
-        let mut ctx = None;
+        let st = Arc::clone(&self.state);
         let outcome = self
             .state
             .saga_runner
-            .execute("confirm_boot_health", &[&step], &mut ctx)
+            .execute_blocking(move |runner| {
+                let step = PersistSlotMutationStep {
+                    name: "mark_slot_boot_confirmed",
+                    state: st,
+                    mutate: move |slots: &mut SlotState| {
+                        slots.boot_confirmed = true;
+                        slots.last_health_notes.clone_from(&notes);
+                        let idx = slot_index(slots.active_slot);
+                        slots.slots[idx].boot_attempts_remaining = 3;
+                        slots.slots[idx].active = true;
+                        slots.slots[idx].bootable = true;
+                        Ok(())
+                    },
+                };
+                let mut ctx = None;
+                runner.execute("confirm_boot_health", &[&step], &mut ctx)
+            })
+            .await
             .map_err(|e| Status::internal(e.to_string()))?;
         if let Some(cause) = outcome.failure_cause {
             return Err(Status::failed_precondition(cause));
@@ -369,7 +382,8 @@ impl PisasuService for PisasudUpdateService {
         let record = self
             .state
             .saga_runner
-            .get_record(&saga_id)
+            .get_record_async(saga_id.clone())
+            .await
             .map_err(|e| Status::internal(e.to_string()))?
             .ok_or_else(|| Status::not_found(format!("unknown saga_id '{saga_id}'")))?;
 

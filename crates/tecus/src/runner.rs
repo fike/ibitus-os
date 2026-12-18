@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Forward execution and reverse compensation runner for `tecus` sagas.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::SagaError;
@@ -78,6 +78,14 @@ impl SagaRunner {
         let mut succeeded: Vec<&dyn SagaStep<C>> = Vec::with_capacity(steps.len());
 
         for &step in steps {
+            seq += 1;
+            self.store.append(SagaEvent::new(
+                saga_id.clone(),
+                seq,
+                SagaEventKind::StepStarted {
+                    step: step.name().to_owned(),
+                },
+            ))?;
             match step.execute(ctx) {
                 Ok(()) => {
                     seq += 1;
@@ -174,25 +182,49 @@ impl SagaRunner {
         })
     }
 
-    /// Replays the WAL to recover any sagas left in `Running` or `Compensating` after a crash,
-    /// compensating remaining completed steps in reverse order.
+    /// Replays the WAL deterministically (first-seen WAL order) to recover sagas left in
+    /// `Running` or `Compensating` after a crash, compensating completed and in-flight steps.
     pub fn recover_incomplete<C>(
         &self,
         registry: &HashMap<&str, &dyn SagaStep<C>>,
         ctx: &mut C,
     ) -> Result<Vec<SagaId>, SagaError> {
         let events = self.store.load_events()?;
-        let records = reconstruct_records(&events);
+        let mut records = reconstruct_records(&events);
+        let mut ordered_ids = Vec::with_capacity(records.len());
+        let mut seen = HashSet::with_capacity(records.len());
+        for ev in &events {
+            if seen.insert(ev.saga_id.clone()) {
+                ordered_ids.push(ev.saga_id.clone());
+            }
+        }
         let mut recovered = Vec::new();
 
-        for record in records.into_values() {
+        for id in ordered_ids {
+            let Some(record) = records.remove(&id) else {
+                continue;
+            };
             if !matches!(record.state, SagaState::Running | SagaState::Compensating) {
                 continue;
             }
 
+            let mut already_compensated: HashMap<&str, usize> = HashMap::new();
+            for done_step in &record.compensated_steps {
+                *already_compensated.entry(done_step.as_str()).or_insert(0) += 1;
+            }
+
+            let steps_to_undo: Vec<&String> = record
+                .completed_steps
+                .iter()
+                .chain(record.in_flight_steps.iter())
+                .collect();
+
             let mut seq = record.last_seq;
-            for step_name in record.completed_steps.iter().rev() {
-                if record.compensated_steps.contains(step_name) {
+            for step_name in steps_to_undo.into_iter().rev() {
+                if let Some(count) = already_compensated.get_mut(step_name.as_str())
+                    && *count > 0
+                {
+                    *count -= 1;
                     continue;
                 }
                 let step = registry
@@ -247,6 +279,28 @@ impl SagaRunner {
         }
 
         Ok(recovered)
+    }
+
+    /// Executes a synchronous closure referencing a cloned `SagaRunner` on Tokio's blocking pool
+    /// so `fsync` (`sync_data`) WAL operations never stall async reactor worker threads.
+    pub async fn execute_blocking<F, R>(&self, f: F) -> Result<R, SagaError>
+    where
+        F: FnOnce(&SagaRunner) -> Result<R, SagaError> + Send + 'static,
+        R: Send + 'static,
+    {
+        let runner = self.clone();
+        tokio::task::spawn_blocking(move || f(&runner))
+            .await
+            .map_err(|e| {
+                SagaError::Io(std::io::Error::other(format!(
+                    "blocking saga task join error: {e}"
+                )))
+            })?
+    }
+
+    /// Reads the reconstructed record for `saga_id` on Tokio's blocking pool.
+    pub async fn get_record_async(&self, saga_id: SagaId) -> Result<Option<SagaRecord>, SagaError> {
+        self.execute_blocking(move |r| r.get_record(&saga_id)).await
     }
 }
 
@@ -503,18 +557,16 @@ mod tests {
         let dir = tempdir().unwrap();
         let corrupt_path = dir.path().join("corrupt.jsonl");
         std::fs::write(&corrupt_path, "not-json\n{\"schema_version\":1}\n").unwrap();
-        let store = JsonlSagaStore::open(&corrupt_path).unwrap();
         assert!(matches!(
-            store.load_events(),
+            JsonlSagaStore::open(&corrupt_path),
             Err(SagaError::WalCorruption { line: 1, .. })
         ));
 
         // Corrupt final line WITH trailing newline must NOT be treated as an uncommitted torn tail.
         let committed_bad = dir.path().join("committed-bad.jsonl");
         std::fs::write(&committed_bad, "{\"schema_version\":1,\"corrupt\":true}\n").unwrap();
-        let store_bad = JsonlSagaStore::open(&committed_bad).unwrap();
         assert!(matches!(
-            store_bad.load_events(),
+            JsonlSagaStore::open(&committed_bad),
             Err(SagaError::WalCorruption { line: 1, .. })
         ));
 
@@ -529,10 +581,137 @@ mod tests {
         ev.schema_version = SCHEMA_VERSION + 99;
         let line = format!("{}\n", serde_json::to_string(&ev).unwrap());
         std::fs::write(&future_path, line).unwrap();
-        let store_future = JsonlSagaStore::open(&future_path).unwrap();
         assert!(matches!(
-            store_future.load_events(),
+            JsonlSagaStore::open(&future_path),
             Err(SagaError::WalCorruption { line: 1, .. })
         ));
+    }
+
+    #[test]
+    fn compensates_in_flight_step_started_duplicates_and_deterministic_order() {
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("inflight-dup.jsonl");
+        let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
+
+        // Saga 1 crashed after StepStarted (before StepSucceeded), plus duplicate step names.
+        let s1 = SagaId::from_string("SAGA-1-INFLIGHT");
+        for (seq, event) in [
+            (
+                1,
+                SagaEventKind::Started {
+                    saga_name: "upgrade".to_owned(),
+                },
+            ),
+            (
+                2,
+                SagaEventKind::StepStarted {
+                    step: "apply".to_owned(),
+                },
+            ),
+            (
+                3,
+                SagaEventKind::StepSucceeded {
+                    step: "apply".to_owned(),
+                },
+            ),
+            (
+                4,
+                SagaEventKind::StepStarted {
+                    step: "apply".to_owned(),
+                },
+            ),
+        ] {
+            store
+                .append(SagaEvent::new(s1.clone(), seq, event))
+                .unwrap();
+        }
+        // Saga 2 crashed with verify completed.
+        let s2 = SagaId::from_string("SAGA-2-SECOND");
+        store
+            .append(SagaEvent::new(
+                s2.clone(),
+                1,
+                SagaEventKind::Started {
+                    saga_name: "upgrade".to_owned(),
+                },
+            ))
+            .unwrap();
+        store
+            .append(SagaEvent::new(
+                s2.clone(),
+                2,
+                SagaEventKind::StepSucceeded {
+                    step: "verify".to_owned(),
+                },
+            ))
+            .unwrap();
+
+        let step_apply = NamedStep("apply");
+        let step_verify = NamedStep("verify");
+        let mut reg: HashMap<&str, &dyn SagaStep<TestCtx>> = HashMap::new();
+        reg.insert("apply", &step_apply);
+        reg.insert("verify", &step_verify);
+
+        let runner = SagaRunner::new(store);
+        let mut ctx = TestCtx::default();
+        let recovered = runner.recover_incomplete(&reg, &mut ctx).unwrap();
+        // Deterministic WAL appearance order: SAGA-1 first, SAGA-2 second, and both "apply" instances compensated.
+        assert_eq!(recovered, vec![s1, s2]);
+        assert_eq!(ctx.log, vec!["undo:apply", "undo:apply", "undo:verify"]);
+    }
+
+    #[test]
+    fn concurrent_append_and_load_events_never_fail_under_b5_contention() {
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("concurrent.jsonl");
+        let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
+
+        let writer_store = Arc::clone(&store);
+        let writer = std::thread::spawn(move || {
+            for idx in 1..=40u64 {
+                writer_store
+                    .append(SagaEvent::new(
+                        SagaId::from_string("CONCURRENT-SAGA"),
+                        idx,
+                        SagaEventKind::StepSucceeded {
+                            step: format!("s{idx}"),
+                        },
+                    ))
+                    .unwrap();
+            }
+        });
+        let reader_store = Arc::clone(&store);
+        let reader = std::thread::spawn(move || {
+            let mut last_len = 0usize;
+            for _ in 0..40 {
+                let events = reader_store.load_events().unwrap();
+                assert!(events.len() >= last_len);
+                last_len = events.len();
+            }
+        });
+        writer.join().unwrap();
+        reader.join().unwrap();
+        assert_eq!(store.load_events().unwrap().len(), 40);
+    }
+
+    #[tokio::test]
+    async fn blocking_saga_helpers_execute_off_reactor_thread() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(JsonlSagaStore::open(dir.path().join("async.jsonl")).unwrap());
+        let runner = SagaRunner::new(store);
+        let outcome = runner
+            .execute_blocking(|r| {
+                let step = NamedStep("async_step");
+                let mut ctx = TestCtx::default();
+                r.execute("async_saga", &[&step], &mut ctx)
+            })
+            .await
+            .unwrap();
+        let loaded = runner
+            .get_record_async(outcome.saga_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.state, SagaState::Completed);
     }
 }

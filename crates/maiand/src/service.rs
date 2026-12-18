@@ -18,7 +18,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 use crate::bundle::{CHUNK_SIZE_BYTES, UstarArchiveBuilder, sanitize_text, sha256_prefix};
-use crate::kmsg::{read_audit_events, read_kmsg_tail};
+use crate::kmsg::{KmsgReader, read_audit_events, read_kmsg_tail};
 use crate::procfs::{InspectIoError, list_processes, read_cgroup_stats};
 
 /// Shared host paths inspected by `maiand`.
@@ -95,30 +95,34 @@ impl InspectService for MaiandServiceImpl {
     ) -> Result<Response<Self::StreamKernelLogsStream>, Status> {
         let req = request.into_inner();
         let tail = usize::try_from(req.tail_lines).unwrap_or(100);
-        let initial = read_kmsg_tail(&self.cfg.kmsg_path, tail).map_err(Status::internal)?;
+        let mut reader = KmsgReader::open(&self.cfg.kmsg_path).map_err(Status::internal)?;
+        let initial = reader.drain_available(tail).map_err(Status::internal)?;
         let follow = req.follow;
-        let kmsg_path = self.cfg.kmsg_path.clone();
 
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
-            let mut emitted = 0usize;
             for entry in initial {
-                emitted += 1;
                 if tx.send(Ok(entry)).await.is_err() {
                     return;
                 }
             }
             if follow {
-                for _ in 0..30 {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    if let Ok(all) = read_kmsg_tail(&kmsg_path, 0)
-                        && all.len() > emitted
-                    {
-                        for entry in &all[emitted..] {
-                            emitted += 1;
-                            if tx.send(Ok(entry.clone())).await.is_err() {
-                                return;
+                loop {
+                    tokio::select! {
+                        () = tx.closed() => return,
+                        () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
+                    match reader.drain_available(0) {
+                        Ok(entries) => {
+                            for entry in entries {
+                                if tx.send(Ok(entry)).await.is_err() {
+                                    return;
+                                }
                             }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(Status::internal(err))).await;
+                            return;
                         }
                     }
                 }
@@ -160,7 +164,14 @@ impl InspectService for MaiandServiceImpl {
         &self,
         request: Request<GenerateSupportBundleRequest>,
     ) -> Result<Response<Self::GenerateSupportBundleStream>, Status> {
+        let allow_unsanitized = request
+            .metadata()
+            .get("x-ibitus-allow-unsanitized")
+            .and_then(|v| v.to_str().ok())
+            == Some("true");
         let req = request.into_inner();
+        // Fail closed: redact unless the gateway explicitly granted `InspectExportUnsanitized`.
+        let sanitize = req.sanitize_secrets || !allow_unsanitized;
         let processes = list_processes(&self.cfg.proc_root, &req.cotis_id).map_err(map_io_err)?;
         let kmsg_lines = read_kmsg_tail(&self.cfg.kmsg_path, 200).unwrap_or_default();
         let lsm_events = read_audit_events(&self.cfg.audit_log_path, &req.cotis_id, false);
@@ -195,7 +206,7 @@ impl InspectService for MaiandServiceImpl {
             })
             .collect();
 
-        let (proc_out, kmsg_out, lsm_out) = if req.sanitize_secrets {
+        let (proc_out, kmsg_out, lsm_out) = if sanitize {
             (
                 sanitize_text(&proc_json),
                 sanitize_text(&kmsg_text),
@@ -206,9 +217,15 @@ impl InspectService for MaiandServiceImpl {
         };
 
         let mut archive = UstarArchiveBuilder::new();
-        archive.add_file("ibitus-bundle/processes.json", proc_out.as_bytes());
-        archive.add_file("ibitus-bundle/kernel-kmsg.log", kmsg_out.as_bytes());
-        archive.add_file("ibitus-bundle/lsm-audit.log", lsm_out.as_bytes());
+        archive
+            .add_file("ibitus-bundle/processes.json", proc_out.as_bytes())
+            .map_err(Status::internal)?;
+        archive
+            .add_file("ibitus-bundle/kernel-kmsg.log", kmsg_out.as_bytes())
+            .map_err(Status::internal)?;
+        archive
+            .add_file("ibitus-bundle/lsm-audit.log", lsm_out.as_bytes())
+            .map_err(Status::internal)?;
         let tar_bytes = archive.finish();
         let bundle_id = format!("bundle-{}", sha256_prefix(&tar_bytes));
 
@@ -267,7 +284,9 @@ struct SerializableProc<'a> {
 
 fn map_io_err(err: InspectIoError) -> Status {
     match err {
-        InspectIoError::InvalidCotisId(_) => Status::invalid_argument(err.to_string()),
+        InspectIoError::InvalidCotisId(_) | InspectIoError::UnsafePath(_) => {
+            Status::invalid_argument(err.to_string())
+        }
         InspectIoError::CgroupNotFound(_) => Status::not_found(err.to_string()),
         InspectIoError::Io(_) => Status::internal(err.to_string()),
     }

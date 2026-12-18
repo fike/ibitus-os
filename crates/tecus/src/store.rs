@@ -89,6 +89,11 @@ pub enum SagaEventKind {
         /// Logical name of the saga workflow.
         saga_name: String,
     },
+    /// A forward step is about to begin execution (`step` intent persisted before side effects).
+    StepStarted {
+        /// Name of the step about to execute.
+        step: String,
+    },
     /// A forward step succeeded.
     StepSucceeded {
         /// Name of the step that completed.
@@ -157,6 +162,8 @@ pub struct SagaRecord {
     pub state: SagaState,
     /// Ordered list of forward steps that succeeded.
     pub completed_steps: Vec<String>,
+    /// Forward steps started in the WAL without a matching succeeded/failed event.
+    pub in_flight_steps: Vec<String>,
     /// Ordered list of steps whose compensation succeeded.
     pub compensated_steps: Vec<String>,
     /// Last recorded error, if any.
@@ -187,6 +194,7 @@ pub fn reconstruct_records(events: &[SagaEvent]) -> HashMap<SagaId, SagaRecord> 
                 saga_name: String::new(),
                 state: SagaState::Running,
                 completed_steps: Vec::new(),
+                in_flight_steps: Vec::new(),
                 compensated_steps: Vec::new(),
                 last_error: None,
                 last_seq: entry.seq,
@@ -197,11 +205,21 @@ pub fn reconstruct_records(events: &[SagaEvent]) -> HashMap<SagaId, SagaRecord> 
             SagaEventKind::Started { saga_name } => {
                 rec.saga_name.clone_from(saga_name);
                 rec.state = SagaState::Running;
+                rec.in_flight_steps.clear();
+            }
+            SagaEventKind::StepStarted { step } => {
+                rec.in_flight_steps.push(step.clone());
             }
             SagaEventKind::StepSucceeded { step } => {
+                if let Some(pos) = rec.in_flight_steps.iter().rposition(|s| s == step) {
+                    rec.in_flight_steps.remove(pos);
+                }
                 rec.completed_steps.push(step.clone());
             }
             SagaEventKind::StepFailed { step, error } => {
+                if let Some(pos) = rec.in_flight_steps.iter().rposition(|s| s == step) {
+                    rec.in_flight_steps.remove(pos);
+                }
                 rec.state = SagaState::Compensating;
                 rec.last_error = Some(format!("{step}: {error}"));
             }
@@ -213,6 +231,7 @@ pub fn reconstruct_records(events: &[SagaEvent]) -> HashMap<SagaId, SagaRecord> 
                 rec.last_error = Some(format!("compensate {step}: {error}"));
             }
             SagaEventKind::Finished { final_state } => {
+                rec.in_flight_steps.clear();
                 rec.state = *final_state;
             }
         }
@@ -270,7 +289,8 @@ impl JsonlSagaStore {
         }
         let _ = OpenOptions::new().create(true).append(true).open(&path)?;
 
-        if let Ok((_, Some(truncate_offset))) = scan_wal(&path) {
+        let (_, torn_offset) = scan_wal(&path)?;
+        if let Some(truncate_offset) = torn_offset {
             let file = OpenOptions::new().write(true).open(&path)?;
             file.set_len(truncate_offset)?;
             file.sync_data()?;
@@ -311,6 +331,10 @@ impl SagaStore for JsonlSagaStore {
     }
 
     fn load_events(&self) -> Result<Vec<SagaEvent>, SagaError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| SagaError::Io(std::io::Error::other("WAL write lock poisoned")))?;
         scan_wal(&self.path).map(|(events, _)| events)
     }
 }
@@ -360,4 +384,48 @@ fn scan_wal(path: &Path) -> Result<(Vec<SagaEvent>, Option<u64>), SagaError> {
     }
 
     Ok((events, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_failed_clears_matching_in_flight_step() {
+        let id = SagaId::from_string("S-FAIL");
+        let events = vec![
+            SagaEvent::new(
+                id.clone(),
+                1,
+                SagaEventKind::Started {
+                    saga_name: "u".to_owned(),
+                },
+            ),
+            SagaEvent::new(
+                id.clone(),
+                2,
+                SagaEventKind::StepStarted {
+                    step: "s1".to_owned(),
+                },
+            ),
+            SagaEvent::new(
+                id.clone(),
+                3,
+                SagaEventKind::StepStarted {
+                    step: "s2".to_owned(),
+                },
+            ),
+            SagaEvent::new(
+                id.clone(),
+                4,
+                SagaEventKind::StepFailed {
+                    step: "s2".to_owned(),
+                    error: "boom".to_owned(),
+                },
+            ),
+        ];
+        let records = reconstruct_records(&events);
+        let rec = records.get(&id).unwrap();
+        assert_eq!(rec.in_flight_steps, vec!["s1".to_owned()]);
+    }
 }

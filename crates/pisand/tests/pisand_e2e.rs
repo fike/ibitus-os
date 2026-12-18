@@ -53,7 +53,7 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
     });
 
     let mut state = PisanState::new(dir.path(), mock_nl).unwrap();
-    state.sys_net_root = sys_net;
+    state.sys_net_root = sys_net.clone();
     state.bpf_root = dir.path().join("bpf");
     let state = Arc::new(state);
 
@@ -83,7 +83,11 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
         .into_inner()
         .interface
         .unwrap();
-    assert_eq!(configured.cidr_addrs, vec!["10.42.0.10/24"]);
+    assert_eq!(configured.mtu, 1420);
+    assert_eq!(
+        configured.cidr_addrs,
+        vec!["10.0.2.15/24".to_owned(), "10.42.0.10/24".to_owned()]
+    );
 
     assert_eq!(
         client
@@ -101,6 +105,32 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
     assert_eq!(
         client
             .configure_interface(ConfigureInterfaceRequest {
+                name: "eth0".to_owned(),
+                mtu: 0,
+                cidr_addrs: vec![],
+                vlan_id: 5000,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        client
+            .configure_interface(ConfigureInterfaceRequest {
+                name: "eth0".to_owned(),
+                mtu: 0,
+                cidr_addrs: vec![],
+                vlan_id: 100,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unimplemented
+    );
+    assert_eq!(
+        client
+            .configure_interface(ConfigureInterfaceRequest {
                 name: "eth99".to_owned(),
                 mtu: 1500,
                 cidr_addrs: vec![],
@@ -113,7 +143,8 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
     );
 
     let pubkey = STANDARD.encode([9u8; 32]);
-    let wg_ok = client
+    // Without a kernel WireGuard device in sysfs, `configured` and `wireguard_active` stay false.
+    let wg_absent = client
         .configure_wire_guard_peer(ConfigureWireGuardPeerRequest {
             interface_name: "wg0".to_owned(),
             peer_public_key_b64: pubkey.clone(),
@@ -124,8 +155,34 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
         .await
         .unwrap()
         .into_inner();
-    assert!(wg_ok.configured);
-    // Update existing peer entry idempotently.
+    assert!(!wg_absent.configured);
+    let mesh_absent = client
+        .get_mesh_status(GetMeshStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!mesh_absent.wireguard_active);
+    assert_eq!(mesh_absent.active_peers, 0);
+
+    // Seed synthetic WireGuard sysfs device in down state (`flags=0x80`): still inactive.
+    let wg0 = sys_net.join("wg0");
+    fs::create_dir_all(&wg0).unwrap();
+    fs::write(wg0.join("ifindex"), "3\n").unwrap();
+    fs::write(wg0.join("mtu"), "1420\n").unwrap();
+    fs::write(wg0.join("operstate"), "unknown\n").unwrap();
+    fs::write(wg0.join("flags"), "0x80\n").unwrap();
+    fs::write(wg0.join("uevent"), "DEVTYPE=wireguard\n").unwrap();
+    assert!(
+        !client
+            .get_mesh_status(GetMeshStatusRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .wireguard_active
+    );
+
+    // Bring wg0 UP (`flags=0x91`) and re-configure peer idempotently.
+    fs::write(wg0.join("flags"), "0x91\n").unwrap();
     assert!(
         client
             .configure_wire_guard_peer(ConfigureWireGuardPeerRequest {
@@ -141,49 +198,50 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
             .configured
     );
 
-    // Reject malformed WireGuard key, bad endpoint, and bad CIDR.
-    assert_eq!(
-        client
-            .configure_wire_guard_peer(ConfigureWireGuardPeerRequest {
-                interface_name: "wg0".to_owned(),
-                peer_public_key_b64: "invalid-key".to_owned(),
-                endpoint: "198.51.100.10:51820".to_owned(),
-                allowed_ips: vec![],
-                persistent_keepalive_secs: 0,
-            })
-            .await
-            .unwrap_err()
-            .code(),
-        Code::InvalidArgument
-    );
-    assert_eq!(
-        client
-            .configure_wire_guard_peer(ConfigureWireGuardPeerRequest {
-                interface_name: "wg0".to_owned(),
-                peer_public_key_b64: STANDARD.encode([8u8; 32]),
-                endpoint: "missing-port".to_owned(),
-                allowed_ips: vec![],
-                persistent_keepalive_secs: 0,
-            })
-            .await
-            .unwrap_err()
-            .code(),
-        Code::InvalidArgument
-    );
-    assert_eq!(
-        client
-            .configure_wire_guard_peer(ConfigureWireGuardPeerRequest {
-                interface_name: "wg0".to_owned(),
-                peer_public_key_b64: STANDARD.encode([8u8; 32]),
-                endpoint: "198.51.100.12:51820".to_owned(),
-                allowed_ips: vec!["not-a-cidr".to_owned()],
-                persistent_keepalive_secs: 0,
-            })
-            .await
-            .unwrap_err()
-            .code(),
-        Code::InvalidArgument
-    );
+    // Reject A2.7 inputs: all-zero key, whitespace-padded key, `..` iface, `:` endpoint, missing port, bad CIDR.
+    for (iface, key, endpoint, cidrs) in [
+        (
+            "wg0",
+            STANDARD.encode([0u8; 32]),
+            "198.51.100.10:51820",
+            vec![],
+        ),
+        (
+            "wg0",
+            format!(" {} ", STANDARD.encode([8u8; 32])),
+            "198.51.100.10:51820",
+            vec![],
+        ),
+        (
+            "..",
+            STANDARD.encode([8u8; 32]),
+            "198.51.100.10:51820",
+            vec![],
+        ),
+        ("wg0", STANDARD.encode([8u8; 32]), ":", vec![]),
+        ("wg0", STANDARD.encode([8u8; 32]), "missing-port", vec![]),
+        (
+            "wg0",
+            STANDARD.encode([8u8; 32]),
+            "198.51.100.12:51820",
+            vec!["not-a-cidr"],
+        ),
+    ] {
+        assert_eq!(
+            client
+                .configure_wire_guard_peer(ConfigureWireGuardPeerRequest {
+                    interface_name: iface.to_owned(),
+                    peer_public_key_b64: key,
+                    endpoint: endpoint.to_owned(),
+                    allowed_ips: cidrs.into_iter().map(str::to_owned).collect(),
+                    persistent_keepalive_secs: 0,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+    }
 
     let mesh = client
         .get_mesh_status(GetMeshStatusRequest {})
