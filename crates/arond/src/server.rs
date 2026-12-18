@@ -67,6 +67,11 @@ pub struct ArondArgs {
     #[arg(long, default_value_t = 0)]
     pub simulated_skew_micros: i64,
 
+    /// Allow valid RTC wall-clock (>= 2024-01-01) when kernel adjtimex reports initial STA_UNSYNC
+    /// (explicit pre-v0.2.0 / offline VM harness opt-in until ntpd-rs ships; disabled by default).
+    #[arg(long, default_value_t = false)]
+    pub allow_unsynced_rtc: bool,
+
     /// Allowed `SO_PEERCRED` peer UID(s) permitted to connect (defaults to current UID when empty).
     #[arg(long = "allowed-peer-uid")]
     pub allowed_peer_uids: Vec<u32>,
@@ -184,6 +189,7 @@ pub async fn run_cli(args: ArondArgs) -> Result<(), String> {
     let tpm = Arc::new(LinuxTpmrmDevice::new(&args.tpmrm));
     let clock = Arc::new(SystemClockProbe {
         simulated_offset_micros: args.simulated_skew_micros,
+        require_kernel_sync: !args.allow_unsynced_rtc,
         ..SystemClockProbe::default()
     });
     let mut state = AronState::new(
@@ -256,6 +262,12 @@ mod tests {
         let parsed = ArondArgs::try_parse_from(["arond"]).unwrap();
         assert_eq!(parsed.uds, PathBuf::from("/run/ibitus/arond.sock"));
         assert_eq!(parsed.socket_mode, "0600");
+        assert!(!parsed.allow_unsynced_rtc);
+        assert!(
+            ArondArgs::try_parse_from(["arond", "--allow-unsynced-rtc"])
+                .unwrap()
+                .allow_unsynced_rtc
+        );
 
         let dir = tempdir().unwrap();
         let bad = ArondArgs {
@@ -268,6 +280,7 @@ mod tests {
             node_id: "node-01".to_owned(),
             spire_endpoint: vec![],
             simulated_skew_micros: 0,
+            allow_unsynced_rtc: false,
             allowed_peer_uids: vec![],
             gateway_peer_uids: vec![],
             socket_mode: "0600".to_owned(),
