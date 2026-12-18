@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Cedar default-deny Policy Enforcement Point (PEP) and denial audit logger for `oquenad`.
+//! Cedar default-deny Policy Enforcement Point (PEP) and bounded locked denial audit logger for `oquenad`.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use ibitus_cotis_rt::{DEFAULT_AUDIT_LOG_MAX_BYTES, append_bounded_jsonl, now_unix_ms};
 use quatiara::policy::{Action, PolicyEvaluator, RequestContext, TargetResource};
 use serde::Serialize;
 use tonic::{Extensions, Status};
@@ -40,8 +38,8 @@ pub fn authorize_request(
     )
 }
 
-/// Extracts the verified mTLS `PeerIdentity` and enforces `action` on `target` with explicit
-/// `RequestContext`, optionally emitting denied authorization decisions to `audit_log`.
+/// Extracts the verified mTLS `PeerIdentity` and enforces exact trust-domain equality + `action`
+/// on `target` with explicit `RequestContext`, logging denials to `audit_log` under `flock(2)`.
 pub fn authorize_request_with_context(
     evaluator: &PolicyEvaluator,
     extensions: &Extensions,
@@ -53,6 +51,20 @@ pub fn authorize_request_with_context(
     let peer = extensions
         .get::<PeerIdentity>()
         .ok_or_else(|| Status::unauthenticated("missing verified SPIFFE mTLS peer identity"))?;
+
+    let target_td = match target {
+        TargetResource::Node { trust_domain, .. } | TargetResource::Cotis { trust_domain, .. } => {
+            trust_domain.as_str()
+        }
+    };
+    if peer.spiffe_id.trust_domain() != target_td {
+        let detail = format!(
+            "cross-trust-domain SPIFFE principal '{}' denied for node trust domain '{target_td}'",
+            peer.spiffe_id
+        );
+        record_cedar_denial(audit_log, target, action, &detail);
+        return Err(Status::permission_denied(detail));
+    }
 
     let decision = evaluator
         .authorize(&peer.spiffe_id, &peer.roles, action, target, ctx)
@@ -79,32 +91,18 @@ fn record_cedar_denial(
     let Some(path) = audit_log else {
         return;
     };
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
-    }
     let target_id = match target {
         TargetResource::Node { id, .. } | TargetResource::Cotis { id, .. } => id.clone(),
     };
-    let ts = u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX);
     let rec = CedarAuditEntry {
-        timestamp_unix_ms: ts,
+        timestamp_unix_ms: now_unix_ms(),
         cotis_id: target_id,
         hook: "oquenad.cedar",
         action: format!("{action:?}"),
         allowed: false,
         detail,
     };
-    if let Ok(line) = serde_json::to_string(&rec)
-        && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
-    {
-        let _ = writeln!(file, "{line}");
+    if let Ok(line) = serde_json::to_string(&rec) {
+        let _ = append_bounded_jsonl(path, &line, DEFAULT_AUDIT_LOG_MAX_BYTES);
     }
 }

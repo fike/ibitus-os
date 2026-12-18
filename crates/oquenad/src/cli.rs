@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! CLI configuration parsing and startup orchestration for `oquenad`.
+//! CLI configuration parsing, `SIGHUP` certificate reload, and startup orchestration for `oquenad`.
 
 use std::fs;
 use std::net::SocketAddr;
@@ -7,13 +7,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
+use ibitus_cotis_rt::{bind_secure_uds, parse_socket_mode, shutdown_signal};
 use tecus::{JsonlSagaStore, SagaRunner};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
 
 use crate::backend::BackendEndpoints;
 use crate::server::{serve_tcp, serve_uds};
 use crate::service::{NodeState, TelemetryMode};
-use crate::tls::build_mtls_server_config;
+use crate::tls::build_mtls_server_config_with_options;
 
 /// Command-line flags for the `oquenad` API gateway System Cotis.
 #[derive(Debug, Parser)]
@@ -82,9 +84,17 @@ pub struct OquenadArgs {
     /// Enable triggering host reboot/shutdown via `power_request_path`.
     #[arg(long, default_value_t = false)]
     pub allow_host_reboot: bool,
+
+    /// Restrict TLS 1.3 key exchange strictly to hybrid Post-Quantum ML-KEM groups (`X25519MLKEM768`, `SECP256R1MLKEM768`).
+    #[arg(long, default_value_t = false)]
+    pub require_pq: bool,
+
+    /// Hardened UDS permissions (`0600` or `0660`).
+    #[arg(long, default_value = "0600")]
+    pub socket_mode: String,
 }
 
-/// Validates and starts `oquenad` listeners until Ctrl-C shutdown.
+/// Validates and starts `oquenad` listeners until `SIGTERM` or `SIGINT`, hot-reloading TLS on `SIGHUP`.
 pub async fn run_cli(args: OquenadArgs) -> Result<(), String> {
     if args.uds.is_none() && args.listen.is_none() {
         return Err("at least one of --uds or --listen must be provided".to_owned());
@@ -94,8 +104,9 @@ pub async fn run_cli(args: OquenadArgs) -> Result<(), String> {
     let cert_pem = fs::read(&args.server_cert).map_err(|e| format!("read server_cert: {e}"))?;
     let key_pem = fs::read(&args.server_key).map_err(|e| format!("read server_key: {e}"))?;
 
-    let (tls_config, _) =
-        build_mtls_server_config(&ca_pem, &cert_pem, &key_pem).map_err(|e| e.to_string())?;
+    let (tls_config, cert_resolver) =
+        build_mtls_server_config_with_options(&ca_pem, &cert_pem, &key_pem, args.require_pq)
+            .map_err(|e| e.to_string())?;
     let store = Arc::new(JsonlSagaStore::open(&args.wal_path).map_err(|e| e.to_string())?);
     let runner = SagaRunner::new(store);
     let backends = BackendEndpoints {
@@ -121,15 +132,10 @@ pub async fn run_cli(args: OquenadArgs) -> Result<(), String> {
 
     let mut handles = Vec::new();
     if let Some(uds_path) = &args.uds {
-        if uds_path.exists() {
-            let _ = fs::remove_file(uds_path);
-        }
-        if let Some(parent) = uds_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let listener = UnixListener::bind(uds_path).map_err(|e| e.to_string())?;
+        let (sock_mode, parent_mode) =
+            parse_socket_mode(&args.socket_mode).map_err(|e| e.to_string())?;
+        let listener =
+            bind_secure_uds(uds_path, sock_mode, parent_mode).map_err(|e| e.to_string())?;
         handles.push(serve_uds(listener, tls_config.clone(), state.clone()));
     }
 
@@ -138,12 +144,44 @@ pub async fn run_cli(args: OquenadArgs) -> Result<(), String> {
         handles.push(serve_tcp(listener, tls_config, state).map_err(|e| e.to_string())?);
     }
 
+    let cert_path = args.server_cert;
+    let key_path = args.server_key;
+    let sighup_task = tokio::spawn(async move {
+        let Ok(mut sig) = signal(SignalKind::hangup()) else {
+            return;
+        };
+        while sig.recv().await.is_some() {
+            match (fs::read(&cert_path), fs::read(&key_path)) {
+                (Ok(next_cert), Ok(next_key)) => {
+                    match cert_resolver.reload_pem(&next_cert, &next_key) {
+                        Ok(()) => tracing::info!("reloaded oquenad TLS certificate on SIGHUP"),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "rejected invalid SIGHUP TLS reload");
+                        }
+                    }
+                }
+                (cert_res, key_res) => tracing::warn!(
+                    cert_ok = cert_res.is_ok(),
+                    key_ok = key_res.is_ok(),
+                    "failed reading TLS files during SIGHUP reload"
+                ),
+            }
+        }
+    });
+
+    tracing::info!(
+        node_id = %args.node_id,
+        trust_domain = %args.trust_domain,
+        require_pq = args.require_pq,
+        "oquenad ready"
+    );
     println!(
         "oquenad: ready (node_id={}, trust_domain={})",
         args.node_id, args.trust_domain
     );
 
-    let _ = tokio::signal::ctrl_c().await;
+    shutdown_signal().await;
+    sighup_task.abort();
     for handle in handles {
         handle.shutdown().await.map_err(|e| e.to_string())?;
     }
@@ -164,8 +202,13 @@ mod tests {
             "/tmp/srv.pem",
             "--server-key",
             "/tmp/srv.key",
+            "--require-pq",
+            "--socket-mode",
+            "0660",
         ])
         .unwrap();
+        assert!(args.require_pq);
+        assert_eq!(args.socket_mode, "0660");
         let err = run_cli(args).await.unwrap_err();
         assert!(err.contains("at least one of --uds or --listen"));
     }

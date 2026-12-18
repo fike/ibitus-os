@@ -95,11 +95,22 @@ impl ResolvesServerCert for ReloadableCertResolver {
     }
 }
 
-/// Builds a strict TLS 1.3-only mutual-TLS `ServerConfig` backed by `ReloadableCertResolver`.
+/// Builds a strict TLS 1.3-only mutual-TLS `ServerConfig` backed by `ReloadableCertResolver` with `h2` ALPN.
 pub fn build_mtls_server_config(
     ca_pem: &[u8],
     server_cert_pem: &[u8],
     server_key_pem: &[u8],
+) -> Result<(Arc<ServerConfig>, Arc<ReloadableCertResolver>), TlsError> {
+    build_mtls_server_config_with_options(ca_pem, server_cert_pem, server_key_pem, false)
+}
+
+/// Builds a strict TLS 1.3-only mutual-TLS `ServerConfig` optionally restricting key exchange to
+/// hybrid Post-Quantum ML-KEM groups (`X25519MLKEM768`, `SECP256R1MLKEM768`).
+pub fn build_mtls_server_config_with_options(
+    ca_pem: &[u8],
+    server_cert_pem: &[u8],
+    server_key_pem: &[u8],
+    require_pq: bool,
 ) -> Result<(Arc<ServerConfig>, Arc<ReloadableCertResolver>), TlsError> {
     install_crypto_provider();
 
@@ -110,7 +121,14 @@ pub fn build_mtls_server_config(
             .map_err(|e| TlsError::Rustls(e.to_string()))?;
     }
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut base_provider = rustls::crypto::aws_lc_rs::default_provider();
+    if require_pq {
+        base_provider.kx_groups = vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
+        ];
+    }
+    let provider = Arc::new(base_provider);
     let verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), provider.clone())
             .build()
@@ -121,11 +139,12 @@ pub fn build_mtls_server_config(
         server_key_pem,
     )?);
 
-    let config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .map_err(|e| TlsError::Rustls(e.to_string()))?
         .with_client_cert_verifier(verifier)
         .with_cert_resolver(resolver.clone());
+    config.alpn_protocols = vec![b"h2".to_vec()];
 
     Ok((Arc::new(config), resolver))
 }
@@ -233,5 +252,54 @@ mod tests {
             extract_spiffe_id(&multi_der),
             Err(TlsError::InvalidSpiffeCert(_))
         ));
+    }
+
+    #[test]
+    fn require_pq_restricts_kx_groups_strictly_to_mlkem_hybrids() {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "test-ca");
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::from_params(&ca_params, &ca_key);
+
+        let srv_key = KeyPair::generate().unwrap();
+        let mut srv_params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        srv_params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
+
+        let (pq_cfg, _) = build_mtls_server_config_with_options(
+            ca_cert.pem().as_bytes(),
+            srv_cert.pem().as_bytes(),
+            srv_key.serialize_pem().as_bytes(),
+            true,
+        )
+        .unwrap();
+        let pq_groups: Vec<_> = pq_cfg
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            pq_groups,
+            vec![
+                rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768.name(),
+                rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768.name(),
+            ]
+        );
+
+        let (default_cfg, _) = build_mtls_server_config_with_options(
+            ca_cert.pem().as_bytes(),
+            srv_cert.pem().as_bytes(),
+            srv_key.serialize_pem().as_bytes(),
+            false,
+        )
+        .unwrap();
+        assert!(default_cfg.crypto_provider().kx_groups.len() > 2);
     }
 }

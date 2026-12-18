@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed `CotisSpec` validation and LSM/policy denial audit logging (`ocad`).
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+#[cfg(test)]
+use std::fs;
 use std::path::Path;
 
-use ibitus_cotis_rt::now_unix_ms;
+use ibitus_cotis_rt::{DEFAULT_AUDIT_LOG_MAX_BYTES, append_bounded_jsonl, now_unix_ms};
 use quatiara::v0::{CotisSpec, CotisTier, DiskCacheMode};
 use serde::Serialize;
 use thiserror::Error;
@@ -130,11 +130,6 @@ pub fn append_audit_event(
     let Some(path) = audit_log_path else {
         return;
     };
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
-    }
     let rec = AuditEventRecord {
         timestamp_unix_ms: now_unix_ms(),
         cotis_id: cotis_id.to_owned(),
@@ -143,10 +138,8 @@ pub fn append_audit_event(
         allowed,
         detail: detail.to_owned(),
     };
-    if let Ok(line) = serde_json::to_string(&rec)
-        && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
-    {
-        let _ = writeln!(file, "{line}");
+    if let Ok(line) = serde_json::to_string(&rec) {
+        let _ = append_bounded_jsonl(path, &line, DEFAULT_AUDIT_LOG_MAX_BYTES);
     }
 }
 

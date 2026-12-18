@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! End-to-end UDS integration tests for `pisasud` (`PisasuService` + `StorageService`).
 
+use std::fs;
 use std::sync::Arc;
 
 use hyper_util::rt::TokioIo;
@@ -41,9 +42,11 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
     let dir = tempdir().unwrap();
     let wal = dir.path().join("tecus/pisasud.jsonl");
     let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
-    let state = Arc::new(
-        PisasuState::open(dir.path(), SagaRunner::new(store), "0.1.0", &"1".repeat(64)).unwrap(),
-    );
+    let mut state =
+        PisasuState::open(dir.path(), SagaRunner::new(store), "0.1.0", &"1".repeat(64)).unwrap();
+    let power_req = dir.path().join("run/power.request");
+    state.power_request_path = Some(power_req.clone());
+    let state = Arc::new(state);
 
     let uds = dir.path().join("pisasud.sock");
     let listener = UnixListener::bind(&uds).unwrap();
@@ -151,6 +154,9 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         .into_inner();
     assert_eq!(saga.state, "completed");
 
+    // dry_run=true must leave slots.json and WAL untouched.
+    let slots_before_dry = fs::read_to_string(dir.path().join("pisasu/slots.json")).unwrap();
+    let wal_before_dry = fs::read_to_string(&wal).unwrap();
     let dry = pisasu
         .stage_update(StageUpdateRequest {
             tuf_target: "0.2.0".to_owned(),
@@ -161,7 +167,52 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         .unwrap()
         .into_inner();
     assert!(!dry.staged);
+    assert!(dry.saga_id.is_empty());
     assert_eq!(dry.target_slot, SlotId::B as i32);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("pisasu/slots.json")).unwrap(),
+        slots_before_dry
+    );
+    assert_eq!(fs::read_to_string(&wal).unwrap(), wal_before_dry);
+
+    // Stage -> rollback before commit (A2.3 bug fix): discards staging and keeps active slot A.
+    let pre_staged = pisasu
+        .stage_update(StageUpdateRequest {
+            tuf_target: "0.2.0-aborted".to_owned(),
+            expected_verity_root_hash: "d".repeat(64),
+            dry_run: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(pre_staged.staged);
+    let aborted = pisasu
+        .rollback_update(RollbackUpdateRequest {
+            reason: "abort-staging".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(aborted.rolled_back);
+    assert_eq!(aborted.restored_slot, SlotId::A as i32);
+    let after_abort = pisasu
+        .get_slot_status(GetSlotStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(after_abort.active_slot, SlotId::A as i32);
+    assert!(!after_abort.slots[1].bootable);
+    assert_eq!(
+        pisasu
+            .commit_update(CommitUpdateRequest {
+                saga_id: String::new(),
+                reboot_immediately: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
 
     let staged = pisasu
         .stage_update(StageUpdateRequest {
@@ -174,16 +225,30 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         .into_inner();
     assert!(staged.staged);
 
+    // Mismatched saga_id must fail commit cleanly without flipping slot.
+    assert_eq!(
+        pisasu
+            .commit_update(CommitUpdateRequest {
+                saga_id: "wrong-saga-id".to_owned(),
+                reboot_immediately: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+
     let committed = pisasu
         .commit_update(CommitUpdateRequest {
             saga_id: staged.saga_id,
-            reboot_immediately: false,
+            reboot_immediately: true,
         })
         .await
         .unwrap()
         .into_inner();
     assert!(committed.committed);
     assert_eq!(committed.next_boot_slot, SlotId::B as i32);
+    assert_eq!(fs::read_to_string(&power_req).unwrap(), "reboot\n");
 
     let rolled = pisasu
         .rollback_update(RollbackUpdateRequest {
@@ -234,9 +299,22 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         1
     );
 
+    assert_eq!(
+        storage
+            .pull_image(PullImageRequest {
+                image_ref: "oci://local/test:1".to_owned(),
+                expected_digest_sha256: String::new(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    let artifact = dir.path().join("local-art.img");
+    fs::write(&artifact, b"hello-ibitus-oci").unwrap();
     let pulled = storage
         .pull_image(PullImageRequest {
-            image_ref: "oci://local/test:1".to_owned(),
+            image_ref: format!("file://{}", artifact.display()),
             expected_digest_sha256: String::new(),
         })
         .await
@@ -244,6 +322,7 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         .into_inner()
         .image
         .unwrap();
+    assert_eq!(pulled.size_bytes, 16);
     let _ = storage
         .pull_image(PullImageRequest {
             image_ref: "oci://local/test:2".to_owned(),
@@ -251,7 +330,7 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         })
         .await
         .unwrap();
-    assert_eq!(pulled.image_ref, "oci://local/test:1");
+    assert!(pulled.digest_sha256.starts_with("sha256:"));
     assert_eq!(
         storage
             .list_images(ListImagesRequest {})

@@ -42,14 +42,42 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::auth::authorize_request_with_context;
-use crate::backend::connect_uds_channel;
 use crate::service::NodeState;
 
-const SYSTEM_COTIS_NAMES: &[&str] = &["arond", "oquenad", "ocad", "pisand", "maiand", "pisasud"];
+const SYSTEM_COTIS_NAMES: &[&str] = &[
+    "ipisd", "arond", "oquenad", "ocad", "pisand", "maiand", "pisasud",
+];
 const RESERVED_MINT_SUBJECTS: &[&str] = &[
     "ipisd", "arond", "oquenad", "ocad", "pisand", "maiand", "pisasud", "system", "node", "host",
     "root", "admin", "operator", "viewer",
 ];
+
+/// Canonicalizes a target Cotis identifier into a Cedar [`TargetResource`], normalizing whitespace,
+/// slashes, case, System Cotis names (including `ipisd`), and host-root aliases (`HOST`, `host/`, `//host`).
+#[must_use]
+pub fn canonicalize_cotis_target(raw: &str, trust_domain: &str) -> TargetResource {
+    let ws_trimmed = raw.trim();
+    let trimmed = ws_trimmed.trim_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if ws_trimmed.is_empty()
+        || trimmed.is_empty()
+        || trimmed.contains('/')
+        || ws_trimmed.contains("..")
+        || lower == "host"
+        || lower == "root"
+    {
+        return TargetResource::Cotis {
+            id: raw.to_owned(),
+            trust_domain: trust_domain.to_owned(),
+            is_system_cotis: false,
+            is_host_root: true,
+        };
+    }
+    if SYSTEM_COTIS_NAMES.contains(&lower.as_str()) {
+        return TargetResource::system_cotis(lower, trust_domain);
+    }
+    TargetResource::workload_cotis(trimmed, trust_domain)
+}
 
 fn authz_node(state: &NodeState, ext: &tonic::Extensions, action: Action) -> Result<(), Status> {
     authorize_request_with_context(
@@ -70,18 +98,7 @@ fn authz_cotis(
     cotis_id: &str,
     ttl_seconds: i64,
 ) -> Result<(), Status> {
-    let target = if SYSTEM_COTIS_NAMES.contains(&cotis_id) {
-        TargetResource::system_cotis(cotis_id, &state.trust_domain)
-    } else if cotis_id == "host" || cotis_id == "/" {
-        TargetResource::Cotis {
-            id: cotis_id.to_owned(),
-            trust_domain: state.trust_domain.clone(),
-            is_system_cotis: false,
-            is_host_root: true,
-        }
-    } else {
-        TargetResource::workload_cotis(cotis_id, &state.trust_domain)
-    };
+    let target = canonicalize_cotis_target(cotis_id, &state.trust_domain);
     authorize_request_with_context(
         &state.evaluator,
         ext,
@@ -121,7 +138,10 @@ impl OquenadStorageService {
     }
 
     async fn client(&self) -> Result<StorageServiceClient<tonic::transport::Channel>, Status> {
-        let ch = connect_uds_channel(&self.state.backends.pisasud, "pisasud").await?;
+        let ch = self
+            .state
+            .backend_pool
+            .channel(&self.state.backends.pisasud, "pisasud")?;
         Ok(StorageServiceClient::new(ch))
     }
 }
@@ -214,7 +234,10 @@ impl OquenadPisanService {
     }
 
     async fn client(&self) -> Result<PisanServiceClient<tonic::transport::Channel>, Status> {
-        let ch = connect_uds_channel(&self.state.backends.pisand, "pisand").await?;
+        let ch = self
+            .state
+            .backend_pool
+            .channel(&self.state.backends.pisand, "pisand")?;
         Ok(PisanServiceClient::new(ch))
     }
 }
@@ -291,7 +314,10 @@ impl OquenadAronService {
     }
 
     async fn client(&self) -> Result<AronServiceClient<tonic::transport::Channel>, Status> {
-        let ch = connect_uds_channel(&self.state.backends.arond, "arond").await?;
+        let ch = self
+            .state
+            .backend_pool
+            .channel(&self.state.backends.arond, "arond")?;
         Ok(AronServiceClient::new(ch))
     }
 }
@@ -391,7 +417,10 @@ impl OquenadCotisService {
     }
 
     async fn client(&self) -> Result<CotisServiceClient<tonic::transport::Channel>, Status> {
-        let ch = connect_uds_channel(&self.state.backends.ocad, "ocad").await?;
+        let ch = self
+            .state
+            .backend_pool
+            .channel(&self.state.backends.ocad, "ocad")?;
         Ok(CotisServiceClient::new(ch))
     }
 }
@@ -610,7 +639,10 @@ impl OquenadInspectService {
     }
 
     async fn client(&self) -> Result<InspectServiceClient<tonic::transport::Channel>, Status> {
-        let ch = connect_uds_channel(&self.state.backends.maiand, "maiand").await?;
+        let ch = self
+            .state
+            .backend_pool
+            .channel(&self.state.backends.maiand, "maiand")?;
         Ok(InspectServiceClient::new(ch))
     }
 }
@@ -674,7 +706,7 @@ impl InspectService for OquenadInspectService {
         &self,
         request: Request<StartPacketCaptureRequest>,
     ) -> Result<Response<Self::StartPacketCaptureStream>, Status> {
-        authz_node(&self.state, request.extensions(), Action::InspectRead)?;
+        authz_node(&self.state, request.extensions(), Action::InspectCapture)?;
         let resp = self
             .client()
             .await?
@@ -687,7 +719,12 @@ impl InspectService for OquenadInspectService {
         &self,
         request: Request<GenerateSupportBundleRequest>,
     ) -> Result<Response<Self::GenerateSupportBundleStream>, Status> {
-        authz_node(&self.state, request.extensions(), Action::InspectRead)?;
+        let action = if request.get_ref().sanitize_secrets {
+            Action::InspectRead
+        } else {
+            Action::InspectExportUnsanitized
+        };
+        authz_node(&self.state, request.extensions(), action)?;
         let resp = self
             .client()
             .await?

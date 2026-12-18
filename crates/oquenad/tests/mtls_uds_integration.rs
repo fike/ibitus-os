@@ -269,17 +269,80 @@ async fn uds_and_tcp_enforce_mtls_and_cedar_rbac() {
             .code(),
         Code::Unimplemented
     );
-    assert!(
+    assert_eq!(
         node_op
             .shutdown(ShutdownRequest {
                 reason: "planned".to_owned(),
                 force: false
             })
             .await
-            .unwrap()
-            .into_inner()
-            .accepted
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
     );
+
+    // 3. Cross-trust-domain operator is denied despite valid CA signature and operator path (A2.1 fix).
+    let (fed_cert, fed_key) =
+        pki.issue_client("spiffe://evil-tenant.attacker/role/operator/mallory");
+    let fed_tls = build_client_tls(&pki.ca_pem, &fed_cert, &fed_key);
+    let fed_chan = connect_tcp_mtls(tcp_addr, fed_tls).await;
+    let mut node_fed = NodeServiceClient::new(fed_chan);
+    assert_eq!(
+        node_fed
+            .get_node_info(GetNodeInfoRequest {})
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        node_fed
+            .reboot(RebootRequest {
+                reason: "xdomain".to_owned(),
+                force: false
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    // Stalled Slowloris handshake must not starve legitimate mTLS handshakes.
+    let mut slow_tcp = TcpStream::connect(tcp_addr).await.unwrap();
+    slow_tcp.write_all(b"\x16\x03\x01").await.unwrap();
+    let healthy_chan = connect_tcp_mtls(tcp_addr, op_tls).await;
+    assert!(
+        NodeServiceClient::new(healthy_chan)
+            .get_node_info(GetNodeInfoRequest {})
+            .await
+            .is_ok()
+    );
+    drop(slow_tcp);
+
+    // Cotis target canonicalization normalizes slashes/case/ipisd/host-root aliases.
+    for (raw, exp_sys, exp_root) in [
+        ("ipisd", true, false),
+        ("AROND", true, false),
+        ("HOST", false, true),
+        ("host/", false, true),
+        ("//host", false, true),
+        ("/", false, true),
+    ] {
+        match oquenad::gateway::canonicalize_cotis_target(raw, "ibitus.internal") {
+            quatiara::policy::TargetResource::Cotis {
+                is_system_cotis,
+                is_host_root,
+                ..
+            } => {
+                assert_eq!(
+                    (is_system_cotis, is_host_root),
+                    (exp_sys, exp_root),
+                    "{raw}"
+                );
+            }
+            other => panic!("unexpected target for {raw}: {other:?}"),
+        }
+    }
 
     // 3. Auditor succeeds on read operations over TCP, but receives PermissionDenied on mutations.
     let aud_tls = build_client_tls(&pki.ca_pem, &aud_cert, &aud_key);

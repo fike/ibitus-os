@@ -330,7 +330,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
                 maiand: Some(maian_uds),
                 audit_log: Some(audit_log),
                 power_request_path: dir.path().join("power.req"),
-                allow_host_reboot: false,
+                allow_host_reboot: true,
             },
         )
         .unwrap(),
@@ -382,11 +382,19 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             .unwrap()
             .contains("cli-vol")
     );
+    let img_digest = format!("sha256:{}", "a".repeat(64));
     assert!(
-        run(&["storage", "pull-image", "--image-ref", "oci://img:1"])
-            .await
-            .unwrap()
-            .contains("oci://img:1")
+        run(&[
+            "storage",
+            "pull-image",
+            "--image-ref",
+            "oci://img:1",
+            "--digest",
+            &img_digest,
+        ])
+        .await
+        .unwrap()
+        .contains("oci://img:1")
     );
     assert!(
         run(&["storage", "images"])

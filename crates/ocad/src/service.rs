@@ -59,6 +59,30 @@ impl OcadServiceImpl {
             .map(|_| ())
             .map_err(|e| Status::internal(e.to_string()))
     }
+
+    fn clear_starting(&self, cotis_id: &str) {
+        if let Ok(mut map) = self.runtime.workloads.lock()
+            && let Some(entry) = map.get_mut(cotis_id)
+        {
+            entry.starting = false;
+        }
+    }
+
+    fn rollback_failed_allocation(&self, cotis_id: &str) {
+        if let Ok(mut map) = self.runtime.workloads.lock() {
+            map.remove(cotis_id);
+        }
+        self.runtime.cleanup_disk_artifacts(cotis_id);
+    }
+}
+
+fn ensure_not_transitioning(entry: &ManagedWorkload, cotis_id: &str) -> Result<(), Status> {
+    if entry.starting {
+        return Err(Status::failed_precondition(format!(
+            "Cotis '{cotis_id}' has a lifecycle transition in progress"
+        )));
+    }
+    Ok(())
 }
 
 #[tonic::async_trait]
@@ -84,32 +108,55 @@ impl CotisService for OcadServiceImpl {
         }
 
         let created = current_unix_ms();
-        self.runtime
-            .persist_meta(&spec, created)
-            .map_err(Status::internal)?;
-        self.record_lifecycle_saga("allocate_cotis", "validate_and_persist_spec")?;
+        let cotis_id = spec.cotis_id.clone();
+
+        {
+            let mut map = self
+                .runtime
+                .workloads
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            if map.contains_key(&cotis_id) {
+                return Err(Status::already_exists(format!(
+                    "Cotis '{cotis_id}' is already allocated"
+                )));
+            }
+            map.insert(
+                cotis_id.clone(),
+                ManagedWorkload {
+                    spec: spec.clone(),
+                    state: CotisState::Allocated,
+                    pid: None,
+                    child: None,
+                    starting: true,
+                    created_unix_ms: created,
+                },
+            );
+        }
+
+        if let Err(err) = self.runtime.persist_meta(&spec, created) {
+            self.rollback_failed_allocation(&cotis_id);
+            return Err(Status::internal(err));
+        }
+        if let Err(status) =
+            self.record_lifecycle_saga("allocate_cotis", "validate_and_persist_spec")
+        {
+            self.rollback_failed_allocation(&cotis_id);
+            return Err(status);
+        }
 
         let mut map = self
             .runtime
             .workloads
             .lock()
             .map_err(|e| Status::internal(e.to_string()))?;
-        if map.contains_key(&spec.cotis_id) {
-            return Err(Status::already_exists(format!(
-                "Cotis '{}' is already allocated",
-                spec.cotis_id
-            )));
-        }
-
-        let entry = ManagedWorkload {
-            spec: spec.clone(),
-            state: CotisState::Allocated,
-            pid: None,
-            child: None,
-            created_unix_ms: created,
+        let Some(entry) = map.get_mut(&cotis_id) else {
+            drop(map);
+            self.runtime.cleanup_disk_artifacts(&cotis_id);
+            return Err(Status::not_found(format!("unknown Cotis '{cotis_id}'")));
         };
+        entry.starting = false;
         let proto = entry.to_proto();
-        map.insert(spec.cotis_id, entry);
 
         Ok(Response::new(AllocateCotisResponse { cotis: Some(proto) }))
     }
@@ -129,49 +176,90 @@ impl CotisService for OcadServiceImpl {
                 .get_mut(&cotis_id)
                 .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
             OcadRuntime::refresh_liveness(entry);
+            ensure_not_transitioning(entry, &cotis_id)?;
             if matches!(entry.state, CotisState::Running | CotisState::Frozen) {
                 return Err(Status::failed_precondition(format!(
                     "Cotis '{cotis_id}' is already active"
                 )));
             }
+            let tier = CotisTier::try_from(entry.spec.tier).unwrap_or(CotisTier::Unspecified);
+            if tier != CotisTier::Oci {
+                return Err(Status::unimplemented(format!(
+                    "Tier '{tier:?}' execution requires Phase 3 Firecracker/Cloud Hypervisor/Wasmtime backend"
+                )));
+            }
+            entry.starting = true;
             entry.spec.clone()
         };
 
-        let tier = CotisTier::try_from(spec.tier).unwrap_or(CotisTier::Unspecified);
-        if tier != CotisTier::Oci {
-            return Err(Status::unimplemented(format!(
-                "Tier '{tier:?}' execution requires Phase 3 Firecracker/Cloud Hypervisor/Wasmtime backend"
-            )));
+        let mut child = match self.runtime.spawn_tier1_workload(&spec) {
+            Ok(ch) => ch,
+            Err(err) => {
+                self.clear_starting(&cotis_id);
+                return Err(Status::internal(err));
+            }
+        };
+        let pid = child.id();
+        if let Err(status) = self.record_lifecycle_saga("start_cotis", "spawn_tier1_trampoline") {
+            let _ = child.kill();
+            let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+            self.clear_starting(&cotis_id);
+            return Err(status);
         }
 
-        let child = self
-            .runtime
-            .spawn_tier1_workload(&spec)
-            .map_err(Status::internal)?;
-        let pid = child.id();
-        self.record_lifecycle_saga("start_cotis", "spawn_tier1_trampoline")?;
-
-        let mut map = self
-            .runtime
-            .workloads
-            .lock()
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let entry = map
-            .get_mut(&cotis_id)
-            .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
-        entry.pid = Some(pid);
-        entry.child = Some(child);
-        entry.state = CotisState::Running;
-        Ok(Response::new(StartCotisResponse {
-            cotis: Some(entry.to_proto()),
-        }))
+        let res = {
+            let mut map = self
+                .runtime
+                .workloads
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            if let Some(entry) = map.get_mut(&cotis_id) {
+                entry.pid = Some(pid);
+                entry.child = Some(child);
+                entry.state = CotisState::Running;
+                entry.starting = false;
+                Ok(entry.to_proto())
+            } else {
+                Err(child)
+            }
+        };
+        match res {
+            Ok(proto) => Ok(Response::new(StartCotisResponse { cotis: Some(proto) })),
+            Err(mut orphan) => {
+                let _ = orphan.kill();
+                let _ = tokio::task::spawn_blocking(move || orphan.wait()).await;
+                Err(Status::not_found(format!("unknown Cotis '{cotis_id}'")))
+            }
+        }
     }
 
     async fn stop_cotis(
         &self,
         request: Request<StopCotisRequest>,
     ) -> Result<Response<StopCotisResponse>, Status> {
-        let cotis_id = request.into_inner().cotis_id;
+        let req = request.into_inner();
+        let cotis_id = req.cotis_id;
+        let grace_seconds = req.grace_seconds;
+        let (pid, child) = {
+            let mut map = self
+                .runtime
+                .workloads
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let entry = map
+                .get_mut(&cotis_id)
+                .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
+            OcadRuntime::refresh_liveness(entry);
+            ensure_not_transitioning(entry, &cotis_id)?;
+            entry.starting = true;
+            (entry.pid.take(), entry.child.take())
+        };
+
+        let stop_res = self
+            .runtime
+            .stop_workload_async(&cotis_id, pid, child, grace_seconds)
+            .await;
+
         let mut map = self
             .runtime
             .workloads
@@ -180,9 +268,13 @@ impl CotisService for OcadServiceImpl {
         let entry = map
             .get_mut(&cotis_id)
             .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
-        self.runtime
-            .terminate_workload(&cotis_id, entry)
-            .map_err(Status::internal)?;
+        entry.starting = false;
+        if let Err(err) = stop_res {
+            return Err(Status::internal(err));
+        }
+        entry.pid = None;
+        entry.child = None;
+        entry.state = CotisState::Stopped;
         Ok(Response::new(StopCotisResponse {
             cotis: Some(entry.to_proto()),
         }))
@@ -202,6 +294,7 @@ impl CotisService for OcadServiceImpl {
             .get_mut(&cotis_id)
             .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
         OcadRuntime::refresh_liveness(entry);
+        ensure_not_transitioning(entry, &cotis_id)?;
         if entry.state != CotisState::Running {
             return Err(Status::failed_precondition(format!(
                 "Cotis '{cotis_id}' must be Running before freezing"
@@ -229,6 +322,8 @@ impl CotisService for OcadServiceImpl {
         let entry = map
             .get_mut(&cotis_id)
             .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
+        OcadRuntime::refresh_liveness(entry);
+        ensure_not_transitioning(entry, &cotis_id)?;
         if entry.state != CotisState::Frozen {
             return Err(Status::failed_precondition(format!(
                 "Cotis '{cotis_id}' must be Frozen before thawing"
@@ -257,6 +352,7 @@ impl CotisService for OcadServiceImpl {
             .get_mut(&cotis_id)
             .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
         OcadRuntime::refresh_liveness(entry);
+        ensure_not_transitioning(entry, &cotis_id)?;
         if matches!(entry.state, CotisState::Running | CotisState::Frozen) {
             return Err(Status::failed_precondition(format!(
                 "cannot free active Cotis '{cotis_id}'; call StopCotis first"
@@ -362,10 +458,17 @@ impl CotisService for OcadServiceImpl {
         let entry = map
             .get_mut(&req.cotis_id)
             .ok_or_else(|| Status::not_found(format!("unknown Cotis '{}'", req.cotis_id)))?;
+        OcadRuntime::refresh_liveness(entry);
+        ensure_not_transitioning(entry, &req.cotis_id)?;
         self.runtime
             .apply_cgroup_limits(&req.cotis_id, &limits)
             .map_err(Status::internal)?;
-        entry.spec.limits = Some(limits);
+        let mut updated_spec = entry.spec.clone();
+        updated_spec.limits = Some(limits);
+        self.runtime
+            .persist_meta(&updated_spec, entry.created_unix_ms)
+            .map_err(Status::internal)?;
+        entry.spec = updated_spec;
         Ok(Response::new(HotplugResourcesResponse {
             cotis: Some(entry.to_proto()),
         }))
@@ -405,7 +508,7 @@ impl CotisService for OcadServiceImpl {
         }
 
         let now = current_unix_ms();
-        let debug_id = format!("dbg-{}-{now}", req.target_cotis_id);
+        let debug_id = format!("dbg-{}-{}", req.target_cotis_id, ulid::Ulid::generate());
         let expires_unix_ms = now.saturating_add(u64::from(req.ttl_seconds).saturating_mul(1000));
         let session = DebugSession {
             debug_cotis_id: debug_id.clone(),
@@ -423,13 +526,17 @@ impl CotisService for OcadServiceImpl {
             sessions.insert(debug_id.clone(), session);
         }
 
-        // Enforce strict automatic TTL revocation when lease expires.
+        // Enforce strict automatic TTL revocation scoped to this exact session expiration.
         let sessions_ref = Arc::clone(&self.runtime.debug_sessions);
         let expired_id = debug_id.clone();
         let ttl = Duration::from_secs(u64::from(req.ttl_seconds));
         tokio::spawn(async move {
             tokio::time::sleep(ttl).await;
-            if let Ok(mut guard) = sessions_ref.lock() {
+            if let Ok(mut guard) = sessions_ref.lock()
+                && guard
+                    .get(&expired_id)
+                    .is_some_and(|s| s.expires_unix_ms == expires_unix_ms)
+            {
                 guard.remove(&expired_id);
             }
         });

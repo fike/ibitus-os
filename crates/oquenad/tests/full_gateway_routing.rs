@@ -27,8 +27,8 @@ use quatiara::v0::pisasu_service_client::PisasuServiceClient;
 use quatiara::v0::storage_service_client::StorageServiceClient;
 use quatiara::v0::{
     AllocateCotisRequest, AttachDebugCotisRequest, CotisSpec, CotisTier, CreateVolumeRequest,
-    GenerateSupportBundleRequest, GetHealthRequest, GetSlotStatusRequest, ListCotesRequest,
-    ListInterfacesRequest, MintJwtSvidRequest, RebootRequest, ResourceLimits,
+    GenerateSupportBundleRequest, GetHealthRequest, GetSagaStatusRequest, GetSlotStatusRequest,
+    ListCotesRequest, ListInterfacesRequest, MintJwtSvidRequest, RebootRequest, ResourceLimits,
     StreamLsmEventsRequest,
 };
 use rcgen::{
@@ -421,17 +421,24 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     }
     assert_eq!(&tar_bytes[257..262], b"ustar");
 
-    // Verify controlled Reboot RPC writes power.request.
-    assert!(
-        node.reboot(RebootRequest {
+    // Verify controlled Reboot RPC writes power.request AND GetSagaStatus resolves oquenad's local saga even with pisasud wired.
+    let reboot_resp = node
+        .reboot(RebootRequest {
             reason: "e2e".to_owned(),
-            force: false
+            force: false,
         })
         .await
         .unwrap()
-        .into_inner()
-        .accepted
-    );
+        .into_inner();
+    assert!(reboot_resp.accepted);
+    let reboot_saga = pisasu
+        .get_saga_status(GetSagaStatusRequest {
+            saga_id: reboot_resp.saga_id,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reboot_saga.state, "completed");
     tokio::time::sleep(Duration::from_millis(220)).await;
     assert_eq!(fs::read_to_string(&power_req).unwrap(), "reboot\n");
 

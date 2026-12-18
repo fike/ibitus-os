@@ -25,7 +25,7 @@ use tecus::{SagaRunner, SagaStep};
 use tonic::{Request, Response, Status};
 
 use crate::auth::authorize_request_with_context;
-use crate::backend::{BackendEndpoints, connect_uds_channel};
+use crate::backend::{BackendEndpoints, BackendPool};
 
 /// How `NodeState` obtains kernel, hardware RoT, and PID 1 telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +238,8 @@ pub struct NodeState {
     pub telemetry_mode: TelemetryMode,
     /// Optional local UDS backend sockets and host power control flags.
     pub backends: BackendEndpoints,
+    /// Pooled HTTP/2 UDS client channel cache for sibling System Cotes.
+    pub backend_pool: Arc<BackendPool>,
 }
 
 impl NodeState {
@@ -289,7 +291,9 @@ impl NodeState {
         telemetry_mode: TelemetryMode,
         backends: BackendEndpoints,
     ) -> Result<Self, quatiara::policy::PolicyError> {
-        let evaluator = PolicyEvaluator::new_default()?;
+        let trust_domain = trust_domain.into();
+        let evaluator =
+            PolicyEvaluator::new_default()?.with_expected_trust_domain(&trust_domain)?;
         let system_cotes = ["arond", "oquenad", "ocad", "pisand", "maiand", "pisasud"]
             .into_iter()
             .map(|name| SystemCotisStatus {
@@ -311,7 +315,7 @@ impl NodeState {
 
         Ok(Self {
             node_id: node_id.into(),
-            trust_domain: trust_domain.into(),
+            trust_domain,
             os_version: env!("CARGO_PKG_VERSION").to_owned(),
             active_slot: SlotId::A,
             boot_confirmed: AtomicBool::new(false),
@@ -321,6 +325,7 @@ impl NodeState {
             system_cotes,
             telemetry_mode,
             backends,
+            backend_pool: Arc::new(BackendPool::new()),
         })
     }
 
@@ -408,6 +413,28 @@ impl OquenadNodeService {
     pub fn new(state: Arc<NodeState>) -> Self {
         Self { state }
     }
+
+    fn record_power_transition(
+        &self,
+        saga_name: &str,
+        step_name: &'static str,
+        power_cmd: &'static str,
+    ) -> Result<String, Status> {
+        if !self.state.backends.allow_host_reboot {
+            return Err(Status::failed_precondition(
+                "host reboot/shutdown is disabled (--allow-host-reboot=false)",
+            ));
+        }
+        let step = LifecycleIntentStep { name: step_name };
+        let mut ctx = ();
+        let outcome = self
+            .state
+            .saga_runner
+            .execute(saga_name, &[&step], &mut ctx)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        schedule_host_power_request(&self.state.backends, power_cmd);
+        Ok(outcome.saga_id.to_string())
+    }
 }
 
 struct LifecycleIntentStep {
@@ -438,13 +465,32 @@ impl NodeService for OquenadNodeService {
             .authorize_node(request.extensions(), Action::NodeRead)?;
 
         let telemetry = self.state.telemetry();
+        let active_slot = if self.state.backends.pisasud.is_some()
+            && let Ok(ch) = self
+                .state
+                .backend_pool
+                .channel(&self.state.backends.pisasud, "pisasud")
+        {
+            match tokio::time::timeout(
+                Duration::from_millis(500),
+                PisasuServiceClient::new(ch).get_slot_status(GetSlotStatusRequest {}),
+            )
+            .await
+            {
+                Ok(Ok(resp)) => resp.into_inner().active_slot,
+                _ => self.state.active_slot as i32,
+            }
+        } else {
+            self.state.active_slot as i32
+        };
+
         Ok(Response::new(GetNodeInfoResponse {
             node_id: self.state.node_id.clone(),
             trust_domain: self.state.trust_domain.clone(),
             architecture: std::env::consts::ARCH.to_owned(),
             kernel_release: telemetry.kernel_release,
             os_version: self.state.os_version.clone(),
-            active_slot: self.state.active_slot as i32,
+            active_slot,
             uptime_seconds: self.state.started_at.elapsed().as_secs(),
             secure_boot_enabled: telemetry.secure_boot_enabled,
             tpm_ready: telemetry.tpm_ready,
@@ -460,29 +506,44 @@ impl NodeService for OquenadNodeService {
 
         let telemetry = self.state.telemetry();
         let clock_synchronized = if self.state.backends.arond.is_some() {
-            match tokio::time::timeout(
-                Duration::from_millis(500),
-                connect_uds_channel(&self.state.backends.arond, "arond"),
-            )
-            .await
+            match self
+                .state
+                .backend_pool
+                .channel(&self.state.backends.arond, "arond")
             {
-                Ok(Ok(ch)) => {
-                    let mut client = AronServiceClient::new(ch);
-                    client
-                        .get_clock_readiness(GetClockReadinessRequest {})
-                        .await
-                        .is_ok_and(|r| r.into_inner().synchronized)
-                }
+                Ok(ch) => match tokio::time::timeout(
+                    Duration::from_millis(500),
+                    AronServiceClient::new(ch).get_clock_readiness(GetClockReadinessRequest {}),
+                )
+                .await
+                {
+                    Ok(Ok(r)) => r.into_inner().synchronized,
+                    _ => false,
+                },
                 _ => false,
             }
         } else {
             true
         };
 
+        let (overall_state, overall_msg) = match (clock_synchronized, telemetry.dm_verity_enforced)
+        {
+            (true, true) => (HealthState::Healthy, "node control plane operational"),
+            (false, false) => (
+                HealthState::Unhealthy,
+                "clock unsynchronized and dm-verity unverified",
+            ),
+            (false, true) => (HealthState::Degraded, "clock synchronization unhealthy"),
+            (true, false) => (
+                HealthState::Degraded,
+                "root dm-verity integrity not enforced",
+            ),
+        };
+
         Ok(Response::new(GetHealthResponse {
             overall: Some(HealthStatus {
-                state: HealthState::Healthy as i32,
-                message: "node control plane operational".to_owned(),
+                state: overall_state as i32,
+                message: overall_msg.to_owned(),
             }),
             clock_synchronized,
             dm_verity_enforced: telemetry.dm_verity_enforced,
@@ -512,21 +573,12 @@ impl NodeService for OquenadNodeService {
         self.state
             .authorize_node(request.extensions(), Action::NodeAdmin)?;
 
-        let step = LifecycleIntentStep {
-            name: "record_reboot_intent",
-        };
-        let mut ctx = ();
-        let outcome = self
-            .state
-            .saga_runner
-            .execute("node_reboot", &[&step], &mut ctx)
-            .map_err(|e| Status::internal(e.to_string()))?;
-
-        schedule_host_power_request(&self.state.backends, "reboot");
+        let saga_id =
+            self.record_power_transition("node_reboot", "record_reboot_intent", "reboot")?;
 
         Ok(Response::new(RebootResponse {
             accepted: true,
-            saga_id: outcome.saga_id.to_string(),
+            saga_id,
         }))
     }
 
@@ -537,21 +589,12 @@ impl NodeService for OquenadNodeService {
         self.state
             .authorize_node(request.extensions(), Action::NodeAdmin)?;
 
-        let step = LifecycleIntentStep {
-            name: "record_shutdown_intent",
-        };
-        let mut ctx = ();
-        let outcome = self
-            .state
-            .saga_runner
-            .execute("node_shutdown", &[&step], &mut ctx)
-            .map_err(|e| Status::internal(e.to_string()))?;
-
-        schedule_host_power_request(&self.state.backends, "poweroff");
+        let saga_id =
+            self.record_power_transition("node_shutdown", "record_shutdown_intent", "poweroff")?;
 
         Ok(Response::new(ShutdownResponse {
             accepted: true,
-            saga_id: outcome.saga_id.to_string(),
+            saga_id,
         }))
     }
 }
@@ -620,7 +663,10 @@ impl PisasuService for OquenadPisasuService {
             .authorize_node(request.extensions(), Action::PisasuRead)?;
 
         if self.state.backends.pisasud.is_some() {
-            let ch = connect_uds_channel(&self.state.backends.pisasud, "pisasud").await?;
+            let ch = self
+                .state
+                .backend_pool
+                .channel(&self.state.backends.pisasud, "pisasud")?;
             return PisasuServiceClient::new(ch)
                 .get_slot_status(request.into_inner())
                 .await;
@@ -658,7 +704,10 @@ impl PisasuService for OquenadPisasuService {
         self.state
             .authorize_node(request.extensions(), Action::PisasuUpdate)?;
         if self.state.backends.pisasud.is_some() {
-            let ch = connect_uds_channel(&self.state.backends.pisasud, "pisasud").await?;
+            let ch = self
+                .state
+                .backend_pool
+                .channel(&self.state.backends.pisasud, "pisasud")?;
             return PisasuServiceClient::new(ch)
                 .stage_update(request.into_inner())
                 .await;
@@ -675,7 +724,10 @@ impl PisasuService for OquenadPisasuService {
         self.state
             .authorize_node(request.extensions(), Action::PisasuUpdate)?;
         if self.state.backends.pisasud.is_some() {
-            let ch = connect_uds_channel(&self.state.backends.pisasud, "pisasud").await?;
+            let ch = self
+                .state
+                .backend_pool
+                .channel(&self.state.backends.pisasud, "pisasud")?;
             return PisasuServiceClient::new(ch)
                 .commit_update(request.into_inner())
                 .await;
@@ -692,7 +744,10 @@ impl PisasuService for OquenadPisasuService {
         self.state
             .authorize_node(request.extensions(), Action::PisasuUpdate)?;
         if self.state.backends.pisasud.is_some() {
-            let ch = connect_uds_channel(&self.state.backends.pisasud, "pisasud").await?;
+            let ch = self
+                .state
+                .backend_pool
+                .channel(&self.state.backends.pisasud, "pisasud")?;
             return PisasuServiceClient::new(ch)
                 .rollback_update(request.into_inner())
                 .await;
@@ -709,7 +764,10 @@ impl PisasuService for OquenadPisasuService {
         self.state
             .authorize_node(request.extensions(), Action::PisasuUpdate)?;
         if self.state.backends.pisasud.is_some() {
-            let ch = connect_uds_channel(&self.state.backends.pisasud, "pisasud").await?;
+            let ch = self
+                .state
+                .backend_pool
+                .channel(&self.state.backends.pisasud, "pisasud")?;
             return PisasuServiceClient::new(ch)
                 .confirm_boot_health(request.into_inner())
                 .await;
@@ -740,27 +798,31 @@ impl PisasuService for OquenadPisasuService {
     ) -> Result<Response<GetSagaStatusResponse>, Status> {
         self.state
             .authorize_node(request.extensions(), Action::PisasuRead)?;
-        if self.state.backends.pisasud.is_some() {
-            let ch = connect_uds_channel(&self.state.backends.pisasud, "pisasud").await?;
-            return PisasuServiceClient::new(ch)
-                .get_saga_status(request.into_inner())
-                .await;
-        }
-
-        let saga_id = tecus::SagaId::from_string(request.into_inner().saga_id);
-        let record = self
+        let req = request.into_inner();
+        let saga_id = tecus::SagaId::from_string(req.saga_id.clone());
+        if let Some(record) = self
             .state
             .saga_runner
             .get_record(&saga_id)
             .map_err(|e| Status::internal(e.to_string()))?
-            .ok_or_else(|| Status::not_found(format!("unknown saga_id '{saga_id}'")))?;
+        {
+            return Ok(Response::new(GetSagaStatusResponse {
+                saga_id: record.saga_id.to_string(),
+                state: record.state.to_string(),
+                completed_steps: record.completed_steps,
+                last_error: record.last_error.unwrap_or_default(),
+            }));
+        }
 
-        Ok(Response::new(GetSagaStatusResponse {
-            saga_id: record.saga_id.to_string(),
-            state: record.state.to_string(),
-            completed_steps: record.completed_steps,
-            last_error: record.last_error.unwrap_or_default(),
-        }))
+        if self.state.backends.pisasud.is_some() {
+            let ch = self
+                .state
+                .backend_pool
+                .channel(&self.state.backends.pisasud, "pisasud")?;
+            return PisasuServiceClient::new(ch).get_saga_status(req).await;
+        }
+
+        Err(Status::not_found(format!("unknown saga_id '{saga_id}'")))
     }
 }
 

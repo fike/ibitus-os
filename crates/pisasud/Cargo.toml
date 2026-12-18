@@ -10,8 +10,8 @@ authors.workspace = true
 description = "IbitusOS System Cotis for atomic A/B updates, tecus rollback sagas, and persistent state storage"
 
 [dependencies]
+aws-lc-rs = { workspace = true }
 clap = { workspace = true }
-hyper-util = { workspace = true }
 ibitus-cotis-rt = { workspace = true }
 quatiara = { workspace = true }
 rustix = { workspace = true }
@@ -21,12 +21,13 @@ tecus = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
-tower = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+hyper-util = { workspace = true }
 tempfile = { workspace = true }
+tower = { workspace = true }
 
 [lints]
 workspace = true
