@@ -6,7 +6,7 @@
 
 ## Why `ebpf/raicus` Is Excluded from Default Workspace Members
 
-- `aya-ebpf` kernels compile with `bpfel-unknown-none` / nightly Rust and `bpf-linker`, whereas the host control-plane workspace (`tecus`, `ipisd`, `oquenad`, `ibctl`) builds strictly with stable Rust (`>= 1.98`) and `--locked`.
+- `aya-ebpf` kernels compile with `bpfel-unknown-none` / nightly Rust and `bpf-linker`, whereas the 10-crate host control-plane workspace (`tecus`, `ibitus-cotis-rt`, `ipisd`, `pisasud`, `arond`, `pisand`, `ocad`, `maiand`, `oquenad`, `ibctl`) builds strictly with stable Rust (`>= 1.98`) and `--locked`.
 - Isolating `ebpf/raicus` prevents nightly or LLVM linker dependencies from blocking control-plane TDD loops and `cargo deny` checks.
 
 ## Planned Phase 2–3 eBPF Modules

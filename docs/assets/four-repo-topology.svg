@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 410" role="img" aria-labelledby="topo-title topo-desc">
   <!-- SPDX-License-Identifier: Apache-2.0 -->
   <title id="topo-title">IbitusOS Four-Repository Topology and Dependency Boundary</title>
-  <desc id="topo-desc">Enforced Principle of Least Awareness across four sibling repositories: boasaba depends strictly on quatiara with zero coupling to ibitus-os internals; ibitus-os implements quatiara contracts across nine Rust crates without cluster scheduling knowledge; monangar compiles the KSPP kernel and packages static musl ELFs from ibitus-os into EROFS dm-verity signed UKI GPT images.</desc>
+  <desc id="topo-desc">Enforced Principle of Least Awareness across four sibling repositories: boasaba depends strictly on quatiara with zero coupling to ibitus-os internals; ibitus-os implements quatiara contracts across ten Rust crates without cluster scheduling knowledge; monangar compiles the KSPP kernel and packages static musl ELFs from ibitus-os into EROFS dm-verity signed UKI GPT images.</desc>
   <style>
     :root {
       --bg: #f4f3ef;
@@ -93,11 +93,12 @@
   <!-- Ibitus-OS (Right) -->
   <rect x="776" y="68" width="276" height="178" class="box"/>
   <text x="790" y="92" class="label">ibitus-os (Sovereign OS)</text>
-  <text x="790" y="110" class="sub">ybytu · 9 Workspace Crates</text>
-  <text x="790" y="128" class="sub">• ipisd PID 1 (init.scope, ext4)</text>
-  <text x="790" y="145" class="sub">• 6 System Cotes + tecus + ibctl</text>
-  <text x="790" y="162" class="sub">• Static Portal &amp; Diataxis mdBook Docs</text>
-  <text x="790" y="179" class="sub">• Isolated ebpf/raicus &amp; fuzz/</text>
+  <text x="790" y="110" class="sub">ybytu · 10 Workspace Crates</text>
+  <text x="790" y="127" class="sub">• ipisd PID 1 (init.scope, ext4)</text>
+  <text x="790" y="143" class="sub">• 6 System Cotes + ibitus-cotis-rt</text>
+  <text x="790" y="159" class="sub">• tecus WAL + ibctl remote CLI</text>
+  <text x="790" y="175" class="sub">• Static Portal &amp; Diataxis mdBook Docs</text>
+  <text x="790" y="191" class="sub">• Isolated ebpf/raicus &amp; fuzz/</text>
   <text x="790" y="232" class="h2">ZERO CLUSTER SCHEDULER AWARENESS</text>
 
   <!-- Arrow ibitus-os -> monangar -->

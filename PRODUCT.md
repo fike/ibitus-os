@@ -30,7 +30,7 @@ Deliver an immutable, API-first, zero-root distributed server operating system s
 
 ## Operating Context
 
-- **Implemented Binaries & Crates (Phase 0 + Dogfood MVP):** `ipisd`, `oquenad`, `pisasud`, `arond`, `pisand`, `ocad` (+ `ibitus-cotis-probe`), `maiand`, `ibctl`, `tecus` (`ibitus-os`); `quatiara` (`.proto`, WIT, Cedar, SPIFFE parser); `monangar` (KSPP kernel, `build-erofs-verity.sh`, `build-uki-disk.sh`, `run-poc1-functional.sh`, `run-dogfood-e2e.sh`); `boasaba` (`TierMapper`, `DefaultCriTranslator`, and TLS 1.3 mTLS `BoasabaClient`).
+- **Implemented Binaries & Crates (Phase 0 + Dogfood MVP):** `ipisd`, `ibitus-cotis-rt`, `oquenad`, `pisasud`, `arond`, `pisand`, `ocad` (+ `ibitus-cotis-probe`), `maiand`, `ibctl`, `tecus` (`ibitus-os`); `quatiara` (`.proto`, WIT, Cedar, SPIFFE parser); `monangar` (KSPP kernel, `build-erofs-verity.sh`, `build-uki-disk.sh`, `run-poc1-functional.sh`, `run-dogfood-e2e.sh`); `boasaba` (`TierMapper`, `DefaultCriTranslator`, and TLS 1.3 mTLS `BoasabaClient`).
 - **Planned Control/Data-Plane Capabilities (Phases 2–4):** Full dual-SPIRE HA server clusters and `SO_PEERCRED` attestation (`arond`), kernel `raicus` (`aya` eBPF `sockmap`/KRSI programs), `asoium` (L4 mTLS proxy), hardware hypervisor MicroVMs (`Firecracker`, `Cloud Hypervisor`) and `Wasmtime` WASI 0.3 inside `ocad`, remote TUF download client + UEFI 3-fail counter (`pisasud`), LUKS2 TPM PCR state sealing, and Horizon 2 Asterinas/OSTD evaluation.
 - **Language & Constraints:** English (`en`) across website and documentation; strict `Apache-2.0` SPDX headers; zero `.innerHTML`/`.outerHTML`/`eval()`/`new Function()` or external CDN URLs; 40-char SHA-pinned GitHub Actions.
 
