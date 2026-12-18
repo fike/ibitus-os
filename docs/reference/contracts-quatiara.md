@@ -4,6 +4,8 @@
 
 **Quatiara** (`../quatiara`) acts as the stable architectural boundary between IbitusOS's kernel/userspace substrate and external control planes.
 
+![IbitusOS Four-Repository Architecture and Least-Awareness Boundaries](../assets/four-repo-topology.svg)
+
 ## 1. Node-Sovereign gRPC Contracts (`proto/ibitus/v0/`)
 
 All RPC contracts obey the **Principle of Least Awareness**: every message models local node hardware, Cotes, networking, observability, storage, or atomic A/B slots — never multi-node cluster schedulers.
@@ -36,6 +38,8 @@ Tier 3 Capability Cotes target `package ibitus:cotis@0.1.0;` (`world workload-co
 - **Actions:** `NodeRead`, `NodeAdmin`, `AronRead`, `AronMintJwt`, `PisanManage`, `InspectRead`, `PisasuRead`, `PisasuUpdate`, `StorageManage`, `CotisManage`, `CotisDebug`.
 
 ## 4. `tecus` Durable WAL (`crates/tecus`, `SCHEMA_VERSION = 1`)
+
+![IbitusOS Durable tecus Saga Recovery and Zero-SSH Diagnostics Pipeline](../assets/tecus-saga-and-zero-ssh-debug.svg)
 
 - Sortable ULID `SagaId` identifiers.
 - Append-only JSON Lines events flushed via `File::sync_data()`: `Started`, `StepSucceeded`, `StepFailed`, `CompensateSucceeded`, `CompensateFailed`, `Finished`.

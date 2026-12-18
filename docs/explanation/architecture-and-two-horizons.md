@@ -13,6 +13,8 @@
 3. **Empirically Tiered POSIX Conciliation (`ocad`):** Avoid forcing hostile multi-tenant code into shared kernels or forcing first-party low-CPU workloads into hypervisors. `ocad` enforces fail-closed `CotisSpec` validation (`policy.rs`) and Tier 1 OCI namespace/no-new-privs/cgroup v2 execution (`trampoline.rs`) with bounded-TTL Debug Cotes today in the Dogfood MVP alongside `quatiara` and `boasaba::TierMapper`/`BoasabaClient`. Hardware **Tier 2A Firecracker**, **Tier 2B Cloud Hypervisor**, and **Tier 3 WASI 0.3** runtime engines remain **Planned (Phases 2–3)**.
 4. **Programmatic Control Without Host Interpreters (`ibctl`, SDKs, `tecus`):** Unlike embedding Deno in PID 1 on the node, IbitusOS bans script runtimes from the host EROFS image. Typed CLIs (`ibctl`) and external SDKs drive `oquenad` over PQ-mTLS backed by durable `tecus` compensation sagas.
 
+![IbitusOS Fail-Closed Multi-Tier Cotis Admission and Isolation Architecture](../assets/multi-tier-cotis-isolation.svg)
+
 ## Two-Horizon Kernel Strategy (H1)
 
 - **Horizon 1 (Production Foundation — Verified in PoC-1):** Anchored on hardened Linux `6.12+` LTS (KSPP profile, `lockdown=integrity`, `kernel.io_uring_disabled=2`, pure cgroup v2 without v1) because pure microkernels (`seL4`/`LionsOS` static embedded topology, `Zircon`/`Starnix` translation overhead, `Redox` IPC/KVM maturity) do not yet sustain high-density multi-tenant datacenter orchestration.

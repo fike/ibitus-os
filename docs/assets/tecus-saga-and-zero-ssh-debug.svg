@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 440" role="img" aria-labelledby="ops-title ops-desc">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="ops-title">tecus Durable Sagas and maiand Zero-SSH Observability and Debug Cotes</title>
+  <desc id="ops-desc">Left panel shows the tecus schema-v1 append-only JSONL Write-Ahead Log state machine with reverse compensation and startup torn-tail truncation healing. Right panel shows maiand zero-SSH telemetry, LSM audit streaming, redacted POSIX ustar support bundles, and ocad bounded-TTL (1..900 s) Debug Cotes guarded by Cedar forbid rules.</desc>
+  <style>
+    :root {
+      --bg: #f4f3ef;
+      --surface: #fcfbf8;
+      --surface-alt: #e8e6df;
+      --ink: #14181f;
+      --ink-muted: #3f4956;
+      --rule: #c8c6bd;
+      --rule-strong: #18202c;
+      --accent: #0d5c75;
+      --accent-tint: #dff1f7;
+      --signal: #a63a14;
+      --signal-tint: #f8e5dc;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0f14;
+        --surface: #141922;
+        --surface-alt: #1b2230;
+        --ink: #edf0f5;
+        --ink-muted: #9aa7b8;
+        --rule: #273142;
+        --rule-strong: #ced6e2;
+        --accent: #48c6e8;
+        --accent-tint: #0e2a36;
+        --signal: #f59669;
+        --signal-tint: #2e1912;
+      }
+    }
+    .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
+    .band { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .box { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .box-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.5; }
+    .box-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.5; }
+    .box-planned { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; stroke-dasharray: 5 3; }
+    .h1 { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 16px; font-weight: 700; fill: var(--ink); }
+    .h2 { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .h2-sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .label { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 600; fill: var(--ink); }
+    .sub { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 11px; fill: var(--ink-muted); }
+    .wire-accent { stroke: var(--accent); stroke-width: 1.6; fill: none; }
+    .wire-signal { stroke: var(--signal); stroke-width: 1.6; fill: none; }
+  </style>
+
+  <rect x="1" y="1" width="1078" height="438" class="canvas"/>
+
+  <!-- Header -->
+  <rect x="1" y="1" width="1078" height="44" class="band"/>
+  <text x="24" y="28" class="h1">tecus Durable Sagas &amp; maiand Zero-SSH Observability / Debug Cotes</text>
+  <text x="1056" y="28" text-anchor="end" class="h2">CRASH RECOVERY · SANITIZED USTAR BUNDLES</text>
+
+  <!-- Left Panel: tecus Durable Saga Engine -->
+  <rect x="24" y="62" width="498" height="356" class="band"/>
+  <text x="38" y="83" class="h2">1. TECUS TRANSACTIONAL SAGA WAL (SCHEMA V1)</text>
+
+  <!-- Forward track -->
+  <rect x="38" y="102" width="120" height="54" class="box"/>
+  <text x="50" y="123" class="label">1. Started</text>
+  <text x="50" y="140" class="sub">ULID SagaId</text>
+
+  <path d="M158 129h22" class="wire-accent"/>
+  <polygon points="180,129 172,124 172,134" fill="var(--accent)"/>
+
+  <rect x="180" y="102" width="150" height="54" class="box-accent"/>
+  <text x="192" y="123" class="label">2. Forward Steps</text>
+  <text x="192" y="140" class="sub">StepSucceeded WAL</text>
+
+  <path d="M330 129h24" class="wire-accent"/>
+  <polygon points="354,129 346,124 346,134" fill="var(--accent)"/>
+
+  <rect x="354" y="102" width="154" height="54" class="box-accent"/>
+  <text x="366" y="123" class="label">3. Completed</text>
+  <text x="366" y="140" class="sub">Durable sync_data()</text>
+
+  <!-- Compensation branch -->
+  <path d="M255 156v34" class="wire-signal"/>
+  <polygon points="255,190 250,182 260,182" fill="var(--signal)"/>
+  <text x="266" y="178" class="h2-sig">on StepFailed -&gt; reverse undo</text>
+
+  <rect x="38" y="190" width="222" height="58" class="box-signal"/>
+  <text x="50" y="211" class="label">Compensating (Undo N..1)</text>
+  <text x="50" y="229" class="sub">Reverse-order CompensateSucceeded</text>
+
+  <path d="M260 219h34" class="wire-signal"/>
+  <polygon points="294,219 286,214 286,224" fill="var(--signal)"/>
+
+  <rect x="294" y="190" width="214" height="58" class="box"/>
+  <text x="306" y="211" class="label">Compensated / Failed</text>
+  <text x="306" y="229" class="sub">SagaOutcome checks failure_cause</text>
+
+  <!-- Recovery invariants box -->
+  <rect x="38" y="266" width="470" height="136" class="box"/>
+  <text x="50" y="289" class="label">Crash &amp; A/B Reboot Recovery Invariants (teko)</text>
+  <text x="50" y="310" class="sub">• Every state transition appends a schema-v1 JSONL event with File::sync_data().</text>
+  <text x="50" y="330" class="sub">• On JsonlSagaStore::open(), trailing torn lines without '\n' are truncated cleanly.</text>
+  <text x="50" y="350" class="sub">• Mid-file JSON corruption or unknown schema_version fails closed on boot.</text>
+  <text x="50" y="370" class="sub">• Drives ConfirmBootHealth, Stage/Commit/RollbackUpdate, Node Reboot/Shutdown.</text>
+  <text x="50" y="390" class="h2">IN-FLIGHT REPLAY SAFELY COMPENSATES ON RECOVERY</text>
+
+  <!-- Right Panel: Zero-SSH Observability & Debug Cotes -->
+  <rect x="546" y="62" width="510" height="356" class="band"/>
+  <text x="560" y="83" class="h2">2. ZERO-SSH OBSERVABILITY (MAIAND) &amp; EPHEMERAL DEBUG COTES</text>
+
+  <rect x="560" y="102" width="482" height="60" class="box-accent"/>
+  <text x="572" y="123" class="label">ibctl inspect / cotis debug -&gt; oquenad Cedar PEP</text>
+  <text x="572" y="141" class="sub">Single SPIFFE role check (auditor/debugger/operator) · Forbids System Cotes, host root, TTL &gt; 900s</text>
+
+  <path d="M680 162v22" class="wire-accent"/>
+  <polygon points="680,184 675,176 685,176" fill="var(--accent)"/>
+  <path d="M920 162v22" class="wire-signal"/>
+  <polygon points="920,184 915,176 925,176" fill="var(--signal)"/>
+
+  <!-- maiand inspect branch -->
+  <rect x="560" y="184" width="234" height="218" class="box"/>
+  <text x="572" y="206" class="label">maiand (InspectService)</text>
+  <text x="572" y="226" class="sub">Live Zero-SSH Endpoints:</text>
+  <text x="572" y="244" class="sub">• ListProcesses (/proc RSS, FDs)</text>
+  <text x="572" y="262" class="sub">• GetCgroupStats (mem, pids, CPU)</text>
+  <text x="572" y="280" class="sub">• StreamKernelLogs (/dev/kmsg)</text>
+  <text x="572" y="298" class="sub">• StreamLsmEvents (Cedar JSONL)</text>
+  <text x="572" y="316" class="sub">• GenerateSupportBundle (.tar)</text>
+  <rect x="572" y="330" width="210" height="60" class="box-accent"/>
+  <text x="582" y="349" class="label">Sanitized ustar Export</text>
+  <text x="582" y="366" class="sub">Cursor-safe scrubbing strips PEM keys,</text>
+  <text x="582" y="381" class="sub">JWTs, Bearer tokens &amp; secret= k/v</text>
+
+  <!-- ocad Debug Cotis branch -->
+  <rect x="808" y="184" width="234" height="218" class="box"/>
+  <text x="820" y="206" class="label">ocad (AttachDebugCotis)</text>
+  <text x="820" y="226" class="sub">No Bottlerocket sheltie root shell:</text>
+  <text x="820" y="244" class="sub">• Targets 1 Workload Cotis only</text>
+  <text x="820" y="262" class="sub">• Bounded TTL (1..=900 s)</text>
+  <text x="820" y="280" class="sub">• Auto-reaps on TTL expiry</text>
+  <text x="820" y="298" class="sub">• Hard-blocked on System Cotes</text>
+  <rect x="820" y="330" width="210" height="60" class="box-planned"/>
+  <text x="830" y="349" class="label">raicus KRSI / USDT (Ph. 3)</text>
+  <text x="830" y="366" class="sub">eBPF LSM hooks, flow drops &amp;</text>
+  <text x="830" y="381" class="sub">per-Cotis packet capture streams</text>
+</svg>
