@@ -46,7 +46,7 @@ jobs:
           components: rustfmt, clippy, llvm-tools-preview
 
       - name: Install cargo-llvm-cov and cargo-deny
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-llvm-cov,cargo-deny
 
@@ -86,3 +86,61 @@ jobs:
       - name: Enforce >= 80% statement coverage
         working-directory: ibitus-os
         run: cargo llvm-cov --workspace --summary-only --fail-under-lines 80
+
+  uirapia:
+    name: Uirapia AppSec (SAST, Secrets, SCA, IaC)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Uirapia v0.3.0 (SHA-256 verified)
+        env:
+          UIRAPIA_VERSION: v0.3.0
+          UIRAPIA_TARGET: x86_64-unknown-linux-gnu
+          UIRAPIA_SHA256: e60a0bbd7da4a48c29eedc23ff01322ca7c924ca0690ff7ef6714e5f2f7a2c86
+        run: |
+          archive="uirapia-${UIRAPIA_VERSION}-${UIRAPIA_TARGET}.tar.gz"
+          curl -fsSL "https://github.com/fike/uirapia/releases/download/${UIRAPIA_VERSION}/${archive}" \
+            -o "${RUNNER_TEMP}/${archive}"
+          echo "${UIRAPIA_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}"
+          install -d "${RUNNER_TEMP}/bin"
+          install -m 0755 "${RUNNER_TEMP}/uirapia-${UIRAPIA_VERSION}-${UIRAPIA_TARGET}/uirapia" "${RUNNER_TEMP}/bin/uirapia"
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+
+      - name: Sync live OSV.dev, EPSS & CISA KEV advisories
+        run: uirapia advisories sync .
+
+      - name: Run Uirapia v0.3.0 multi-engine scan (SAST, Secrets, Reachable SCA, IaC/MCP/Sumex)
+        id: scan
+        run: |
+          set +e
+          uirapia scan . --git-history=auto --require-fresh-advisories --format sarif > uirapia.sarif
+          SCAN_EXIT=$?
+          if [ "$SCAN_EXIT" -ne 0 ]; then
+            uirapia scan . --git-history=auto --require-fresh-advisories --format text
+          fi
+          echo "exit_code=${SCAN_EXIT}" >> "${GITHUB_OUTPUT}"
+          exit 0
+
+      - name: Upload SARIF report to GitHub Code Scanning
+        if: always() && hashFiles('uirapia.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: uirapia.sarif
+          category: uirapia
+
+      - name: Enforce Uirapia security gate
+        if: steps.scan.outputs.exit_code != '0'
+        env:
+          SCAN_EXIT: ${{ steps.scan.outputs.exit_code }}
+        run: |
+          echo "::error::Uirapia security scan failed with exit code ${SCAN_EXIT}."
+          exit "${SCAN_EXIT}"

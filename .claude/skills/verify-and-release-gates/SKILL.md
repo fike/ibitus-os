@@ -8,11 +8,11 @@ license: Apache-2.0
 
 Run the unified deterministic scripts so results match `.sumex/pipeline.ts` (`pre_pr` -> `release` -> `scheduled`) and `.github/workflows/*.yml`:
 
-1. **Unified Pre-PR Gate (SPDX headers, `shellcheck`, harness parity, `fmt`, anti-panic `clippy`, `fuzz-clippy`, `test --locked`, `RUSTDOCFLAGS="-D warnings" doc`, `cargo deny`, `build-site`, `uirapia scan`):**
+1. **Unified Pre-PR Gate (SPDX headers, `shellcheck`, harness parity, `fmt`, anti-panic `clippy`, `fuzz-clippy`, `test --locked`, `RUSTDOCFLAGS="-D warnings" doc`, `cargo deny`, `build-site`, `uirapia scan --git-history=auto`):**
    ```bash
    ./scripts/verify.sh --strict
    ```
-2. **Pre-Release Parity Gate (`verify.sh --strict` + coverage `>= 80%`, workflow SHA/injection audit, DCO history, link audit, SARIF / CycloneDX SBOM check, and `bootstrap-github-repos.sh --dry-run`):**
+2. **Pre-Release Parity Gate (`verify.sh --strict` + coverage `>= 80%`, workflow SHA/injection audit, DCO history, link audit, SARIF 2.1.0, `advisories status`, CycloneDX 1.6 `--with-vex` SBOM, OpenVEX v0.2.0, and `bootstrap-github-repos.sh` check):**
    ```bash
    ./scripts/release-check.sh --tag vX.Y.Z
    ```

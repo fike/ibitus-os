@@ -1,0 +1,30 @@
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://github.com/fike/ibitus-os/blob/main/.uirapia-baseline.json",
+  "author": "IbitusOS Maintainers",
+  "role": "Maintainer",
+  "timestamp": "2026-12-18T12:00:00Z",
+  "version": 1,
+  "tooling": "uirapia 0.3.0",
+  "statements": [
+    {
+      "vulnerability": {
+        "@id": "https://osv.dev/vulnerability/RUSTSEC-2026-0543",
+        "name": "RUSTSEC-2026-0543",
+        "description": "chrono is unmaintained (no upstream fix version published yet)"
+      },
+      "timestamp": "2026-12-18T12:00:00Z",
+      "products": [
+        {
+          "@id": "pkg:cargo/chrono@0.4.46",
+          "identifiers": {
+            "purl": "pkg:cargo/chrono@0.4.46"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Transitive-only dependency via cedar-policy-core; chrono is not directly imported in workspace sources and no upstream non-chrono cedar-policy release exists yet."
+    }
+  ]
+}
