@@ -930,6 +930,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ibitus-cotis-rt"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
 name = "ibitus-os-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -1437,6 +1449,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "hyper-util",
+ "ibitus-cotis-rt",
  "prost",
  "quatiara",
  "rustls",

@@ -17,7 +17,7 @@ use quatiara::v0::{
     AllocateCotisRequest, AttachDebugCotisRequest, CotisSpec, CotisState, CotisTier, DiskCacheMode,
     FreeCotisRequest, FreezeCotisRequest, GetCotisRequest, HotplugResourcesRequest,
     ListCotesRequest, PrivateMount, ResourceLimits, RestoreCotisRequest, SnapshotCotisRequest,
-    StartCotisRequest, StopCotisRequest, ThawCotisRequest,
+    SpiffeId, StartCotisRequest, StopCotisRequest, ThawCotisRequest,
 };
 use tecus::{JsonlSagaStore, SagaRunner};
 use tempfile::tempdir;
@@ -630,4 +630,236 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
     );
 
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ocad_rejects_duplicate_alloc_reloads_on_restart_and_isolates_debug_and_thaw_states() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let ocad_bin = PathBuf::from(env!("CARGO_BIN_EXE_ocad"));
+    let probe_bin = PathBuf::from(env!("CARGO_BIN_EXE_ibitus-cotis-probe"));
+
+    let dir = tempdir().unwrap();
+    let wal = dir.path().join("tecus/ocad.jsonl");
+    let cg_root = dir.path().join("cgroup");
+    fs::create_dir_all(cg_root.join("workloads")).unwrap();
+
+    // Seed a corrupt meta.json entry to verify startup ignores bad entries without failing.
+    let corrupt_dir = dir.path().join("cotes/corrupt-01");
+    fs::create_dir_all(&corrupt_dir).unwrap();
+    fs::write(corrupt_dir.join("meta.json"), b"{not valid json").unwrap();
+
+    let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
+    let runtime = Arc::new(
+        OcadRuntime::new(
+            dir.path(),
+            &cg_root,
+            ocad_bin.clone(),
+            false,
+            None,
+            SagaRunner::new(store),
+        )
+        .unwrap(),
+    );
+
+    let uds = dir.path().join("ocad-restart.sock");
+    let listener = UnixListener::bind(&uds).unwrap();
+    let handle = serve_uds_with_shutdown(listener, runtime.clone(), std::future::pending());
+    let mut client = CotisServiceClient::new(connect_uds(uds.clone()).await);
+
+    let limits = ResourceLimits {
+        memory_max_bytes: 32 * 1024 * 1024,
+        cpu_quota_micros: 100_000,
+        cpu_period_micros: 100_000,
+        pids_max: 16,
+        io_weight: 100,
+    };
+    let spec = CotisSpec {
+        cotis_id: "reload-01".to_owned(),
+        tier: CotisTier::Oci as i32,
+        image_ref: "oci://local/reload".to_owned(),
+        command: vec![probe_bin.display().to_string()],
+        trusted_workload: true,
+        limits: Some(limits),
+        env: HashMap::from([("APP_ENV".to_owned(), "persisted".to_owned())]),
+        mounts: vec![PrivateMount {
+            source: "/var/lib/ibitus/volumes/reload-01/data".to_owned(),
+            destination: "/data".to_owned(),
+            read_only: true,
+            virtio_fs_dax: false,
+        }],
+        workload_spiffe_id: Some(SpiffeId {
+            trust_domain: "ibitus.internal".to_owned(),
+            path: "/workload/reload-01".to_owned(),
+        }),
+        ..Default::default()
+    };
+
+    client
+        .allocate_cotis(AllocateCotisRequest {
+            spec: Some(spec.clone()),
+        })
+        .await
+        .unwrap();
+
+    // Duplicate allocation must return AlreadyExists and leave meta.json & WAL untouched.
+    let meta_before = fs::read(dir.path().join("cotes/reload-01/meta.json")).unwrap();
+    let wal_len_before = fs::read_to_string(&wal).unwrap().lines().count();
+    let mut dup_spec = spec.clone();
+    dup_spec.image_ref = "oci://local/overwrite".to_owned();
+    assert_eq!(
+        client
+            .allocate_cotis(AllocateCotisRequest {
+                spec: Some(dup_spec),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::AlreadyExists
+    );
+    assert_eq!(
+        fs::read(dir.path().join("cotes/reload-01/meta.json")).unwrap(),
+        meta_before
+    );
+    assert_eq!(
+        fs::read_to_string(&wal).unwrap().lines().count(),
+        wal_len_before
+    );
+
+    // Back-to-back attach_debug_cotis calls produce unique IDs & session-scoped TTL expiry.
+    let dbg1 = client
+        .attach_debug_cotis(AttachDebugCotisRequest {
+            target_cotis_id: "reload-01".to_owned(),
+            debug_image_ref: "oci://local/dbg".to_owned(),
+            ttl_seconds: 1,
+            ebpf_profiles: vec![],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let dbg2 = client
+        .attach_debug_cotis(AttachDebugCotisRequest {
+            target_cotis_id: "reload-01".to_owned(),
+            debug_image_ref: "oci://local/dbg".to_owned(),
+            ttl_seconds: 10,
+            ebpf_profiles: vec![],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let dbg_extended = client
+        .attach_debug_cotis(AttachDebugCotisRequest {
+            target_cotis_id: "reload-01".to_owned(),
+            debug_image_ref: "oci://local/dbg".to_owned(),
+            ttl_seconds: 1,
+            ebpf_profiles: vec![],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(dbg1.debug_cotis_id, dbg2.debug_cotis_id);
+    assert_ne!(dbg1.debug_cotis_id, dbg_extended.debug_cotis_id);
+    {
+        // Simulate renewed expiry on dbg_extended; timer with older expires_unix_ms must not evict it.
+        let mut sessions = runtime.debug_sessions.lock().unwrap();
+        sessions
+            .get_mut(&dbg_extended.debug_cotis_id)
+            .unwrap()
+            .expires_unix_ms += 60_000;
+    }
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    {
+        let sessions = runtime.debug_sessions.lock().unwrap();
+        assert!(!sessions.contains_key(&dbg1.debug_cotis_id));
+        assert!(sessions.contains_key(&dbg2.debug_cotis_id));
+        assert!(sessions.contains_key(&dbg_extended.debug_cotis_id));
+    }
+
+    // Start, freeze, kill child externally, and confirm thaw_cotis detects exit via refresh_liveness.
+    let started = client
+        .start_cotis(StartCotisRequest {
+            cotis_id: "reload-01".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    client
+        .freeze_cotis(FreezeCotisRequest {
+            cotis_id: "reload-01".to_owned(),
+        })
+        .await
+        .unwrap();
+    let pid = Pid::from_raw(i32::try_from(started.pid).unwrap()).unwrap();
+    kill_process(pid, Signal::KILL).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        client
+            .thaw_cotis(ThawCotisRequest {
+                cotis_id: "reload-01".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    let dead = client
+        .get_cotis(GetCotisRequest {
+            cotis_id: "reload-01".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    assert_eq!(dead.state, CotisState::Failed as i32);
+
+    handle.shutdown().await.unwrap();
+
+    // Restart OcadRuntime on same state_dir and confirm full spec is reloaded as Stopped.
+    let store2 = Arc::new(JsonlSagaStore::open(&wal).unwrap());
+    let runtime2 = Arc::new(
+        OcadRuntime::new(
+            dir.path(),
+            &cg_root,
+            ocad_bin,
+            false,
+            None,
+            SagaRunner::new(store2),
+        )
+        .unwrap(),
+    );
+    let uds2 = dir.path().join("ocad-restart2.sock");
+    let listener2 = UnixListener::bind(&uds2).unwrap();
+    let handle2 = serve_uds_with_shutdown(listener2, runtime2, std::future::pending());
+    let mut client2 = CotisServiceClient::new(connect_uds(uds2).await);
+
+    let reloaded = client2
+        .get_cotis(GetCotisRequest {
+            cotis_id: "reload-01".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    assert_eq!(reloaded.state, CotisState::Stopped as i32);
+    let reloaded_spec = reloaded.spec.unwrap();
+    assert_eq!(
+        reloaded_spec.env.get("APP_ENV").map(String::as_str),
+        Some("persisted")
+    );
+    assert_eq!(reloaded_spec.mounts.len(), 1);
+    assert_eq!(reloaded_spec.mounts[0].destination, "/data");
+    assert_eq!(
+        reloaded_spec.limits.unwrap().memory_max_bytes,
+        32 * 1024 * 1024
+    );
+    assert_eq!(
+        reloaded_spec.workload_spiffe_id.unwrap().path,
+        "/workload/reload-01"
+    );
+
+    handle2.shutdown().await.unwrap();
 }

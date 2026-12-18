@@ -7,15 +7,16 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs::{self, Permissions};
+use std::fs::{self, OpenOptions, Permissions};
 use std::future::Future;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rustix::fs::{FlockOperation, flock};
 use rustix::process::geteuid;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -371,6 +372,56 @@ pub async fn shutdown_signal() {
             tracing::info!("received SIGTERM; shutting down System Cotis");
         }
     }
+}
+
+/// Default maximum audit JSONL file size before rotation to `<path>.1` (4 MiB).
+pub const DEFAULT_AUDIT_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Appends one serialized JSON line to `path` under an exclusive `flock(2)`, rotating to
+/// `<path>.1` before exceeding `max_bytes`, and refusing symlinks or non-regular files.
+pub fn append_bounded_jsonl(path: &Path, line: &str, max_bytes: u64) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refused symlink or non-regular JSONL path '{}'",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let clean_line = line.replace(['\n', '\r'], " ");
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    flock(&file, FlockOperation::LockExclusive).map_err(io::Error::from)?;
+
+    let current_len = file.metadata()?.len();
+    let record_len = u64::try_from(clean_line.len().saturating_add(1)).unwrap_or(u64::MAX);
+    if max_bytes > 0 && current_len > 0 && current_len.saturating_add(record_len) > max_bytes {
+        let backup = PathBuf::from(format!("{}.1", path.display()));
+        let _ = fs::rename(path, &backup);
+        let mut rotated = OpenOptions::new().create(true).append(true).open(path)?;
+        flock(&rotated, FlockOperation::LockExclusive).map_err(io::Error::from)?;
+        writeln!(rotated, "{clean_line}")?;
+        rotated.flush()?;
+        drop(file);
+        return Ok(());
+    }
+
+    writeln!(file, "{clean_line}")?;
+    file.flush()?;
+    Ok(())
 }
 
 /// Returns the current Unix epoch timestamp in milliseconds.
@@ -737,5 +788,21 @@ mod tests {
         let mut buf = Vec::new();
         client.read_to_end(&mut buf).await.unwrap();
         assert_eq!(buf, b"ping");
+
+        // Bounded JSONL logger rotates to `<path>.1`, bounds active size, and refuses symlinks.
+        let log_path = dir.path().join("nested/audit.jsonl");
+        let rec1 = r#"{"seq":1,"event":"denied"}"#;
+        let rec2 = r#"{"seq":2,"event":"denied-again"}"#;
+        append_bounded_jsonl(&log_path, rec1, 40).unwrap();
+        append_bounded_jsonl(&log_path, rec2, 40).unwrap();
+        let active = fs::read_to_string(&log_path).unwrap();
+        let backup = fs::read_to_string(dir.path().join("nested/audit.jsonl.1")).unwrap();
+        assert_eq!(active.trim(), rec2);
+        assert_eq!(backup.trim(), rec1);
+        assert!(active.len() <= 40);
+
+        let sym_log = dir.path().join("sym-audit.jsonl");
+        symlink(&log_path, &sym_log).unwrap();
+        assert!(append_bounded_jsonl(&sym_log, rec1, 1024).is_err());
     }
 }

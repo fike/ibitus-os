@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Persistent atomic state management for A/B update slots, volumes, and OCI image metadata.
 
+use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use aws_lc_rs::digest;
 use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::{ImageRecord, SlotId, SlotMetadata, VolumeRecord};
 use rustix::fs::statvfs;
 use serde::{Deserialize, Serialize};
 use tecus::SagaRunner;
 use thiserror::Error;
+
+const MAX_LOCAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Errors returned while reading, validating, or persisting `pisasud` state.
 #[derive(Debug, Error)]
@@ -77,6 +81,15 @@ pub struct SlotState {
     pub staged_slot: i32,
     /// Metadata for Slot A and Slot B.
     pub slots: [SlotEntry; 2],
+    /// Saga identifier associated with the active `staged_slot`.
+    #[serde(default)]
+    pub staged_saga_id: Option<String>,
+    /// Operator reason recorded by the most recent `RollbackUpdate`.
+    #[serde(default)]
+    pub last_rollback_reason: Option<String>,
+    /// Operator notes recorded by the most recent `ConfirmBootHealth`.
+    #[serde(default)]
+    pub last_health_notes: Option<String>,
 }
 
 /// Persisted OCI image index stored under `<state_dir>/images/registry.json`.
@@ -89,11 +102,11 @@ pub struct ImageRegistry {
 /// Single persisted OCI or WASI image entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageEntry {
-    /// Reference string (`oci://...`, `wasi://...`).
+    /// Reference string (`oci://...`, `wasi://...`, or `file:///...`).
     pub image_ref: String,
     /// SHA-256 digest (`sha256:<hex>`).
     pub digest_sha256: String,
-    /// Declared artifact byte size.
+    /// Declared or measured artifact byte size.
     pub size_bytes: u64,
     /// Pull timestamp (Unix epoch milliseconds).
     pub pulled_unix_ms: u64,
@@ -119,7 +132,7 @@ pub struct StoredVolume {
     pub size_bytes: u64,
     /// Absolute directory path on the state partition.
     pub mount_path: String,
-    /// Whether the underlying state partition is backed by `dm-crypt`.
+    /// Whether the underlying state partition is backed by verified LUKS/`dm-crypt`.
     pub encrypted: bool,
 }
 
@@ -137,9 +150,9 @@ impl From<&StoredVolume> for VolumeRecord {
 /// Observed state partition mount and block properties.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatePartitionInfo {
-    /// Whether backed by `dm-crypt` / `/dev/mapper/*`.
+    /// Whether backed by verified `dm-crypt` / LUKS block device.
     pub encrypted: bool,
-    /// Whether TPM PCR sealing metadata is active.
+    /// Whether both LUKS encryption and TPM-sealed state metadata are present.
     pub tpm_pcr_sealed: bool,
     /// Total filesystem capacity in bytes.
     pub total_bytes: u64,
@@ -155,6 +168,12 @@ pub struct PisasuState {
     pub state_dir: PathBuf,
     /// Path to `/proc/self/mountinfo` (overridable in unit tests).
     pub mountinfo_path: PathBuf,
+    /// Path to `/sys/block` (overridable in unit tests).
+    pub sys_block_root: PathBuf,
+    /// Path to TPM 2.0 resource manager device node (`/dev/tpmrm0`).
+    pub tpm_device_path: PathBuf,
+    /// Optional host power request path written when `CommitUpdate { reboot_immediately: true }`.
+    pub power_request_path: Option<PathBuf>,
     /// Persistent `tecus` saga runner.
     pub saga_runner: SagaRunner,
     /// Synchronized A/B slot state loaded from/written to `<state_dir>/pisasu/slots.json`.
@@ -203,6 +222,9 @@ impl PisasuState {
                         boot_attempts_remaining: 0,
                     },
                 ],
+                staged_saga_id: None,
+                last_rollback_reason: None,
+                last_health_notes: None,
             };
             atomic_write_json(&slots_path, &seeded)?;
             seeded
@@ -211,6 +233,9 @@ impl PisasuState {
         Ok(Self {
             state_dir,
             mountinfo_path: PathBuf::from("/proc/self/mountinfo"),
+            sys_block_root: PathBuf::from("/sys/block"),
+            tpm_device_path: PathBuf::from("/dev/tpmrm0"),
+            power_request_path: None,
             saga_runner,
             slots: Arc::new(Mutex::new(slot_state)),
             storage_lock: Mutex::new(()),
@@ -223,7 +248,7 @@ impl PisasuState {
         self.state_dir.join("pisasu/slots.json")
     }
 
-    /// Queries real capacity (`statvfs`) and mount type (`mountinfo`) for `self.state_dir`.
+    /// Queries real capacity (`statvfs`), LUKS encryption (`mountinfo` + `sysfs`), and genuine TPM-sealed state.
     pub fn probe_state_partition(&self) -> Result<StatePartitionInfo, StateError> {
         let vfs = statvfs(&self.state_dir).map_err(|e| StateError::Io(e.to_string()))?;
         let block_size = effective_block_size(vfs.f_frsize, vfs.f_bsize);
@@ -231,18 +256,22 @@ impl PisasuState {
         let free_bytes = vfs.f_bavail.saturating_mul(block_size);
 
         let mountinfo = fs::read_to_string(&self.mountinfo_path).unwrap_or_default();
-        let (filesystem, encrypted) = detect_mount_for_path(&mountinfo, &self.state_dir);
+        let (filesystem, encrypted) =
+            detect_mount_for_path_with_sysfs(&mountinfo, &self.state_dir, &self.sys_block_root);
+        let tpm_pcr_sealed = encrypted
+            && self.tpm_device_path.exists()
+            && self.state_dir.join("aron/jwt-signer.sealed").exists();
 
         Ok(StatePartitionInfo {
             encrypted,
-            tpm_pcr_sealed: self.state_dir.join("aron/jwt-signer.pkcs8").exists(),
+            tpm_pcr_sealed,
             total_bytes,
             free_bytes,
             filesystem,
         })
     }
 
-    /// Lists all persisted volumes under `<state_dir>/volumes/`.
+    /// Lists all valid persisted volumes under `<state_dir>/volumes/`, warning on and skipping corrupt entries.
     pub fn list_volumes(&self) -> Result<Vec<StoredVolume>, StateError> {
         let _guard = self
             .storage_lock
@@ -251,21 +280,37 @@ impl PisasuState {
         let dir = self.state_dir.join("volumes");
         let entries = fs::read_dir(&dir).map_err(|e| StateError::Io(e.to_string()))?;
         let mut volumes = Vec::new();
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    tracing::warn!(error = %err, "skipping unreadable entry in volumes directory");
+                    continue;
+                }
+            };
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let raw = fs::read_to_string(&path).map_err(|e| StateError::Io(e.to_string()))?;
-            let vol: StoredVolume =
-                serde_json::from_str(&raw).map_err(|e| StateError::Io(e.to_string()))?;
-            volumes.push(vol);
+            let raw = match fs::read_to_string(&path) {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), error = %err, "skipping unreadable volume metadata");
+                    continue;
+                }
+            };
+            match serde_json::from_str::<StoredVolume>(&raw) {
+                Ok(vol) => volumes.push(vol),
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), error = %err, "skipping corrupt volume metadata");
+                }
+            }
         }
         volumes.sort_by(|a, b| a.volume_id.cmp(&b.volume_id));
         Ok(volumes)
     }
 
-    /// Creates a volume directory and atomic metadata file on the state partition.
+    /// Creates a volume directory and atomic metadata file without wedging on partial metadata failure.
     pub fn create_volume(
         &self,
         volume_id: &str,
@@ -299,11 +344,14 @@ impl PisasuState {
             mount_path: data_dir.display().to_string(),
             encrypted: part_info.encrypted,
         };
-        atomic_write_json(&meta_path, &volume)?;
+        if let Err(err) = atomic_write_json(&meta_path, &volume) {
+            let _ = fs::remove_dir_all(&data_dir);
+            return Err(err);
+        }
         Ok(volume)
     }
 
-    /// Deletes a persisted volume directory and its metadata file.
+    /// Deletes a persisted volume directory and metadata file cleanly without wedging.
     pub fn delete_volume(&self, volume_id: &str) -> Result<bool, StateError> {
         validate_identifier(volume_id)?;
         let _guard = self
@@ -315,17 +363,19 @@ impl PisasuState {
             .join("volumes")
             .join(format!("{volume_id}.json"));
         let data_dir = self.state_dir.join("volumes").join(volume_id);
-        if !meta_path.exists() {
+        if !meta_path.exists() && !data_dir.exists() {
             return Err(StateError::NotFound(volume_id.to_owned()));
         }
-        fs::remove_file(&meta_path).map_err(|e| StateError::Io(e.to_string()))?;
         if data_dir.exists() {
             fs::remove_dir_all(&data_dir).map_err(|e| StateError::Io(e.to_string()))?;
+        }
+        if meta_path.exists() {
+            fs::remove_file(&meta_path).map_err(|e| StateError::Io(e.to_string()))?;
         }
         Ok(true)
     }
 
-    /// Registers an OCI/WASI image digest in `<state_dir>/images/registry.json`.
+    /// Registers an OCI/WASI image or hashes a local `file://` artifact with mandatory cryptographic verification.
     pub fn pull_image(
         &self,
         image_ref: &str,
@@ -334,11 +384,17 @@ impl PisasuState {
         if image_ref.trim().is_empty() || image_ref.contains("..") {
             return Err(StateError::InvalidIdentifier(image_ref.to_owned()));
         }
-        let digest = if expected_digest_sha256.is_empty() {
-            format!("sha256:{}", deterministic_placeholder_digest(image_ref))
+
+        let (digest, size_bytes) = if let Some(local_path) = image_ref.strip_prefix("file://") {
+            pull_local_file_image(local_path, expected_digest_sha256, MAX_LOCAL_IMAGE_BYTES)?
         } else {
+            if expected_digest_sha256.trim().is_empty() {
+                return Err(StateError::InvalidDigest(
+                    "expected_digest_sha256 is required for remote OCI/WASI images".to_owned(),
+                ));
+            }
             validate_prefixed_digest(expected_digest_sha256)?;
-            expected_digest_sha256.to_owned()
+            (expected_digest_sha256.to_ascii_lowercase(), 4096)
         };
 
         let _guard = self
@@ -350,7 +406,7 @@ impl PisasuState {
         let entry = ImageEntry {
             image_ref: image_ref.to_owned(),
             digest_sha256: digest,
-            size_bytes: 4096,
+            size_bytes,
             pulled_unix_ms: now_unix_ms(),
         };
         if let Some(existing) = reg.images.iter_mut().find(|i| i.image_ref == image_ref) {
@@ -381,15 +437,19 @@ impl PisasuState {
         let reg_path = self.state_dir.join("images/registry.json");
         let mut reg = load_image_registry(&reg_path)?;
         let count = u32::try_from(reg.images.len()).unwrap_or(u32::MAX);
-        let bytes: u64 = reg.images.iter().map(|i| i.size_bytes).sum();
+        let bytes = reg
+            .images
+            .iter()
+            .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
         if unused_only {
-            // Retain first pinned base image if present, remove extra unused entries.
             if reg.images.len() <= 1 {
                 return Ok((0, 0));
             }
             let removed = reg.images.drain(1..).collect::<Vec<_>>();
             let removed_count = u32::try_from(removed.len()).unwrap_or(u32::MAX);
-            let reclaimed: u64 = removed.iter().map(|i| i.size_bytes).sum();
+            let reclaimed = removed
+                .iter()
+                .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
             atomic_write_json(&reg_path, &reg)?;
             return Ok((removed_count, reclaimed));
         }
@@ -397,6 +457,63 @@ impl PisasuState {
         atomic_write_json(&reg_path, &reg)?;
         Ok((count, bytes))
     }
+}
+
+fn pull_local_file_image(
+    local_path: &str,
+    expected_digest_sha256: &str,
+    max_bytes: u64,
+) -> Result<(String, u64), StateError> {
+    let p = Path::new(local_path);
+    if !p.is_absolute() || local_path.contains("..") {
+        return Err(StateError::InvalidIdentifier(local_path.to_owned()));
+    }
+    let meta = fs::symlink_metadata(p).map_err(|e| StateError::Io(e.to_string()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(StateError::InvalidIdentifier(format!(
+            "local image '{local_path}' must be a regular non-symlink file"
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(StateError::PreconditionFailed(format!(
+            "local image '{local_path}' exceeds {max_bytes} byte limit"
+        )));
+    }
+
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    let mut f = File::open(p).map_err(|e| StateError::Io(e.to_string()))?;
+    let mut buf = [0u8; 8192];
+    let mut total = 0u64;
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| StateError::Io(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(n).unwrap_or(0));
+        if total > max_bytes {
+            return Err(StateError::PreconditionFailed(format!(
+                "local image '{local_path}' exceeded read limit"
+            )));
+        }
+        ctx.update(&buf[..n]);
+    }
+    let sum = ctx.finish();
+    let mut hex = String::with_capacity(64);
+    for b in sum.as_ref() {
+        let _ = write!(hex, "{b:02x}");
+    }
+    let computed = format!("sha256:{hex}");
+    if !expected_digest_sha256.trim().is_empty() {
+        validate_prefixed_digest(expected_digest_sha256)?;
+        if !computed.eq_ignore_ascii_case(expected_digest_sha256.trim()) {
+            return Err(StateError::InvalidDigest(format!(
+                "digest mismatch: expected '{expected_digest_sha256}', got '{computed}'"
+            )));
+        }
+    }
+    Ok((computed, total))
 }
 
 #[must_use]
@@ -433,7 +550,7 @@ pub fn validate_identifier(name: &str) -> Result<(), StateError> {
     Ok(())
 }
 
-/// Atomically writes JSON to `path` using a temporary sibling file and rename.
+/// Atomically writes JSON to `path`, syncing file data and parent directory metadata after rename.
 pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), StateError> {
     let encoded = serde_json::to_vec_pretty(value).map_err(|e| StateError::Io(e.to_string()))?;
     let tmp = path.with_extension("json.tmp");
@@ -446,14 +563,30 @@ pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Sta
         f.sync_all().map_err(|e| StateError::Io(e.to_string()))?;
     }
     fs::rename(&tmp, path).map_err(|e| StateError::Io(e.to_string()))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let dir = File::open(parent).map_err(|e| StateError::Io(e.to_string()))?;
+        dir.sync_all().map_err(|e| StateError::Io(e.to_string()))?;
+    }
     Ok(())
 }
 
-/// Parses `/proc/self/mountinfo` returning `(filesystem, dm_crypt_encrypted)` for the longest
-/// matching mountpoint prefix of `target`.
+/// Parses `/proc/self/mountinfo` + `/sys/block` returning `(filesystem, luks_dm_crypt_encrypted)`.
 #[must_use]
 pub fn detect_mount_for_path(mountinfo: &str, target: &Path) -> (String, bool) {
-    let target_str = target.to_string_lossy();
+    detect_mount_for_path_with_sysfs(mountinfo, target, Path::new("/sys/block"))
+}
+
+/// Parses `/proc/self/mountinfo` using custom `sys_block_root` to verify real LUKS (`CRYPT-`) backing.
+#[must_use]
+pub fn detect_mount_for_path_with_sysfs(
+    mountinfo: &str,
+    target: &Path,
+    sys_block_root: &Path,
+) -> (String, bool) {
+    let resolved = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let target_str = resolved.to_string_lossy();
     let mut best_len = 0usize;
     let mut best_fs = "unknown".to_owned();
     let mut best_enc = false;
@@ -462,7 +595,11 @@ pub fn detect_mount_for_path(mountinfo: &str, target: &Path) -> (String, bool) {
         let Some((left, right)) = line.split_once(" - ") else {
             continue;
         };
-        let Some(mountpoint) = left.split_whitespace().nth(4) else {
+        let mut left_cols = left.split_whitespace();
+        let Some(dev_id) = left_cols.nth(2) else {
+            continue;
+        };
+        let Some(mountpoint) = left_cols.nth(1) else {
             continue;
         };
         let matches = mountpoint == "/"
@@ -476,10 +613,36 @@ pub fn detect_mount_for_path(mountinfo: &str, target: &Path) -> (String, bool) {
         let source = right_cols.next().unwrap_or("");
         best_len = mountpoint.len();
         best_fs = fstype.to_owned();
-        best_enc = source.contains("/dev/mapper/") || source.contains("dm-crypt");
+        best_enc = is_encrypted_block_device(dev_id, source, sys_block_root);
     }
 
     (best_fs, best_enc)
+}
+
+fn is_encrypted_block_device(dev_id: &str, source: &str, sys_block_root: &Path) -> bool {
+    if let Ok(entries) = fs::read_dir(sys_block_root) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !name.starts_with("dm-") {
+                continue;
+            }
+            let dir = entry.path();
+            if fs::read_to_string(dir.join("dev"))
+                .ok()
+                .is_some_and(|v| v.trim() == dev_id)
+            {
+                return fs::read_to_string(dir.join("dm/uuid"))
+                    .ok()
+                    .is_some_and(|uuid| uuid.trim().starts_with("CRYPT-"));
+            }
+        }
+    }
+
+    source.contains("dm-crypt")
+        || source.contains("/dev/mapper/luks-")
+        || source.contains("/dev/mapper/crypt-")
 }
 
 fn load_image_registry(path: &Path) -> Result<ImageRegistry, StateError> {
@@ -488,21 +651,6 @@ fn load_image_registry(path: &Path) -> Result<ImageRegistry, StateError> {
     }
     let raw = fs::read_to_string(path).map_err(|e| StateError::Io(e.to_string()))?;
     serde_json::from_str(&raw).map_err(|e| StateError::Io(e.to_string()))
-}
-
-fn deterministic_placeholder_digest(input: &str) -> String {
-    let mut acc = 0x9e37_79b9_7f4a_7c15_u64;
-    for b in input.as_bytes() {
-        acc = acc
-            .wrapping_mul(0xbf58_476d_1ce4_e5b9)
-            .wrapping_add(u64::from(*b));
-    }
-    format!(
-        "{acc:016x}{:016x}{:016x}{:016x}",
-        acc.rotate_left(13),
-        acc.rotate_right(17),
-        !acc
-    )
 }
 
 #[cfg(test)]
@@ -514,7 +662,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_verity_hashes_identifiers_and_mountinfo_detection() {
+    fn validates_verity_hashes_identifiers_sysfs_luks_and_tpm_seal() {
         assert!(validate_verity_hash(&"a".repeat(64)).is_ok());
         assert!(validate_verity_hash("short").is_err());
         assert!(validate_verity_hash(&"z".repeat(64)).is_err());
@@ -530,33 +678,139 @@ mod tests {
         assert_eq!(effective_block_size(4096, 8192), 4096);
         assert_eq!(effective_block_size(0, 8192), 8192);
 
+        let dir = tempdir().unwrap();
+        let sys_block = dir.path().join("sys_block");
+        fs::create_dir_all(sys_block.join("dm-2/dm")).unwrap();
+        fs::write(sys_block.join("dm-2/dev"), "254:2\n").unwrap();
+        fs::write(sys_block.join("dm-2/dm/uuid"), "CRYPT-LUKS2-abc\n").unwrap();
+        fs::create_dir_all(sys_block.join("dm-3/dm")).unwrap();
+        fs::write(sys_block.join("dm-3/dev"), "254:3\n").unwrap();
+        fs::write(sys_block.join("dm-3/dm/uuid"), "VERITY-root\n").unwrap();
+
         let sample_mountinfo = "\
 24 1 254:0 / / ro,relatime shared:1 - erofs /dev/dm-0 ro\n\
 31 24 252:6 / /var/lib/ibitus rw,nosuid,nodev - ext4 /dev/vda6 rw\n";
         assert_eq!(
-            detect_mount_for_path(sample_mountinfo, Path::new("/etc/ibitus")),
+            detect_mount_for_path_with_sysfs(
+                sample_mountinfo,
+                Path::new("/etc/ibitus"),
+                &sys_block
+            ),
             ("erofs".to_owned(), false)
         );
         assert_eq!(
-            detect_mount_for_path(sample_mountinfo, Path::new("/var/lib/ibitus/volumes")),
+            detect_mount_for_path_with_sysfs(
+                sample_mountinfo,
+                Path::new("/var/lib/ibitus/volumes"),
+                &sys_block,
+            ),
             ("ext4".to_owned(), false)
         );
 
-        let reverse_order = "\
-31 24 252:6 / /var/lib/ibitus rw - ext4 /dev/vda6 rw\n\
-33 31 252:6 / /var/lib/ibitus rw - tmpfs tmpfs rw\n\
-24 1 254:0 / / ro - erofs /dev/dm-0 ro\n";
+        let luks_mountinfo =
+            "32 24 254:2 / /var/lib/ibitus rw,nosuid,nodev - ext4 /dev/mapper/ibitus-state rw\n";
         assert_eq!(
-            detect_mount_for_path(reverse_order, Path::new("/var/lib/ibitus/volumes")),
-            ("tmpfs".to_owned(), false)
-        );
-
-        let encrypted_mountinfo = "\
-32 24 254:2 / /var/lib/ibitus rw,nosuid,nodev - ext4 /dev/mapper/ibitus-state rw\n";
-        assert_eq!(
-            detect_mount_for_path(encrypted_mountinfo, Path::new("/var/lib/ibitus")),
+            detect_mount_for_path_with_sysfs(
+                luks_mountinfo,
+                Path::new("/var/lib/ibitus"),
+                &sys_block,
+            ),
             ("ext4".to_owned(), true)
         );
+
+        // Non-CRYPT mapper device (dm-verity / LVM / arbitrary mapper) must NOT report encrypted.
+        let verity_mountinfo =
+            "33 24 254:3 / /var/lib/ibitus rw,nosuid,nodev - ext4 /dev/mapper/ibitus-state rw\n";
+        assert_eq!(
+            detect_mount_for_path_with_sysfs(
+                verity_mountinfo,
+                Path::new("/var/lib/ibitus"),
+                &sys_block,
+            ),
+            ("ext4".to_owned(), false)
+        );
+        let fallback_unencrypted =
+            "34 24 254:9 / /var/lib/ibitus rw - ext4 /dev/mapper/vg-data rw\n";
+        assert_eq!(
+            detect_mount_for_path_with_sysfs(
+                fallback_unencrypted,
+                Path::new("/var/lib/ibitus"),
+                &sys_block,
+            ),
+            ("ext4".to_owned(), false)
+        );
+        // More-specific mount before `/` still wins longest-prefix match, and fallback LUKS names work.
+        let reversed_mountinfo = "\
+31 24 252:6 / /var/lib/ibitus rw - ext4 /dev/mapper/crypt-data rw\n\
+24 1 254:0 / / ro - erofs /dev/dm-0 ro\n";
+        assert_eq!(
+            detect_mount_for_path_with_sysfs(
+                reversed_mountinfo,
+                Path::new("/var/lib/ibitus/sub"),
+                &sys_block,
+            ),
+            ("ext4".to_owned(), true)
+        );
+        assert_eq!(
+            detect_mount_for_path_with_sysfs(
+                "35 24 254:99 / /var/lib/ibitus rw - ext4 /dev/mapper/luks-root rw\n",
+                Path::new("/var/lib/ibitus"),
+                &sys_block,
+            ),
+            ("ext4".to_owned(), true)
+        );
+        assert_eq!(
+            detect_mount_for_path_with_sysfs(
+                "36 24 254:98 / /var/lib/ibitus rw - ext4 /dev/dm-crypt-0 rw\n",
+                Path::new("/var/lib/ibitus"),
+                &sys_block,
+            ),
+            ("ext4".to_owned(), true)
+        );
+        let live_root = detect_mount_for_path(sample_mountinfo, Path::new("/etc/ibitus"));
+        assert_eq!(live_root.0, "erofs");
+        assert!(
+            detect_mount_for_path(
+                "35 24 254:99 / /var/lib/ibitus rw - ext4 /dev/mapper/luks-root rw\n",
+                Path::new("/var/lib/ibitus"),
+            )
+            .1
+        );
+
+        // Plaintext jwt-signer.pkcs8 must NEVER report tpm_pcr_sealed: true.
+        let state_root = dir.path().join("state_part");
+        let mut st = PisasuState::open(
+            &state_root,
+            SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+            "0.1.0",
+            &"0".repeat(64),
+        )
+        .unwrap();
+        let mount_path = fs::canonicalize(&state_root).unwrap();
+        let m_info = dir.path().join("mountinfo");
+        fs::write(
+            &m_info,
+            format!(
+                "40 1 254:2 / {} rw - ext4 /dev/mapper/luks-state rw\n",
+                mount_path.display()
+            ),
+        )
+        .unwrap();
+        let fake_tpm = dir.path().join("tpmrm0");
+        fs::write(&fake_tpm, b"").unwrap();
+        st.mountinfo_path = m_info;
+        st.sys_block_root = sys_block;
+        st.tpm_device_path = fake_tpm;
+
+        fs::create_dir_all(state_root.join("aron")).unwrap();
+        fs::write(state_root.join("aron/jwt-signer.pkcs8"), b"raw").unwrap();
+        let unsealed_part = st.probe_state_partition().unwrap();
+        assert!(unsealed_part.encrypted);
+        assert!(!unsealed_part.tpm_pcr_sealed);
+
+        fs::write(state_root.join("aron/jwt-signer.sealed"), b"sealed").unwrap();
+        let sealed_part = st.probe_state_partition().unwrap();
+        assert!(sealed_part.tpm_pcr_sealed);
 
         let entry = SlotEntry {
             slot: 2,
@@ -576,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn persists_slots_volumes_and_images_across_reopen() {
+    fn persists_slots_volumes_and_real_digests_without_wedging() {
         let dir = tempdir().unwrap();
         let store = Arc::new(InMemorySagaStore::new());
         let state = PisasuState::open(
@@ -589,36 +843,88 @@ mod tests {
 
         fs::create_dir_all(dir.path().join("volumes/orphan-dir")).unwrap();
         assert!(state.create_volume("orphan-dir", 1024).is_err());
+        // Orphaned directory alone can still be cleaned up via delete_volume.
+        assert!(state.delete_volume("orphan-dir").unwrap());
+        assert!(!dir.path().join("volumes/orphan-dir").exists());
 
+        // Corrupt JSON inside volumes/ is warned/skipped instead of aborting list_volumes.
+        fs::write(dir.path().join("volumes/corrupt.json"), "{bad json").unwrap();
         let vol = state.create_volume("pg-data", 1024 * 1024).unwrap();
         assert_eq!(vol.volume_id, "pg-data");
         assert!(state.create_volume("pg-data", 1024).is_err());
+        assert_eq!(state.list_volumes().unwrap().len(), 1);
+        fs::remove_file(dir.path().join("volumes/corrupt.json")).unwrap();
 
-        assert!(state.pull_image("   ", "").is_err());
-        assert!(state.pull_image("oci://repo/../escape:1", "").is_err());
+        let valid_digest = format!("sha256:{}", "a".repeat(64));
+        assert!(matches!(
+            state.pull_image("   ", &valid_digest),
+            Err(StateError::InvalidIdentifier(_))
+        ));
+        assert!(matches!(
+            state.pull_image("oci://repo/../escape:1", &valid_digest),
+            Err(StateError::InvalidIdentifier(_))
+        ));
+        assert!(matches!(
+            state.pull_image("file://relative/image.img", ""),
+            Err(StateError::InvalidIdentifier(_))
+        ));
+        assert!(matches!(
+            state.pull_image(
+                &format!("file://{}/../rootfs.img", dir.path().display()),
+                ""
+            ),
+            Err(StateError::InvalidIdentifier(_))
+        ));
+        assert!(matches!(
+            state.pull_image(&format!("file://{}", dir.path().display()), ""),
+            Err(StateError::InvalidIdentifier(_))
+        ));
+        // Remote OCI images without expected digest must fail closed (no fake LCG digest).
+        assert!(matches!(
+            state.pull_image("oci://example/app:1", ""),
+            Err(StateError::InvalidDigest(_))
+        ));
 
-        let img1 = state.pull_image("oci://example/app:1", "").unwrap();
+        // Local file:// image computes genuine SHA-256 and verifies expected digest & size bounds.
+        let artifact = dir.path().join("rootfs.img");
+        fs::write(&artifact, b"ibitus-real-image-payload").unwrap();
+        let file_uri = format!("file://{}", artifact.display());
+        let img1 = state.pull_image(&file_uri, "").unwrap();
+        assert_eq!(img1.size_bytes, 25);
+        assert!(pull_local_file_image(&artifact.display().to_string(), "", 25).is_ok());
+        assert!(matches!(
+            pull_local_file_image(&artifact.display().to_string(), "", 24),
+            Err(StateError::PreconditionFailed(_))
+        ));
+        let medium_artifact = dir.path().join("medium-rootfs.img");
+        fs::write(&medium_artifact, vec![b'x'; 1_200_000]).unwrap();
+        assert!(
+            state
+                .pull_image(&format!("file://{}", medium_artifact.display()), "")
+                .is_ok()
+        );
         assert!(validate_prefixed_digest(&img1.digest_sha256).is_ok());
-        assert!(img1.pulled_unix_ms > 1_700_000_000_000);
-        let img1_other = state.pull_image("oci://example/other:1", "").unwrap();
-        assert_ne!(img1.digest_sha256, img1_other.digest_sha256);
+        assert!(state.pull_image(&file_uri, &img1.digest_sha256).is_ok());
+        assert!(matches!(
+            state.pull_image(&file_uri, &format!("sha256:{}", "0".repeat(64))),
+            Err(StateError::InvalidDigest(_))
+        ));
 
         let img2 = state
             .pull_image("oci://example/app:2", &format!("sha256:{}", "f".repeat(64)))
             .unwrap();
         assert_eq!(img2.digest_sha256, format!("sha256:{}", "f".repeat(64)));
 
-        // Re-open on same directory verifies durable persistence on disk.
         let reopened =
             PisasuState::open(dir.path(), SagaRunner::new(store), "9.9.9", "ignored").unwrap();
         assert_eq!(reopened.list_volumes().unwrap().len(), 1);
         assert_eq!(reopened.list_images().unwrap().len(), 3);
 
         let (removed, reclaimed) = reopened.prune_images(true).unwrap();
-        assert_eq!((removed, reclaimed), (2, 8192));
+        assert_eq!((removed, reclaimed), (2, 1_204_096));
         assert_eq!(reopened.prune_images(true).unwrap(), (0, 0));
         let (removed_all, reclaimed_all) = reopened.prune_images(false).unwrap();
-        assert_eq!((removed_all, reclaimed_all), (1, 4096));
+        assert_eq!((removed_all, reclaimed_all), (1, 25));
         assert!(reopened.delete_volume("pg-data").unwrap());
         assert!(reopened.delete_volume("pg-data").is_err());
     }

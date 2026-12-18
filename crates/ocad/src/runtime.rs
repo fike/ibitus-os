@@ -3,15 +3,17 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use quatiara::v0::{CotisRecord, CotisSpec, CotisState, ResourceLimits};
+use quatiara::v0::{CotisRecord, CotisSpec, CotisState, PrivateMount, ResourceLimits, SpiffeId};
 use rustix::process::{Pid, Signal, kill_process};
 use serde::{Deserialize, Serialize};
 use tecus::SagaRunner;
+use tracing::warn;
 
 use crate::trampoline::{TrampolineBindMount, TrampolineConfig};
 
@@ -25,6 +27,8 @@ pub struct ManagedWorkload {
     pub pid: Option<u32>,
     /// Handle to direct child process spawned by `ocad`.
     pub child: Option<Child>,
+    /// True while an async allocate/start/stop lifecycle transition is in progress.
+    pub starting: bool,
     /// Allocation timestamp (Unix ms).
     pub created_unix_ms: u64,
 }
@@ -55,14 +59,192 @@ pub struct DebugSession {
     pub expires_unix_ms: u64,
 }
 
-/// Persisted lightweight copy of a workload Cotis spec for crash recovery/audit.
+/// Serializable mirror of `ResourceLimits` for `meta.json` persistence.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedLimits {
+    #[serde(default)]
+    memory_max_bytes: u64,
+    #[serde(default)]
+    cpu_quota_micros: u64,
+    #[serde(default)]
+    cpu_period_micros: u64,
+    #[serde(default)]
+    pids_max: u32,
+    #[serde(default)]
+    io_weight: u64,
+}
+
+/// Serializable mirror of `PrivateMount` for `meta.json` persistence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedMount {
+    source: String,
+    destination: String,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    virtio_fs_dax: bool,
+}
+
+/// Serializable mirror of `SpiffeId` for `meta.json` persistence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSpiffeId {
+    trust_domain: String,
+    path: String,
+}
+
+/// Persisted copy of a workload Cotis spec for crash recovery and restart reload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedCotisMeta {
     cotis_id: String,
     tier: i32,
     image_ref: String,
     command: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    limits: Option<PersistedLimits>,
+    #[serde(default)]
+    mounts: Vec<PersistedMount>,
+    #[serde(default)]
+    trusted_workload: bool,
+    #[serde(default)]
+    requires_io_uring: bool,
+    #[serde(default)]
+    disk_cache_mode: i32,
+    #[serde(default)]
+    workload_spiffe_id: Option<PersistedSpiffeId>,
     created_unix_ms: u64,
+}
+
+impl PersistedCotisMeta {
+    fn from_spec(spec: &CotisSpec, created_unix_ms: u64) -> Self {
+        Self {
+            cotis_id: spec.cotis_id.clone(),
+            tier: spec.tier,
+            image_ref: spec.image_ref.clone(),
+            command: spec.command.clone(),
+            env: spec
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            limits: spec.limits.as_ref().map(|l| PersistedLimits {
+                memory_max_bytes: l.memory_max_bytes,
+                cpu_quota_micros: l.cpu_quota_micros,
+                cpu_period_micros: l.cpu_period_micros,
+                pids_max: l.pids_max,
+                io_weight: l.io_weight,
+            }),
+            mounts: spec
+                .mounts
+                .iter()
+                .map(|m| PersistedMount {
+                    source: m.source.clone(),
+                    destination: m.destination.clone(),
+                    read_only: m.read_only,
+                    virtio_fs_dax: m.virtio_fs_dax,
+                })
+                .collect(),
+            trusted_workload: spec.trusted_workload,
+            requires_io_uring: spec.requires_io_uring,
+            disk_cache_mode: spec.disk_cache_mode,
+            workload_spiffe_id: spec.workload_spiffe_id.as_ref().map(|s| PersistedSpiffeId {
+                trust_domain: s.trust_domain.clone(),
+                path: s.path.clone(),
+            }),
+            created_unix_ms,
+        }
+    }
+
+    fn into_workload(self) -> ManagedWorkload {
+        let spec = CotisSpec {
+            cotis_id: self.cotis_id,
+            tier: self.tier,
+            image_ref: self.image_ref,
+            command: self.command,
+            env: self.env.into_iter().collect(),
+            limits: self.limits.map(|l| ResourceLimits {
+                memory_max_bytes: l.memory_max_bytes,
+                cpu_quota_micros: l.cpu_quota_micros,
+                cpu_period_micros: l.cpu_period_micros,
+                pids_max: l.pids_max,
+                io_weight: l.io_weight,
+            }),
+            mounts: self
+                .mounts
+                .into_iter()
+                .map(|m| PrivateMount {
+                    source: m.source,
+                    destination: m.destination,
+                    read_only: m.read_only,
+                    virtio_fs_dax: m.virtio_fs_dax,
+                })
+                .collect(),
+            trusted_workload: self.trusted_workload,
+            requires_io_uring: self.requires_io_uring,
+            disk_cache_mode: self.disk_cache_mode,
+            workload_spiffe_id: self.workload_spiffe_id.map(|s| SpiffeId {
+                trust_domain: s.trust_domain,
+                path: s.path,
+            }),
+        };
+        ManagedWorkload {
+            spec,
+            state: CotisState::Stopped,
+            pid: None,
+            child: None,
+            starting: false,
+            created_unix_ms: self.created_unix_ms,
+        }
+    }
+}
+
+fn load_persisted_workloads(cotes_dir: &Path) -> HashMap<String, ManagedWorkload> {
+    let mut restored = HashMap::new();
+    let Ok(entries) = fs::read_dir(cotes_dir) else {
+        return restored;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            warn!("skipping unreadable entry while reloading Cotis metadata");
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let Some(dir_name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let meta_path = entry.path().join("meta.json");
+        let bytes = match fs::read(&meta_path) {
+            Ok(b) => b,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                warn!(cotis_id = %dir_name, error = %err, "ignoring unreadable Cotis meta.json");
+                continue;
+            }
+        };
+        let meta: PersistedCotisMeta = match serde_json::from_slice(&bytes) {
+            Ok(m) => m,
+            Err(err) => {
+                warn!(cotis_id = %dir_name, error = %err, "ignoring corrupt Cotis meta.json");
+                continue;
+            }
+        };
+        if meta.cotis_id != dir_name {
+            warn!(
+                dir = %dir_name,
+                persisted_id = %meta.cotis_id,
+                "ignoring mismatched Cotis meta.json"
+            );
+            continue;
+        }
+        restored.insert(dir_name, meta.into_workload());
+    }
+    restored
 }
 
 /// Shared runtime registry managed by `ocad`.
@@ -96,7 +278,9 @@ impl OcadRuntime {
         saga_runner: SagaRunner,
     ) -> Result<Self, String> {
         let state_dir = state_dir.into();
-        fs::create_dir_all(state_dir.join("cotes")).map_err(|e| e.to_string())?;
+        let cotes_dir = state_dir.join("cotes");
+        fs::create_dir_all(&cotes_dir).map_err(|e| e.to_string())?;
+        let restored = load_persisted_workloads(&cotes_dir);
         Ok(Self {
             state_dir,
             cgroup_root: cgroup_root.into(),
@@ -104,7 +288,7 @@ impl OcadRuntime {
             isolate_namespaces,
             audit_log_path,
             saga_runner,
-            workloads: Arc::new(Mutex::new(HashMap::new())),
+            workloads: Arc::new(Mutex::new(restored)),
             debug_sessions: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -163,19 +347,25 @@ impl OcadRuntime {
         Ok(dir)
     }
 
-    /// Persists lightweight metadata under `<state_dir>/cotes/<id>/meta.json`.
+    /// Atomically persists workload metadata under `<state_dir>/cotes/<id>/meta.json`.
     pub fn persist_meta(&self, spec: &CotisSpec, created_unix_ms: u64) -> Result<(), String> {
         let dir = self.state_dir.join("cotes").join(&spec.cotis_id);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let meta = PersistedCotisMeta {
-            cotis_id: spec.cotis_id.clone(),
-            tier: spec.tier,
-            image_ref: spec.image_ref.clone(),
-            command: spec.command.clone(),
-            created_unix_ms,
-        };
+        let meta = PersistedCotisMeta::from_spec(spec, created_unix_ms);
         let bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
-        fs::write(dir.join("meta.json"), bytes).map_err(|e| e.to_string())
+        let final_path = dir.join("meta.json");
+        let tmp_path = dir.join("meta.json.tmp");
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|e| e.to_string())?;
+            file.write_all(&bytes).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+        }
+        fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())
     }
 
     /// Spawns a Tier 1 isolated workload via `--cotis-trampoline --config-stdin` with an empty pre-isolation env.
@@ -262,30 +452,50 @@ impl OcadRuntime {
         Ok(())
     }
 
-    /// Terminates a running/frozen workload gracefully via SIGTERM, then `cgroup.kill` / SIGKILL.
-    pub fn terminate_workload(
+    /// Terminates a running/frozen workload gracefully via `SIGTERM`, waiting asynchronously up to
+    /// `grace_seconds` (capped at 60s) without holding shared locks, then enforcing `cgroup.kill`
+    /// and `SIGKILL` + non-blocking child reaping.
+    pub async fn stop_workload_async(
         &self,
         cotis_id: &str,
-        entry: &mut ManagedWorkload,
+        pid: Option<u32>,
+        mut child: Option<Child>,
+        grace_seconds: u32,
     ) -> Result<(), String> {
-        if let Some(pid) = entry.pid {
-            let _ = send_signal(pid, Signal::TERM);
+        if let Some(raw_pid) = pid {
+            let _ = send_signal(raw_pid, Signal::TERM);
+        }
+        if grace_seconds > 0 && (child.is_some() || pid.is_some()) {
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_secs(u64::from(grace_seconds.min(60)));
+            loop {
+                if let Some(ch) = child.as_mut() {
+                    match ch.try_wait() {
+                        Ok(Some(_)) | Err(_) => {
+                            child = None;
+                            break;
+                        }
+                        Ok(None) => {}
+                    }
+                } else if let Some(raw_pid) = pid
+                    && !Path::new(&format!("/proc/{raw_pid}")).exists()
+                {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
         let kill_file = self.workload_cgroup_dir(cotis_id).join("cgroup.kill");
         if kill_file.exists() {
             let _ = fs::write(&kill_file, "1\n");
         }
-        if let Some(mut child) = entry.child.take() {
-            if let Ok(None) = child.try_wait() {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                if let Ok(None) = child.try_wait() {
-                    let _ = child.kill();
-                }
-            }
-            let _ = child.wait();
+        if let Some(mut ch) = child.take() {
+            let _ = ch.kill();
+            let _ = tokio::task::spawn_blocking(move || ch.wait()).await;
         }
-        entry.pid = None;
-        entry.state = CotisState::Stopped;
         Ok(())
     }
 

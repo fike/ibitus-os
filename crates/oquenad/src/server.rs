@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! TLS 1.3 mTLS accept loop and `tonic` gRPC server wiring over UDS and TCP.
+//! TLS 1.3 mTLS accept loop with Slowloris timeout/concurrency bounds and `tonic` gRPC wiring.
 
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use quatiara::v0::aron_service_server::AronServiceServer;
 use quatiara::v0::cotis_service_server::CotisServiceServer;
@@ -16,7 +17,7 @@ use quatiara::v0::pisasu_service_server::PisasuServiceServer;
 use quatiara::v0::storage_service_server::StorageServiceServer;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
@@ -31,6 +32,11 @@ use crate::gateway::{
 };
 use crate::service::{NodeState, OquenadNodeService, OquenadPisasuService};
 use crate::tls::{PeerIdentity, extract_spiffe_id};
+
+/// Maximum duration permitted per client TLS 1.3 handshake before connection termination (Slowloris defense).
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum concurrent in-flight TLS handshakes permitted per listener before load shedding.
+pub const MAX_CONCURRENT_HANDSHAKES: usize = 64;
 
 /// Verified mutual-TLS stream exposing peer SPIFFE identity via `tonic::transport::server::Connected`.
 pub struct MtlsStream<IO> {
@@ -112,13 +118,14 @@ impl OquenadHandle {
     }
 }
 
-/// Starts `oquenad` over a bound `UnixListener` enforcing mandatory TLS 1.3 mTLS and Cedar PEP.
+/// Starts `oquenad` over a bound `UnixListener` enforcing mandatory TLS 1.3 mTLS, bounded handshakes, and Cedar PEP.
 pub fn serve_uds(
     listener: UnixListener,
     tls_config: Arc<rustls::ServerConfig>,
     state: Arc<NodeState>,
 ) -> OquenadHandle {
     let acceptor = TlsAcceptor::from(tls_config);
+    let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
     let (tx, rx) = mpsc::channel::<Result<MtlsStream<tokio::net::UnixStream>, std::io::Error>>(128);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let (accept_stop_tx, mut accept_stop_rx) = oneshot::channel::<()>();
@@ -129,10 +136,16 @@ pub fn serve_uds(
                 _ = &mut accept_stop_rx => break,
                 accepted = listener.accept() => {
                     match accepted {
-                        Ok((stream, _)) => spawn_tls_handshake(stream, acceptor.clone(), tx.clone()),
+                        Ok((stream, _)) => {
+                            if let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() {
+                                spawn_tls_handshake(stream, acceptor.clone(), tx.clone(), permit);
+                            } else {
+                                warn!("UDS listener handshake limit reached; shedding connection");
+                            }
+                        }
                         Err(err) => {
-                            warn!("UDS accept error: {err}");
-                            break;
+                            warn!("transient UDS accept error: {err}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     }
                 }
@@ -152,7 +165,7 @@ pub fn serve_uds(
     }
 }
 
-/// Starts `oquenad` over a bound `TcpListener` enforcing mandatory TLS 1.3 mTLS and Cedar PEP.
+/// Starts `oquenad` over a bound `TcpListener` enforcing mandatory TLS 1.3 mTLS, bounded handshakes, and Cedar PEP.
 pub fn serve_tcp(
     listener: TcpListener,
     tls_config: Arc<rustls::ServerConfig>,
@@ -160,6 +173,7 @@ pub fn serve_tcp(
 ) -> std::io::Result<OquenadHandle> {
     let local_addr = listener.local_addr()?;
     let acceptor = TlsAcceptor::from(tls_config);
+    let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
     let (tx, rx) = mpsc::channel::<Result<MtlsStream<tokio::net::TcpStream>, std::io::Error>>(128);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let (accept_stop_tx, mut accept_stop_rx) = oneshot::channel::<()>();
@@ -170,10 +184,16 @@ pub fn serve_tcp(
                 _ = &mut accept_stop_rx => break,
                 accepted = listener.accept() => {
                     match accepted {
-                        Ok((stream, _)) => spawn_tls_handshake(stream, acceptor.clone(), tx.clone()),
+                        Ok((stream, _)) => {
+                            if let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() {
+                                spawn_tls_handshake(stream, acceptor.clone(), tx.clone(), permit);
+                            } else {
+                                warn!("TCP listener handshake limit reached; shedding connection");
+                            }
+                        }
                         Err(err) => {
-                            warn!("TCP accept error: {err}");
-                            break;
+                            warn!("transient TCP accept error: {err}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     }
                 }
@@ -197,17 +217,24 @@ fn spawn_tls_handshake<IO>(
     stream: IO,
     acceptor: TlsAcceptor,
     tx: mpsc::Sender<Result<MtlsStream<IO>, std::io::Error>>,
+    permit: OwnedSemaphorePermit,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let tls_stream = match acceptor.accept(stream).await {
-            Ok(s) => s,
-            Err(err) => {
-                warn!("rejected TLS handshake: {err}");
-                return;
-            }
-        };
+        let _permit = permit;
+        let tls_stream =
+            match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    warn!("rejected TLS handshake: {err}");
+                    return;
+                }
+                Err(_) => {
+                    warn!("dropped stalled TLS handshake after timeout");
+                    return;
+                }
+            };
 
         let spiffe_res = tls_stream
             .get_ref()
@@ -220,12 +247,14 @@ fn spawn_tls_handshake<IO>(
         match spiffe_res {
             Ok(spiffe_id) => {
                 let peer = PeerIdentity::from_spiffe_id(spiffe_id);
-                let _ = tx
-                    .send(Ok(MtlsStream {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tx.send(Ok(MtlsStream {
                         inner: tls_stream,
                         peer,
-                    }))
-                    .await;
+                    })),
+                )
+                .await;
             }
             Err(err) => {
                 warn!("rejected client certificate without valid SPIFFE SAN: {err}");

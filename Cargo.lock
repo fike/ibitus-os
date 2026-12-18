@@ -1530,6 +1530,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "ulid",
 ]
 
 [[package]]
@@ -1561,6 +1562,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "hyper-util",
+ "ibitus-cotis-rt",
  "maiand",
  "ocad",
  "pisand",
@@ -1701,6 +1703,7 @@ dependencies = [
 name = "pisasud"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "clap",
  "hyper-util",
  "ibitus-cotis-rt",
