@@ -9,7 +9,7 @@
 | Repository | Crate(s) / Artifacts | Responsibility & Dependency Rule | Current Phase Status |
 | :--- | :--- | :--- | :--- |
 | **`quatiara`** | `quatiara` (`#![forbid(unsafe_code)]`), `proto/`, `wit/`, `policy/cedar/`, `fuzz/` | Contract standard library, SPIFFE parser, Cedar PEP, ADRs, Threat Model | **Phase 0 Complete** |
-| **`ibitus-os`** | `tecus`, `ipisd`, `oquenad`, `pisasud`, `arond`, `pisand`, `ocad`, `maiand`, `ibctl`, `ebpf/raicus` (isolated), `fuzz/`, `site/`, `docs/` | Host control/data plane sharing one `Cargo.lock`; consumes `quatiara` | **Dogfood MVP Verified** (`ipisd` + all 6 System Cotes + `tecus` + `ibctl`); VMM/WASI/eBPF Phases 2–3 |
+| **`ibitus-os`** | `tecus`, `ibitus-cotis-rt`, `ipisd`, `pisasud`, `arond`, `pisand`, `ocad` (+ `ibitus-cotis-probe`), `maiand`, `oquenad`, `ibctl`, `ebpf/raicus` (isolated), `fuzz/`, `site/`, `docs/` | Host control/data plane (10 workspace crates) sharing one `Cargo.lock`; consumes `quatiara` | **Dogfood MVP Verified** (`ipisd` + `ibitus-cotis-rt` + all 6 System Cotes + `tecus` + `ibctl`); VMM/WASI/eBPF Phases 2–3 |
 | **`monangar`** | `kernel/`, `image/`, `toolchain/`, `scripts/`, `benchmarks/` | Reproducible Linux 6.12 KSPP kernel, EROFS + `dm-verity` + signed UKI A/B + `ext4` pipeline & QEMU harness | **PoC-1 (`6.211 s` / `0.75 MiB`) & Dogfood E2E (`6.163 s` / `0.79 MiB`) Verified** |
 | **`boasaba`** | `boasaba` (`#![forbid(unsafe_code)]`), `fuzz/` | Optional external orchestrator bridge (CRI/Nomad) importing **only** `quatiara` | **Tier Mapper, Fuzz & Live mTLS `BoasabaClient` Verified** (`92.77%` cov, `0` missed) |
 
@@ -21,16 +21,17 @@ Every first-party IbitusOS component carries a cohesive Latinized Old Tupi name 
 | :--- | :--- | :--- | :--- | :--- |
 | **IbitusOS** | *ybytu* | Wind | Immutable server distribution (UKI + EROFS + `dm-verity` A/B) | Horizon 1 PoC-1 & Dogfood Verified |
 | **Cotis** *(pl. Cotes)* | *koty* | Compartment | Atomic isolation boundary & private namespace (System, Workload, Debug) | 6 System Cotes + Tier 1 OCI Verified |
-| **ipisd** | *ypy* | Beginning, first | Minimalist synchronous PID 1 supervisor (`rustix`, `init.scope`, `ext4` state mount, poweroff/reboot) | **Implemented & Verified** |
-| **oquenad** | *okena* | Door, gate | TLS 1.3 PQ-mTLS gRPC API gateway (all 7 `quatiara.v0` services + Cedar PEP) | **Implemented & Verified** |
+| **ipisd** | *ypy* | Beginning, first | Minimalist synchronous PID 1 supervisor (`rustix`, `init.scope`, `efivarfs` ro, `ext4` state mount, `--cotis-exec` privilege drop, reboot loop) | **Implemented & Verified** |
+| **ibitus-cotis-rt** | *(runtime library)* | Shared UDS runtime | Hardened `0600`/`0660` UDS binding, kernel `SO_PEERCRED` UID/cgroup v2 `PeerAuthPolicy`, `SIGTERM`/`SIGINT` shutdown & 4 MiB rotating `flock(2)` JSONL logging | **Implemented & Verified** |
+| **oquenad** | *okena* | Door, gate | TLS 1.3 PQ-mTLS gRPC API gateway (`--require-pq` ML-KEM, `SIGHUP` hot reload, all 7 `quatiara.v0` services + Cedar PEP) | **Implemented & Verified** |
 | **tecus** | *teko* | Rule, conduct | Transactional saga engine with durable WAL & reverse undo | **Implemented & Verified** |
 | **quatiara** | *kuatiara* | Writings, records | Formal `.proto`, WIT, Cedar contracts & Rust bindings | **Implemented & Verified** |
 | **ibctl** | *(IbitusOS)* | Remote CLI | PQ-mTLS operator CLI across all 7 service groups replacing SSH and shells | **Implemented & Verified** |
 | **monangar** | *monhangara* | Maker, builder | Reproducible kernel + UKI + EROFS + `dm-verity` + `ext4` image pipeline | **Implemented & Verified** |
 | **boasaba** | *boasaba* | Bridge | Fail-closed CRI/Nomad orchestrator adapter + mTLS `BoasabaClient` on `quatiara` | **Implemented & Verified** |
 | **pisasud** | *pysasu* | New | Durable A/B slot state machine, `tecus` WAL sagas, `statvfs` storage volumes & image index | **Dogfood MVP Verified**; TUF download + UEFI 3-fail fallback Phase 1–2 |
-| **arond** | *arõ* | Watch, guard | Pure-Rust `/dev/tpmrm0` CRB client, fail-closed clock gate, `0600` ES256 Factotum JWT signer | **Dogfood MVP Verified**; dual-SPIRE HA server cluster & `SO_PEERCRED` Phase 2 |
-| **ocad** | *oka* | House | Workload Cotis lifecycle, Tier 1 namespace/`NoNewPrivs`/cgroup v2 execution (`ibitus-cotis-probe`) & Debug TTL | **Dogfood MVP Verified** (Tier 1); Firecracker/Cloud Hypervisor/WASI 0.3 Phase 3 |
+| **arond** | *arõ* | Watch, guard | Pure-Rust `/dev/tpmrm0` CRB client + SRK sealing, fail-closed `adjtimex(2)` clock gate, `tpm2-srk-aead` ES256 Factotum JWT signer (+ optional JWKS) | **Dogfood MVP Verified**; dual-SPIRE HA server cluster & `SO_PEERCRED` Phase 2 |
+| **ocad** | *oka* | House | Workload Cotis lifecycle, 2-stage Tier 1 trampoline (6 NS, `pivot_root`, 40-syscall seccomp-BPF, `ibitus-cotis-probe`) & Debug TTL | **Dogfood MVP Verified** (Tier 1); Firecracker/Cloud Hypervisor/WASI 0.3 Phase 3 |
 | **pisand** | *pysã* | Net | Pure-Rust `NETLINK_ROUTE` client, sysfs/`/proc/net/dev` telemetry & WireGuard peer persistence | **Dogfood MVP Verified**; live WireGuard netlink + `raicus` loader Phase 2 |
 | **maiand** | *maîána* | Watcher, guard | `/proc`/cgroup/`/dev/kmsg` telemetry, LSM JSONL stream & redacted `ustar` support bundles | **Dogfood MVP Verified**; live `raicus` KRSI/USDT probes Phase 3 |
 | **asoium** | *aso'í* | Cover | Transparent per-node L4 mTLS proxy | Planned (Phase 2) |
