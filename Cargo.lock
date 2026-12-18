@@ -93,13 +93,13 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "hyper-util",
+ "ibitus-cotis-rt",
  "quatiara",
  "rcgen",
  "rustls-pki-types",
  "tempfile",
  "thiserror",
  "tokio",
- "tokio-stream",
  "tonic",
  "tower",
  "tracing",
@@ -983,6 +983,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ibitus-cotis-rt"
+version = "0.1.0"
+dependencies = [
+ "hyper-util",
+ "rustix",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1300,6 +1315,7 @@ dependencies = [
  "aws-lc-rs",
  "clap",
  "hyper-util",
+ "ibitus-cotis-rt",
  "quatiara",
  "rustix",
  "serde",
@@ -1470,6 +1486,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "hyper-util",
+ "ibitus-cotis-rt",
  "quatiara",
  "rustix",
  "serde",
@@ -1478,7 +1495,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tokio-stream",
  "tonic",
  "tower",
  "tracing",
@@ -1636,6 +1652,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "hyper-util",
+ "ibitus-cotis-rt",
  "quatiara",
  "rustix",
  "serde",
@@ -1643,7 +1660,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tokio-stream",
  "tonic",
  "tower",
  "tracing",
@@ -1656,6 +1672,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "hyper-util",
+ "ibitus-cotis-rt",
  "quatiara",
  "rustix",
  "serde",
@@ -1664,7 +1681,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tokio-stream",
  "tonic",
  "tower",
  "tracing",
@@ -1832,12 +1848,20 @@ name = "quatiara"
 version = "0.1.0"
 dependencies = [
  "cedar-policy",
+ "hyper-util",
  "prost",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tower",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -3080,6 +3104,20 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zmij"

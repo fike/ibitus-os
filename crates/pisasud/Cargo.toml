@@ -12,6 +12,7 @@ description = "IbitusOS System Cotis for atomic A/B updates, tecus rollback saga
 [dependencies]
 clap = { workspace = true }
 hyper-util = { workspace = true }
+ibitus-cotis-rt = { workspace = true }
 quatiara = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }
@@ -19,7 +20,6 @@ serde_json = { workspace = true }
 tecus = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tokio-stream = { workspace = true }
 tonic = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }

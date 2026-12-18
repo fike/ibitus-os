@@ -52,8 +52,8 @@ fn authz_node(state: &NodeState, ext: &tonic::Extensions, action: Action) -> Res
         &state.evaluator,
         ext,
         action,
-        &TargetResource::node(&state.node_id),
-        RequestContext::default(),
+        &TargetResource::node(&state.node_id, &state.trust_domain),
+        RequestContext::none(),
         state.backends.audit_log.as_deref(),
     )
     .map(|_| ())
@@ -67,22 +67,23 @@ fn authz_cotis(
     ttl_seconds: i64,
 ) -> Result<(), Status> {
     let target = if SYSTEM_COTIS_NAMES.contains(&cotis_id) {
-        TargetResource::system_cotis(cotis_id)
+        TargetResource::system_cotis(cotis_id, &state.trust_domain)
     } else if cotis_id == "host" || cotis_id == "/" {
         TargetResource::Cotis {
             id: cotis_id.to_owned(),
+            trust_domain: state.trust_domain.clone(),
             is_system_cotis: false,
             is_host_root: true,
         }
     } else {
-        TargetResource::workload_cotis(cotis_id)
+        TargetResource::workload_cotis(cotis_id, &state.trust_domain)
     };
     authorize_request_with_context(
         &state.evaluator,
         ext,
         action,
         &target,
-        RequestContext { ttl_seconds },
+        RequestContext::with_ttl(ttl_seconds),
         state.backends.audit_log.as_deref(),
     )
     .map(|_| ())

@@ -2,7 +2,8 @@
 //! Early PID 1 filesystem mounts and KSPP sysctl hardening plan (`ipisd`).
 
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
@@ -276,19 +277,25 @@ pub enum PowerAction {
     PowerOff,
 }
 
-/// Mounts the persistent state partition (`ext4` on `device`) onto `target`, falling back
-/// safely to `tmpfs` if `device` is absent or unformatted, or skipping when `target` is absent.
+/// Mounts the persistent state partition (`ext4` on `device`) onto `target` with
+/// `nosuid,nodev,noexec`. Fails closed if `device` exists but `ext4` mount fails; falls back
+/// to hardened `tmpfs` only when no block device node exists (stateless PoC-1 mode).
 pub fn mount_state_partition(device: &Path, target: &Path) -> Result<StateMountOutcome, BootError> {
     if !target.exists() {
         return Ok(StateMountOutcome::Skipped);
     }
 
-    let flags = MountFlags::NOSUID | MountFlags::NODEV;
-    if device.exists() && mount(device, target, "ext4", flags, None).is_ok() {
+    let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+    if device.exists() {
+        mount(device, target, "ext4", flags, None).map_err(|err| BootError::Mount {
+            target: target.display().to_string(),
+            fstype: "ext4".to_owned(),
+            message: err.to_string(),
+        })?;
         return Ok(StateMountOutcome::Ext4);
     }
 
-    let opts = CString::new("mode=0755,size=128m").map_err(|err| BootError::Mount {
+    let opts = CString::new("mode=0750,size=128m").map_err(|err| BootError::Mount {
         target: target.display().to_string(),
         fstype: "tmpfs".to_owned(),
         message: err.to_string(),
@@ -303,19 +310,45 @@ pub fn mount_state_partition(device: &Path, target: &Path) -> Result<StateMountO
     Ok(StateMountOutcome::TmpfsFallback)
 }
 
-/// Creates expected runtime directories under `run_root` and writable subdirectories under `state_root`.
+/// Creates expected runtime directories under `run_root` (`0750`) and writable subdirectories
+/// under `state_root` (`0700` for `aron`, `0750` for sibling state directories).
 pub fn ensure_runtime_dirs(run_root: &Path, state_root: &Path) -> Result<(), BootError> {
-    for rel in ["ibitus", "ibitus/tecus"] {
-        let dir = run_root.join(rel);
-        fs::create_dir_all(&dir).map_err(|source| BootError::SysctlIo { path: dir, source })?;
-    }
+    let run_ibitus = run_root.join("ibitus");
+    fs::create_dir_all(&run_ibitus).map_err(|source| BootError::SysctlIo {
+        path: run_ibitus.clone(),
+        source,
+    })?;
+    fs::set_permissions(&run_ibitus, Permissions::from_mode(0o750)).map_err(|source| {
+        BootError::SysctlIo {
+            path: run_ibitus,
+            source,
+        }
+    })?;
+
+    let run_tecus = run_root.join("ibitus/tecus");
+    fs::create_dir_all(&run_tecus).map_err(|source| BootError::SysctlIo {
+        path: run_tecus.clone(),
+        source,
+    })?;
+    fs::set_permissions(&run_tecus, Permissions::from_mode(0o750)).map_err(|source| {
+        BootError::SysctlIo {
+            path: run_tecus,
+            source,
+        }
+    })?;
 
     if state_root.exists() {
         for sub in [
             "pisasu", "pisan", "aron", "cotes", "volumes", "images", "tecus",
         ] {
             let dir = state_root.join(sub);
-            fs::create_dir_all(&dir).map_err(|source| BootError::SysctlIo { path: dir, source })?;
+            fs::create_dir_all(&dir).map_err(|source| BootError::SysctlIo {
+                path: dir.clone(),
+                source,
+            })?;
+            let mode = if sub == "aron" { 0o700 } else { 0o750 };
+            fs::set_permissions(&dir, Permissions::from_mode(mode))
+                .map_err(|source| BootError::SysctlIo { path: dir, source })?;
         }
     }
 
@@ -422,6 +455,30 @@ mod tests {
         assert!(run_root.join("ibitus/tecus").is_dir());
         assert!(state_root.join("pisasu").is_dir());
         assert!(state_root.join("volumes").is_dir());
+        assert_eq!(
+            fs::metadata(run_root.join("ibitus"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+        assert_eq!(
+            fs::metadata(state_root.join("aron"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(state_root.join("pisasu"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
 
         let power_file = run_root.join("ibitus/power.request");
         assert_eq!(check_power_request(&power_file), None);
@@ -439,10 +496,18 @@ mod tests {
         fs::write(&power_file, "invalid\n").unwrap();
         assert_eq!(check_power_request(&power_file), None);
 
-        // Unprivileged mount attempt on existing dir hits expected EPERM BootError::Mount.
-        assert!(matches!(
-            mount_state_partition(Path::new("/dev/nonexistent"), &state_root),
-            Err(BootError::Mount { .. })
-        ));
+        // Existing device whose ext4 mount fails must fail closed as fstype="ext4" (never tmpfs fallback).
+        let fake_device = dir.path().join("fake-vda6");
+        fs::write(&fake_device, b"corrupt-dev").unwrap();
+        match mount_state_partition(&fake_device, &state_root) {
+            Err(BootError::Mount { fstype, .. }) => assert_eq!(fstype, "ext4"),
+            other => panic!("expected ext4 BootError::Mount, got {other:?}"),
+        }
+
+        // Absent device triggers tmpfs mount attempt (hits expected EPERM BootError::Mount unprivileged).
+        match mount_state_partition(Path::new("/dev/nonexistent"), &state_root) {
+            Err(BootError::Mount { fstype, .. }) => assert_eq!(fstype, "tmpfs"),
+            other => panic!("expected tmpfs BootError::Mount, got {other:?}"),
+        }
     }
 }

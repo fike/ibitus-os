@@ -6,7 +6,6 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use quatiara::v0::{CotisRecord, CotisSpec, CotisState, ResourceLimits};
 use rustix::process::{Pid, Signal, kill_process};
@@ -271,18 +270,6 @@ fn send_signal(pid: u32, sig: Signal) -> Result<(), String> {
     let raw = i32::try_from(pid).map_err(|_| "pid overflow".to_owned())?;
     let p = Pid::from_raw(raw).ok_or_else(|| "invalid pid 0".to_owned())?;
     kill_process(p, sig).map_err(|e| e.to_string())
-}
-
-/// Returns current Unix timestamp in milliseconds.
-#[must_use]
-pub fn current_unix_ms() -> u64 {
-    u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX)
 }
 
 /// Checks whether a debug session directory path stays clean (helper for tests).

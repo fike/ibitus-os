@@ -13,11 +13,11 @@ description = "IbitusOS Factotum identity, TPM 2.0 resource-manager attestation,
 aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
+ibitus-cotis-rt = { workspace = true }
 quatiara = { workspace = true }
 rustls-pki-types = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tokio-stream = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

@@ -4,8 +4,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::{CotisSpec, CotisTier, DiskCacheMode};
 use serde::Serialize;
 use thiserror::Error;
@@ -212,17 +212,6 @@ pub fn is_valid_cotis_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-}
-
-#[must_use]
-fn now_unix_ms() -> u64 {
-    u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

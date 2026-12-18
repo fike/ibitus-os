@@ -57,6 +57,17 @@ pub fn run_trampoline_args(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if !cfg.isolate_namespaces {
+        let meta = fs::metadata(&cfg.command[0])
+            .map_err(|e| format!("exec target '{}' unavailable: {e}", cfg.command[0]))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "exec target '{}' is not a regular file",
+                cfg.command[0]
+            ));
+        }
+    }
+
     set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
 
     let err = Command::new(&cfg.command[0]).args(&cfg.command[1..]).exec();

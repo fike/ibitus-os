@@ -13,7 +13,7 @@ description = "Mandatory TLS 1.3 mTLS gRPC API gateway with Cedar default-deny P
 clap.workspace = true
 hyper-util.workspace = true
 prost.workspace = true
-quatiara.workspace = true
+quatiara = { workspace = true, features = ["policy"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true

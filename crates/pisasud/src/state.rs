@@ -5,8 +5,8 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::{ImageRecord, SlotId, SlotMetadata, VolumeRecord};
 use rustix::fs::statvfs;
 use serde::{Deserialize, Serialize};
@@ -503,17 +503,6 @@ fn deterministic_placeholder_digest(input: &str) -> String {
         acc.rotate_right(17),
         !acc
     )
-}
-
-#[must_use]
-fn now_unix_ms() -> u64 {
-    u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

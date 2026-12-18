@@ -7,6 +7,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Supported `SystemManifest` schema version.
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+
 /// Binaries strictly prohibited in System Cotis manifests (zero-shell / zero-SSH invariant).
 pub const FORBIDDEN_BINARIES: &[&str] = &[
     "/bin/sh",
@@ -21,12 +24,37 @@ pub const FORBIDDEN_BINARIES: &[&str] = &[
     "/usr/bin/su",
 ];
 
+/// Prohibited shell, interpreter, and privilege-escalation basenames.
+pub const FORBIDDEN_BASENAMES: &[&str] = &[
+    "sh", "bash", "ash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox", "toybox", "env",
+    "sshd", "ssh", "sudo", "su", "doas", "python", "python3", "perl", "ruby", "nc", "ncat",
+    "socat",
+];
+
+/// Explicit allowlist of Linux capabilities permitted on confined System Cotes.
+pub const ALLOWED_CAPABILITIES: &[&str] = &[
+    "CAP_NET_ADMIN",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_SYS_ADMIN",
+    "CAP_DAC_READ_SEARCH",
+    "CAP_SYSLOG",
+    "CAP_KILL",
+    "CAP_SETUID",
+    "CAP_SETGID",
+    "CAP_SETPCAP",
+    "CAP_CHOWN",
+    "CAP_FOWNER",
+];
+
 /// Errors produced when loading or validating a `SystemManifest`.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ManifestError {
     /// Failed to parse TOML or JSON manifest input.
     #[error("manifest parse error: {0}")]
     Parse(String),
+    /// Manifest specifies an unsupported `schema_version`.
+    #[error("unsupported manifest schema_version {0} (expected {SUPPORTED_SCHEMA_VERSION})")]
+    UnsupportedSchemaVersion(u32),
     /// Manifest defines zero System Cotes.
     #[error("system manifest must define at least one System Cotis")]
     EmptyManifest,
@@ -36,12 +64,15 @@ pub enum ManifestError {
     /// Duplicate System Cotis name.
     #[error("duplicate System Cotis '{0}'")]
     DuplicateName(String),
-    /// Executable path is empty, relative, or references a forbidden shell/SSH binary.
+    /// Executable path is empty, relative, non-canonical, or references a forbidden shell/SSH binary.
     #[error("invalid or forbidden executable path '{0}'")]
     InvalidExecutable(String),
     /// Memory or PID cgroup limit must be strictly positive.
     #[error("System Cotis '{0}' must specify positive memory_max_bytes and pids_max")]
     InvalidLimits(String),
+    /// Unknown or disallowed Linux capability name requested for a System Cotis.
+    #[error("invalid or disallowed Linux capability '{0}'")]
+    InvalidCapability(String),
 }
 
 /// Static supervision specification for a single unprivileged System Cotis.
@@ -61,6 +92,18 @@ pub struct SystemCotisSpec {
     /// Whether this System Cotis is restarted automatically on abnormal exit.
     #[serde(default = "default_true")]
     pub restart_on_failure: bool,
+    /// Optional non-root UID to drop to before exec'ing the System Cotis.
+    #[serde(default)]
+    pub uid: Option<u32>,
+    /// Optional non-root GID to drop to before exec'ing the System Cotis.
+    #[serde(default)]
+    pub gid: Option<u32>,
+    /// Optional supplementary GIDs retained for group-scoped UDS IPC.
+    #[serde(default)]
+    pub supplementary_gids: Vec<u32>,
+    /// Allowlisted Linux capabilities preserved across privilege drop (ambient/bounding).
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 const fn default_true() -> bool {
@@ -93,8 +136,11 @@ impl SystemManifest {
         Ok(parsed)
     }
 
-    /// Validates all System Cotis definitions against zero-shell and cgroup invariants.
+    /// Validates all System Cotis definitions against schema version, zero-shell, capability, and cgroup invariants.
     pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.schema_version != SUPPORTED_SCHEMA_VERSION {
+            return Err(ManifestError::UnsupportedSchemaVersion(self.schema_version));
+        }
         if self.cotes.is_empty() {
             return Err(ManifestError::EmptyManifest);
         }
@@ -111,6 +157,11 @@ impl SystemManifest {
             if spec.memory_max_bytes == 0 || spec.pids_max == 0 {
                 return Err(ManifestError::InvalidLimits(spec.name.clone()));
             }
+            for cap in &spec.capabilities {
+                if !ALLOWED_CAPABILITIES.contains(&cap.as_str()) {
+                    return Err(ManifestError::InvalidCapability(cap.clone()));
+                }
+            }
         }
 
         Ok(())
@@ -125,11 +176,22 @@ fn is_valid_cotis_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-fn validate_exec_path(path: &str) -> Result<(), ManifestError> {
-    if path.is_empty() || !Path::new(path).is_absolute() || path.contains("..") {
+pub(crate) fn validate_exec_path(path: &str) -> Result<(), ManifestError> {
+    if !path.starts_with('/')
+        || path.ends_with('/')
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || path[1..]
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
         return Err(ManifestError::InvalidExecutable(path.to_owned()));
     }
-    if FORBIDDEN_BINARIES.contains(&path) {
+    let Some(basename) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
+        return Err(ManifestError::InvalidExecutable(path.to_owned()));
+    };
+    if FORBIDDEN_BASENAMES.contains(&basename) {
         return Err(ManifestError::InvalidExecutable(path.to_owned()));
     }
     Ok(())
@@ -250,6 +312,98 @@ cotes = []
         assert_eq!(
             SystemManifest::from_toml_str(empty),
             Err(ManifestError::EmptyManifest)
+        );
+
+        for bad_ver in [0, 2] {
+            let bad_schema = format!(
+                "schema_version = {bad_ver}\n[[cotes]]\nname = \"oquenad\"\nexec_path = \"/usr/libexec/ibitus/oquenad\"\nmemory_max_bytes = 1024\npids_max = 8\n"
+            );
+            assert_eq!(
+                SystemManifest::from_toml_str(&bad_schema),
+                Err(ManifestError::UnsupportedSchemaVersion(bad_ver))
+            );
+        }
+
+        for bad_exec in [
+            "",
+            "/usr/libexec/ibitus/",
+            "//bin/sh",
+            "//usr/libexec/ibitus/oquenad",
+            "/usr/libexec/./ibitus/oquenad",
+            "/usr/libexec/../ibitus/oquenad",
+            "/usr/libexec/ibitus/oquenad arg",
+            "/usr/bin/env",
+            "/bin/busybox",
+            "/bin/bash",
+        ] {
+            let bad_manifest = format!(
+                "schema_version = 1\n[[cotes]]\nname = \"oquenad\"\nexec_path = \"{bad_exec}\"\nmemory_max_bytes = 1024\npids_max = 8\n"
+            );
+            assert!(
+                matches!(
+                    SystemManifest::from_toml_str(&bad_manifest),
+                    Err(ManifestError::InvalidExecutable(_))
+                ),
+                "expected InvalidExecutable for {bad_exec:?}"
+            );
+        }
+
+        // Control byte tested directly via `validate()` (TOML parser rejects raw control chars).
+        let ctrl_manifest = SystemManifest {
+            schema_version: 1,
+            cotes: vec![SystemCotisSpec {
+                name: "oquenad".to_owned(),
+                exec_path: "/usr/libexec/ibitus/oquenad\x07".to_owned(),
+                args: vec![],
+                memory_max_bytes: 1024,
+                pids_max: 8,
+                restart_on_failure: true,
+                uid: None,
+                gid: None,
+                supplementary_gids: vec![],
+                capabilities: vec![],
+            }],
+        };
+        assert!(matches!(
+            ctrl_manifest.validate(),
+            Err(ManifestError::InvalidExecutable(_))
+        ));
+
+        let bad_cap = r#"
+schema_version = 1
+[[cotes]]
+name = "pisand"
+exec_path = "/usr/libexec/ibitus/pisand"
+memory_max_bytes = 1024
+pids_max = 8
+capabilities = ["CAP_SYS_PTRACE"]
+"#;
+        assert_eq!(
+            SystemManifest::from_toml_str(bad_cap),
+            Err(ManifestError::InvalidCapability(
+                "CAP_SYS_PTRACE".to_owned()
+            ))
+        );
+
+        let confined = r#"
+schema_version = 1
+[[cotes]]
+name = "pisand"
+exec_path = "/usr/libexec/ibitus/pisand"
+memory_max_bytes = 67108864
+pids_max = 64
+uid = 1004
+gid = 1004
+supplementary_gids = [1000]
+capabilities = ["CAP_NET_ADMIN"]
+"#;
+        let parsed_confined = SystemManifest::from_toml_str(confined).expect("valid confined spec");
+        assert_eq!(parsed_confined.cotes[0].uid, Some(1004));
+        assert_eq!(parsed_confined.cotes[0].gid, Some(1004));
+        assert_eq!(parsed_confined.cotes[0].supplementary_gids, vec![1000]);
+        assert_eq!(
+            parsed_confined.cotes[0].capabilities,
+            vec!["CAP_NET_ADMIN".to_owned()]
         );
     }
 }
