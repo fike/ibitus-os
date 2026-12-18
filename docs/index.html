@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "searchindex-d56785c4.js";
+            window.path_to_searchindex_js = "searchindex-00650b1a.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-80ed47a9.js"></script>
+        <script src="toc-ff701f43.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -183,7 +183,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <p>Welcome to the canonical <strong>IbitusOS</strong> engineering documentation, organized using the <strong>Diátaxis</strong> framework (<code>tutorials/</code>, <code>how-to/</code>, <code>reference/</code>, <code>explanation/</code>) alongside security engineering records (<code>security/</code>) and Architecture Decision Records (<code>adr/</code>).</p>
 <blockquote>
-<p><strong>Implementation honesty:</strong> Phase 0 contracts (<code>quatiara</code>), all 6 compartmentalized System Cotes + PID 1 + CLI (<code>ipisd</code>, <code>oquenad</code>, <code>pisasud</code>, <code>arond</code>, <code>pisand</code>, <code>ocad</code>, <code>maiand</code>, <code>tecus</code>, <code>ibctl</code>), the <code>monangar</code> UKI/EROFS/<code>ext4</code> QEMU pipeline, and live <code>boasaba::BoasabaClient</code> mTLS bridging are verified in the <strong>Dogfood MVP</strong>. Hardware hypervisor VMMs (<code>Firecracker</code>, <code>Cloud Hypervisor</code>), <code>Wasmtime</code> WASI 0.3 components, <code>raicus</code> eBPF <code>sockmap</code>/LSM programs, <code>asoium</code> L4 mTLS proxy, dual-SPIRE HA server clusters, LUKS2 TPM PCR sealing, TUF download automation, and Horizon 2 Asterinas/OSTD research remain explicitly labeled as <strong>Planned</strong> throughout these docs.</p>
+<p><strong>Implementation honesty:</strong> Phase 0 contracts (<code>quatiara</code>), all 10 <code>ibitus-os</code> workspace crates (<code>tecus</code>, <code>ibitus-cotis-rt</code>, <code>ipisd</code>, <code>oquenad</code>, <code>pisasud</code>, <code>arond</code>, <code>pisand</code>, <code>ocad</code> + <code>ibitus-cotis-probe</code>, <code>maiand</code>, <code>ibctl</code>), the <code>monangar</code> UKI/EROFS/<code>ext4</code> QEMU pipeline, and live <code>boasaba::BoasabaClient</code> mTLS bridging are verified in the <strong>Dogfood MVP</strong>. Hardware hypervisor VMMs (<code>Firecracker</code>, <code>Cloud Hypervisor</code>), <code>Wasmtime</code> WASI 0.3 components, <code>raicus</code> eBPF <code>sockmap</code>/LSM programs, <code>asoium</code> L4 mTLS proxy, dual-SPIRE HA server clusters, LUKS2 TPM PCR sealing, TUF download automation, UEFI 3-fail auto-fallback, and Horizon 2 Asterinas/OSTD research remain explicitly labeled as <strong>Planned</strong> throughout these docs.</p>
 </blockquote>
 <h2 id="tutorials-learning-oriented"><a class="header" href="#tutorials-learning-oriented">Tutorials (Learning-Oriented)</a></h2>
 <ul>
@@ -199,14 +199,15 @@
 </ul>
 <h2 id="reference-specification-oriented"><a class="header" href="#reference-specification-oriented">Reference (Specification-Oriented)</a></h2>
 <ul>
-<li><a href="./reference/cli-and-daemons.html">CLI &amp; Daemon Reference (<code>ibctl</code>, <code>oquenad</code>, <code>ipisd</code>)</a> — Exact flags, environment variables, output schemas, and exit invariants verified against source.</li>
+<li><a href="./reference/cli-and-daemons.html">CLI, PID 1 &amp; All 6 System Cotes</a> — Exact flags, environment variables, <code>system-cotes.toml</code> schema, <code>ibitus-cotis-rt</code> / <code>tecus</code> constants, and exit invariants verified against source.</li>
 <li><a href="./reference/contracts-quatiara.html">Quatiara Contracts, WIT World, Cedar Schema &amp; Tecus WAL</a> — All 7 <code>.proto</code> gRPC services, <code>ibitus:cotis@0.1.0</code> WASI 0.3 world, Cedar entity schema, and WAL v1 recovery format.</li>
 <li><a href="./reference/taxonomy-and-repositories.html">Repository Topology &amp; Old Tupi Taxonomy</a> — Naming etymology across all 16 first-party components and four-repository separation.</li>
 <li><a href="./reference/poc-gates-and-status.html">PoC Gates (PoC-1 to PoC-5) &amp; Measured Status</a> — Quantitative acceptance criteria and observed QEMU/KVM PoC-1 metrics.</li>
 </ul>
 <h2 id="explanation--security-understanding-oriented"><a class="header" href="#explanation--security-understanding-oriented">Explanation &amp; Security (Understanding-Oriented)</a></h2>
 <ul>
-<li><a href="./explanation/concepts-and-glossary.html">Core Concepts &amp; Systems Glossary</a> — Concise primer on Cotes, Least Awareness, Bottom Turtle SPIFFE, Cedar PEP, <code>dm-verity</code>, UKI, Framekernels, and eBPF <code>sockmap</code>.</li>
+<li><a href="./explanation/concepts-and-glossary.html">Core Concepts &amp; Systems Glossary</a> — Structured primer on Cotes, Zero-Root/Zero-Shell, Plan 9 namespaces without 9P, SPIFFE/ML-KEM/Cedar, Factotum TPM SRK sealing, <code>tecus</code> sagas, <code>dm-verity</code>, UKI, Framekernels, and quick-reference glossary.</li>
+<li><a href="./explanation/components-deep-dive.html">Component Architecture: What Each Component Does</a> — Detailed responsibility map of all 10 <code>ibitus-os</code> crates, <code>quatiara</code>, <code>monangar</code>, <code>boasaba</code>, and planned <code>raicus</code>/<code>asoium</code> with runtime IPC, isolation, and A/B state diagrams.</li>
 <li><a href="./explanation/architecture-and-two-horizons.html">Architecture Synthesis &amp; Horizon 1 -&gt; Horizon 2 Evolution</a> — How IbitusOS reconciles Aurae, Plan 9 private namespaces (without 9P lockstep overhead), and Multi-Tier execution.</li>
 <li><a href="./explanation/benchmarks-and-precedents.html">Empirical Precedents, Failure Modes &amp; Benchmark Protocol</a> — Architectural lessons drawn from Aurae, Plan 9, Talos Linux (<code>#12822</code>), Bottlerocket, IncusOS, Oxide Helios/Omicron, and Layerbase microVM studies.</li>
 <li><a href="./explanation/roadmap.html">Phased Engineering Roadmap (Phases 0–4)</a> — Deliverables, gate criteria, and risk mitigations from contract lock through Framekernel research.</li>

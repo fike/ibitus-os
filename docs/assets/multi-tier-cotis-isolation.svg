@@ -94,8 +94,8 @@
   <rect x="404" y="98" width="310" height="152" class="box-accent"/>
   <text x="416" y="120" class="label">Tier 1 · OCI Cotis (Active)</text>
   <text x="416" y="140" class="sub">Trust: Trusted first-party workloads only</text>
-  <text x="416" y="158" class="sub">Boundary: NoNewPrivs + UTS/IPC/Mount NS</text>
-  <text x="416" y="176" class="sub">+ cgroup v2 leaf; libcontainer/youki Ph. 3</text>
+  <text x="416" y="158" class="sub">Boundary: 2-stage trampoline (6 NS + pivot_root)</text>
+  <text x="416" y="176" class="sub">+ seccomp-BPF (40 syscalls) + cgroup v2; youki Ph. 3</text>
   <text x="416" y="194" class="sub">Kernel: Shared host kernel (0 io_uring)</text>
   <text x="416" y="212" class="sub">Strength: Lowest host CPU cost (0.79 ms/tx)</text>
   <text x="416" y="236" class="sub">Verified: ibitus-cotis-probe in QEMU E2E</text>

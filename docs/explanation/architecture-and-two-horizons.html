@@ -34,10 +34,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-d56785c4.js";
+            window.path_to_searchindex_js = "../searchindex-00650b1a.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-80ed47a9.js"></script>
+        <script src="../toc-ff701f43.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -182,12 +182,14 @@
                         <h1 id="architecture-synthesis--two-horizon-evolution"><a class="header" href="#architecture-synthesis--two-horizon-evolution">Architecture Synthesis &amp; Two-Horizon Evolution</a></h1>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <p><strong>IbitusOS</strong> resolves a long-standing systems design tension: <strong>Plan 9</strong> pioneered clean per-process private namespaces and <code>factotum(4)</code> credential custody, yet suffered severe metadata/latency penalties from synchronous 9P lockstep transport and lacked statically typed RPC contracts. Conversely, <strong>Aurae</strong> brought Rust safety, SPIFFE/mTLS down to UDS, and Protobuf control contracts, yet left multi-tier microVM/WASI isolation and kernel-free evolution unresolved.</p>
+<p>For a component-by-component breakdown of all 10 <code>ibitus-os</code> crates and companion repositories, read <a href="./components-deep-dive.html">Component Architecture: What Each Component Does</a>; for definitions and mental models, see <a href="./concepts-and-glossary.html">Core Concepts &amp; Systems Glossary</a>.</p>
 <p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/architecture-control-plane.svg" alt="IbitusOS Compartmentalized Control Plane and Two-Horizon Substrate"><span class="img-wrapper"><img src="../assets/architecture-control-plane.svg" alt="IbitusOS Compartmentalized Control Plane and Two-Horizon Substrate"></span></label></p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/system-cotes-ipc-and-cgroup-tree.svg" alt="System Cotes Runtime Topology, Cgroup v2 Hierarchy and SO_PEERCRED UDS Mesh"><span class="img-wrapper"><img src="../assets/system-cotes-ipc-and-cgroup-tree.svg" alt="System Cotes Runtime Topology, Cgroup v2 Hierarchy and SO_PEERCRED UDS Mesh"></span></label></p>
 <h2 id="the-four-synthesis-pillars"><a class="header" href="#the-four-synthesis-pillars">The Four Synthesis Pillars</a></h2>
 <ol>
 <li><strong>“Everything is a File” -&gt; “Everything is a Typed Resource in a Private Namespace”:</strong> Retain private per-Cotis mount/network/PID/IPC/cgroup views while separating control paths (gRPC/Protobuf via <code>quatiara</code> and <code>oquenad</code>), local high-frequency paths (non-forgeable handles / zero-copy IPC), and VM file trees (<code>virtio-fs</code> DAX replacing <code>virtio-9p</code>).</li>
-<li><strong>Identity Without Global <code>root</code> (<code>arond</code> + Cedar):</strong> Today <code>arond</code> probes <code>/dev/tpmrm0</code> directly via pure-Rust CRB commands, enforces a fail-closed clock-skew gate, and keeps ES256 Factotum keys (<code>0600</code>) confined inside its System Cotis; full dual-SPIRE HA server clusters and UDS <code>SO_PEERCRED</code> workload bootstrap land in <strong>Phase 2</strong>. Remote and inter-daemon TLS 1.3 mTLS flows through <code>oquenad</code>, layering Cedar <em>default-deny</em> RBAC over SPIFFE provenance.</li>
-<li><strong>Empirically Tiered POSIX Conciliation (<code>ocad</code>):</strong> Avoid forcing hostile multi-tenant code into shared kernels or forcing first-party low-CPU workloads into hypervisors. <code>ocad</code> enforces fail-closed <code>CotisSpec</code> validation (<code>policy.rs</code>) and Tier 1 OCI namespace/no-new-privs/cgroup v2 execution (<code>trampoline.rs</code>) with bounded-TTL Debug Cotes today in the Dogfood MVP alongside <code>quatiara</code> and <code>boasaba::TierMapper</code>/<code>BoasabaClient</code>. Hardware <strong>Tier 2A Firecracker</strong>, <strong>Tier 2B Cloud Hypervisor</strong>, and <strong>Tier 3 WASI 0.3</strong> runtime engines remain <strong>Planned (Phases 2–3)</strong>.</li>
+<li><strong>Identity Without Global <code>root</code> (<code>arond</code>, <code>ibitus-cotis-rt</code> + Cedar):</strong> Today <code>arond</code> speaks directly to <code>/dev/tpmrm0</code> via pure-Rust CRB commands, seals its <code>0600</code> ES256 Factotum JWT signing key inside a <code>tpm2-srk-aead</code> AES-256-GCM envelope, and enforces a fail-closed kernel <code>adjtimex(2)</code> clock-skew gate; full dual-SPIRE HA server clusters and workload <code>SO_PEERCRED</code> X.509 bootstrap land in <strong>Phase 2</strong>. Remote and inter-daemon TLS 1.3 mTLS flows through <code>oquenad</code> (with optional <code>--require-pq</code> ML-KEM and <code>SIGHUP</code> hot reload), layering Cedar <em>default-deny</em> RBAC over SPIFFE provenance, while <code>ibitus-cotis-rt</code> enforces kernel <code>SO_PEERCRED</code> UID and cgroup v2 checks on internal UDS sockets.</li>
+<li><strong>Empirically Tiered POSIX Conciliation (<code>ocad</code>):</strong> Avoid forcing hostile multi-tenant code into shared kernels or forcing first-party low-CPU workloads into hypervisors. <code>ocad</code> enforces fail-closed <code>CotisSpec</code> validation (<code>policy.rs</code>) and Tier 1 execution via a two-stage unsafe-free trampoline (<code>trampoline.rs</code>: 6 namespaces + optional <code>CLONE_NEWUSER</code>, <code>pivot_root</code>, non-zero UID/GID, capability drop, <code>PR_SET_NO_NEW_PRIVS</code>, and a 40-syscall <code>seccompiler</code> BPF deny filter) with bounded-TTL Debug Cotes today in the Dogfood MVP alongside <code>quatiara</code> and <code>boasaba::TierMapper</code>/<code>BoasabaClient</code>. Hardware <strong>Tier 2A Firecracker</strong>, <strong>Tier 2B Cloud Hypervisor</strong>, and <strong>Tier 3 WASI 0.3</strong> runtime engines remain <strong>Planned (Phases 2–3)</strong>.</li>
 <li><strong>Programmatic Control Without Host Interpreters (<code>ibctl</code>, SDKs, <code>tecus</code>):</strong> Unlike embedding Deno in PID 1 on the node, IbitusOS bans script runtimes from the host EROFS image. Typed CLIs (<code>ibctl</code>) and external SDKs drive <code>oquenad</code> over PQ-mTLS backed by durable <code>tecus</code> compensation sagas.</li>
 </ol>
 <p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/multi-tier-cotis-isolation.svg" alt="IbitusOS Fail-Closed Multi-Tier Cotis Admission and Isolation Architecture"><span class="img-wrapper"><img src="../assets/multi-tier-cotis-isolation.svg" alt="IbitusOS Fail-Closed Multi-Tier Cotis Admission and Isolation Architecture"></span></label></p>
@@ -203,7 +205,7 @@
 
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
-                            <a rel="prev" href="../explanation/concepts-and-glossary.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                            <a rel="prev" href="../explanation/components-deep-dive.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
@@ -217,7 +219,7 @@
             </div>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
-                    <a rel="prev" href="../explanation/concepts-and-glossary.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                    <a rel="prev" href="../explanation/components-deep-dive.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 

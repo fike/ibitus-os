@@ -34,10 +34,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-d56785c4.js";
+            window.path_to_searchindex_js = "../searchindex-00650b1a.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-80ed47a9.js"></script>
+        <script src="../toc-ff701f43.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -183,8 +183,9 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <p>IbitusOS enforces <strong>zero unauthenticated endpoints</strong>. Every gRPC call to <code>oquenad</code> (whether over Unix Domain Socket <code>--uds</code> or TCP <code>--listen</code>) passes through two sequential gates before reaching any service handler:</p>
 <ol>
-<li><strong>Transport Authentication (<code>oquenad::tls</code>):</strong> Mandatory TLS 1.3 backed by <code>rustls</code> with the <code>aws_lc_rs</code> post-quantum key-exchange provider and strict client certificate verification (<code>WebPkiClientVerifier</code>).</li>
+<li><strong>Transport Authentication (<code>oquenad::tls</code>):</strong> Mandatory TLS 1.3 backed by <code>rustls</code> with the <code>aws_lc_rs</code> post-quantum key-exchange provider and strict client certificate verification (<code>WebPkiClientVerifier</code>). Passing <code>--require-pq</code> restricts key exchange strictly to hybrid ML-KEM groups (<code>X25519MLKEM768</code>, <code>SECP256R1MLKEM768</code>).</li>
 <li><strong>Authorization (<code>oquenad::auth</code> + <code>quatiara::policy</code>):</strong> Extracts the peer’s single <code>spiffe://</code> Uniform Resource Identifier (URI) SAN via <code>x509-parser</code>, derives role attributes from the SPIFFE path, and evaluates Cedar default-deny policies (<code>default-deny.cedar</code>).</li>
+<li><strong>Internal UDS Peer Attestation (<code>ibitus-cotis-rt</code>):</strong> After Cedar permits an RPC, <code>oquenad</code> forwards it over hardened <code>0600</code>/<code>0660</code> Unix Domain Sockets (<code>0700</code>/<code>0750</code> parent dirs, symlink refusal) to backend System Cotes, which verify kernel <code>SO_PEERCRED</code> effective UID (and optional <code>/proc/&lt;pid&gt;/cgroup</code> substrings) via <code>PeerAuthPolicy</code> <em>before</em> accepting gRPC frames. Delegated <code>arond</code> <code>MintJwtSvid</code> calls additionally require matching <code>--gateway-peer-uid</code>.</li>
 </ol>
 <p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/authz-mtls-cedar-arond.svg" alt="IbitusOS PQ-mTLS Gateway, Cedar Default-Deny Engine, and arond Factotum Custody"><span class="img-wrapper"><img src="../assets/authz-mtls-cedar-arond.svg" alt="IbitusOS PQ-mTLS Gateway, Cedar Default-Deny Engine, and arond Factotum Custody"></span></label></p>
 <h2 id="how-spiffe-role-mapping-works"><a class="header" href="#how-spiffe-role-mapping-works">How SPIFFE Role Mapping Works</a></h2>
@@ -215,7 +216,7 @@
 </code></pre>
 <p>An ephemeral Debug Cotis can never attach to <code>ipisd</code> or any System Cotis, can never target the host root namespace, and must keep <code>ttl_seconds</code> strictly within <code>1..=900</code> seconds (<code>&lt;= 0</code> or <code>&gt; 900</code> is forbidden).</p>
 <h2 id="hot-certificate-rotation-without-restarting-oquenad"><a class="header" href="#hot-certificate-rotation-without-restarting-oquenad">Hot Certificate Rotation Without Restarting <code>oquenad</code></a></h2>
-<p><code>oquenad</code> wraps <code>rustls::server::ResolvesServerCert</code> in <code>ReloadableCertResolver</code> (protected by <code>Arc&lt;RwLock&lt;Arc&lt;CertifiedKey&gt;&gt;&gt;</code>). When SPIFFE certificates rotate, updating the resolver atomically swaps the leaf chain for subsequent handshakes without draining listeners or restarting the <code>oquenad</code> process. In <code>crates/oquenad/tests/mtls_uds_integration.rs</code>, 100 consecutive PEM rotations complete with zero failed handshakes.</p>
+<p><code>oquenad</code> wraps <code>rustls::server::ResolvesServerCert</code> in <code>ReloadableCertResolver</code> (protected by <code>Arc&lt;RwLock&lt;Arc&lt;CertifiedKey&gt;&gt;&gt;</code>). Sending <strong><code>SIGHUP</code></strong> to <code>oquenad</code> re-reads <code>--server-cert</code> and <code>--server-key</code> and atomically swaps the leaf chain for subsequent handshakes without draining listeners or restarting the process (rejecting invalid reloads safely while preserving the active key). In <code>crates/oquenad/tests/mtls_uds_integration.rs</code>, 100 consecutive PEM rotations complete with zero failed handshakes.</p>
 <blockquote>
 <p><strong>Testing rule:</strong> Never commit static PEM certificates or private keys in source or fixtures. All integration tests generate ephemeral certificates at runtime with <code>rcgen</code>.</p>
 </blockquote>

@@ -59,7 +59,7 @@
   <text x="282" y="138" class="sub">rustls + aws-lc-rs PQ KEX</text>
   <text x="282" y="155" class="sub">WebPkiClientVerifier verify</text>
   <text x="282" y="172" class="sub">Extract 1 spiffe:// URI SAN</text>
-  <text x="282" y="196" class="sub">Hot reload (100+ zero-drop)</text>
+  <text x="282" y="196" class="sub">ML-KEM (--require-pq) + SIGHUP reload</text>
 
   <path d="M498 157h28" class="wire-accent"/>
   <polygon points="526,157 518,152 518,162" fill="var(--accent)"/>
@@ -76,10 +76,10 @@
 
   <rect x="822" y="98" width="220" height="118" class="box-accent"/>
   <text x="834" y="119" class="label">4. UDS &amp; Audit Output</text>
-  <text x="834" y="138" class="sub">Routes 7 quatiara.v0 RPCs</text>
+  <text x="834" y="138" class="sub">ibitus-cotis-rt SO_PEERCRED UDS</text>
   <text x="834" y="155" class="sub">to pisasud, arond, pisand,</text>
-  <text x="834" y="172" class="sub">ocad &amp; maiand over UDS</text>
-  <text x="834" y="196" class="sub">Denials -&gt; JSONL audit log</text>
+  <text x="834" y="172" class="sub">ocad &amp; maiand (0600/0660)</text>
+  <text x="834" y="196" class="sub">Denials -&gt; 4 MiB rotating JSONL</text>
 
   <!-- Band 2 Left: Active Dogfood arond -->
   <rect x="24" y="252" width="504" height="198" class="band"/>
@@ -87,18 +87,18 @@
 
   <rect x="38" y="290" width="228" height="68" class="box-accent"/>
   <text x="50" y="311" class="label">/dev/tpmrm0 CRB</text>
-  <text x="50" y="328" class="sub">TPM2_GetCapability + GetRandom</text>
+  <text x="50" y="328" class="sub">TPM2 GetCap / GetRandom / SRK Seal</text>
   <text x="50" y="344" class="sub">Sole System Cotis touching TPM</text>
 
   <rect x="282" y="290" width="232" height="68" class="box-signal"/>
-  <text x="294" y="311" class="label">Fail-Closed Clock Gate</text>
-  <text x="294" y="328" class="sub">Blocks below 2024 epoch floor</text>
+  <text x="294" y="311" class="label">Fail-Closed adjtimex(2) Gate</text>
+  <text x="294" y="328" class="sub">Blocks STA_UNSYNC, &lt; 2024 floor,</text>
   <text x="294" y="344" class="sub">or skew &gt; 500 ms before JWT mint</text>
 
   <rect x="38" y="370" width="476" height="66" class="box"/>
-  <text x="50" y="391" class="label">0600 Confined Factotum Key (arond/jwt-signer.pkcs8)</text>
-  <text x="50" y="408" class="sub">aws-lc-rs P-256 ES256 JWT-SVIDs minted on demand for explicit audiences (TTL &lt;= 3600 s);</text>
-  <text x="50" y="424" class="sub">private key never leaves arond memory or disk domain into workload environment/mounts.</text>
+  <text x="50" y="391" class="label">TPM 2.0 SRK + AES-256-GCM Sealed ES256 Factotum Key</text>
+  <text x="50" y="408" class="sub">tpm2-srk-aead envelope (0600); --gateway-peer-uid gates delegated minting;</text>
+  <text x="50" y="424" class="sub">optional read-only GET /.well-known/jwks.json (private key never leaves arond).</text>
 
   <!-- Band 2 Right: Planned Phase 2 Bottom Turtle HA -->
   <rect x="552" y="252" width="504" height="198" class="band"/>

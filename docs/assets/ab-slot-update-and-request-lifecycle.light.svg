@@ -1,0 +1,169 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 490" role="img" aria-labelledby="rpc-ab-title rpc-ab-desc">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="rpc-ab-title">End-to-End RPC Request Lifecycle and pisasud A/B Slot State Machine</title>
+  <desc id="rpc-ab-desc">Two operational flows in IbitusOS v0.1.0: the 6-hop zero-trust RPC lifecycle from ibctl or boasaba through oquenad PQ-TLS 1.3, single-SAN SPIFFE and Cedar PEP, ibitus-cotis-rt SO_PEERCRED UDS, System Cotis plus tecus WAL v1, and typed Protobuf reply; and the pisasud A/B slot state machine persisted in /var/lib/ibitus/pisasu/slots.json across StageUpdate, CommitUpdate, ConfirmBootHealth, and RollbackUpdate, noting planned Phase 1-2 UEFI 3-fail auto-fallback and TUF downloads.</desc>
+  <style>
+    :root {
+      --bg: #f4f3ef;
+      --surface: #fcfbf8;
+      --surface-alt: #e8e6df;
+      --ink: #14181f;
+      --ink-muted: #3f4956;
+      --rule: #c8c6bd;
+      --rule-strong: #18202c;
+      --accent: #0d5c75;
+      --accent-tint: #dff1f7;
+      --signal: #a63a14;
+      --signal-tint: #f8e5dc;
+    }
+    
+    .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
+    .band { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .box { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .box-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.5; }
+    .box-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.5; }
+    .box-planned { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; stroke-dasharray: 5 3; }
+    .h1 { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 16px; font-weight: 700; fill: var(--ink); }
+    .h2 { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .h2-sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .label { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.2px; font-weight: 600; fill: var(--ink); }
+    .sub { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 10.8px; fill: var(--ink-muted); }
+    .mono-sub { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; fill: var(--ink-muted); }
+    .wire-accent { stroke: var(--accent); stroke-width: 1.6; fill: none; }
+    .wire-signal { stroke: var(--signal); stroke-width: 1.6; fill: none; }
+  </style>
+
+  <rect x="1" y="1" width="1118" height="488" class="canvas"/>
+
+  <!-- Header -->
+  <rect x="1" y="1" width="1118" height="44" class="band"/>
+  <text x="24" y="28" class="h1">End-to-End RPC Request Lifecycle &amp; pisasud A/B Slot State Machine</text>
+  <text x="1096" y="28" text-anchor="end" class="h2">6-HOP ZERO-TRUST RPC · ATOMIC A/B SLOTS</text>
+
+  <!-- Band 1: 6-Hop RPC Lifecycle -->
+  <rect x="24" y="62" width="1072" height="160" class="band"/>
+  <text x="41" y="83" class="h2">1. END-TO-END ZERO-TRUST RPC LIFECYCLE (6-HOP SEQUENCE)</text>
+
+  <!-- Hop 1 -->
+  <rect x="41" y="96" width="158" height="106" class="box"/>
+  <text x="51" y="116" class="label">1. ibctl / boasaba</text>
+  <text x="51" y="135" class="sub">Client X.509-SVID</text>
+  <text x="51" y="152" class="sub">Verifies server SAN</text>
+  <text x="51" y="169" class="mono-sub">https:// | unix://</text>
+  <text x="51" y="186" class="sub">JSON / table output</text>
+
+  <path d="M199 149h18" class="wire-accent"/>
+  <polygon points="217,149 210,145 210,153" fill="var(--accent)"/>
+
+  <!-- Hop 2 -->
+  <rect x="217" y="96" width="158" height="106" class="box-accent"/>
+  <text x="227" y="116" class="label">2. oquenad TLS</text>
+  <text x="227" y="135" class="sub">PQ-TLS 1.3 aws-lc-rs</text>
+  <text x="227" y="152" class="sub">--require-pq ML-KEM</text>
+  <text x="227" y="169" class="sub">WebPkiClientVerifier</text>
+  <text x="227" y="186" class="sub">SIGHUP hot reload</text>
+
+  <path d="M375 149h18" class="wire-accent"/>
+  <polygon points="393,149 386,145 386,153" fill="var(--accent)"/>
+
+  <!-- Hop 3 -->
+  <rect x="393" y="96" width="158" height="106" class="box-signal"/>
+  <text x="403" y="116" class="label">3. SPIFFE + Cedar</text>
+  <text x="403" y="135" class="sub">1 spiffe:// URI SAN</text>
+  <text x="403" y="152" class="sub">Default-deny RBAC</text>
+  <text x="403" y="169" class="sub">forbid guardrails</text>
+  <text x="403" y="186" class="sub">Denials -&gt; JSONL</text>
+
+  <path d="M551 149h18" class="wire-accent"/>
+  <polygon points="569,149 562,145 562,153" fill="var(--accent)"/>
+
+  <!-- Hop 4 -->
+  <rect x="569" y="96" width="158" height="106" class="box"/>
+  <text x="579" y="116" class="label">4. ibitus-cotis-rt</text>
+  <text x="579" y="135" class="sub">0600 / 0660 UDS</text>
+  <text x="579" y="152" class="sub">No symlink bind</text>
+  <text x="579" y="169" class="sub">SO_PEERCRED UID</text>
+  <text x="579" y="186" class="sub">+ cgroup v2 check</text>
+
+  <path d="M727 149h18" class="wire-accent"/>
+  <polygon points="745,149 738,145 738,153" fill="var(--accent)"/>
+
+  <!-- Hop 5 -->
+  <rect x="745" y="96" width="158" height="106" class="box-accent"/>
+  <text x="755" y="116" class="label">5. Cotis + tecus</text>
+  <text x="755" y="135" class="sub">Domain RPC handler</text>
+  <text x="755" y="152" class="sub">WAL v1 append</text>
+  <text x="755" y="169" class="sub">File::sync_data()</text>
+  <text x="755" y="186" class="sub">Undo on StepFailed</text>
+
+  <path d="M903 149h18" class="wire-accent"/>
+  <polygon points="921,149 914,145 914,153" fill="var(--accent)"/>
+
+  <!-- Hop 6 -->
+  <rect x="921" y="96" width="158" height="106" class="box"/>
+  <text x="931" y="116" class="label">6. Protobuf Reply</text>
+  <text x="931" y="135" class="sub">Typed quatiara.v0</text>
+  <text x="931" y="152" class="sub">Table / JSON out</text>
+  <text x="931" y="169" class="sub">Zero host shells</text>
+  <text x="931" y="186" class="sub">Zero SSH sessions</text>
+
+  <!-- Band 2: pisasud A/B Slot State Machine -->
+  <rect x="24" y="240" width="1072" height="228" class="band"/>
+  <text x="46" y="262" class="h2">2. PISASUD IMMUTABLE A/B SLOT STATE MACHINE (/var/lib/ibitus/pisasu/slots.json + tecus WAL)</text>
+
+  <!-- State 1: Slot A Active -->
+  <rect x="46" y="286" width="204" height="92" class="box-accent"/>
+  <text x="58" y="307" class="label">Slot A · Active</text>
+  <text x="58" y="325" class="mono-sub">boot_confirmed = true</text>
+  <text x="58" y="343" class="sub">Current /dev/dm-0 RO</text>
+  <text x="58" y="361" class="sub">Verified baseline slot</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <path d="M250 332h72" class="wire-accent"/>
+  <polygon points="322,332 314,327 314,337" fill="var(--accent)"/>
+  <text x="286" y="322" text-anchor="middle" class="mono-sub">StageUpdate</text>
+  <text x="286" y="348" text-anchor="middle" class="mono-sub">--uri / hash</text>
+
+  <!-- State 2: Slot B Staged -->
+  <rect x="322" y="286" width="204" height="92" class="box"/>
+  <text x="334" y="307" class="label">Slot B · Staged</text>
+  <text x="334" y="325" class="mono-sub">bootable = true</text>
+  <text x="334" y="343" class="sub">Inactive A/B partition</text>
+  <text x="334" y="361" class="sub">verity_root_hash saved</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <path d="M526 332h72" class="wire-accent"/>
+  <polygon points="598,332 590,327 590,337" fill="var(--accent)"/>
+  <text x="562" y="322" text-anchor="middle" class="mono-sub">CommitUpdate</text>
+  <text x="562" y="348" text-anchor="middle" class="mono-sub">--reboot</text>
+
+  <!-- State 3: Slot B Next-Boot -->
+  <rect x="598" y="286" width="204" height="92" class="box-signal"/>
+  <text x="610" y="307" class="label">Slot B · Next-Boot</text>
+  <text x="610" y="325" class="mono-sub">boot_confirmed = false</text>
+  <text x="610" y="343" class="sub">boot_attempts_remaining</text>
+  <text x="610" y="361" class="sub">Awaits health probe</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <path d="M802 332h72" class="wire-accent"/>
+  <polygon points="874,332 866,327 866,337" fill="var(--accent)"/>
+  <text x="838" y="322" text-anchor="middle" class="mono-sub">ConfirmBoot</text>
+  <text x="838" y="348" text-anchor="middle" class="mono-sub">tecus saga</text>
+
+  <!-- State 4: Slot B Active -->
+  <rect x="874" y="286" width="204" height="92" class="box-accent"/>
+  <text x="886" y="307" class="label">Slot B · Active</text>
+  <text x="886" y="325" class="mono-sub">boot_confirmed = true</text>
+  <text x="886" y="343" class="sub">tecus saga Completed</text>
+  <text x="886" y="361" class="sub">Promoted cleanly</text>
+
+  <!-- Rollback return path: State 3 bottom -> State 1 bottom -->
+  <path d="M700 378v34H148v-34" class="wire-signal"/>
+  <polygon points="148,378 143,386 153,386" fill="var(--signal)"/>
+  <rect x="242" y="399" width="364" height="24" class="box-signal"/>
+  <text x="424" y="415" text-anchor="middle" class="mono-sub">RollbackUpdate (Active MVP) -&gt; restores Slot A + WAL</text>
+
+  <!-- Planned Phase 1-2 callout -->
+  <rect x="646" y="426" width="432" height="30" class="box-planned"/>
+  <text x="862" y="445" text-anchor="middle" class="mono-sub">Planned (Ph. 1–2): UEFI 3-fail auto-fallback &amp; TUF remote download</text>
+</svg>

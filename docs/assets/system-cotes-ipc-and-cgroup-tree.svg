@@ -1,0 +1,196 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" role="img" aria-labelledby="cotes-ipc-title cotes-ipc-desc">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="cotes-ipc-title">System Cotes Runtime Topology, Cgroup v2 Hierarchy and SO_PEERCRED UDS Mesh</title>
+  <desc id="cotes-ipc-desc">Runtime view of IbitusOS v0.1.0 showing the cgroup v2 hierarchy (init.scope for ipisd PID 1, /system for the six compartmentalized System Cotes, and /workloads for ocad-managed Tier 1 Cotes) alongside the hardened ibitus-cotis-rt Unix Domain Socket mesh enforcing SO_PEERCRED UID and cgroup v2 PeerAuthPolicy between oquenad and arond, pisasud, pisand, ocad, and maiand, plus controlled reboot signaling via /run/ibitus/power.request.</desc>
+  <style>
+    :root {
+      --bg: #f4f3ef;
+      --surface: #fcfbf8;
+      --surface-alt: #e8e6df;
+      --ink: #14181f;
+      --ink-muted: #3f4956;
+      --rule: #c8c6bd;
+      --rule-strong: #18202c;
+      --accent: #0d5c75;
+      --accent-tint: #dff1f7;
+      --signal: #a63a14;
+      --signal-tint: #f8e5dc;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0f14;
+        --surface: #141922;
+        --surface-alt: #1b2230;
+        --ink: #edf0f5;
+        --ink-muted: #9aa7b8;
+        --rule: #273142;
+        --rule-strong: #ced6e2;
+        --accent: #48c6e8;
+        --accent-tint: #0e2a36;
+        --signal: #f59669;
+        --signal-tint: #2e1912;
+      }
+    }
+    .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
+    .band { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .box { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .box-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.5; }
+    .box-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.5; }
+    .h1 { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 16px; font-weight: 700; fill: var(--ink); }
+    .h2 { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .h2-sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .label { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 600; fill: var(--ink); }
+    .sub { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 11px; fill: var(--ink-muted); }
+    .mono-sub { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; fill: var(--ink-muted); }
+    .wire { stroke: var(--rule-strong); stroke-width: 1.4; fill: none; }
+    .wire-accent { stroke: var(--accent); stroke-width: 1.6; fill: none; }
+    .wire-signal { stroke: var(--signal); stroke-width: 1.5; fill: none; }
+  </style>
+
+  <rect x="1" y="1" width="1118" height="558" class="canvas"/>
+
+  <!-- Header -->
+  <rect x="1" y="1" width="1118" height="44" class="band"/>
+  <text x="24" y="28" class="h1">System Cotes Runtime Topology, Cgroup v2 Hierarchy &amp; SO_PEERCRED UDS Mesh</text>
+  <text x="1096" y="28" text-anchor="end" class="h2">10 WORKSPACE CRATES · UDS + CGROUP V2</text>
+
+  <!-- Left Column: Cgroup v2 Hierarchy -->
+  <rect x="24" y="62" width="320" height="480" class="band"/>
+  <text x="38" y="83" class="h2">CGROUP V2 TREE · /sys/fs/cgroup</text>
+
+  <!-- init.scope -->
+  <rect x="38" y="96" width="292" height="148" class="box-signal"/>
+  <text x="50" y="117" class="h2-sig">init.scope · PID 1</text>
+  <text x="50" y="136" class="label">ipisd (0.79 MiB RSS)</text>
+  <text x="50" y="152" class="mono-sub">#![deny(unsafe_code)] · rustix</text>
+  <line x1="50" y1="163" x2="318" y2="163" stroke="var(--rule)" stroke-width="1"/>
+  <text x="50" y="180" class="sub">• Exempts Kthread: 1 from migration</text>
+  <text x="50" y="197" class="sub">• Delegates +cpu +memory +io +pids</text>
+  <text x="50" y="214" class="sub">• Spawns via --cotis-exec (UID/caps)</text>
+  <text x="50" y="231" class="sub">• Polls /run/ibitus/power.request</text>
+
+  <!-- Vertical connector init.scope -> /system/<name> -->
+  <line x1="184" y1="244" x2="184" y2="262" class="wire"/>
+  <polygon points="184,262 179,254 189,254" fill="var(--rule-strong)"/>
+
+  <!-- /system/<name> -->
+  <rect x="38" y="262" width="292" height="156" class="box-accent"/>
+  <text x="50" y="283" class="label">/system/&lt;name&gt; (6 System Cotes)</text>
+  <text x="50" y="300" class="sub">memory.max &amp; pids.max per manifest:</text>
+  <line x1="50" y1="310" x2="318" y2="310" stroke="var(--rule)" stroke-width="1"/>
+  <text x="50" y="327" class="mono-sub">• /system/oquenad · API gateway</text>
+  <text x="50" y="344" class="mono-sub">• /system/arond · TPM 2.0 &amp; JWT</text>
+  <text x="50" y="361" class="mono-sub">• /system/pisasud · A/B &amp; storage</text>
+  <text x="50" y="378" class="mono-sub">• /system/pisand · NETLINK_ROUTE</text>
+  <text x="50" y="395" class="mono-sub">• /system/ocad · Tier 1 runtime</text>
+  <text x="50" y="411" class="mono-sub">• /system/maiand · /proc &amp; ustar</text>
+
+  <line x1="184" y1="418" x2="184" y2="438" class="wire"/>
+  <polygon points="184,438 179,430 189,430" fill="var(--rule-strong)"/>
+
+  <!-- /workloads/<cotis-id> -->
+  <rect x="38" y="438" width="292" height="90" class="box"/>
+  <text x="50" y="459" class="label">/workloads/&lt;cotis-id&gt;</text>
+  <text x="50" y="477" class="sub">Created &amp; reaped by ocad (Tier 1)</text>
+  <text x="50" y="494" class="sub">Fail-closed cgroup.procs join pre-exec</text>
+  <text x="50" y="511" class="sub">Debug Cotes auto-reap (&lt;= 900 s)</text>
+
+  <!-- Right Area: Runtime IPC & Confined Domains -->
+  <rect x="360" y="62" width="736" height="480" class="band"/>
+  <text x="374" y="83" class="h2">RUNTIME IPC &amp; CONFINED DEVICE / STATE DOMAINS</text>
+
+  <!-- Top Clients -> oquenad -->
+  <rect x="374" y="96" width="198" height="68" class="box"/>
+  <text x="386" y="117" class="label">ibctl / boasaba</text>
+  <text x="386" y="135" class="sub">Client X.509-SVID SAN</text>
+  <text x="386" y="151" class="mono-sub">https://:7443 | unix://</text>
+
+  <path d="M572 130h58" class="wire-accent"/>
+  <polygon points="630,130 622,125 622,135" fill="var(--accent)"/>
+  <text x="601" y="121" text-anchor="middle" class="mono-sub">PQ-mTLS</text>
+
+  <rect x="630" y="96" width="452" height="68" class="box-accent"/>
+  <text x="642" y="117" class="label">oquenad (/run/ibitus/oquenad.sock · TCP :7443)</text>
+  <text x="642" y="135" class="sub">PQ-TLS 1.3 (--require-pq ML-KEM) · SIGHUP hot cert reload</text>
+  <text x="642" y="151" class="sub">Single SPIFFE SAN · Cedar PEP · tecus WAL · 7 quatiara.v0 services</text>
+
+  <!-- Down arrow oquenad -> ibitus-cotis-rt -->
+  <path d="M856 164v20" class="wire-accent"/>
+  <polygon points="856,184 851,176 861,176" fill="var(--accent)"/>
+
+  <!-- Middleware bar: ibitus-cotis-rt -->
+  <rect x="374" y="184" width="708" height="48" class="box-signal"/>
+  <text x="728" y="204" text-anchor="middle" class="label">ibitus-cotis-rt · Hardened UDS &amp; Audit Layer (#![forbid(unsafe_code)])</text>
+  <text x="728" y="221" text-anchor="middle" class="sub">0600/0660 sockets (0700/0750 dir) · symlink refusal · SO_PEERCRED UID + cgroup v2 PeerAuthPolicy · SIGTERM/SIGINT</text>
+
+  <!-- Drop wires to Row 1 -->
+  <path d="M487 232v22" class="wire-accent"/>
+  <polygon points="487,254 482,246 492,246" fill="var(--accent)"/>
+  <path d="M728 232v22" class="wire-accent"/>
+  <polygon points="728,254 723,246 733,246" fill="var(--accent)"/>
+  <path d="M969 232v22" class="wire-accent"/>
+  <polygon points="969,254 964,246 974,246" fill="var(--accent)"/>
+
+  <!-- Row 1: arond, pisasud, pisand -->
+  <rect x="374" y="254" width="226" height="114" class="box"/>
+  <text x="386" y="274" class="label">arond</text>
+  <text x="386" y="290" class="mono-sub">/run/ibitus/arond.sock</text>
+  <line x1="386" y1="299" x2="588" y2="299" stroke="var(--rule)" stroke-width="1"/>
+  <text x="386" y="315" class="sub">• /dev/tpmrm0 CRB + SRK</text>
+  <text x="386" y="331" class="sub">• AES-256-GCM key sealing</text>
+  <text x="386" y="347" class="sub">• adjtimex(2) clock gate</text>
+  <text x="386" y="361" class="sub">• ES256 JWT (+ JWKS opt.)</text>
+
+  <rect x="615" y="254" width="226" height="114" class="box"/>
+  <text x="627" y="274" class="label">pisasud</text>
+  <text x="627" y="290" class="mono-sub">/run/ibitus/pisasud.sock</text>
+  <line x1="627" y1="299" x2="829" y2="299" stroke="var(--rule)" stroke-width="1"/>
+  <text x="627" y="315" class="sub">• pisasu/slots.json atomic</text>
+  <text x="627" y="331" class="sub">• tecus/pisasud.jsonl WAL</text>
+  <text x="627" y="347" class="sub">• statvfs &amp; state volumes</text>
+  <text x="627" y="361" class="sub">• Image digest registry</text>
+
+  <rect x="856" y="254" width="226" height="114" class="box"/>
+  <text x="868" y="274" class="label">pisand</text>
+  <text x="868" y="290" class="mono-sub">/run/ibitus/pisand.sock</text>
+  <line x1="868" y1="299" x2="1070" y2="299" stroke="var(--rule)" stroke-width="1"/>
+  <text x="868" y="315" class="sub">• NETLINK_ROUTE (rustix)</text>
+  <text x="868" y="331" class="sub">• /sys/class/net control</text>
+  <text x="868" y="347" class="sub">• /proc/net/dev telemetry</text>
+  <text x="868" y="361" class="sub">• WireGuard peer store</text>
+
+  <!-- Vertical connectors routed through Row 1 gutters (x=607.5, x=848.5) -> Row 2 -->
+  <path d="M607.5 232v150" class="wire-accent"/>
+  <polygon points="607.5,382 602.5,374 612.5,374" fill="var(--accent)"/>
+  <path d="M848.5 232v150" class="wire-accent"/>
+  <polygon points="848.5,382 843.5,374 853.5,374" fill="var(--accent)"/>
+
+  <!-- Row 2: ocad, maiand -->
+  <rect x="374" y="382" width="346" height="98" class="box"/>
+  <text x="386" y="402" class="label">ocad (+ ibitus-cotis-probe)</text>
+  <text x="386" y="418" class="mono-sub">/run/ibitus/ocad.sock</text>
+  <line x1="386" y1="427" x2="708" y2="427" stroke="var(--rule)" stroke-width="1"/>
+  <text x="386" y="443" class="sub">• policy.rs gate + tecus/ocad.jsonl WAL</text>
+  <text x="386" y="459" class="sub">• 2-stage Tier 1 trampoline (6 NS + seccomp-BPF)</text>
+  <text x="386" y="473" class="sub">• /sys/fs/cgroup/workloads/* · Debug TTL &lt;= 900 s</text>
+
+  <rect x="736" y="382" width="346" height="98" class="box"/>
+  <text x="748" y="402" class="label">maiand (InspectService)</text>
+  <text x="748" y="418" class="mono-sub">/run/ibitus/maiand.sock</text>
+  <line x1="748" y1="427" x2="1070" y2="427" stroke="var(--rule)" stroke-width="1"/>
+  <text x="748" y="443" class="sub">• /proc, cgroup v2 &amp; /dev/kmsg streams</text>
+  <text x="748" y="459" class="sub">• Reads /run/ibitus/audit-events.jsonl (flock 4 MiB)</text>
+  <text x="748" y="473" class="sub">• Emits redacted POSIX ustar .tar support bundles</text>
+
+  <!-- Audit log horizontal indicator between ocad and maiand -->
+  <path d="M720 455h16" class="wire-signal"/>
+  <polygon points="736,455 729,451 729,459" fill="var(--signal)"/>
+
+  <!-- Bottom Controlled Poweroff / Reboot bar -->
+  <rect x="374" y="494" width="708" height="34" class="box-signal"/>
+  <text x="728" y="515" text-anchor="middle" class="mono-sub">Controlled Power: oquenad (NodeAdmin) -&gt; /run/ibitus/power.request -&gt; ipisd SIGTERM all Cotes -&gt; umount -&gt; reboot(2)</text>
+
+  <!-- Wire from power bar back through gutter (x=352) to ipisd init.scope -->
+  <path d="M374 511H352V216H330" class="wire-signal"/>
+  <polygon points="330,216 338,211 338,221" fill="var(--signal)"/>
+</svg>

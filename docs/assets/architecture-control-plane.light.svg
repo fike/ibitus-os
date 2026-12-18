@@ -77,12 +77,13 @@
   <text x="322" y="162" class="sub">Synchronous rustix loop</text>
   <text x="322" y="178" class="sub">Zero tokio · Zero TLS · Zero RPC</text>
   <line x1="322" y1="192" x2="528" y2="192" stroke="var(--rule)" stroke-width="1"/>
-  <text x="322" y="210" class="sub">1. Mounts /proc /sys cgroup2 /run</text>
+  <text x="322" y="210" class="sub">1. Mounts /proc /sys cgroup2 efivarfs</text>
   <text x="322" y="226" class="sub">2. Sysctls (io_uring_disabled=2)</text>
   <text x="322" y="242" class="sub">3. Kthread exempt + init.scope</text>
   <text x="322" y="258" class="sub">4. Delegates +cpu +memory +io +pids</text>
-  <text x="322" y="274" class="sub">5. Reaps orphans (256-event ring)</text>
-  <text x="322" y="290" class="sub">6. Restarts System Cotes atomically</text>
+  <text x="322" y="274" class="sub">5. --cotis-exec UID/cap drop</text>
+  <text x="322" y="290" class="sub">6. Reaps orphans (256-event ring)</text>
+  <text x="322" y="306" class="sub">7. Restarts System Cotes atomically</text>
   <text x="322" y="346" class="label">#![deny(unsafe_code)]</text>
 
   <!-- Supervision arrows from ipisd -->
@@ -94,16 +95,16 @@
   <!-- oquenad Gateway + tecus WAL -->
   <rect x="576" y="102" width="504" height="114" class="box-accent"/>
   <text x="590" y="123" class="label">oquenad — API Gateway (PoC-1 · cgroup /system/oquenad)</text>
-  <text x="590" y="142" class="sub">Mandatory PQ TLS 1.3 (aws-lc-rs) mTLS over UDS &amp; TCP · Single SPIFFE SAN</text>
+  <text x="590" y="142" class="sub">PQ TLS 1.3 (--require-pq) + SIGHUP reload · Single SPIFFE SAN</text>
   <text x="590" y="159" class="sub">Default-deny Cedar PEP (quatiara::policy::PolicyEvaluator)</text>
-  <text x="590" y="176" class="sub">7 quatiara.v0 services + UDS routing · /proc &amp; dm-verity probes</text>
+  <text x="590" y="176" class="sub">ibitus-cotis-rt SO_PEERCRED UDS routing · /proc &amp; dm-verity probes</text>
   <text x="590" y="197" class="label">↳ tecus WAL: v1 JSONL + sync_data() + torn-tail repair</text>
 
   <!-- Active Dogfood System Cotes + Planned Data/VMM Cotes -->
   <rect x="576" y="230" width="245" height="64" class="box"/>
   <text x="588" y="251" class="label">arond (Dogfood MVP)</text>
-  <text x="588" y="267" class="sub">/dev/tpmrm0 CRB + ES256 Factotum</text>
-  <text x="588" y="282" class="sub">Clock gate · Dual-SPIRE HA (Ph. 2)</text>
+  <text x="588" y="267" class="sub">TPM SRK-sealed ES256 + adjtimex</text>
+  <text x="588" y="282" class="sub">Optional JWKS · Dual-SPIRE (Ph. 2)</text>
 
   <rect x="835" y="230" width="245" height="64" class="box-planned"/>
   <text x="847" y="251" class="label">pisand (MVP) / raicus / asoium</text>

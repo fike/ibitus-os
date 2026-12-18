@@ -1,0 +1,413 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+        <title>Component Architecture: What Each Component Does - IbitusOS Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="IbitusOS Diátaxis documentation: zero-root API-first server OS, Quatiara gRPC/WIT/Cedar contracts, QEMU/KVM PoC-1 bring-up, and security assurance.">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-f6d325d6.svg">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../css/chrome-d279d366.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+<!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../theme/ibitus-book-ee5a457d.css?v=ee5a457d5f06">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "light";
+            const default_dark_theme = "coal";
+            window.path_to_searchindex_js = "../searchindex-00650b1a.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-ff701f43.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">IbitusOS Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/ibitus-os" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/ibitus-os/edit/main/docs/explanation/components-deep-dive.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="component-architecture-what-each-component-does"><a class="header" href="#component-architecture-what-each-component-does">Component Architecture: What Each Component Does</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>IbitusOS replaces the traditional monolithic server OS stack (mutable package manager, <code>systemd</code>-sized PID 1, SSH daemon, interactive shells, global <code>root</code>) with small, single-purpose Rust components backed by strict contracts in <a href="../reference/contracts-quatiara.html"><code>quatiara</code></a>. Every daemon runs inside its own cgroup v2 leaf, communicates over typed gRPC/Protobuf, and drops privileges before serving requests.</p>
+<blockquote>
+<p><strong>Implementation honesty (<code>v0.1.0</code>):</strong> All <strong>10 <code>ibitus-os</code> workspace crates</strong> (<code>ipisd</code>, <code>ibitus-cotis-rt</code>, <code>tecus</code>, <code>oquenad</code>, <code>arond</code>, <code>pisasud</code>, <code>pisand</code>, <code>ocad</code> + <code>ibitus-cotis-probe</code>, <code>maiand</code>, <code>ibctl</code>), <strong><code>quatiara</code></strong>, <strong><code>monangar</code></strong>, and <strong><code>boasaba</code></strong> (<code>TierMapper</code>, <code>DefaultCriTranslator</code>, and live mTLS <code>BoasabaClient</code>) are implemented and verified in PoC-1 / Dogfood MVP. Capabilities marked <strong>Planned (Phases 2–4)</strong>—dual-SPIRE HA server clusters, <code>raicus</code> kernel eBPF programs, <code>asoium</code> L4 proxy, Tier 2 Firecracker/Cloud Hypervisor VMMs, <code>ocad-guest</code>, Tier 3 Wasmtime WASI 0.3, remote TUF download automation, UEFI 3-fail auto-fallback, LUKS2 TPM PCR state sealing, and Horizon 2 Asterinas/OSTD—are explicitly labeled throughout.</p>
+</blockquote>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/system-cotes-ipc-and-cgroup-tree.svg" alt="System Cotes Runtime Topology, Cgroup v2 Hierarchy and SO_PEERCRED UDS Mesh"><span class="img-wrapper"><img src="../assets/system-cotes-ipc-and-cgroup-tree.svg" alt="System Cotes Runtime Topology, Cgroup v2 Hierarchy and SO_PEERCRED UDS Mesh"></span></label></p>
+<hr>
+<h2 id="1-core-boot-supervision--shared-runtime-crates-ibitus-os"><a class="header" href="#1-core-boot-supervision--shared-runtime-crates-ibitus-os">1. Core Boot, Supervision &amp; Shared Runtime Crates (<code>ibitus-os</code>)</a></h2>
+<h3 id="ipisd-ypy--beginning-first--pid-1-supervisor"><a class="header" href="#ipisd-ypy--beginning-first--pid-1-supervisor"><code>ipisd</code> (<em>ypy</em> — “beginning, first”) · PID 1 Supervisor</a></h3>
+<ul>
+<li><strong>Location:</strong> <code>ibitus-os/crates/ipisd/</code> · <strong>Safety:</strong> <code>#![deny(unsafe_code)]</code>, synchronous <code>rustix</code> only (zero <code>tokio</code>, TLS, or Protobuf)</li>
+<li><strong>What it does:</strong> Serves as the minimal Linux PID 1 process launched directly by the signed UKI (<code>init=/usr/libexec/ibitus/ipisd</code>) without an initramfs. Isolating network, TLS, and reconciliation loops out of PID 1 eliminates the monolithic PID 1 heap-exhaustion failure class (Talos Linux <code>#12822</code>).</li>
+<li><strong>Exact responsibilities:</strong>
+<ol>
+<li>Parses and validates <code>/etc/ibitus/system-cotes.toml</code> (<code>schema_version = 1</code>) <strong>before</strong> mounting writable <code>tmpfs</code> over <code>/etc</code>, rejecting relative paths, <code>..</code>, duplicate names, zero cgroup caps, forbidden shells/interpreters/privilege-escalation binaries, and disallowed Linux capabilities.</li>
+<li>Executes the declarative <code>BootPlan</code> mounts: <code>/proc</code> (<code>hidepid=invisible</code>), <code>/sys</code>, <code>/sys/fs/cgroup</code> (<code>nsdelegate</code>), <code>/run</code>, <code>/etc</code> (<code>tmpfs</code>), optional read-only <code>/sys/firmware/efi/efivars</code> (<code>efivarfs</code> for Secure Boot telemetry), and <code>/var/lib/ibitus</code> (<code>ext4</code> on <code>--state-device</code>, default <code>/dev/vda6</code>, <code>NOSUID|NODEV</code>, falling back cleanly to <code>tmpfs</code> when absent).</li>
+<li>Applies <strong>7 KSPP sysctls</strong> (<code>kernel.io_uring_disabled = 2</code>, <code>kernel.kptr_restrict = 2</code>, <code>kernel.dmesg_restrict = 1</code>, <code>kernel.unprivileged_bpf_disabled = 1</code>, <code>fs.protected_hardlinks = 1</code>, <code>fs.protected_symlinks = 1</code>, and <code>kernel.sysrq = 0</code>, skipping <code>kernel.sysrq</code> cleanly when <code>CONFIG_MAGIC_SYSRQ</code> is compiled out).</li>
+<li>Migrates PID 1 into <code>/sys/fs/cgroup/init.scope</code> (exempting Linux kernel threads reporting <code>Kthread: 1</code> in <code>/proc/&lt;pid&gt;/status</code>), initializes <code>/sys/fs/cgroup/workloads</code>, and delegates <code>+cpu +memory +io +pids</code>.</li>
+<li>Spawns every System Cotis inside <code>/sys/fs/cgroup/system/&lt;name&gt;</code> via <code>--cotis-exec</code> privilege dropping (11-capability allowlist, UID/GID/supplementary GID transition, <code>PR_SET_NO_NEW_PRIVS</code>).</li>
+<li>Supervises children inside a fixed <strong>256-event ring buffer</strong> (<code>MAX_EVENTS = 256</code>) with capped exponential backoff (<code>50 ms * 2^(n-1)</code>, max <code>5,000 ms</code>), reaps orphans, and polls <code>/run/ibitus/power.request</code> every <code>50 ms</code> to trigger graceful <code>SIGTERM</code> shutdown, state unmount, and <code>reboot(2)</code>.</li>
+</ol>
+</li>
+<li><strong>Measured footprint:</strong> <strong><code>0.75 MiB</code></strong> (PoC-1) / <strong><code>0.79 MiB</code></strong> (6-Cotis Dogfood) <code>VmRSS</code>, surviving <code>1,000</code> forced <code>oquenad</code> restarts in unit tests with zero peer disruption.</li>
+</ul>
+<h3 id="ibitus-cotis-rt--shared-hardened-system-cotis-runtime"><a class="header" href="#ibitus-cotis-rt--shared-hardened-system-cotis-runtime"><code>ibitus-cotis-rt</code> · Shared Hardened System Cotis Runtime</a></h3>
+<ul>
+<li><strong>Location:</strong> <code>ibitus-os/crates/ibitus-cotis-rt/</code> · <strong>Safety:</strong> <code>#![forbid(unsafe_code)]</code></li>
+<li><strong>What it does:</strong> Consolidates security-critical Unix Domain Socket, peer-authentication, lifecycle, and audit-logging primitives shared by <code>oquenad</code> and all five backend System Cotes so individual daemons cannot drift on socket or logging hygiene.</li>
+<li><strong>Exact responsibilities:</strong>
+<ul>
+<li><strong>Hardened UDS binding (<code>bind_secure_uds</code>):</strong> Accepts only <code>--socket-mode 0600</code> (parent dir <code>0700</code>) or <code>0660</code> (parent dir <code>0750</code>), refuses symlinks and non-socket files before unlinking stale sockets, and binds the <code>UnixListener</code> cleanly.</li>
+<li><strong>Kernel <code>SO_PEERCRED</code> enforcement (<code>PeerAuthPolicy</code>, <code>AuthenticatedUnixIncoming</code>):</strong> Captures peer effective UID, GID, PID, and <code>/proc/&lt;pid&gt;/cgroup</code> path on every accepted UDS connection, denying unauthorized callers <em>before</em> HTTP/2 or gRPC framing runs.</li>
+<li><strong>Graceful server lifecycle (<code>CotisServerHandle</code>, <code>shutdown_signal</code>):</strong> Coordinates <code>SIGTERM</code> (from <code>ipisd</code>) and <code>SIGINT</code> shutdown while propagating task panics (<code>JoinError</code>) and transport errors cleanly.</li>
+<li><strong>Bounded rotating JSONL logging (<code>append_bounded_jsonl</code>):</strong> Appends single-line records under exclusive <code>flock(2)</code>, strips embedded CR/LF characters, refuses symlinks and non-regular files, and rotates to <code>&lt;path&gt;.1</code> before exceeding <code>DEFAULT_AUDIT_LOG_MAX_BYTES = 4 MiB</code>.</li>
+</ul>
+</li>
+</ul>
+<h3 id="tecus-teko--rule-conduct--transactional-saga-engine"><a class="header" href="#tecus-teko--rule-conduct--transactional-saga-engine"><code>tecus</code> (<em>teko</em> — “rule, conduct”) · Transactional Saga Engine</a></h3>
+<ul>
+<li><strong>Location:</strong> <code>ibitus-os/crates/tecus/</code> · <strong>Safety:</strong> <code>#![forbid(unsafe_code)]</code></li>
+<li><strong>What it does:</strong> Provides crash-safe, multi-step mutation orchestration (inspired by Oxide Computer’s <code>steno</code>) so partial failures or abrupt reboots never leave update slots, volumes, or workload allocations wedged.</li>
+<li><strong>Exact responsibilities:</strong>
+<ul>
+<li>Assigns sortable ULID <code>SagaId</code> identifiers and runs forward steps paired with reverse-order compensation undo actions (<code>StepFailed</code> -&gt; <code>Compensating</code> undo <code>N..1</code> -&gt; <code>Compensated</code> / <code>Failed</code>).</li>
+<li>Persists events (<code>Started</code>, <code>StepSucceeded</code>, <code>StepFailed</code>, <code>CompensateSucceeded</code>, <code>CompensateFailed</code>, <code>Finished</code>) to schema-v1 append-only JSON Lines flushed with <code>File::sync_data()</code>.</li>
+<li>On <code>JsonlSagaStore::open(path)</code>, automatically truncates uncommitted trailing torn lines (missing <code>\n</code>), while <strong>failing closed</strong> on mid-file JSON corruption or unknown <code>schema_version</code>.</li>
+<li>Used actively by <strong><code>oquenad</code></strong> (<code>oquenad.jsonl</code>), <strong><code>pisasud</code></strong> (<code>tecus/pisasud.jsonl</code>), and <strong><code>ocad</code></strong> (<code>tecus/ocad.jsonl</code>).</li>
+</ul>
+</li>
+</ul>
+<hr>
+<h2 id="2-the-six-compartmentalized-system-cotes-ibitus-os"><a class="header" href="#2-the-six-compartmentalized-system-cotes-ibitus-os">2. The Six Compartmentalized System Cotes (<code>ibitus-os</code>)</a></h2>
+<p>Every System Cotis runs as a separate process under <code>/sys/fs/cgroup/system/&lt;name&gt;</code> enforcing <code>#![forbid(unsafe_code)]</code>.</p>
+<h3 id="oquenad-okena--door-gate--api-gateway--cedar-pep"><a class="header" href="#oquenad-okena--door-gate--api-gateway--cedar-pep"><code>oquenad</code> (<em>okena</em> — “door, gate”) · API Gateway &amp; Cedar PEP</a></h3>
+<ul>
+<li><strong>UDS / TCP:</strong> <code>--uds /run/ibitus/oquenad.sock</code> and/or <code>--listen &lt;ADDR&gt;</code> (e.g., <code>0.0.0.0:7443</code>)</li>
+<li><strong>What it does:</strong> Acts as the sole network-facing control-plane gateway. Exposes <strong>zero plaintext endpoints</strong> and gates every RPC in <code>quatiara.v0</code> behind mutual TLS 1.3 and Cedar authorization before dispatching locally over <code>ibitus-cotis-rt</code> UDS sockets.</li>
+<li><strong>Exact responsibilities:</strong>
+<ul>
+<li>Enforces TLS 1.3 mTLS (<code>rustls</code> + <code>aws-lc-rs</code>, <code>WebPkiClientVerifier</code>), with opt-in strict hybrid post-quantum key exchange (<code>--require-pq</code> restricting to <code>X25519MLKEM768</code> / <code>SECP256R1MLKEM768</code>).</li>
+<li>Hot-reloads server leaf certificates and keys atomically on <strong><code>SIGHUP</code></strong> via <code>ReloadableCertResolver</code> (verified across <code>100</code> consecutive rotations with <code>0</code> failed handshakes).</li>
+<li>Extracts exactly one <code>spiffe://</code> URI SAN (<code>x509-parser</code>), maps roles (<code>operator</code>, <code>auditor</code>, <code>updater</code>, <code>debugger</code>), evaluates <code>quatiara::policy::PolicyEvaluator</code> default-deny + <code>forbid</code> rules, and appends denials to <code>--audit-log</code> (4 MiB rotating JSONL consumed by <code>maiand</code>).</li>
+<li>Serves <code>NodeService</code> directly from live host telemetry (<code>/proc/sys/kernel/osrelease</code>, <code>/dev/tpmrm0</code>, read-only EFI <code>SecureBoot</code>, <code>/proc/self/mountinfo</code> + <code>/sys/block/dm-*</code>, <code>/proc/1/status</code> <code>VmRSS</code>, live <code>arond</code> clock check, and System Cotis PIDs under <code>/sys/fs/cgroup/system/&lt;name&gt;/cgroup.procs</code>).</li>
+<li>Triggers controlled host reboot/poweroff by writing <code>/run/ibitus/power.request</code> only when <code>--allow-host-reboot</code> is enabled and Cedar permits <code>NodeAdmin</code>.</li>
+<li>Routes <code>PisasuService</code>/<code>StorageService</code> -&gt; <code>pisasud</code>, <code>PisanService</code> -&gt; <code>pisand</code>, <code>AronService</code> -&gt; <code>arond</code>, <code>CotisService</code> -&gt; <code>ocad</code>, and <code>InspectService</code> -&gt; <code>maiand</code> (with local <code>PisasuService</code> fallback when <code>--pisasud-uds</code> is unset in minimal PoC-1 mode).</li>
+</ul>
+</li>
+</ul>
+<h3 id="arond-arõ--watch-guard--factotum-identity--tpm-20-custody"><a class="header" href="#arond-arõ--watch-guard--factotum-identity--tpm-20-custody"><code>arond</code> (<em>arõ</em> — “watch, guard”) · Factotum Identity &amp; TPM 2.0 Custody</a></h3>
+<ul>
+<li><strong>UDS:</strong> <code>/run/ibitus/arond.sock</code> (optional read-only HTTP <code>--jwks-listen</code> serving <code>GET /.well-known/jwks.json</code>)</li>
+<li><strong>What it does:</strong> Implements Plan 9’s <code>factotum(4)</code> principle so private signing keys and direct TPM 2.0 access stay strictly confined inside one System Cotis—never exposed to workload mounts or environment variables.</li>
+<li><strong>Exact responsibilities:</strong>
+<ul>
+<li><strong>Pure-Rust <code>/dev/tpmrm0</code> CRB client (<code>tpm.rs</code>):</strong> Speaks TPM 2.0 commands directly (<code>TPM2_GetCapability(TPM_PT_MANUFACTURER)</code>, <code>TPM2_GetRandom</code>, Storage Root Key <code>CreatePrimary</code>, <code>Create</code>, <code>Load</code>, <code>Unseal</code>, <code>FlushContext</code>) to prove hardware/swtpm presence and protect secret key material.</li>
+<li><strong>TPM-sealed ES256 Factotum JWT signer (<code>jwt.rs</code>):</strong> Stores the P-256 signing key inside a <code>0600</code> <code>tpm2-srk-aead</code> envelope (AES-256-GCM keyed via a TPM SRK-sealed KEK) and mints short-lived ES256 JWT-SVIDs (<code>DEFAULT_JWT_TTL_SECS = 300</code>, <code>MAX_JWT_TTL_SECS = 3600</code>) for explicit audiences.</li>
+<li><strong>Fail-closed clock-skew gate (<code>clock.rs</code>):</strong> Uses kernel <code>adjtimex(2)</code> (<code>rtime-clock</code>) to block SVID minting whenever wall-clock is below <code>MIN_VALID_UNIX_SECS</code> (<code>2024-01-01T00:00:00Z</code>), <code>TIME_ERROR</code> / <code>STA_UNSYNC</code> is active, or offset/error exceeds <code>500 ms</code> (<code>500_000 µs</code>). Offline/pre-<code>ntpd-rs</code> VM harnesses may explicitly opt into <code>--allow-unsynced-rtc</code> (still enforcing the 2024 epoch floor and skew threshold).</li>
+<li><strong>Delegated mint control:</strong> Uses <code>--gateway-peer-uid</code> (via <code>SO_PEERCRED</code>) to restrict which local UID may invoke delegated <code>MintJwtSvid</code> calls forwarded by <code>oquenad</code>.</li>
+</ul>
+</li>
+<li><strong>Planned (Phase 2):</strong> Dual independent SPIRE HA servers (Side A/B signed against immutable <code>a.pem</code>/<code>b.pem</code>), <code>ntpd-rs</code> host time sync, and workload <code>SO_PEERCRED</code> + <code>pidfd</code> X.509-SVID bootstrapping.</li>
+</ul>
+<h3 id="pisasud-pysasu--new--immutable-ab-updates--persistent-storage"><a class="header" href="#pisasud-pysasu--new--immutable-ab-updates--persistent-storage"><code>pisasud</code> (<em>pysasu</em> — “new”) · Immutable A/B Updates &amp; Persistent Storage</a></h3>
+<ul>
+<li><strong>UDS:</strong> <code>/run/ibitus/pisasud.sock</code> · <strong>WAL:</strong> <code>/var/lib/ibitus/tecus/pisasud.jsonl</code></li>
+<li><strong>What it does:</strong> Owns both <code>PisasuService</code> (A/B slot lifecycle) and <code>StorageService</code> (persistent volumes and local OCI image metadata), ensuring state survives warm reboots on <code>/var/lib/ibitus</code> (<code>ext4</code>).</li>
+<li><strong>Exact responsibilities:</strong>
+<ul>
+<li>Atomically persists A/B slot state in <code>/var/lib/ibitus/pisasu/slots.json</code> (<code>active_slot</code>, <code>boot_confirmed</code>, per-slot <code>bootable</code>, <code>os_version</code>, <code>verity_root_hash</code>, <code>boot_attempts_remaining</code>).</li>
+<li>Drives <code>StageUpdate</code>, <code>CommitUpdate</code>, <code>ConfirmBootHealth</code>, <code>RollbackUpdate</code>, and <code>GetSagaStatus</code> through durable <code>tecus</code> sagas.</li>
+<li>Exposes <code>statvfs</code> state-partition health, persistent volume create/delete/list operations, and a SHA-256 verified local image digest registry (<code>MAX_LOCAL_IMAGE_BYTES = 64 MiB</code>).</li>
+</ul>
+</li>
+<li><strong>Planned (Phases 1–2):</strong> Remote TUF metadata download client and UEFI bootloader 3-failure automatic slot fallback counter (paired with <code>root-b</code>/<code>verity-b</code> partitions).</li>
+</ul>
+<h3 id="pisand-pysã--net--networking--mesh-control"><a class="header" href="#pisand-pysã--net--networking--mesh-control"><code>pisand</code> (<em>pysã</em> — “net”) · Networking &amp; Mesh Control</a></h3>
+<ul>
+<li><strong>UDS:</strong> <code>/run/ibitus/pisand.sock</code></li>
+<li><strong>What it does:</strong> Owns <code>PisanService</code>, configuring Linux network interfaces without shelling out to <code>ip</code>, <code>ifconfig</code>, or <code>nmcli</code>.</li>
+<li><strong>Exact responsibilities:</strong>
+<ul>
+<li>Speaks <strong><code>NETLINK_ROUTE</code></strong> directly over safe <code>rustix::net</code> sockets (<code>RTM_GETADDR</code>, <code>RTM_SETLINK</code>, <code>RTM_NEWADDR</code>, <code>5 s</code> receive timeout) to dump addresses and update MTU, <code>IFF_UP</code>, and IPv4/IPv6 CIDR configuration.</li>
+<li>Reads interface state and traffic counters from <code>/sys/class/net</code> and <code>/proc/net/dev</code>.</li>
+<li>Persists WireGuard peer records under <code>/var/lib/ibitus</code>.</li>
+</ul>
+</li>
+<li><strong>Planned (Phase 2):</strong> Live WireGuard kernel Netlink programming and <code>raicus</code> eBPF program loading/lifecycle management.</li>
+</ul>
+<h3 id="ocad-oka--house--ibitus-cotis-probe--multi-tier-workload-runtime"><a class="header" href="#ocad-oka--house--ibitus-cotis-probe--multi-tier-workload-runtime"><code>ocad</code> (<em>oka</em> — “house”) + <code>ibitus-cotis-probe</code> · Multi-Tier Workload Runtime</a></h3>
+<ul>
+<li><strong>UDS:</strong> <code>/run/ibitus/ocad.sock</code> · <strong>WAL:</strong> <code>/var/lib/ibitus/tecus/ocad.jsonl</code> · <strong>Audit:</strong> <code>/run/ibitus/audit-events.jsonl</code></li>
+<li><strong>What it does:</strong> Owns <code>CotisService</code>—validating workload specs fail-closed, enforcing Tier 1 Linux isolation without <code>unsafe</code>, managing <code>/sys/fs/cgroup/workloads/&lt;cotis-id&gt;</code>, and auto-reaping ephemeral Debug Cotes (<code>1..=900 s</code> TTL).</li>
+<li><strong>Two-stage Tier 1 trampoline (<code>trampoline.rs</code>):</strong> Instead of trusting a monolithic OCI runtime or unsafe <code>pre_exec</code> hooks, <code>ocad</code> re-executes itself in two clean stages (<code>--cotis-trampoline</code> -&gt; <code>--cotis-trampoline-stage2</code>) receiving a validated JSON <code>TrampolineConfig</code> (<code>&lt;= 64 KiB</code>) over <code>stdin</code> with an empty pre-isolation environment.</li>
+<li><strong><code>ibitus-cotis-probe</code>:</strong> Minimal companion test binary (<code>crates/ocad/src/bin/ibitus-cotis-probe.rs</code>) executed inside Dogfood E2E runs to report its live PID, UID, GID, <code>NoNewPrivs</code>, seccomp filter count, effective capabilities, blocked <code>unshare</code>, and environment sentinel.</li>
+<li><strong>Planned (Phase 3):</strong> <code>youki</code> / <code>libcontainer</code> integration, <strong>Tier 2A Firecracker</strong> ephemeral MicroVMs, <strong>Tier 2B Cloud Hypervisor</strong> stateful MicroVMs (<code>virtio-fs</code> DAX, hotplug, VFIO), <code>ocad-guest</code> snapshot clock-resync agent, and <strong>Tier 3 Wasmtime WASI 0.3</strong> components.</li>
+</ul>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/tier1-trampoline-and-privilege-drop.svg" alt="Unsafe-Free Isolation: ocad Two-Stage Tier 1 Trampoline and ipisd –cotis-exec"><span class="img-wrapper"><img src="../assets/tier1-trampoline-and-privilege-drop.svg" alt="Unsafe-Free Isolation: ocad Two-Stage Tier 1 Trampoline and ipisd –cotis-exec"></span></label></p>
+<h3 id="maiand-maîána--watcher-guard--zero-ssh-observability--forensics"><a class="header" href="#maiand-maîána--watcher-guard--zero-ssh-observability--forensics"><code>maiand</code> (<em>maîána</em> — “watcher, guard”) · Zero-SSH Observability &amp; Forensics</a></h3>
+<ul>
+<li><strong>UDS:</strong> <code>/run/ibitus/maiand.sock</code></li>
+<li><strong>What it does:</strong> Owns <code>InspectService</code>, replacing SSH login troubleshooting with typed read-only API streams and redacted offline diagnostic bundles.</li>
+<li><strong>Exact responsibilities:</strong>
+<ul>
+<li>Lists running processes and RSS/FD telemetry from <code>/proc</code> and reads per-cgroup v2 metrics (<code>memory</code>, <code>pids</code>, CPU).</li>
+<li>Streams kernel ring-buffer messages non-blockingly from <code>/dev/kmsg</code> and structured Cedar/LSM JSONL denial events from <code>/run/ibitus/audit-events.jsonl</code>.</li>
+<li>Builds standard POSIX <strong><code>ustar</code></strong> <code>.tar</code> forensic support bundles purely in memory (<code>CHUNK_SIZE_BYTES = 32 KiB</code> per gRPC chunk, <code>MAX_ARCHIVE_BYTES = 32 MiB</code>, <code>MAX_USTAR_FILE_SIZE = 8 GiB - 1</code>), applying cursor-safe redaction to strip PEM private keys, JWTs, <code>Bearer</code> tokens, and <code>secret=</code> key/value pairs before streaming them to <code>ibctl</code>.</li>
+</ul>
+</li>
+<li><strong>Planned (Phase 3):</strong> <code>raicus</code> KRSI/USDT eBPF event probes and live scoped <code>TC</code>/<code>XDP</code> packet capture.</li>
+</ul>
+<hr>
+<h2 id="3-operator-cli--companion-repositories"><a class="header" href="#3-operator-cli--companion-repositories">3. Operator CLI &amp; Companion Repositories</a></h2>
+<h3 id="ibctl--remote-pq-mtls-operator-cli-ibitus-os"><a class="header" href="#ibctl--remote-pq-mtls-operator-cli-ibitus-os"><code>ibctl</code> · Remote PQ-mTLS Operator CLI (<code>ibitus-os</code>)</a></h3>
+<ul>
+<li><strong>Location:</strong> <code>ibitus-os/crates/ibctl/</code> · <strong>Safety:</strong> <code>#![forbid(unsafe_code)]</code></li>
+<li><strong>What it does:</strong> Replaces <code>ssh</code>, local shells, and ad-hoc diagnostic scripts for day-to-day administration. Connects strictly over PQ-TLS 1.3 mTLS to <code>unix:///...</code> or <code>https://host:port</code> endpoints, verifies <code>spiffe://&lt;trust_domain&gt;/system/oquenad</code> against <code>--trust-domain</code>, enforces a <code>3600 s</code> timeout floor for streaming RPCs, and renders either human-readable tables or structured JSON (<code>-o json</code>) across all 7 <code>quatiara.v0</code> service groups.</li>
+</ul>
+<h3 id="quatiara-kuatiara--writings--contracts--policy-standard-library"><a class="header" href="#quatiara-kuatiara--writings--contracts--policy-standard-library"><code>quatiara</code> (<em>kuatiara</em> — “writings”) · Contracts &amp; Policy Standard Library</a></h3>
+<ul>
+<li><strong>Repository:</strong> <code>../quatiara</code> · <strong>Safety:</strong> <code>#![forbid(unsafe_code)]</code></li>
+<li><strong>What it does:</strong> Single source of truth for the node boundary (<strong>Principle of Least Awareness</strong>, ADR-0001). Owns <strong>8 <code>.proto</code> files</strong> defining 7 gRPC services (<code>NodeService</code>, <code>CotisService</code>, <code>AronService</code>, <code>PisanService</code>, <code>InspectService</code>, <code>PisasuService</code>, <code>StorageService</code>), the <strong>WASI 0.3</strong> <code>ibitus:cotis@0.1.0</code> WIT world, <strong>Cedar</strong> schema &amp; <code>default-deny.cedar</code>, strict <code>SpiffeId::parse</code>, <code>PolicyEvaluator</code>, shared client mTLS transport helpers, ADRs <code>0001–0007</code>, and the canonical Threat Model.</li>
+</ul>
+<h3 id="monangar-monhangara--maker-builder--image-factory--qemu-harness"><a class="header" href="#monangar-monhangara--maker-builder--image-factory--qemu-harness"><code>monangar</code> (<em>monhangara</em> — “maker, builder”) · Image Factory &amp; QEMU Harness</a></h3>
+<ul>
+<li><strong>Repository:</strong> <code>../monangar</code></li>
+<li><strong>What it does:</strong> Builds the hardened <strong>Linux <code>6.12.121</code> KSPP kernel</strong> (PGP/SHA-256 verified against <code>cdn.kernel.org</code>, <code>lockdown=integrity</code>, zero DRM/SND/BT/WLAN/cgroup v1), enforces zero SUID/SGID binaries and zero shells before packing deterministic <code>zstd</code> <strong>EROFS</strong> + SHA-256 <strong><code>dm-verity</code></strong>, signs the <strong>UKI</strong> (<code>sbsign</code>/<code>sbverify</code>), assembles a rootless <strong>5 GiB A/B GPT</strong> disk image with optional <code>ext4</code> <code>/dev/vda6</code> state partition, and executes automated QEMU/KVM + OVMF + <code>swtpm</code> PoC-1 (<code>run-poc1-functional.sh</code>) and 6-Cotis Dogfood E2E (<code>run-dogfood-e2e.sh</code>) suites.</li>
+</ul>
+<h3 id="boasaba-boasaba--bridge--external-orchestrator-adapter"><a class="header" href="#boasaba-boasaba--bridge--external-orchestrator-adapter"><code>boasaba</code> (<em>boasaba</em> — “bridge”) · External Orchestrator Adapter</a></h3>
+<ul>
+<li><strong>Repository:</strong> <code>../boasaba</code> · <strong>Safety:</strong> <code>#![forbid(unsafe_code)]</code></li>
+<li><strong>What it does:</strong> Translates external cluster orchestrator requests (Kubernetes CRI / Nomad) into node-sovereign <code>quatiara.v0.CotisService</code> calls while importing <strong>only <code>quatiara</code></strong> (zero coupling to <code>ibitus-os</code> internals). Provides fail-closed <code>TierMapper::map</code> (rejects unknown <code>RuntimeClass</code>, untrusted Tier 1, <code>io_uring</code> outside Tier 2, and <code>Unsafe</code> MicroVM cache modes), <code>DefaultCriTranslator</code> (<code>virtio_fs_dax</code> allowed only when <code>read_only = true</code>, never 9P), and the live PQ-TLS 1.3 mTLS <code>BoasabaClient</code>.</li>
+</ul>
+<hr>
+<h2 id="4-planned-kernel--mesh-data-plane-phases-23"><a class="header" href="#4-planned-kernel--mesh-data-plane-phases-23">4. Planned Kernel &amp; Mesh Data Plane (Phases 2–3)</a></h2>
+<ul>
+<li><strong><code>raicus</code> (<em>raíka</em> — “nerve, vein”):</strong> Isolated nightly Rust <code>aya</code> eBPF suite excluded from the stable <code>ibitus-os</code> workspace (<code>ebpf/raicus/README.md</code>). Planned modules: <code>sockops</code> + <code>sk_msg</code> (<code>BPF_MAP_TYPE_SOCKHASH</code> intra-node TCP short-circuit), <code>cgroup/connect4</code> &amp; <code>cgroup/connect6</code> (transparent redirection to <code>asoium</code>), per-Cotis <code>TC</code>/<code>XDP</code> packet capture, and <code>LSM</code>/KRSI security denial telemetry feeding <code>maiand</code>.</li>
+<li><strong><code>asoium</code> (<em>aso’í</em> — “cover”):</strong> Planned transparent per-node L4 mTLS proxy encapsulating workload-to-workload traffic with SPIFFE X.509-SVIDs without injecting sidecar proxies into every workload compartment.</li>
+</ul>
+<hr>
+<h2 id="5-how-components-work-together-rpc-lifecycle--ab-updates"><a class="header" href="#5-how-components-work-together-rpc-lifecycle--ab-updates">5. How Components Work Together: RPC Lifecycle &amp; A/B Updates</a></h2>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/ab-slot-update-and-request-lifecycle.svg" alt="End-to-End RPC Request Lifecycle and pisasud A/B Slot State Machine"><span class="img-wrapper"><img src="../assets/ab-slot-update-and-request-lifecycle.svg" alt="End-to-End RPC Request Lifecycle and pisasud A/B Slot State Machine"></span></label></p>
+<ol>
+<li><strong>Every operator or orchestrator RPC traverses 6 fail-closed hops:</strong> <code>ibctl</code> or <code>boasaba</code> opens PQ-TLS 1.3 mTLS verifying <code>spiffe://&lt;trust_domain&gt;/system/oquenad</code> -&gt; <code>oquenad</code> validates the client chain (and ML-KEM group under <code>--require-pq</code>) -&gt; extracts a single <code>spiffe://</code> URI SAN and evaluates Cedar default-deny + <code>forbid</code> rules (logging denials to the rotating JSONL log) -&gt; forwards over an <code>ibitus-cotis-rt</code> <code>0600</code>/<code>0660</code> UDS where the target System Cotis re-checks kernel <code>SO_PEERCRED</code> UID and cgroup v2 path -&gt; executes domain logic with <code>tecus</code> WAL v1 <code>sync_data()</code> durability where stateful -&gt; returns a typed Protobuf response with zero host shells involved.</li>
+<li><strong>Every A/B OS update follows a durable <code>pisasud</code> state machine:</strong> <code>StageUpdate</code> records the inactive slot’s URI and <code>dm-verity</code> root hash -&gt; <code>CommitUpdate</code> schedules next boot (<code>boot_confirmed = false</code>, <code>boot_attempts_remaining</code>) -&gt; after reboot, <code>ConfirmBootHealth</code> executes a <code>tecus</code> saga promoting the slot to confirmed active; if unhealthy, <code>RollbackUpdate</code> (active today) restores the previous baseline slot cleanly while logging the compensation saga. Automated UEFI 3-failure counter fallback and remote TUF download verification land in Phases 1–2.</li>
+</ol>
+<hr>
+<h2 id="next-steps"><a class="header" href="#next-steps">Next Steps</a></h2>
+<ul>
+<li>New to these systems terms? Read <a href="./concepts-and-glossary.html">Core Concepts &amp; Systems Glossary</a>.</li>
+<li>Need exact CLI flags, defaults, and <code>system-cotes.toml</code> fields? See <a href="../reference/cli-and-daemons.html">CLI, PID 1 &amp; All 6 System Cotes</a>.</li>
+<li>Want the synthesis rationale and Horizon 1 -&gt; Horizon 2 plan? See <a href="./architecture-and-two-horizons.html">Architecture &amp; Two-Horizon Evolution</a>.</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../explanation/concepts-and-glossary.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../explanation/architecture-and-two-horizons.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../explanation/concepts-and-glossary.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../explanation/architecture-and-two-horizons.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../theme/ibitus-book-e9df829e.js?v=e9df829e9ee3"></script>
+
+
+
+    </div>
+    </body>
+</html>
