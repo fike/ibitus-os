@@ -3,12 +3,13 @@
     <head>
         <!-- Book generated using mdBook -->
         <meta charset="UTF-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
         <title>OSS Governance &amp; Public Repo Launch - IbitusOS Documentation</title>
 
 
         <!-- Custom HTML head -->
 
-        <meta name="description" content="">
+        <meta name="description" content="IbitusOS Diátaxis documentation: zero-root API-first server OS, Quatiara gRPC/WIT/Cedar contracts, QEMU/KVM PoC-1 bring-up, and security assurance.">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="theme-color" content="#ffffff">
 
@@ -19,15 +20,13 @@
         <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
 
         <!-- Fonts -->
-        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
-
-        <!-- Highlight.js Stylesheets -->
+<!-- Highlight.js Stylesheets -->
         <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
         <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../theme/ibitus-book-4c1aeb2a.css?v=4c1aeb2a0eb2">
+        <link rel="stylesheet" href="../theme/ibitus-book-ee5a457d.css?v=ee5a457d5f06">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -35,7 +34,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-d44b1232.js";
+            window.path_to_searchindex_js = "../searchindex-d56785c4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-80ed47a9.js"></script>
@@ -187,9 +186,9 @@
 <p>Before publishing or tagging any repository (<code>quatiara</code>, <code>ibitus-os</code>, <code>monangar</code>, <code>boasaba</code>), verify that all baseline governance artifacts and automated checks pass locally:</p>
 <ul>
 <li><strong>Legal &amp; Governance Files:</strong> <code>LICENSE</code> (<code>Apache-2.0</code>), <code>NOTICE</code>, <code>SECURITY.md</code>, <code>GOVERNANCE.md</code>, <code>CODE_OF_CONDUCT.md</code>, <code>CONTRIBUTING.md</code>, <code>CHANGELOG.md</code>, and <code>.github/CODEOWNERS</code>.</li>
-<li><strong>Supply-Chain &amp; Policy Manifests:</strong> <code>deny.toml</code> (Rust license/advisory allowlists in <code>quatiara</code>, <code>ibitus-os</code>, <code>boasaba</code>) and <code>uirapia.toml</code> (<code>fail_on = "medium"</code> across all four repositories).</li>
-<li><strong>Automated Steward &amp; Harness:</strong> Every repository includes <code>.agents/subagents/release-governance-steward.md</code> and <code>.agents/skills/oss-governance-and-release/SKILL.md</code>, projected cleanly via <code>./scripts/test-sync-agents.sh</code>.</li>
-<li><strong>DCO &amp; Verifiable Release Workflows:</strong> All repositories ship <code>.github/workflows/dco.yml</code>, <code>.github/workflows/ci.yml</code>, <code>.github/workflows/codeql.yml</code>, <code>.github/workflows/scorecard.yml</code>, and <code>.github/workflows/release.yml</code> with actions pinned to 40-character commit SHAs and minimal <code>permissions</code>.</li>
+<li><strong>Supply-Chain &amp; Policy Manifests:</strong> <code>deny.toml</code> (Rust license/advisory allowlists in <code>quatiara</code>, <code>ibitus-os</code>, <code>boasaba</code>), <code>uirapia.toml</code> (<code>fail_on = "medium"</code>, <code>git_history = "auto"</code>, and <code>[advisories]</code> across all four repositories), and <code>.uirapia-baseline.json</code> (OpenVEX v0.2.0 audited triage for transitive advisories in the three Rust repositories).</li>
+<li><strong>Automated Steward &amp; Harness:</strong> Every repository includes <code>.agents/subagents/release-governance-steward.md</code>, <code>.agents/subagents/uirapia-appsec-reviewer.md</code>, <code>.agents/skills/oss-governance-and-release/SKILL.md</code>, and the Uirapia v0.3.0 AppSec skills pack, projected cleanly via <code>./scripts/test-sync-agents.sh</code>.</li>
+<li><strong>DCO, AppSec SARIF &amp; Verifiable Release Workflows:</strong> All repositories ship <code>.github/workflows/dco.yml</code>, <code>.github/workflows/ci.yml</code> (including a dedicated <code>uirapia</code> <code>v0.3.0</code> job that syncs live OSV/EPSS/KEV data on Cargo workspaces and uploads SARIF 2.1.0 to GitHub Code Scanning), <code>.github/workflows/codeql.yml</code>, <code>.github/workflows/scorecard.yml</code>, and <code>.github/workflows/release.yml</code> (attaching CycloneDX 1.6 <code>.cdx.json</code> SBOMs alongside deterministic archives) with actions pinned to 40-character commit SHAs and minimal <code>permissions</code>.</li>
 </ul>
 <p>Run the unified pre-PR and pre-release gates per repository:</p>
 <pre><code class="language-bash"># In quatiara, ibitus-os, monangar, and boasaba:
@@ -236,11 +235,12 @@
 <p>Move validated <code>[Unreleased]</code> items into <code>## [X.Y.Z] - YYYY-MM-DD</code> in <code>CHANGELOG.md</code> and commit with <code>git commit -s</code>.</p>
 </li>
 <li>
-<p>Run the unified pre-release parity gate (validates <code>verify.sh --strict</code>, OpenSSF files, workflow pinning/injection, DCO commit history, relative links, SemVer/tag parity, coverage <code>&gt;= 80%</code>, SARIF 2.1.0 via <code>uirapia scan . --format sarif</code>, and CycloneDX 1.6 SBOM via <code>uirapia sbom</code> when <code>uirapia &gt;= 0.2.0</code> is installed):</p>
+<p>Run the unified pre-release parity gate (validates <code>verify.sh --strict</code>, OpenSSF files, workflow pinning/injection, DCO commit history, relative links, SemVer/tag parity, coverage <code>&gt;= 80%</code>, <code>uirapia &gt;= 0.3.0</code> SARIF 2.1.0 via <code>uirapia scan . --git-history=auto --format sarif</code>, <code>uirapia advisories status</code>, CycloneDX 1.6 <code>--with-vex</code> SBOM, and OpenVEX v0.2.0 triage):</p>
 <pre><code class="language-bash">./scripts/release-check.sh --tag v0.1.0
 </code></pre>
-<p>To inspect a standalone CycloneDX 1.6 SBOM directly (requires <code>uirapia &gt;= 0.2.0</code>):</p>
-<pre><code class="language-bash">uirapia sbom . --format cyclonedx --output .site-dist/sbom.cdx.json
+<p>To sync live OSV/EPSS/KEV advisories and inspect a standalone CycloneDX 1.6 SBOM with VEX directly (requires <code>uirapia &gt;= 0.3.0</code>):</p>
+<pre><code class="language-bash">uirapia advisories sync .
+uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json --output .site-dist/sbom.cdx.json
 </code></pre>
 </li>
 <li>
@@ -250,7 +250,7 @@ git push origin v0.1.0
 </code></pre>
 </li>
 <li>
-<p>Wait for <code>.github/workflows/release.yml</code> to publish the deterministic release archive, <code>SHA256SUMS.txt</code>, GitHub <strong>SLSA Build Provenance</strong> attestation, and keyless <strong>Sigstore Cosign</strong> bundle (<code>SHA256SUMS.txt.sigstore.json</code>, with automatic failover to Sigstore Rekor v2 + TSA). Verify downloaded artifacts locally:</p>
+<p>Wait for <code>.github/workflows/release.yml</code> to publish the deterministic release archive, CycloneDX 1.6 SBOM (<code>&lt;repo&gt;-vX.Y.Z.cdx.json</code>), <code>SHA256SUMS.txt</code>, GitHub <strong>SLSA Build Provenance</strong> attestation, and keyless <strong>Sigstore Cosign</strong> bundle (<code>SHA256SUMS.txt.sigstore.json</code>, with automatic failover to Sigstore Rekor v2 + TSA). Verify downloaded artifacts locally:</p>
 <pre><code class="language-bash">sha256sum -c SHA256SUMS.txt
 gh attestation verify SHA256SUMS.txt --repo fike/ibitus-os
 cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
@@ -309,7 +309,7 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
         <script src="../book-609e4cb8.js"></script>
 
         <!-- Custom JS scripts -->
-        <script src="../theme/ibitus-book-81ebac82.js?v=81ebac82f63b"></script>
+        <script src="../theme/ibitus-book-e9df829e.js?v=e9df829e9ee3"></script>
 
 
 

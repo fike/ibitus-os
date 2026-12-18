@@ -1748,6 +1748,15 @@ dialog::backdrop {
   text-decoration: underline;
 }
 
+.install-console-foot a,
+.footer-links a,
+.site-footer p a {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 24px;
+  padding-block: 0.2rem;
+}
+
 .not-found-body {
   padding: clamp(1.5rem, 4vw, 2.5rem);
 }

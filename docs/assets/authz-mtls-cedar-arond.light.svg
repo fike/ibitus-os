@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 470" role="img" aria-labelledby="authz-title authz-desc">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="authz-title">IbitusOS PQ-mTLS Authentication, Cedar Default-Deny PEP and arond Factotum Custody</title>
+  <desc id="authz-desc">Zero-trust control path through oquenad: mandatory PQ-TLS 1.3 mTLS with aws-lc-rs, strict single-SAN SPIFFE URI extraction, Cedar default-deny RBAC enforcing Debug Cotis guardrails (TTL 1..900 s, never system Cotes or host root), internal UDS dispatch to System Cotes, plus arond Factotum TPM 2.0 CRB custody and planned Phase 2 Bottom Turtle dual-SPIRE HA architecture.</desc>
+  <style>
+    :root {
+      --bg: #f4f3ef;
+      --surface: #fcfbf8;
+      --surface-alt: #e8e6df;
+      --ink: #14181f;
+      --ink-muted: #3f4956;
+      --rule: #c8c6bd;
+      --rule-strong: #18202c;
+      --accent: #0d5c75;
+      --accent-tint: #dff1f7;
+      --signal: #a63a14;
+      --signal-tint: #f8e5dc;
+    }
+    
+    .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
+    .band { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .box { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .box-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.5; }
+    .box-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.5; }
+    .box-planned { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; stroke-dasharray: 5 3; }
+    .h1 { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 16px; font-weight: 700; fill: var(--ink); }
+    .h2 { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .h2-sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .label { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 600; fill: var(--ink); }
+    .sub { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 11px; fill: var(--ink-muted); }
+    .wire { stroke: var(--rule-strong); stroke-width: 1.4; fill: none; }
+    .wire-planned { stroke: var(--rule-strong); stroke-width: 1.4; stroke-dasharray: 5 3; fill: none; }
+    .wire-accent { stroke: var(--accent); stroke-width: 1.6; fill: none; }
+  </style>
+
+  <rect x="1" y="1" width="1078" height="468" class="canvas"/>
+
+  <!-- Header -->
+  <rect x="1" y="1" width="1078" height="44" class="band"/>
+  <text x="24" y="28" class="h1">Authentication, Cedar Default-Deny PEP &amp; arond Factotum Custody</text>
+  <text x="1056" y="28" text-anchor="end" class="h2">PQ-TLS 1.3 · SPIFFE SAN · NO AMBIENT SECRETS</text>
+
+  <!-- Band 1: Transport & Policy Pipeline -->
+  <rect x="24" y="62" width="1032" height="172" class="band"/>
+  <text x="38" y="83" class="h2">1. SEQUENTIAL ZERO-TRUST GATEWAY PIPELINE (OQUENAD — ZERO PLAINTEXT ENDPOINTS)</text>
+
+  <rect x="38" y="98" width="204" height="118" class="box"/>
+  <text x="50" y="119" class="label">1. Operator / Bridge</text>
+  <text x="50" y="138" class="sub">ibctl or boasaba client</text>
+  <text x="50" y="155" class="sub">TCP :7443 or local UDS</text>
+  <text x="50" y="172" class="sub">Plaintext probes rejected</text>
+  <text x="50" y="196" class="sub">Client presents X.509-SVID</text>
+
+  <path d="M242 157h28" class="wire-accent"/>
+  <polygon points="270,157 262,152 262,162" fill="var(--accent)"/>
+
+  <rect x="270" y="98" width="228" height="118" class="box-accent"/>
+  <text x="282" y="119" class="label">2. PQ-TLS 1.3 + SAN</text>
+  <text x="282" y="138" class="sub">rustls + aws-lc-rs PQ KEX</text>
+  <text x="282" y="155" class="sub">WebPkiClientVerifier verify</text>
+  <text x="282" y="172" class="sub">Extract 1 spiffe:// URI SAN</text>
+  <text x="282" y="196" class="sub">Hot reload (100+ zero-drop)</text>
+
+  <path d="M498 157h28" class="wire-accent"/>
+  <polygon points="526,157 518,152 518,162" fill="var(--accent)"/>
+
+  <rect x="526" y="98" width="268" height="118" class="box-signal"/>
+  <text x="538" y="119" class="label">3. Cedar Default-Deny PEP</text>
+  <text x="538" y="138" class="sub">Roles: operator, auditor, updater, dbg</text>
+  <text x="538" y="155" class="sub">Unknown SPIFFE path -&gt; Deny all</text>
+  <text x="538" y="172" class="sub">Hard forbid: System Cotes, host root,</text>
+  <text x="538" y="196" class="sub">or Debug TTL outside 1..=900 s</text>
+
+  <path d="M794 157h28" class="wire-accent"/>
+  <polygon points="822,157 814,152 814,162" fill="var(--accent)"/>
+
+  <rect x="822" y="98" width="220" height="118" class="box-accent"/>
+  <text x="834" y="119" class="label">4. UDS &amp; Audit Output</text>
+  <text x="834" y="138" class="sub">Routes 7 quatiara.v0 RPCs</text>
+  <text x="834" y="155" class="sub">to pisasud, arond, pisand,</text>
+  <text x="834" y="172" class="sub">ocad &amp; maiand over UDS</text>
+  <text x="834" y="196" class="sub">Denials -&gt; JSONL audit log</text>
+
+  <!-- Band 2 Left: Active Dogfood arond -->
+  <rect x="24" y="252" width="504" height="198" class="band"/>
+  <text x="38" y="274" class="h2">2. AROND FACTOTUM CUSTODY (DOGFOOD MVP VERIFIED)</text>
+
+  <rect x="38" y="290" width="228" height="68" class="box-accent"/>
+  <text x="50" y="311" class="label">/dev/tpmrm0 CRB</text>
+  <text x="50" y="328" class="sub">TPM2_GetCapability + GetRandom</text>
+  <text x="50" y="344" class="sub">Sole System Cotis touching TPM</text>
+
+  <rect x="282" y="290" width="232" height="68" class="box-signal"/>
+  <text x="294" y="311" class="label">Fail-Closed Clock Gate</text>
+  <text x="294" y="328" class="sub">Blocks below 2024 epoch floor</text>
+  <text x="294" y="344" class="sub">or skew &gt; 500 ms before JWT mint</text>
+
+  <rect x="38" y="370" width="476" height="66" class="box"/>
+  <text x="50" y="391" class="label">0600 Confined Factotum Key (arond/jwt-signer.pkcs8)</text>
+  <text x="50" y="408" class="sub">aws-lc-rs P-256 ES256 JWT-SVIDs minted on demand for explicit audiences (TTL &lt;= 3600 s);</text>
+  <text x="50" y="424" class="sub">private key never leaves arond memory or disk domain into workload environment/mounts.</text>
+
+  <!-- Band 2 Right: Planned Phase 2 Bottom Turtle HA -->
+  <rect x="552" y="252" width="504" height="198" class="band"/>
+  <text x="566" y="274" class="h2-sig">3. BOTTOM TURTLE DUAL-SPIRE HA (PLANNED PHASE 2)</text>
+
+  <rect x="566" y="290" width="228" height="68" class="box-planned"/>
+  <text x="578" y="311" class="label">SPIRE Server A (SQLite)</text>
+  <text x="578" y="328" class="sub">TPM key 0x81008006 signs bundle</text>
+  <text x="578" y="344" class="sub">Verified by immutable a.pem</text>
+
+  <rect x="810" y="290" width="232" height="68" class="box-planned"/>
+  <text x="822" y="311" class="label">SPIRE Server B (SQLite)</text>
+  <text x="822" y="328" class="sub">Independent 24h rotating CA</text>
+  <text x="822" y="344" class="sub">Verified by immutable b.pem</text>
+
+  <rect x="566" y="370" width="476" height="66" class="box-planned"/>
+  <text x="578" y="391" class="label">Client-Side Bundle Fusion &amp; Kernel SO_PEERCRED Bootstrap</text>
+  <text x="578" y="408" class="sub">Zero shared cluster DB, VIP, or keepalived; Side A failure invisible to node workloads.</text>
+  <text x="578" y="424" class="sub">New local Cotes attest via SO_PEERCRED + pidfd + cgroup before receiving SVIDs.</text>
+</svg>

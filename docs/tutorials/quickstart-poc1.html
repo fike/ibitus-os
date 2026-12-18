@@ -3,12 +3,13 @@
     <head>
         <!-- Book generated using mdBook -->
         <meta charset="UTF-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
         <title>Quickstart: Boot IbitusOS PoC-1 in QEMU/KVM - IbitusOS Documentation</title>
 
 
         <!-- Custom HTML head -->
 
-        <meta name="description" content="">
+        <meta name="description" content="IbitusOS Diátaxis documentation: zero-root API-first server OS, Quatiara gRPC/WIT/Cedar contracts, QEMU/KVM PoC-1 bring-up, and security assurance.">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="theme-color" content="#ffffff">
 
@@ -19,15 +20,13 @@
         <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
 
         <!-- Fonts -->
-        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
-
-        <!-- Highlight.js Stylesheets -->
+<!-- Highlight.js Stylesheets -->
         <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
         <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../theme/ibitus-book-4c1aeb2a.css?v=4c1aeb2a0eb2">
+        <link rel="stylesheet" href="../theme/ibitus-book-ee5a457d.css?v=ee5a457d5f06">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -35,7 +34,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-d44b1232.js";
+            window.path_to_searchindex_js = "../searchindex-d56785c4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-80ed47a9.js"></script>
@@ -183,6 +182,7 @@
                         <h1 id="quickstart-boot-ibitusos-poc-1-in-qemukvm"><a class="header" href="#quickstart-boot-ibitusos-poc-1-in-qemukvm">Quickstart: Boot IbitusOS PoC-1 in QEMU/KVM</a></h1>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <p>This tutorial walks through running the complete Phase 1 / PoC-1 pipeline on an Ubuntu <code>x86_64</code> host: compiling a hardened Linux <code>6.12.121</code> kernel, building <code>static-pie</code> <code>musl</code> binaries of <code>ipisd</code> and <code>oquenad</code>, packing a deterministic zero-shell EROFS + <code>dm-verity</code> root filesystem inside a signed Unified Kernel Image (UKI), booting it under QEMU/KVM + OVMF UEFI + <code>swtpm</code> TPM 2.0, and executing authenticated <code>ibctl</code> calls over post-quantum TLS 1.3 mTLS.</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/boot-chain-immutable-ab.svg" alt="IbitusOS Measured Immutable Boot Chain and 5 GiB GPT A/B Layout"><span class="img-wrapper"><img src="../assets/boot-chain-immutable-ab.svg" alt="IbitusOS Measured Immutable Boot Chain and 5 GiB GPT A/B Layout"></span></label></p>
 <h2 id="prerequisites"><a class="header" href="#prerequisites">Prerequisites</a></h2>
 <p>All four sibling repositories should sit under the same parent directory (<code>quatiara/</code>, <code>ibitus-os/</code>, <code>monangar/</code>, <code>boasaba/</code>), with <code>/dev/kvm</code> accessible and <code>rustup</code> installed:</p>
 <pre><code class="language-bash">sudo apt-get update &amp;&amp; sudo apt-get install -y --no-install-recommends \
@@ -215,7 +215,7 @@ PASS: All kernel KSPP, cmdline, A/B partition, and rootfs manifest checks succee
 </ol>
 <h2 id="observed-reference-output"><a class="header" href="#observed-reference-output">Observed Reference Output</a></h2>
 <p>A reference run measured on Linux <code>x86_64</code> produces output matching:</p>
-<pre><code class="language-text">PASS [PoC-1 JSON gates]: boot=6.182s (&lt;10s), kernel=6.12.121, tpm_ready=True, dm_verity_enforced=True, ipisd_rss=0.79 MiB (&lt;8 MiB), oquenad_pid=82, saga_id=01M9R8VDFQ19B5SFDN86WKM07G
+<pre><code class="language-text">PASS [PoC-1 JSON gates]: boot=6.211s (&lt;10s), kernel=6.12.121, tpm_ready=True, dm_verity_enforced=True, ipisd_rss=0.75 MiB (&lt;8 MiB), oquenad_pid=82, saga_id=01M9R8VDFQ19B5SFDN86WKM07G
 PASS [PoC-1 negative authz]: untrusted SPIFFE ID denied -&gt; ibctl error: gRPC error: code: 'The caller does not have permission to execute the specified operation', message: "SPIFFE principal 'spiffe://ibitus.internal/workload/untrusted' denied by Cedar policy"
 PASS [PoC-1 serial log]: clean PID 1 + oquenad boot with zero kernel panics.
 PASS: Full PoC-1 end-to-end functional test succeeded!
@@ -293,7 +293,7 @@ PASS: Full PoC-1 end-to-end functional test succeeded!
         <script src="../book-609e4cb8.js"></script>
 
         <!-- Custom JS scripts -->
-        <script src="../theme/ibitus-book-81ebac82.js?v=81ebac82f63b"></script>
+        <script src="../theme/ibitus-book-e9df829e.js?v=e9df829e9ee3"></script>
 
 
 

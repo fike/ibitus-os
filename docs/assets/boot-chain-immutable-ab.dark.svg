@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 440" role="img" aria-labelledby="boot-title boot-desc">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="boot-title">IbitusOS Measured Immutable Boot Chain and 5 GiB GPT A/B Layout</title>
+  <desc id="boot-desc">Flow from UEFI Secure Boot and signed UKI through TPM 2.0 PCR 11/12 measurement, Linux 6.12.121 KSPP dm-verity EROFS root (/dev/dm-0) without initramfs, synchronous ipisd PID 1 in init.scope mounting /var/lib/ibitus ext4, and launching all six compartmentalized System Cotes, paired with the six-partition 5 GiB GPT A/B disk layout.</desc>
+  <style>
+    :root {
+      --bg: #f4f3ef;
+      --surface: #fcfbf8;
+      --surface-alt: #e8e6df;
+      --ink: #14181f;
+      --ink-muted: #3f4956;
+      --rule: #c8c6bd;
+      --rule-strong: #18202c;
+      --accent: #0d5c75;
+      --accent-tint: #dff1f7;
+      --signal: #a63a14;
+      --signal-tint: #f8e5dc;
+    }
+    
+      :root {
+        --bg: #0c0f14;
+        --surface: #141922;
+        --surface-alt: #1b2230;
+        --ink: #edf0f5;
+        --ink-muted: #9aa7b8;
+        --rule: #273142;
+        --rule-strong: #ced6e2;
+        --accent: #48c6e8;
+        --accent-tint: #0e2a36;
+        --signal: #f59669;
+        --signal-tint: #2e1912;
+      }
+    
+    .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
+    .band { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .box { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .box-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.5; }
+    .box-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.5; }
+    .box-planned { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; stroke-dasharray: 5 3; }
+    .h1 { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 16px; font-weight: 700; fill: var(--ink); }
+    .h2 { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .h2-sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .label { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 600; fill: var(--ink); }
+    .sub { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 11px; fill: var(--ink-muted); }
+    .wire { stroke: var(--rule-strong); stroke-width: 1.4; fill: none; }
+    .wire-accent { stroke: var(--accent); stroke-width: 1.6; fill: none; }
+  </style>
+
+  <rect x="1" y="1" width="1078" height="438" class="canvas"/>
+
+  <!-- Header -->
+  <rect x="1" y="1" width="1078" height="44" class="band"/>
+  <text x="24" y="28" class="h1">IbitusOS Measured Immutable Boot Chain &amp; 5 GiB GPT A/B Layout</text>
+  <text x="1056" y="28" text-anchor="end" class="h2">ZERO-SHELL · NO INITRAMFS · EROFS + DM-VERITY</text>
+
+  <!-- Band 1: Measured Boot Chain -->
+  <rect x="24" y="62" width="1032" height="196" class="band"/>
+  <text x="38" y="83" class="h2">1. MEASURED BOOT TO VERIFIED SYSTEM COTES (MONANGAR -&gt; IPISD PID 1)</text>
+
+  <!-- Row 1 (4 steps) -->
+  <rect x="38" y="96" width="218" height="64" class="box"/>
+  <text x="50" y="116" class="label">1. UEFI Secure Boot</text>
+  <text x="50" y="133" class="sub">OVMF / firmware PE check</text>
+  <text x="50" y="149" class="sub">sbsign / sbverify verified</text>
+
+  <path d="M256 128h30" class="wire-accent"/>
+  <polygon points="286,128 278,123 278,133" fill="var(--accent)"/>
+
+  <rect x="286" y="96" width="232" height="64" class="box-accent"/>
+  <text x="298" y="116" class="label">2. Signed UKI (Slot A/B)</text>
+  <text x="298" y="133" class="sub">Linux 6.12.121 + EFI stub</text>
+  <text x="298" y="149" class="sub">Immutable .cmdline embedded</text>
+
+  <path d="M518 128h30" class="wire-accent"/>
+  <polygon points="548,128 540,123 540,133" fill="var(--accent)"/>
+
+  <rect x="548" y="96" width="222" height="64" class="box"/>
+  <text x="560" y="116" class="label">3. TPM 2.0 Measure</text>
+  <text x="560" y="133" class="sub">UKI sections -&gt; PCR 11 / 12</text>
+  <text x="560" y="149" class="sub">/dev/tpmrm0 CRB exposed</text>
+
+  <path d="M770 128h30" class="wire-accent"/>
+  <polygon points="800,128 792,123 792,133" fill="var(--accent)"/>
+
+  <rect x="800" y="96" width="242" height="64" class="box-accent"/>
+  <text x="812" y="116" class="label">4. dm-verity (/dev/dm-0)</text>
+  <text x="812" y="133" class="sub">dm-mod.create RO root attach</text>
+  <text x="812" y="149" class="sub">zstd EROFS · 0 shells / SUID</text>
+
+  <!-- Step connector down from Step 4 to Row 2 Step 5 -->
+  <path d="M921 160v12H182v12" class="wire-accent"/>
+  <polygon points="182,184 177,176 187,176" fill="var(--accent)"/>
+
+  <!-- Row 2 (3 steps) -->
+  <rect x="38" y="184" width="290" height="62" class="box-signal"/>
+  <text x="50" y="204" class="label">5. ipisd PID 1 (init.scope)</text>
+  <text x="50" y="220" class="sub">0.75-0.79 MiB RSS · 0 async/TLS</text>
+  <text x="50" y="236" class="sub">Mounts /proc /sys /etc tmpfs · io_uring=2</text>
+
+  <path d="M328 215h34" class="wire-accent"/>
+  <polygon points="362,215 354,210 354,220" fill="var(--accent)"/>
+
+  <rect x="362" y="184" width="318" height="62" class="box"/>
+  <text x="374" y="204" class="label">6. /var/lib/ibitus State</text>
+  <text x="374" y="220" class="sub">ext4 on /dev/vda6 (NOSUID|NODEV)</text>
+  <text x="374" y="236" class="sub">tecus WAL · slots · volumes · tmpfs fallback</text>
+
+  <path d="M680 215h34" class="wire-accent"/>
+  <polygon points="714,215 706,210 706,220" fill="var(--accent)"/>
+
+  <rect x="714" y="184" width="328" height="62" class="box-accent"/>
+  <text x="726" y="204" class="label">7. 6 Isolated System Cotes</text>
+  <text x="726" y="220" class="sub">oquenad · pisasud · arond · pisand · ocad · maiand</text>
+  <text x="726" y="236" class="sub">Per-Cotis cgroup v2 leaf · graceful reboot loop</text>
+
+  <!-- Band 2: 5 GiB GPT A/B Layout -->
+  <rect x="24" y="274" width="1032" height="148" class="band"/>
+  <text x="38" y="295" class="h2">2. DETERMINISTIC 5 GiB GPT A/B DISK LAYOUT (IMAGE/PARTITIONS-AB.SFDISK · ROOTLESS ASSEMBLY)</text>
+
+  <rect x="38" y="308" width="156" height="100" class="box"/>
+  <text x="48" y="328" class="label">p1 · ESP</text>
+  <text x="48" y="346" class="sub">512 MiB · FAT32</text>
+  <text x="48" y="363" class="sub">Signed UKI PE</text>
+  <text x="48" y="380" class="sub">Slot A &amp; B images</text>
+  <text x="48" y="397" class="sub">mtools / mcopy</text>
+
+  <rect x="204" y="308" width="166" height="100" class="box-accent"/>
+  <text x="214" y="328" class="label">p2 · root-a</text>
+  <text x="214" y="346" class="sub">2 GiB · RO EROFS</text>
+  <text x="214" y="363" class="sub">Fixed-epoch zstd</text>
+  <text x="214" y="380" class="sub">7 musl System Cotes</text>
+  <text x="214" y="397" class="sub">Active Slot A</text>
+
+  <rect x="380" y="308" width="156" height="100" class="box-accent"/>
+  <text x="390" y="328" class="label">p3 · verity-a</text>
+  <text x="390" y="346" class="sub">64 MiB · SHA-256</text>
+  <text x="390" y="363" class="sub">4 KiB hash tree</text>
+  <text x="390" y="380" class="sub">Root hash in UKI</text>
+  <text x="390" y="397" class="sub">dm_verity = true</text>
+
+  <rect x="546" y="308" width="162" height="100" class="box-planned"/>
+  <text x="556" y="328" class="label">p4 · root-b</text>
+  <text x="556" y="346" class="sub">2 GiB · A/B Slot B</text>
+  <text x="556" y="363" class="sub">OTA atomic staging</text>
+  <text x="556" y="380" class="sub">Inactive pair</text>
+  <text x="556" y="397" class="sub">TUF target (Ph. 1-2)</text>
+
+  <rect x="718" y="308" width="154" height="100" class="box-planned"/>
+  <text x="728" y="328" class="label">p5 · verity-b</text>
+  <text x="728" y="346" class="sub">64 MiB · Tree B</text>
+  <text x="728" y="363" class="sub">Paired with root-b</text>
+  <text x="728" y="380" class="sub">UEFI 3-fail fallback</text>
+  <text x="728" y="397" class="sub">Planned Phase 1-2</text>
+
+  <rect x="882" y="308" width="160" height="100" class="box-signal"/>
+  <text x="892" y="328" class="label">p6 · state</text>
+  <text x="892" y="346" class="sub">382 MiB · R/W ext4</text>
+  <text x="892" y="363" class="sub">Mounted /var/lib/ibitus</text>
+  <text x="892" y="380" class="sub">Reboot-verified</text>
+  <text x="892" y="397" class="sub">LUKS2 PCR (Ph. 2)</text>
+</svg>

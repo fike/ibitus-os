@@ -136,6 +136,12 @@ html.ayu {
   --search-mark-bg: #0e2a36;
 }
 
+mark {
+  background-color: var(--search-mark-bg);
+  color: var(--fg);
+  padding: 0 0.15em;
+}
+
 #mdbook-theme-list li:has(#mdbook-theme-rust),
 #mdbook-theme-list li:has(#mdbook-theme-navy),
 #mdbook-theme-list li:has(#mdbook-theme-ayu),
@@ -235,6 +241,11 @@ th code {
 .ibitus-home-link:focus-visible {
   outline: 2px solid var(--links);
   outline-offset: 2px;
+}
+
+pre:focus-within > .buttons {
+  visibility: visible;
+  opacity: 1;
 }
 
 @media (max-width: 640px) {

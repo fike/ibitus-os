@@ -3,13 +3,14 @@
     <head>
         <!-- Book generated using mdBook -->
         <meta charset="UTF-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
         <title>IbitusOS Documentation</title>
         <meta name="robots" content="noindex">
 
 
         <!-- Custom HTML head -->
 
-        <meta name="description" content="">
+        <meta name="description" content="IbitusOS Diátaxis documentation: zero-root API-first server OS, Quatiara gRPC/WIT/Cedar contracts, QEMU/KVM PoC-1 bring-up, and security assurance.">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="theme-color" content="#ffffff">
 
@@ -20,15 +21,13 @@
         <link rel="stylesheet" href="css/print-9e4910d8.css" media="print">
 
         <!-- Fonts -->
-        <link rel="stylesheet" href="fonts/fonts-9644e21d.css">
-
-        <!-- Highlight.js Stylesheets -->
+<!-- Highlight.js Stylesheets -->
         <link rel="stylesheet" id="mdbook-highlight-css" href="highlight-493f70e1.css">
         <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="tomorrow-night-4c0ae647.css">
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="theme/ibitus-book-4c1aeb2a.css?v=4c1aeb2a0eb2">
+        <link rel="stylesheet" href="theme/ibitus-book-ee5a457d.css?v=ee5a457d5f06">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -36,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "searchindex-d44b1232.js";
+            window.path_to_searchindex_js = "searchindex-d56785c4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-80ed47a9.js"></script>
@@ -217,6 +216,7 @@
 <h1 id="quickstart-boot-ibitusos-poc-1-in-qemukvm"><a class="header" href="#quickstart-boot-ibitusos-poc-1-in-qemukvm">Quickstart: Boot IbitusOS PoC-1 in QEMU/KVM</a></h1>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <p>This tutorial walks through running the complete Phase 1 / PoC-1 pipeline on an Ubuntu <code>x86_64</code> host: compiling a hardened Linux <code>6.12.121</code> kernel, building <code>static-pie</code> <code>musl</code> binaries of <code>ipisd</code> and <code>oquenad</code>, packing a deterministic zero-shell EROFS + <code>dm-verity</code> root filesystem inside a signed Unified Kernel Image (UKI), booting it under QEMU/KVM + OVMF UEFI + <code>swtpm</code> TPM 2.0, and executing authenticated <code>ibctl</code> calls over post-quantum TLS 1.3 mTLS.</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="assets/boot-chain-immutable-ab.svg" alt="IbitusOS Measured Immutable Boot Chain and 5 GiB GPT A/B Layout"><span class="img-wrapper"><img src="assets/boot-chain-immutable-ab.svg" alt="IbitusOS Measured Immutable Boot Chain and 5 GiB GPT A/B Layout"></span></label></p>
 <h2 id="prerequisites"><a class="header" href="#prerequisites">Prerequisites</a></h2>
 <p>All four sibling repositories should sit under the same parent directory (<code>quatiara/</code>, <code>ibitus-os/</code>, <code>monangar/</code>, <code>boasaba/</code>), with <code>/dev/kvm</code> accessible and <code>rustup</code> installed:</p>
 <pre><code class="language-bash">sudo apt-get update &amp;&amp; sudo apt-get install -y --no-install-recommends \
@@ -249,7 +249,7 @@ PASS: All kernel KSPP, cmdline, A/B partition, and rootfs manifest checks succee
 </ol>
 <h2 id="observed-reference-output"><a class="header" href="#observed-reference-output">Observed Reference Output</a></h2>
 <p>A reference run measured on Linux <code>x86_64</code> produces output matching:</p>
-<pre><code class="language-text">PASS [PoC-1 JSON gates]: boot=6.182s (&lt;10s), kernel=6.12.121, tpm_ready=True, dm_verity_enforced=True, ipisd_rss=0.79 MiB (&lt;8 MiB), oquenad_pid=82, saga_id=01M9R8VDFQ19B5SFDN86WKM07G
+<pre><code class="language-text">PASS [PoC-1 JSON gates]: boot=6.211s (&lt;10s), kernel=6.12.121, tpm_ready=True, dm_verity_enforced=True, ipisd_rss=0.75 MiB (&lt;8 MiB), oquenad_pid=82, saga_id=01M9R8VDFQ19B5SFDN86WKM07G
 PASS [PoC-1 negative authz]: untrusted SPIFFE ID denied -&gt; ibctl error: gRPC error: code: 'The caller does not have permission to execute the specified operation', message: "SPIFFE principal 'spiffe://ibitus.internal/workload/untrusted' denied by Cedar policy"
 PASS [PoC-1 serial log]: clean PID 1 + oquenad boot with zero kernel panics.
 PASS: Full PoC-1 end-to-end functional test succeeded!
@@ -283,6 +283,7 @@ PASS: Full PoC-1 end-to-end functional test succeeded!
 <li><strong>Transport Authentication (<code>oquenad::tls</code>):</strong> Mandatory TLS 1.3 backed by <code>rustls</code> with the <code>aws_lc_rs</code> post-quantum key-exchange provider and strict client certificate verification (<code>WebPkiClientVerifier</code>).</li>
 <li><strong>Authorization (<code>oquenad::auth</code> + <code>quatiara::policy</code>):</strong> Extracts the peer’s single <code>spiffe://</code> Uniform Resource Identifier (URI) SAN via <code>x509-parser</code>, derives role attributes from the SPIFFE path, and evaluates Cedar default-deny policies (<code>default-deny.cedar</code>).</li>
 </ol>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="assets/authz-mtls-cedar-arond.svg" alt="IbitusOS PQ-mTLS Gateway, Cedar Default-Deny Engine, and arond Factotum Custody"><span class="img-wrapper"><img src="assets/authz-mtls-cedar-arond.svg" alt="IbitusOS PQ-mTLS Gateway, Cedar Default-Deny Engine, and arond Factotum Custody"></span></label></p>
 <h2 id="how-spiffe-role-mapping-works"><a class="header" href="#how-spiffe-role-mapping-works">How SPIFFE Role Mapping Works</a></h2>
 <p>In <code>quatiara/src/spiffe.rs</code>, <code>SpiffeId::parse</code> rejects malformed trust domains (<code>&gt; 255</code> bytes, empty, or non-lowercase characters), userinfo (<code>@</code>), query/fragment components, empty or <code>.</code>/<code>..</code> path segments, trailing slashes, and URIs exceeding <code>2048</code> bytes (while allowing bare trust-domain URIs with empty paths per the SPIFFE ID specification). Separately, <code>oquenad::tls::extract_spiffe_id</code> rejects client certificates with zero or multiple <code>spiffe://</code> URI SANs:</p>
 <div class="table-wrapper">
@@ -319,6 +320,7 @@ PASS: Full PoC-1 end-to-end functional test succeeded!
 <h1 id="how-to-build-reproducible-uki-erofs--dm-verity-images"><a class="header" href="#how-to-build-reproducible-uki-erofs--dm-verity-images">How to Build Reproducible UKI, EROFS &amp; dm-verity Images</a></h1>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <p><code>monangar</code> constructs IbitusOS disk images deterministically without requiring <code>sudo</code>, loopback block devices, interactive shells, or desktop/sound drivers.</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="assets/boot-chain-immutable-ab.svg" alt="IbitusOS Measured Immutable Boot Chain and 5 GiB GPT A/B Layout"><span class="img-wrapper"><img src="assets/boot-chain-immutable-ab.svg" alt="IbitusOS Measured Immutable Boot Chain and 5 GiB GPT A/B Layout"></span></label></p>
 <h2 id="1-hardened-linux-612-kspp-kernel"><a class="header" href="#1-hardened-linux-612-kspp-kernel">1. Hardened Linux 6.12+ KSPP Kernel</a></h2>
 <p><code>monangar/kernel/linux-6.12-kspp.config</code> applies Kernel Self Protection Project defaults on top of <code>x86_64_defconfig</code> via <code>scripts/build-kernel.sh</code>:</p>
 <ul>
@@ -420,6 +422,7 @@ shellcheck scripts/*.sh
 <h1 id="how-to-connect-external-orchestrators-via-boasaba"><a class="header" href="#how-to-connect-external-orchestrators-via-boasaba">How to Connect External Orchestrators via Boasaba</a></h1>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <p>In strict compliance with the <strong>Principle of Least Awareness</strong> (ADR-0001), node components in <code>ibitus-os</code> and <code>quatiara</code> know nothing about Kubernetes, Nomad, or cluster schedulers. Orchestrator integration lives solely in the sibling repository <code>boasaba</code>, which imports <strong>only</strong> <code>quatiara</code> (plus <code>serde</code> and <code>thiserror</code>) under <code>#![forbid(unsafe_code)]</code>.</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="assets/multi-tier-cotis-isolation.svg" alt="IbitusOS Fail-Closed Multi-Tier Cotis Admission and Isolation Architecture"><span class="img-wrapper"><img src="assets/multi-tier-cotis-isolation.svg" alt="IbitusOS Fail-Closed Multi-Tier Cotis Admission and Isolation Architecture"></span></label></p>
 <h2 id="fail-closed-runtimeclass-mapping-tiermappermap"><a class="header" href="#fail-closed-runtimeclass-mapping-tiermappermap">Fail-Closed <code>RuntimeClass</code> Mapping (<code>TierMapper::map</code>)</a></h2>
 <p><code>boasaba::TierMapper::map(&amp;RuntimeClassRequest)</code> enforces strict trust, <code>io_uring</code>, and storage durability boundaries before emitting a <code>quatiara::v0::AllocateCotisRequest</code>:</p>
 <div class="table-wrapper">
@@ -453,9 +456,9 @@ shellcheck scripts/*.sh
 <p>Before publishing or tagging any repository (<code>quatiara</code>, <code>ibitus-os</code>, <code>monangar</code>, <code>boasaba</code>), verify that all baseline governance artifacts and automated checks pass locally:</p>
 <ul>
 <li><strong>Legal &amp; Governance Files:</strong> <code>LICENSE</code> (<code>Apache-2.0</code>), <code>NOTICE</code>, <code>SECURITY.md</code>, <code>GOVERNANCE.md</code>, <code>CODE_OF_CONDUCT.md</code>, <code>CONTRIBUTING.md</code>, <code>CHANGELOG.md</code>, and <code>.github/CODEOWNERS</code>.</li>
-<li><strong>Supply-Chain &amp; Policy Manifests:</strong> <code>deny.toml</code> (Rust license/advisory allowlists in <code>quatiara</code>, <code>ibitus-os</code>, <code>boasaba</code>) and <code>uirapia.toml</code> (<code>fail_on = "medium"</code> across all four repositories).</li>
-<li><strong>Automated Steward &amp; Harness:</strong> Every repository includes <code>.agents/subagents/release-governance-steward.md</code> and <code>.agents/skills/oss-governance-and-release/SKILL.md</code>, projected cleanly via <code>./scripts/test-sync-agents.sh</code>.</li>
-<li><strong>DCO &amp; Verifiable Release Workflows:</strong> All repositories ship <code>.github/workflows/dco.yml</code>, <code>.github/workflows/ci.yml</code>, <code>.github/workflows/codeql.yml</code>, <code>.github/workflows/scorecard.yml</code>, and <code>.github/workflows/release.yml</code> with actions pinned to 40-character commit SHAs and minimal <code>permissions</code>.</li>
+<li><strong>Supply-Chain &amp; Policy Manifests:</strong> <code>deny.toml</code> (Rust license/advisory allowlists in <code>quatiara</code>, <code>ibitus-os</code>, <code>boasaba</code>), <code>uirapia.toml</code> (<code>fail_on = "medium"</code>, <code>git_history = "auto"</code>, and <code>[advisories]</code> across all four repositories), and <code>.uirapia-baseline.json</code> (OpenVEX v0.2.0 audited triage for transitive advisories in the three Rust repositories).</li>
+<li><strong>Automated Steward &amp; Harness:</strong> Every repository includes <code>.agents/subagents/release-governance-steward.md</code>, <code>.agents/subagents/uirapia-appsec-reviewer.md</code>, <code>.agents/skills/oss-governance-and-release/SKILL.md</code>, and the Uirapia v0.3.0 AppSec skills pack, projected cleanly via <code>./scripts/test-sync-agents.sh</code>.</li>
+<li><strong>DCO, AppSec SARIF &amp; Verifiable Release Workflows:</strong> All repositories ship <code>.github/workflows/dco.yml</code>, <code>.github/workflows/ci.yml</code> (including a dedicated <code>uirapia</code> <code>v0.3.0</code> job that syncs live OSV/EPSS/KEV data on Cargo workspaces and uploads SARIF 2.1.0 to GitHub Code Scanning), <code>.github/workflows/codeql.yml</code>, <code>.github/workflows/scorecard.yml</code>, and <code>.github/workflows/release.yml</code> (attaching CycloneDX 1.6 <code>.cdx.json</code> SBOMs alongside deterministic archives) with actions pinned to 40-character commit SHAs and minimal <code>permissions</code>.</li>
 </ul>
 <p>Run the unified pre-PR and pre-release gates per repository:</p>
 <pre><code class="language-bash"># In quatiara, ibitus-os, monangar, and boasaba:
@@ -502,11 +505,12 @@ shellcheck scripts/*.sh
 <p>Move validated <code>[Unreleased]</code> items into <code>## [X.Y.Z] - YYYY-MM-DD</code> in <code>CHANGELOG.md</code> and commit with <code>git commit -s</code>.</p>
 </li>
 <li>
-<p>Run the unified pre-release parity gate (validates <code>verify.sh --strict</code>, OpenSSF files, workflow pinning/injection, DCO commit history, relative links, SemVer/tag parity, coverage <code>&gt;= 80%</code>, SARIF 2.1.0 via <code>uirapia scan . --format sarif</code>, and CycloneDX 1.6 SBOM via <code>uirapia sbom</code> when <code>uirapia &gt;= 0.2.0</code> is installed):</p>
+<p>Run the unified pre-release parity gate (validates <code>verify.sh --strict</code>, OpenSSF files, workflow pinning/injection, DCO commit history, relative links, SemVer/tag parity, coverage <code>&gt;= 80%</code>, <code>uirapia &gt;= 0.3.0</code> SARIF 2.1.0 via <code>uirapia scan . --git-history=auto --format sarif</code>, <code>uirapia advisories status</code>, CycloneDX 1.6 <code>--with-vex</code> SBOM, and OpenVEX v0.2.0 triage):</p>
 <pre><code class="language-bash">./scripts/release-check.sh --tag v0.1.0
 </code></pre>
-<p>To inspect a standalone CycloneDX 1.6 SBOM directly (requires <code>uirapia &gt;= 0.2.0</code>):</p>
-<pre><code class="language-bash">uirapia sbom . --format cyclonedx --output .site-dist/sbom.cdx.json
+<p>To sync live OSV/EPSS/KEV advisories and inspect a standalone CycloneDX 1.6 SBOM with VEX directly (requires <code>uirapia &gt;= 0.3.0</code>):</p>
+<pre><code class="language-bash">uirapia advisories sync .
+uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json --output .site-dist/sbom.cdx.json
 </code></pre>
 </li>
 <li>
@@ -516,7 +520,7 @@ git push origin v0.1.0
 </code></pre>
 </li>
 <li>
-<p>Wait for <code>.github/workflows/release.yml</code> to publish the deterministic release archive, <code>SHA256SUMS.txt</code>, GitHub <strong>SLSA Build Provenance</strong> attestation, and keyless <strong>Sigstore Cosign</strong> bundle (<code>SHA256SUMS.txt.sigstore.json</code>, with automatic failover to Sigstore Rekor v2 + TSA). Verify downloaded artifacts locally:</p>
+<p>Wait for <code>.github/workflows/release.yml</code> to publish the deterministic release archive, CycloneDX 1.6 SBOM (<code>&lt;repo&gt;-vX.Y.Z.cdx.json</code>), <code>SHA256SUMS.txt</code>, GitHub <strong>SLSA Build Provenance</strong> attestation, and keyless <strong>Sigstore Cosign</strong> bundle (<code>SHA256SUMS.txt.sigstore.json</code>, with automatic failover to Sigstore Rekor v2 + TSA). Verify downloaded artifacts locally:</p>
 <pre><code class="language-bash">sha256sum -c SHA256SUMS.txt
 gh attestation verify SHA256SUMS.txt --repo fike/ibitus-os
 cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
@@ -541,8 +545,10 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
 <tr><td style="text-align: left"><code>--ca-cert &lt;PATH&gt;</code></td><td style="text-align: left"><code>IBITUS_CA_CERT</code></td><td style="text-align: left"><em>(required)</em></td><td style="text-align: left">PEM-encoded SPIFFE trust bundle CA certificate(s)</td></tr>
 <tr><td style="text-align: left"><code>--client-cert &lt;PATH&gt;</code></td><td style="text-align: left"><code>IBITUS_CLIENT_CERT</code></td><td style="text-align: left"><em>(required)</em></td><td style="text-align: left">PEM-encoded operator X.509-SVID certificate chain</td></tr>
 <tr><td style="text-align: left"><code>--client-key &lt;PATH&gt;</code></td><td style="text-align: left"><code>IBITUS_CLIENT_KEY</code></td><td style="text-align: left"><em>(required)</em></td><td style="text-align: left">PEM-encoded operator private key</td></tr>
-<tr><td style="text-align: left"><code>--server-name &lt;NAME&gt;</code></td><td style="text-align: left">—</td><td style="text-align: left"><code>localhost</code></td><td style="text-align: left">TLS Server Name Indication (SNI) verified against server leaf</td></tr>
-<tr><td style="text-align: left"><code>--output &lt;FMT&gt;</code></td><td style="text-align: left">—</td><td style="text-align: left"><code>table</code></td><td style="text-align: left">Output formatter: <code>table</code> or <code>json</code></td></tr>
+<tr><td style="text-align: left"><code>--server-name &lt;NAME&gt;</code></td><td style="text-align: left">—</td><td style="text-align: left"><em>(endpoint host, or <code>localhost</code> for UDS)</em></td><td style="text-align: left">Optional TLS Server Name Indication (SNI) verified against server leaf</td></tr>
+<tr><td style="text-align: left"><code>--trust-domain &lt;NAME&gt;</code></td><td style="text-align: left"><code>IBITUS_TRUST_DOMAIN</code></td><td style="text-align: left"><code>ibitus.internal</code></td><td style="text-align: left">Expected SPIFFE trust domain verifying <code>spiffe://&lt;trust_domain&gt;/system/oquenad</code></td></tr>
+<tr><td style="text-align: left"><code>-o, --output &lt;FMT&gt;</code></td><td style="text-align: left">—</td><td style="text-align: left"><code>table</code></td><td style="text-align: left">Output formatter: <code>table</code> or <code>json</code></td></tr>
+<tr><td style="text-align: left"><code>--timeout-secs &lt;SECS&gt;</code></td><td style="text-align: left">—</td><td style="text-align: left"><code>30</code></td><td style="text-align: left">Per-RPC deadline in seconds (floor <code>3600</code> for streaming subcommands)</td></tr>
 </tbody>
 </table>
 </div>
@@ -565,10 +571,10 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
 <tr><td style="text-align: left"><code>ibctl pisasu rollback [--reason &lt;STR&gt;]</code></td><td style="text-align: left"><code>PisasuService/RollbackUpdate</code></td><td style="text-align: left"><code>restored_slot</code>, <code>saga_id</code></td></tr>
 <tr><td style="text-align: left"><code>ibctl pisasu saga --id &lt;ULID&gt;</code></td><td style="text-align: left"><code>PisasuService/GetSagaStatus</code></td><td style="text-align: left"><code>saga_id</code>, <code>state</code>, <code>completed_steps</code></td></tr>
 <tr><td style="text-align: left"><code>ibctl storage {status,volumes,create-volume,delete-volume,images,pull-image,prune-images}</code></td><td style="text-align: left"><code>StorageService/*</code></td><td style="text-align: left"><code>statvfs</code>/mountinfo posture, volumes, image digest registry</td></tr>
-<tr><td style="text-align: left"><code>ibctl pisan {interfaces,configure,wireguard-peer,mesh,stats}</code></td><td style="text-align: left"><code>PisanService/*</code></td><td style="text-align: left">Sysfs/<code>NETLINK_ROUTE</code> interfaces, MTU/CIDR mutations, WireGuard peer persistence, <code>/proc/net/dev</code> counters</td></tr>
-<tr><td style="text-align: left"><code>ibctl aron {status,bundle,clock,mint-jwt}</code></td><td style="text-align: left"><code>AronService/*</code></td><td style="text-align: left"><code>/dev/tpmrm0</code> CRB manufacturer status, trust bundle metadata, clock skew gate, ES256 Factotum JWT-SVID</td></tr>
-<tr><td style="text-align: left"><code>ibctl cotis {allocate,start,stop,freeze,thaw,free,get,list,hotplug,debug}</code></td><td style="text-align: left"><code>CotisService/*</code></td><td style="text-align: left">Multi-tier Cotis lifecycle (<code>oci</code>, <code>microvm-ephemeral</code>, <code>microvm-stateful</code>, <code>wasi</code>), live cgroup hotplug, bounded-TTL (<code>1..=900s</code>) Debug Cotes</td></tr>
-<tr><td style="text-align: left"><code>ibctl inspect {processes,cgroup,kmsg,lsm,bundle}</code></td><td style="text-align: left"><code>InspectService/*</code></td><td style="text-align: left"><code>/proc</code> table, cgroup v2 stats, <code>/dev/kmsg</code>, Cedar/LSM JSONL events, redacted POSIX <code>ustar</code> support bundle <code>.tar</code></td></tr>
+<tr><td style="text-align: left"><code>ibctl pisan {interfaces,configure,wireguard-peer,mesh,stats}</code></td><td style="text-align: left"><code>PisanService/*</code></td><td style="text-align: left">Sysfs/<code>NETLINK_ROUTE</code> interfaces, MTU/CIDR mutations, WireGuard peers (<code>--peer-endpoint</code>), <code>/proc/net/dev</code> stats</td></tr>
+<tr><td style="text-align: left"><code>ibctl aron {status,bundle,clock,mint-jwt}</code></td><td style="text-align: left"><code>AronService/*</code></td><td style="text-align: left"><code>/dev/tpmrm0</code> CRB status, trust bundle (<code>--bundle-trust-domain</code>), clock skew gate, ES256 Factotum JWT-SVID</td></tr>
+<tr><td style="text-align: left"><code>ibctl cotis {allocate,start,stop,freeze,thaw,free,get,list,snapshot,restore,hotplug,debug}</code></td><td style="text-align: left"><code>CotisService/*</code></td><td style="text-align: left">Multi-tier Cotis lifecycle (<code>oci</code>, <code>microvm-*</code>, <code>wasi</code>), snapshots/restore (ADR-0006), hotplug, <code>&lt;= 900s</code> Debug Cotes</td></tr>
+<tr><td style="text-align: left"><code>ibctl inspect {processes,cgroup,kmsg,lsm,capture,bundle}</code></td><td style="text-align: left"><code>InspectService/*</code></td><td style="text-align: left"><code>/proc</code> table, cgroup v2 stats, live <code>--follow</code> <code>/dev/kmsg</code>, Cedar/LSM JSONL events, packet capture, <code>0600</code> redacted <code>ustar</code> <code>.tar</code></td></tr>
 </tbody>
 </table>
 </div>
@@ -633,6 +639,7 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
 <hr>
 <h2 id="compartmentalized-system-cotes-dogfood-mvp"><a class="header" href="#compartmentalized-system-cotes-dogfood-mvp">Compartmentalized System Cotes (Dogfood MVP)</a></h2>
 <p>Each daemon runs in its own <code>/sys/fs/cgroup/system/&lt;name&gt;</code> cgroup v2 leaf under <code>#![forbid(unsafe_code)]</code>, listening on a UDS consumed by <code>oquenad</code>:</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="assets/tecus-saga-and-zero-ssh-debug.svg" alt="IbitusOS Durable tecus Saga Recovery and Zero-SSH Diagnostics Pipeline"><span class="img-wrapper"><img src="assets/tecus-saga-and-zero-ssh-debug.svg" alt="IbitusOS Durable tecus Saga Recovery and Zero-SSH Diagnostics Pipeline"></span></label></p>
 <ul>
 <li><strong><code>pisasud</code></strong>: <code>--uds /run/ibitus/pisasud.sock</code>, <code>--state-dir /var/lib/ibitus</code>, <code>--os-version &lt;STR&gt;</code>, <code>--verity-root-hash &lt;HEX&gt;</code> — persists slot state, volumes, and image records across warm reboots.</li>
 <li><strong><code>arond</code></strong>: <code>--uds /run/ibitus/arond.sock</code>, <code>--tpmrm /dev/tpmrm0</code>, <code>--ca-cert &lt;PEM&gt;</code>, <code>--state-dir /var/lib/ibitus</code>, <code>--trust-domain ibitus.internal</code>, <code>--node-id ibitus-node-01</code>, <code>--spire-endpoint &lt;URL&gt;</code>, <code>--simulated-skew-micros 0</code> — executes CRB commands against TPM 2.0 and mints ES256 Factotum JWT-SVIDs using a <code>0600</code> private key.</li>
@@ -650,6 +657,7 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
 <h1 id="quatiara-contracts-wit-world-cedar-schema--tecus-wal"><a class="header" href="#quatiara-contracts-wit-world-cedar-schema--tecus-wal">Quatiara Contracts, WIT World, Cedar Schema &amp; Tecus WAL</a></h1>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <p><strong>Quatiara</strong> (<code>../quatiara</code>) acts as the stable architectural boundary between IbitusOS’s kernel/userspace substrate and external control planes.</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="assets/four-repo-topology.svg" alt="IbitusOS Four-Repository Architecture and Least-Awareness Boundaries"><span class="img-wrapper"><img src="assets/four-repo-topology.svg" alt="IbitusOS Four-Repository Architecture and Least-Awareness Boundaries"></span></label></p>
 <h2 id="1-node-sovereign-grpc-contracts-protoibitusv0"><a class="header" href="#1-node-sovereign-grpc-contracts-protoibitusv0">1. Node-Sovereign gRPC Contracts (<code>proto/ibitus/v0/</code>)</a></h2>
 <p>All RPC contracts obey the <strong>Principle of Least Awareness</strong>: every message models local node hardware, Cotes, networking, observability, storage, or atomic A/B slots — never multi-node cluster schedulers.</p>
 <div class="table-wrapper">
@@ -685,6 +693,7 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
 <li><strong>Actions:</strong> <code>NodeRead</code>, <code>NodeAdmin</code>, <code>AronRead</code>, <code>AronMintJwt</code>, <code>PisanManage</code>, <code>InspectRead</code>, <code>PisasuRead</code>, <code>PisasuUpdate</code>, <code>StorageManage</code>, <code>CotisManage</code>, <code>CotisDebug</code>.</li>
 </ul>
 <h2 id="4-tecus-durable-wal-cratestecus-schema_version--1"><a class="header" href="#4-tecus-durable-wal-cratestecus-schema_version--1">4. <code>tecus</code> Durable WAL (<code>crates/tecus</code>, <code>SCHEMA_VERSION = 1</code>)</a></h2>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="assets/tecus-saga-and-zero-ssh-debug.svg" alt="IbitusOS Durable tecus Saga Recovery and Zero-SSH Diagnostics Pipeline"><span class="img-wrapper"><img src="assets/tecus-saga-and-zero-ssh-debug.svg" alt="IbitusOS Durable tecus Saga Recovery and Zero-SSH Diagnostics Pipeline"></span></label></p>
 <ul>
 <li>Sortable ULID <code>SagaId</code> identifiers.</li>
 <li>Append-only JSON Lines events flushed via <code>File::sync_data()</code>: <code>Started</code>, <code>StepSucceeded</code>, <code>StepFailed</code>, <code>CompensateSucceeded</code>, <code>CompensateFailed</code>, <code>Finished</code>.</li>
@@ -695,6 +704,7 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
 <h1 id="repository-topology--old-tupi-taxonomy"><a class="header" href="#repository-topology--old-tupi-taxonomy">Repository Topology &amp; Old Tupi Taxonomy</a></h1>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <h2 id="four-repository-topology-adr-0001"><a class="header" href="#four-repository-topology-adr-0001">Four-Repository Topology (ADR-0001)</a></h2>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="assets/four-repo-topology.svg" alt="IbitusOS Four-Repository Architecture and Least-Awareness Boundaries"><span class="img-wrapper"><img src="assets/four-repo-topology.svg" alt="IbitusOS Four-Repository Architecture and Least-Awareness Boundaries"></span></label></p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -800,6 +810,7 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
 <li><strong>Empirically Tiered POSIX Conciliation (<code>ocad</code>):</strong> Avoid forcing hostile multi-tenant code into shared kernels or forcing first-party low-CPU workloads into hypervisors. <code>ocad</code> enforces fail-closed <code>CotisSpec</code> validation (<code>policy.rs</code>) and Tier 1 OCI namespace/no-new-privs/cgroup v2 execution (<code>trampoline.rs</code>) with bounded-TTL Debug Cotes today in the Dogfood MVP alongside <code>quatiara</code> and <code>boasaba::TierMapper</code>/<code>BoasabaClient</code>. Hardware <strong>Tier 2A Firecracker</strong>, <strong>Tier 2B Cloud Hypervisor</strong>, and <strong>Tier 3 WASI 0.3</strong> runtime engines remain <strong>Planned (Phases 2–3)</strong>.</li>
 <li><strong>Programmatic Control Without Host Interpreters (<code>ibctl</code>, SDKs, <code>tecus</code>):</strong> Unlike embedding Deno in PID 1 on the node, IbitusOS bans script runtimes from the host EROFS image. Typed CLIs (<code>ibctl</code>) and external SDKs drive <code>oquenad</code> over PQ-mTLS backed by durable <code>tecus</code> compensation sagas.</li>
 </ol>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="assets/multi-tier-cotis-isolation.svg" alt="IbitusOS Fail-Closed Multi-Tier Cotis Admission and Isolation Architecture"><span class="img-wrapper"><img src="assets/multi-tier-cotis-isolation.svg" alt="IbitusOS Fail-Closed Multi-Tier Cotis Admission and Isolation Architecture"></span></label></p>
 <h2 id="two-horizon-kernel-strategy-h1"><a class="header" href="#two-horizon-kernel-strategy-h1">Two-Horizon Kernel Strategy (H1)</a></h2>
 <ul>
 <li><strong>Horizon 1 (Production Foundation — Verified in PoC-1):</strong> Anchored on hardened Linux <code>6.12+</code> LTS (KSPP profile, <code>lockdown=integrity</code>, <code>kernel.io_uring_disabled=2</code>, pure cgroup v2 without v1) because pure microkernels (<code>seL4</code>/<code>LionsOS</code> static embedded topology, <code>Zircon</code>/<code>Starnix</code> translation overhead, <code>Redox</code> IPC/KVM maturity) do not yet sustain high-density multi-tenant datacenter orchestration.</li>
@@ -889,6 +900,7 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
 <h1 id="stride-threat-model--root-elimination-controls"><a class="header" href="#stride-threat-model--root-elimination-controls">STRIDE Threat Model &amp; Root-Elimination Controls</a></h1>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <p>Canonical threat definitions live in <code>quatiara/docs/security/threat-model.md</code>. This reference summarizes the trust boundaries and active defense-in-depth mitigations applied across the host kernel, userspace Cotes, and external bridges.</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="assets/authz-mtls-cedar-arond.svg" alt="IbitusOS PQ-mTLS Gateway, Cedar Default-Deny Engine, and arond Factotum Custody"><span class="img-wrapper"><img src="assets/authz-mtls-cedar-arond.svg" alt="IbitusOS PQ-mTLS Gateway, Cedar Default-Deny Engine, and arond Factotum Custody"></span></label></p>
 <h2 id="trust-boundaries"><a class="header" href="#trust-boundaries">Trust Boundaries</a></h2>
 <ol>
 <li><strong>Hardware &amp; Boot Root (<code>UEFI</code> + <code>TPM 2.0</code> + <code>UKI</code>):</strong> Signed UKI embeds an immutable <code>.cmdline</code> ignoring external bootloader overrides; sections measure into TPM PCR 11/12 (with encrypted LUKS2 <code>/state</code> partition PCR policies planned for full fleet deployment).</li>
@@ -945,7 +957,7 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
 <h2 id="context"><a class="header" href="#context">Context</a></h2>
 <p>IbitusOS spans four coordinated repositories (<code>quatiara</code>, <code>ibitus-os</code>, <code>monangar</code>, and <code>boasaba</code>) with strict zero-shell, Rust memory-safety (<code>#![forbid(unsafe_code)]</code>), and supply-chain verification rules (<code>uirapia</code>, <code>cargo-deny</code>, <code>cargo-mutants</code>, OpenSSF Scorecard). Publishing project documentation requires both:</p>
 <ol>
-<li><strong>Dual-Mode Experience (<code>Persuade</code> + <code>Read</code>):</strong> Visitors evaluating IbitusOS need an immediate architectural landing bench showing verified PoC-1 latency/memory numbers (<code>6.182 s</code> cold boot, <code>0.79 MiB</code> PID 1 RSS, PQ-TLS 1.3 mTLS + Cedar PEP), while engineers adopting or contributing need a searchable <strong>Diátaxis</strong> portal (<code>tutorials/</code>, <code>how-to/</code>, <code>reference/</code>, <code>explanation/</code>, <code>security/</code>, <code>adr/</code>).</li>
+<li><strong>Dual-Mode Experience (<code>Persuade</code> + <code>Read</code>):</strong> Visitors evaluating IbitusOS need an immediate architectural landing bench showing verified PoC-1/Dogfood latency and memory numbers (<code>6.211 s</code> PoC-1 / <code>6.163 s</code> Dogfood cold boot, <code>0.75–0.79 MiB</code> PID 1 RSS, PQ-TLS 1.3 mTLS + Cedar PEP), while engineers adopting or contributing need a searchable <strong>Diátaxis</strong> portal (<code>tutorials/</code>, <code>how-to/</code>, <code>reference/</code>, <code>explanation/</code>, <code>security/</code>, <code>adr/</code>).</li>
 <li><strong>Supply-Chain &amp; Zero-Duplication Discipline:</strong> Introducing Node.js documentation frameworks (<code>Docusaurus</code>, <code>VitePress</code>, <code>Astro</code>) or external runtime CDNs would add hundreds of transitive dependencies and conflict with the minimal zero-bloat engineering philosophy of IbitusOS.</li>
 </ol>
 <h2 id="considered-alternatives"><a class="header" href="#considered-alternatives">Considered Alternatives</a></h2>
@@ -1024,7 +1036,7 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
         <script src="book-609e4cb8.js"></script>
 
         <!-- Custom JS scripts -->
-        <script src="theme/ibitus-book-81ebac82.js?v=81ebac82f63b"></script>
+        <script src="theme/ibitus-book-e9df829e.js?v=e9df829e9ee3"></script>
 
         <script>
         window.addEventListener('load', function() {

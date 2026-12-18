@@ -3,12 +3,13 @@
     <head>
         <!-- Book generated using mdBook -->
         <meta charset="UTF-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
         <title>Quatiara Contracts, WIT, Cedar &amp; Tecus WAL - IbitusOS Documentation</title>
 
 
         <!-- Custom HTML head -->
 
-        <meta name="description" content="">
+        <meta name="description" content="IbitusOS Diátaxis documentation: zero-root API-first server OS, Quatiara gRPC/WIT/Cedar contracts, QEMU/KVM PoC-1 bring-up, and security assurance.">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="theme-color" content="#ffffff">
 
@@ -19,15 +20,13 @@
         <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
 
         <!-- Fonts -->
-        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
-
-        <!-- Highlight.js Stylesheets -->
+<!-- Highlight.js Stylesheets -->
         <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
         <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
         <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
-        <link rel="stylesheet" href="../theme/ibitus-book-4c1aeb2a.css?v=4c1aeb2a0eb2">
+        <link rel="stylesheet" href="../theme/ibitus-book-ee5a457d.css?v=ee5a457d5f06">
 
 
         <!-- Provide site root and default themes to javascript -->
@@ -35,7 +34,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-d44b1232.js";
+            window.path_to_searchindex_js = "../searchindex-d56785c4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-80ed47a9.js"></script>
@@ -183,6 +182,7 @@
                         <h1 id="quatiara-contracts-wit-world-cedar-schema--tecus-wal"><a class="header" href="#quatiara-contracts-wit-world-cedar-schema--tecus-wal">Quatiara Contracts, WIT World, Cedar Schema &amp; Tecus WAL</a></h1>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <p><strong>Quatiara</strong> (<code>../quatiara</code>) acts as the stable architectural boundary between IbitusOS’s kernel/userspace substrate and external control planes.</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/four-repo-topology.svg" alt="IbitusOS Four-Repository Architecture and Least-Awareness Boundaries"><span class="img-wrapper"><img src="../assets/four-repo-topology.svg" alt="IbitusOS Four-Repository Architecture and Least-Awareness Boundaries"></span></label></p>
 <h2 id="1-node-sovereign-grpc-contracts-protoibitusv0"><a class="header" href="#1-node-sovereign-grpc-contracts-protoibitusv0">1. Node-Sovereign gRPC Contracts (<code>proto/ibitus/v0/</code>)</a></h2>
 <p>All RPC contracts obey the <strong>Principle of Least Awareness</strong>: every message models local node hardware, Cotes, networking, observability, storage, or atomic A/B slots — never multi-node cluster schedulers.</p>
 <div class="table-wrapper">
@@ -218,6 +218,7 @@
 <li><strong>Actions:</strong> <code>NodeRead</code>, <code>NodeAdmin</code>, <code>AronRead</code>, <code>AronMintJwt</code>, <code>PisanManage</code>, <code>InspectRead</code>, <code>PisasuRead</code>, <code>PisasuUpdate</code>, <code>StorageManage</code>, <code>CotisManage</code>, <code>CotisDebug</code>.</li>
 </ul>
 <h2 id="4-tecus-durable-wal-cratestecus-schema_version--1"><a class="header" href="#4-tecus-durable-wal-cratestecus-schema_version--1">4. <code>tecus</code> Durable WAL (<code>crates/tecus</code>, <code>SCHEMA_VERSION = 1</code>)</a></h2>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/tecus-saga-and-zero-ssh-debug.svg" alt="IbitusOS Durable tecus Saga Recovery and Zero-SSH Diagnostics Pipeline"><span class="img-wrapper"><img src="../assets/tecus-saga-and-zero-ssh-debug.svg" alt="IbitusOS Durable tecus Saga Recovery and Zero-SSH Diagnostics Pipeline"></span></label></p>
 <ul>
 <li>Sortable ULID <code>SagaId</code> identifiers.</li>
 <li>Append-only JSON Lines events flushed via <code>File::sync_data()</code>: <code>Started</code>, <code>StepSucceeded</code>, <code>StepFailed</code>, <code>CompensateSucceeded</code>, <code>CompensateFailed</code>, <code>Finished</code>.</li>
@@ -276,7 +277,7 @@
         <script src="../book-609e4cb8.js"></script>
 
         <!-- Custom JS scripts -->
-        <script src="../theme/ibitus-book-81ebac82.js?v=81ebac82f63b"></script>
+        <script src="../theme/ibitus-book-e9df829e.js?v=e9df829e9ee3"></script>
 
 
 
