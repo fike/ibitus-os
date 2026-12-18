@@ -17,7 +17,7 @@ env:
 
 jobs:
   verify:
-    name: Verify Workspace (`tecus`, `ipisd`, `oquenad`, `ibctl`)
+    name: Verify Workspace & Portal (`ipisd`, 6 System Cotes, `ibctl`)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -35,10 +35,15 @@ jobs:
           path: quatiara
           persist-credentials: false
 
-      - name: Install protoc and cmake
+      - name: Install protoc, cmake, and shellcheck
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake
+          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake shellcheck
+
+      - name: Setup mdBook
+        uses: peaceiris/actions-mdbook@ee69d230fe19748b7abf22df32acaa93833fad08 # v2
+        with:
+          mdbook-version: "0.5.4"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -50,38 +55,9 @@ jobs:
         with:
           tool: cargo-llvm-cov,cargo-deny
 
-      - name: Check shell scripts and multi-agent harness parity
+      - name: Run unified verification gates
         working-directory: ibitus-os
-        run: |
-          shellcheck scripts/bootstrap-github-repos.sh scripts/build-site.sh scripts/release-check.sh scripts/sync-agents.sh scripts/test-sync-agents.sh scripts/verify.sh
-          ./scripts/bootstrap-github-repos.sh --help >/dev/null
-          ./scripts/test-sync-agents.sh
-
-      - name: Check formatting
-        working-directory: ibitus-os
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy
-        working-directory: ibitus-os
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Check fuzz targets compile cleanly
-        working-directory: ibitus-os
-        run: cargo clippy --manifest-path fuzz/Cargo.toml --bins -- -D warnings
-
-      - name: Run locked workspace tests
-        working-directory: ibitus-os
-        run: cargo test --workspace --locked
-
-      - name: Supply-chain and license check
-        working-directory: ibitus-os
-        run: cargo deny check
-
-      - name: Verify rustdoc builds without warnings
-        working-directory: ibitus-os
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps
+        run: ./scripts/verify.sh
 
       - name: Enforce >= 80% statement coverage
         working-directory: ibitus-os

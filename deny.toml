@@ -7,6 +7,13 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    # Transitive-only via `quatiara` `policy` feature (`cedar-policy-core 4.15.0`);
+    # no upstream non-chrono upgrade exists yet.
+    "RUSTSEC-2026-0543",
+]
 
 [licenses]
 version = 2
@@ -25,6 +32,10 @@ allow = [
     "CDLA-Permissive-2.0",
     "OpenSSL",
     "Unlicense",
+]
+exceptions = [
+    # Fuzzing-only harness dependency (`fuzz/Cargo.toml`); never compiled into release crates.
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
 ]
 
 [bans]

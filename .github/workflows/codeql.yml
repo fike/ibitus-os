@@ -25,19 +25,44 @@ jobs:
         include:
           - language: actions
             build-mode: none
+            source-root: .
           - language: rust
             build-mode: none
+            source-root: ibitus-os
     steps:
-      - name: Checkout repository
+      - name: Checkout ibitus-os (actions)
+        if: matrix.language == 'actions'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Checkout ibitus-os (rust)
+        if: matrix.language == 'rust'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ibitus-os
+          persist-credentials: false
+
+      - name: Checkout sibling quatiara contracts
+        if: matrix.language == 'rust'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fike/quatiara
+          path: quatiara
+          persist-credentials: false
+
+      - name: Install protoc and cmake
+        if: matrix.language == 'rust'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
+          source-root: ${{ matrix.source-root }}
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

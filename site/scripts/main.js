@@ -12,6 +12,7 @@ function initSiteNav() {
 
   const hasNativePopover = Object.hasOwn(HTMLElement.prototype, "popover");
   let lastMeasuredWidth = 0;
+  let isMeasuring = false;
 
   function isMenuOpen() {
     if (hasNativePopover && typeof menu.matches === "function") {
@@ -50,20 +51,23 @@ function initSiteNav() {
   }
 
   function syncLayout() {
+    if (isMeasuring) return;
     const isCurrentlyWide = header.classList.contains("is-wide");
     const currentWidth = header.getBoundingClientRect().width;
     if (!isCurrentlyWide && currentWidth <= lastMeasuredWidth && lastMeasuredWidth > 0) {
       return;
     }
 
+    isMeasuring = true;
     const wasOpen = !isCurrentlyWide && isMenuOpen();
+    if (wasOpen) closeMenu();
+    menu.removeAttribute("popover");
 
     header.classList.add("is-measuring", "is-wide");
     const fits = inner.scrollWidth <= inner.clientWidth;
     lastMeasuredWidth = currentWidth;
 
     if (fits) {
-      menu.removeAttribute("popover");
       menu.classList.remove(":popover-open");
       if (menuBtn) menuBtn.setAttribute("aria-expanded", "false");
     } else {
@@ -75,6 +79,7 @@ function initSiteNav() {
         menuBtn.setAttribute("aria-expanded", "false");
       }
     }
+    isMeasuring = false;
 
     requestAnimationFrame(() => {
       header.classList.remove("is-measuring");
@@ -131,22 +136,44 @@ function initSiteNav() {
       if (sec) sectionMap.set(sec, link);
     }
     if (sectionMap.size > 0) {
+      const visibleSections = new Set();
+      const orderedSections = Array.from(sectionMap.keys());
+      const updateScrollSpy = () => {
+        if (window.scrollY < 80 && visibleSections.size === 0) {
+          for (const link of sectionLinks) link.removeAttribute("aria-current");
+          return;
+        }
+        const activeSec = orderedSections.find((sec) => visibleSections.has(sec));
+        const activeLink = activeSec ? sectionMap.get(activeSec) : null;
+        for (const link of sectionLinks) {
+          if (link === activeLink) link.setAttribute("aria-current", "location");
+          else link.removeAttribute("aria-current");
+        }
+      };
+
       const secObserver = new IntersectionObserver(
         (entries) => {
           for (const entry of entries) {
-            if (!entry.isIntersecting) continue;
-            const activeLink = sectionMap.get(entry.target);
-            for (const link of sectionLinks) {
-              if (link === activeLink) link.setAttribute("aria-current", "location");
-              else link.removeAttribute("aria-current");
-            }
+            if (entry.isIntersecting) visibleSections.add(entry.target);
+            else visibleSections.delete(entry.target);
           }
+          updateScrollSpy();
         },
         { rootMargin: "-25% 0px -65% 0px", threshold: 0 },
       );
-      for (const sec of sectionMap.keys()) {
+      for (const sec of orderedSections) {
         secObserver.observe(sec);
       }
+      window.addEventListener(
+        "scroll",
+        () => {
+          if (window.scrollY < 80) {
+            visibleSections.clear();
+            updateScrollSpy();
+          }
+        },
+        { passive: true },
+      );
     }
   }
 }
@@ -189,7 +216,7 @@ function initThemeToggle() {
         // Ignore storage errors in restricted contexts.
       }
       meta.setAttribute("content", "light dark");
-      syncMdbookStorage(target);
+      syncMdbookStorage(null);
     } else {
       try {
         localStorage.setItem("color-scheme", target);
@@ -264,8 +291,8 @@ function initWorkflowTabs() {
       const idx = tabs.indexOf(tab);
       if (idx === -1) return;
       let nextIdx = -1;
-      if (event.key === "ArrowRight" || event.key === "ArrowDown") nextIdx = (idx + 1) % tabs.length;
-      else if (event.key === "ArrowLeft" || event.key === "ArrowUp") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      if (event.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+      else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
       else if (event.key === "Home") nextIdx = 0;
       else if (event.key === "End") nextIdx = tabs.length - 1;
       if (nextIdx !== -1) {

@@ -22,6 +22,32 @@
     document.getElementById("mdbook-theme-list") ||
     document.getElementById("theme-list");
 
+  // Migrate removed mdBook stock theme IDs (`rust`, `navy`, `ayu`) before pruning their controls
+  // so `#mdbook-theme-toggle` never queries a removed element and crashes on `.focus()`.
+  try {
+    const storedTheme = localStorage.getItem("mdbook-theme");
+    if (storedTheme === "rust" || html.classList.contains("rust")) {
+      applyMdbookTheme("light");
+      const lightBtn =
+        document.getElementById("mdbook-theme-light") ||
+        document.getElementById("light");
+      if (lightBtn instanceof HTMLElement) lightBtn.click();
+    } else if (
+      storedTheme === "navy" ||
+      storedTheme === "ayu" ||
+      html.classList.contains("navy") ||
+      html.classList.contains("ayu")
+    ) {
+      applyMdbookTheme("coal");
+      const coalBtn =
+        document.getElementById("mdbook-theme-coal") ||
+        document.getElementById("coal");
+      if (coalBtn instanceof HTMLElement) coalBtn.click();
+    }
+  } catch {
+    // Ignore restricted storage contexts.
+  }
+
   try {
     const landingScheme = localStorage.getItem("color-scheme");
     if (landingScheme === "light" || landingScheme === "dark") {
@@ -90,14 +116,57 @@
   rightButtons.prepend(link);
 })();
 
-(function initDocChartZoom() {
+(function initDocChartZoomAndThemeSync() {
+  const html = document.documentElement;
   const rawImages = document.querySelectorAll(
-    '#mdbook-content main img[src$=".svg"], #content main img[src$=".svg"]',
+    '#mdbook-content main img[src*=".svg"], #content main img[src*=".svg"]',
   );
-  const images = Array.from(rawImages).filter((img) => !img.closest(".img-wrapper"));
+  const allSvgImages = Array.from(rawImages);
+  const images = allSvgImages.filter((img) => !img.closest(".img-wrapper"));
+
+  let activeImage = null;
+  let dialog = null;
+  let zoomImg = null;
+  let rawLink = null;
+
+  function themedVariantUrl(rawSrc, isDark) {
+    const base = rawSrc.replace(/\.(?:dark|light)\.svg(?=[?#]|$)/, ".svg");
+    const suffix = isDark ? ".dark.svg" : ".light.svg";
+    return base.replace(/\.svg(?=[?#]|$)/, suffix);
+  }
+
+  function syncThemedDiagrams() {
+    const isDark =
+      html.classList.contains("coal") ||
+      html.classList.contains("navy") ||
+      html.classList.contains("ayu");
+    for (const img of allSvgImages) {
+      const currentAttr = img.getAttribute("src") || "";
+      if (!img.dataset.baseSvg) {
+        img.dataset.baseSvg = currentAttr.replace(/\.(?:dark|light)\.svg(?=[?#]|$)/, ".svg");
+      }
+      const nextSrc = themedVariantUrl(img.dataset.baseSvg, isDark);
+      if (currentAttr !== nextSrc) {
+        img.setAttribute("src", nextSrc);
+      }
+    }
+    if (dialog && dialog.open && activeImage && zoomImg && rawLink) {
+      zoomImg.src = activeImage.currentSrc || activeImage.src;
+      rawLink.href = activeImage.getAttribute("src") || activeImage.src;
+    }
+  }
+
+  syncThemedDiagrams();
+  if (typeof MutationObserver === "function") {
+    new MutationObserver(() => syncThemedDiagrams()).observe(html, {
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+  }
+
   if (images.length === 0) return;
 
-  const dialog = document.createElement("dialog");
+  dialog = document.createElement("dialog");
   dialog.className = "ibitus-zoom-dialog";
   dialog.setAttribute("closedby", "any");
   dialog.setAttribute("aria-labelledby", "ibitus-zoom-title");
@@ -119,10 +188,10 @@
   scaleBtn.setAttribute("aria-pressed", "false");
   scaleBtn.textContent = "150% Detail";
 
-  const rawLink = document.createElement("a");
+  rawLink = document.createElement("a");
   rawLink.className = "ibitus-zoom-btn";
   rawLink.target = "_blank";
-  rawLink.rel = "noopener";
+  rawLink.rel = "noopener noreferrer";
   rawLink.textContent = "Open SVG";
 
   const closeForm = document.createElement("form");
@@ -145,7 +214,7 @@
   stage.setAttribute("role", "region");
   stage.setAttribute("aria-labelledby", "ibitus-zoom-title");
 
-  const zoomImg = document.createElement("img");
+  zoomImg = document.createElement("img");
   zoomImg.className = "ibitus-zoom-img";
   zoomImg.alt = "";
   stage.append(zoomImg);
@@ -170,6 +239,7 @@
   }
 
   function openImage(img, invoker) {
+    activeImage = img;
     const label = (img.getAttribute("alt") || "Architecture Diagram").trim();
     titleEl.textContent = label;
     zoomImg.src = img.currentSrc || img.src;
@@ -212,11 +282,36 @@
     const parent = anchorNode.parentNode;
     if (!parent) continue;
 
-    parent.insertBefore(figure, anchorNode);
-    trigger.append(img);
-    figure.append(trigger, caption);
-    if (checkboxWrapper) {
-      checkboxWrapper.remove();
+    if (parent.tagName === "P") {
+      const hasOtherContent = Array.from(parent.childNodes).some((node) => {
+        if (node === anchorNode) return false;
+        if (node.nodeType === Node.TEXT_NODE) {
+          return (node.textContent || "").trim().length > 0;
+        }
+        return true;
+      });
+      const pParent = parent.parentNode;
+      if (!pParent) continue;
+      if (!hasOtherContent) {
+        pParent.insertBefore(figure, parent);
+        trigger.append(img);
+        figure.append(trigger, caption);
+        parent.remove();
+      } else {
+        pParent.insertBefore(figure, parent.nextSibling);
+        trigger.append(img);
+        figure.append(trigger, caption);
+        if (checkboxWrapper) {
+          checkboxWrapper.remove();
+        }
+      }
+    } else {
+      parent.insertBefore(figure, anchorNode);
+      trigger.append(img);
+      figure.append(trigger, caption);
+      if (checkboxWrapper) {
+        checkboxWrapper.remove();
+      }
     }
 
     trigger.addEventListener("click", () => openImage(img, trigger));
@@ -232,6 +327,7 @@
 
   dialog.addEventListener("close", () => {
     dialog.returnValue = "";
+    activeImage = null;
     setMagnified(false);
   });
 

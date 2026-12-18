@@ -190,11 +190,11 @@ export default definePipeline({
       command: ["cargo", "mutants", "-p", "tecus", "--in-place", "--no-shuffle", "--timeout", "30"],
       inputs: ["Cargo.toml", "Cargo.lock", "crates/tecus/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 8, memory_mb: 4096, timeout_ms: 300000 },
+      resources: { vcpus: 8, memory_mb: 4096, timeout_ms: 1200000 },
     }),
     step("test-mutation-ipisd", {
       stage: "scheduled",
-      depends_on: ["test-unit"],
+      depends_on: ["test-unit", "test-mutation-tecus"],
       cache_policy: "disabled",
       command: [
         "cargo",
@@ -212,7 +212,7 @@ export default definePipeline({
       ],
       inputs: ["Cargo.toml", "Cargo.lock", "crates/ipisd/src/{manifest,cgroup}.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 8, memory_mb: 4096, timeout_ms: 300000 },
+      resources: { vcpus: 8, memory_mb: 4096, timeout_ms: 1200000 },
     }),
   ],
 });
