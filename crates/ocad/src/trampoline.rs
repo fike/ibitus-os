@@ -242,7 +242,36 @@ pub fn run_trampoline_stage2_main(args: &[String]) -> Result<(), String> {
 }
 
 fn ensure_clean_preisolation_env() -> Result<(), String> {
-    if std::env::vars_os().next().is_some() {
+    check_clean_preisolation_env(std::env::vars_os())
+}
+
+fn is_allowed_preisolation_env_var(key: &std::ffi::OsStr, value: &std::ffi::OsStr) -> bool {
+    // LLVM's `-C instrument-coverage` profiler runtime constructor (`compiler-rt`
+    // `InstrProfilingFile.c:truncateCurrentFile`) calls
+    // `setenv("__LLVM_PROFILE_RT_INIT_ONCE", "__LLVM_PROFILE_RT_INIT_ONCE", 1)`
+    // before `main()` even when spawned with `env_clear()`. Permit only that exact
+    // sentinel under `cfg(coverage)`; production (`not(coverage)`) builds remain
+    // strictly empty-environment fail-closed, and Stage 2 still runs `.env_clear()`
+    // before exec'ing the workload.
+    #[cfg(coverage)]
+    {
+        key == "__LLVM_PROFILE_RT_INIT_ONCE" && value == "__LLVM_PROFILE_RT_INIT_ONCE"
+    }
+    #[cfg(not(coverage))]
+    {
+        let _ = (key, value);
+        false
+    }
+}
+
+fn check_clean_preisolation_env<I>(vars: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    if vars
+        .into_iter()
+        .any(|(key, value)| !is_allowed_preisolation_env_var(&key, &value))
+    {
         return Err("trampoline refused non-empty pre-isolation environment".to_owned());
     }
     Ok(())
@@ -625,5 +654,41 @@ mod tests {
         let err = run_trampoline_stage1_from_bytes(&serde_json::to_vec(&missing_cg).unwrap())
             .unwrap_err();
         assert!(err.contains("attach cgroup fail-closed"));
+    }
+
+    #[test]
+    fn preisolation_env_guard_is_strict_and_fail_closed() {
+        let vars = |pairs: &[(&str, &str)]| -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)))
+                .collect()
+        };
+
+        assert!(check_clean_preisolation_env(vars(&[])).is_ok());
+        assert_eq!(
+            check_clean_preisolation_env(vars(&[("LD_PRELOAD", "/x")])),
+            Err("trampoline refused non-empty pre-isolation environment".to_owned())
+        );
+        assert!(
+            check_clean_preisolation_env(vars(&[("__LLVM_PROFILE_RT_INIT_ONCE", "tampered")]))
+                .is_err()
+        );
+        assert!(
+            check_clean_preisolation_env(vars(&[
+                ("__LLVM_PROFILE_RT_INIT_ONCE", "__LLVM_PROFILE_RT_INIT_ONCE"),
+                ("EXTRA", "1"),
+            ]))
+            .is_err()
+        );
+
+        let sentinel_only = check_clean_preisolation_env(vars(&[(
+            "__LLVM_PROFILE_RT_INIT_ONCE",
+            "__LLVM_PROFILE_RT_INIT_ONCE",
+        )]));
+        #[cfg(coverage)]
+        assert!(sentinel_only.is_ok());
+        #[cfg(not(coverage))]
+        assert!(sentinel_only.is_err());
     }
 }
