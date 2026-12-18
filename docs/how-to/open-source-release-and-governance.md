@@ -9,9 +9,9 @@ Every IbitusOS repository follows **OpenSSF Best Practices**, **Apache License 2
 Before publishing or tagging any repository (`quatiara`, `ibitus-os`, `monangar`, `boasaba`), verify that all baseline governance artifacts and automated checks pass locally:
 
 - **Legal & Governance Files:** `LICENSE` (`Apache-2.0`), `NOTICE`, `SECURITY.md`, `GOVERNANCE.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `.github/CODEOWNERS`.
-- **Supply-Chain & Policy Manifests:** `deny.toml` (Rust license/advisory allowlists in `quatiara`, `ibitus-os`, `boasaba`) and `uirapia.toml` (`fail_on = "medium"` across all four repositories).
-- **Automated Steward & Harness:** Every repository includes `.agents/subagents/release-governance-steward.md` and `.agents/skills/oss-governance-and-release/SKILL.md`, projected cleanly via `./scripts/test-sync-agents.sh`.
-- **DCO & Verifiable Release Workflows:** All repositories ship `.github/workflows/dco.yml`, `.github/workflows/ci.yml`, `.github/workflows/codeql.yml`, `.github/workflows/scorecard.yml`, and `.github/workflows/release.yml` with actions pinned to 40-character commit SHAs and minimal `permissions`.
+- **Supply-Chain & Policy Manifests:** `deny.toml` (Rust license/advisory allowlists in `quatiara`, `ibitus-os`, `boasaba`), `uirapia.toml` (`fail_on = "medium"`, `git_history = "auto"`, and `[advisories]` across all four repositories), and `.uirapia-baseline.json` (OpenVEX v0.2.0 audited triage for transitive advisories in the three Rust repositories).
+- **Automated Steward & Harness:** Every repository includes `.agents/subagents/release-governance-steward.md`, `.agents/subagents/uirapia-appsec-reviewer.md`, `.agents/skills/oss-governance-and-release/SKILL.md`, and the Uirapia v0.3.0 AppSec skills pack, projected cleanly via `./scripts/test-sync-agents.sh`.
+- **DCO, AppSec SARIF & Verifiable Release Workflows:** All repositories ship `.github/workflows/dco.yml`, `.github/workflows/ci.yml` (including a dedicated `uirapia` `v0.3.0` job that syncs live OSV/EPSS/KEV data on Cargo workspaces and uploads SARIF 2.1.0 to GitHub Code Scanning), `.github/workflows/codeql.yml`, `.github/workflows/scorecard.yml`, and `.github/workflows/release.yml` (attaching CycloneDX 1.6 `.cdx.json` SBOMs alongside deterministic archives) with actions pinned to 40-character commit SHAs and minimal `permissions`.
 
 Run the unified pre-PR and pre-release gates per repository:
 
@@ -64,16 +64,17 @@ When executed, `./scripts/bootstrap-github-repos.sh --execute` configures the fo
 ## 5. Cutting a Verifiable SemVer Release (`vX.Y.Z`)
 
 1. Move validated `[Unreleased]` items into `## [X.Y.Z] - YYYY-MM-DD` in `CHANGELOG.md` and commit with `git commit -s`.
-2. Run the unified pre-release parity gate (validates `verify.sh --strict`, OpenSSF files, workflow pinning/injection, DCO commit history, relative links, SemVer/tag parity, coverage `>= 80%`, SARIF 2.1.0 via `uirapia scan . --format sarif`, and CycloneDX 1.6 SBOM via `uirapia sbom` when `uirapia >= 0.2.0` is installed):
+2. Run the unified pre-release parity gate (validates `verify.sh --strict`, OpenSSF files, workflow pinning/injection, DCO commit history, relative links, SemVer/tag parity, coverage `>= 80%`, `uirapia >= 0.3.0` SARIF 2.1.0 via `uirapia scan . --git-history=auto --format sarif`, `uirapia advisories status`, CycloneDX 1.6 `--with-vex` SBOM, and OpenVEX v0.2.0 triage):
 
    ```bash
    ./scripts/release-check.sh --tag v0.1.0
    ```
 
-   To inspect a standalone CycloneDX 1.6 SBOM directly (requires `uirapia >= 0.2.0`):
+   To sync live OSV/EPSS/KEV advisories and inspect a standalone CycloneDX 1.6 SBOM with VEX directly (requires `uirapia >= 0.3.0`):
 
    ```bash
-   uirapia sbom . --format cyclonedx --output .site-dist/sbom.cdx.json
+   uirapia advisories sync .
+   uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json --output .site-dist/sbom.cdx.json
    ```
 
 3. Tag and push the SemVer release (`vX.Y.Z`) in dependency order (`quatiara` first when bumping contracts):
@@ -83,7 +84,7 @@ When executed, `./scripts/bootstrap-github-repos.sh --execute` configures the fo
    git push origin v0.1.0
    ```
 
-4. Wait for `.github/workflows/release.yml` to publish the deterministic release archive, `SHA256SUMS.txt`, GitHub **SLSA Build Provenance** attestation, and keyless **Sigstore Cosign** bundle (`SHA256SUMS.txt.sigstore.json`, with automatic failover to Sigstore Rekor v2 + TSA). Verify downloaded artifacts locally:
+4. Wait for `.github/workflows/release.yml` to publish the deterministic release archive, CycloneDX 1.6 SBOM (`<repo>-vX.Y.Z.cdx.json`), `SHA256SUMS.txt`, GitHub **SLSA Build Provenance** attestation, and keyless **Sigstore Cosign** bundle (`SHA256SUMS.txt.sigstore.json`, with automatic failover to Sigstore Rekor v2 + TSA). Verify downloaded artifacts locally:
 
    ```bash
    sha256sum -c SHA256SUMS.txt

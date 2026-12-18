@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-# Uirapia AppSec configuration (SAST, Secrets, Reachable SCA, IaC & Agentic Security)
+# Uirapia v0.3.0 AppSec configuration (SAST, Secrets, Reachable SCA, IaC & Agentic Security)
 
 [scan]
 fail_on = "medium"
 max_file_bytes = 4194304
+git_history = "auto"
+max_history_commits = 500
 exclude = ["target", "fuzz/target", "ebpf/raicus/target", "mutants.out", "mutants.out.old", ".site-dist"]
+
+[advisories]
+require_fresh = false
+max_age_hours = 168

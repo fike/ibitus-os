@@ -154,7 +154,24 @@ fi
 
 echo "==> [${REPO_ID}] Step 5/5: Uirapia AppSec scan"
 if command -v uirapia >/dev/null 2>&1; then
-  uirapia scan .
+  uirapia_ver="$(uirapia --version 2>&1 || true)"
+  if python3 - "$uirapia_ver" <<'PY'
+import re, sys
+m = re.search(r"(\d+)\.(\d+)\.(\d+)", sys.argv[1])
+if not m:
+    raise SystemExit(1)
+ver = tuple(int(x) for x in m.groups())
+raise SystemExit(0 if ver >= (0, 3, 0) else 1)
+PY
+  then
+    uirapia scan . --git-history=auto
+  elif [[ "$STRICT" -eq 1 ]]; then
+    echo "ERROR: uirapia >= 0.3.0 required (--strict), found '${uirapia_ver}'" >&2
+    exit 1
+  else
+    echo "[warn] uirapia < 0.3.0 detected ('${uirapia_ver}'); running legacy 'uirapia scan .' without --git-history=auto" >&2
+    uirapia scan .
+  fi
 elif [[ "$STRICT" -eq 1 ]]; then
   echo "ERROR: uirapia not found on PATH (--strict)" >&2
   exit 1

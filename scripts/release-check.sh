@@ -282,26 +282,83 @@ else
   echo "[info] non-Cargo repository (${REPO_ID}); skipped llvm-cov"
 fi
 
-echo "==> [${REPO_ID}] Step 4/5: Uirapia SARIF 2.1.0 & CycloneDX SBOM capability check"
+echo "==> [${REPO_ID}] Step 4/5: Uirapia v0.3.0 SARIF 2.1.0, CycloneDX 1.6 SBOM, OpenVEX v0.2.0 & Advisory Status"
 if command -v uirapia >/dev/null 2>&1; then
-  uirapia scan . --format sarif > "${TMP_DIR}/scan.sarif"
+  uirapia_ver="$(uirapia --version 2>&1 || true)"
+  if ! python3 - "$uirapia_ver" <<'PY'
+import re, sys
+m = re.search(r"(\d+)\.(\d+)\.(\d+)", sys.argv[1])
+if not m:
+    print(f"ERROR: unable to parse uirapia version from {sys.argv[1]!r}", file=sys.stderr)
+    raise SystemExit(1)
+ver = tuple(int(x) for x in m.groups())
+if ver < (0, 3, 0):
+    print(
+        f"ERROR: uirapia >= 0.3.0 required, found '{sys.argv[1].strip()}'; "
+        "upgrade via https://github.com/fike/uirapia/releases/tag/v0.3.0",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+print(f"PASS: uirapia {'.'.join(str(x) for x in ver)} verified.")
+PY
+  then
+    exit 1
+  fi
+
+  uirapia scan . --git-history=auto --format sarif > "${TMP_DIR}/scan.sarif"
   python3 - "${TMP_DIR}/scan.sarif" <<'PY'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     doc = json.load(fh)
-if "runs" not in doc:
-    raise SystemExit("ERROR: invalid SARIF output missing 'runs'")
-print(f"PASS: SARIF 2.1.0 validated ({len(doc['runs'])} run(s)).")
+if doc.get("version") != "2.1.0":
+    raise SystemExit(f"ERROR: expected SARIF version '2.1.0', got {doc.get('version')!r}")
+runs = doc.get("runs")
+if not isinstance(runs, list) or not runs:
+    raise SystemExit("ERROR: invalid SARIF output missing non-empty 'runs'")
+print(f"PASS: SARIF 2.1.0 validated ({len(runs)} run(s)).")
 PY
 
-  uirapia_help="$(uirapia --help 2>&1 || true)"
-  if grep -Eq '^[[:space:]]+sbom([[:space:]]|$)' <<<"$uirapia_help"; then
-    uirapia sbom . --format cyclonedx --output "${TMP_DIR}/sbom.cdx.json"
-    python3 -m json.tool "${TMP_DIR}/sbom.cdx.json" >/dev/null
-    echo "PASS: CycloneDX SBOM validated."
-  else
-    echo "[info] uirapia < 0.2.0 detected (no 'sbom' subcommand); SARIF 2.1.0 verified, skipping CycloneDX SBOM"
+  uirapia advisories status . --format json > "${TMP_DIR}/advisories-status.json"
+  python3 - "${TMP_DIR}/advisories-status.json" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+for key in ("effective_advisories_count", "workspace_lockfiles_count", "workspace_lockfiles"):
+    if key not in doc:
+        raise SystemExit(f"ERROR: advisories status JSON missing '{key}'")
+print(
+    f"PASS: Advisories status validated (effective_advisories_count={doc['effective_advisories_count']}, "
+    f"workspace_lockfiles_count={doc['workspace_lockfiles_count']})."
+)
+PY
+
+  sbom_args=(sbom . --format cyclonedx --with-vex --output "${TMP_DIR}/sbom.cdx.json")
+  vex_args=(sbom . --format openvex --output "${TMP_DIR}/triage.openvex.json")
+  if [[ -f .uirapia-baseline.json ]]; then
+    sbom_args+=(--baseline .uirapia-baseline.json)
+    vex_args+=(--baseline .uirapia-baseline.json)
   fi
+  uirapia "${sbom_args[@]}"
+  uirapia "${vex_args[@]}"
+
+  python3 - "${TMP_DIR}/sbom.cdx.json" "${TMP_DIR}/triage.openvex.json" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    bom = json.load(fh)
+if bom.get("bomFormat") != "CycloneDX" or bom.get("specVersion") != "1.6":
+    raise SystemExit(
+        f"ERROR: expected CycloneDX 1.6 SBOM, got bomFormat={bom.get('bomFormat')!r} specVersion={bom.get('specVersion')!r}"
+    )
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    vex = json.load(fh)
+ctx = vex.get("@context", "")
+if "openvex.dev/ns/v0.2.0" not in str(ctx) or not isinstance(vex.get("statements"), list):
+    raise SystemExit("ERROR: invalid OpenVEX v0.2.0 document")
+print(
+    f"PASS: CycloneDX 1.6 SBOM ({len(bom.get('components', []))} component(s)) and "
+    f"OpenVEX v0.2.0 ({len(vex['statements'])} statement(s)) validated."
+)
+PY
 else
   echo "ERROR: uirapia not found on PATH" >&2
   exit 1
@@ -320,10 +377,22 @@ if [[ "$REPO_ID" == "ibitus-os" ]]; then
 
   parent_dir="$(cd "${REPO_ROOT}/.." && pwd)"
   if [[ -d "${parent_dir}/quatiara" && -d "${parent_dir}/monangar" && -d "${parent_dir}/boasaba" ]]; then
-    if [[ "$ALLOW_DIRTY" -eq 1 ]]; then
-      ./scripts/bootstrap-github-repos.sh --dry-run --allow-dirty
+    all_on_main=1
+    for sibling in quatiara ibitus-os monangar boasaba; do
+      if [[ "$(git -C "${parent_dir}/${sibling}" branch --show-current 2>/dev/null || true)" != "main" ]]; then
+        all_on_main=0
+        break
+      fi
+    done
+    if [[ "$all_on_main" -eq 1 ]]; then
+      if [[ "$ALLOW_DIRTY" -eq 1 ]]; then
+        ./scripts/bootstrap-github-repos.sh --dry-run --allow-dirty
+      else
+        ./scripts/bootstrap-github-repos.sh --dry-run
+      fi
     else
-      ./scripts/bootstrap-github-repos.sh --dry-run
+      echo "[info] sibling checkouts not all on 'main'; validated bootstrap script syntax/help only"
+      ./scripts/bootstrap-github-repos.sh --help >/dev/null
     fi
   else
     echo "[info] sibling checkouts absent; validated bootstrap script syntax/help only"
