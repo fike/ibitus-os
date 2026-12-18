@@ -350,6 +350,7 @@ async fn unattested_peer_tpm_failure_and_clock_skew_block_jwt_minting_fail_close
                 max_skew_micros: 500_000,
                 simulated_offset_micros: 900_000_000,
                 source_daemon: "skewed".to_owned(),
+                ..SystemClockProbe::default()
             }),
         )
         .unwrap()

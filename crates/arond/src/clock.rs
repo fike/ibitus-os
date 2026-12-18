@@ -62,6 +62,10 @@ pub struct SystemClockProbe {
     pub simulated_offset_micros: i64,
     /// Source label returned to operators.
     pub source_daemon: String,
+    /// When `true` (production default), require kernel `adjtimex(2)` synchronization (`TIME_OK`,
+    /// `STA_UNSYNC` clear, bounded `esterror`). When `false` (explicit pre-`ntpd-rs` / offline VM
+    /// opt-in), still enforce `MIN_VALID_UNIX_SECS` and `simulated_offset_micros` / `max_skew_micros`.
+    pub require_kernel_sync: bool,
 }
 
 impl Default for SystemClockProbe {
@@ -70,6 +74,7 @@ impl Default for SystemClockProbe {
             max_skew_micros: 500_000,
             simulated_offset_micros: 0,
             source_daemon: "ibitus-kernel-adjtimex".to_owned(),
+            require_kernel_sync: true,
         }
     }
 }
@@ -136,6 +141,14 @@ pub fn evaluate_clock(
 impl ClockProbe for SystemClockProbe {
     fn check(&self) -> ClockReport {
         let now_secs = self.now_unix_secs();
+        if !self.require_kernel_sync {
+            return evaluate_clock(
+                now_secs,
+                self.simulated_offset_micros,
+                self.max_skew_micros,
+                "ibitus-rtc-clock",
+            );
+        }
         let mut tx = Timex::new();
         match adjtimex(&mut tx) {
             Ok(state) => evaluate_kernel_clock(
@@ -183,10 +196,29 @@ mod tests {
             max_skew_micros: 500_000,
             simulated_offset_micros: 2 * 3600 * 1_000_000,
             source_daemon: "sim".to_owned(),
+            ..SystemClockProbe::default()
         };
         let skew_report = skewed.check();
         assert!(!skew_report.synchronized);
         assert!(skew_report.clock_skew_blocked);
+
+        let rtc_mode = SystemClockProbe {
+            require_kernel_sync: false,
+            ..SystemClockProbe::default()
+        };
+        let rtc_report = rtc_mode.check();
+        assert!(rtc_report.synchronized);
+        assert!(!rtc_report.clock_skew_blocked);
+        assert_eq!(rtc_report.source_daemon, "ibitus-rtc-clock");
+
+        let rtc_skewed = SystemClockProbe {
+            require_kernel_sync: false,
+            simulated_offset_micros: 600_000,
+            ..SystemClockProbe::default()
+        };
+        let rtc_skew_report = rtc_skewed.check();
+        assert!(!rtc_skew_report.synchronized);
+        assert!(rtc_skew_report.clock_skew_blocked);
 
         let stale = FixedClockProbe {
             now: 1_000,
