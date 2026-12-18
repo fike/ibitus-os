@@ -268,6 +268,34 @@ pub enum StateMountOutcome {
     Skipped,
 }
 
+/// Outcome recorded when mounting the read-only UEFI variable filesystem (`efivarfs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EfivarMountOutcome {
+    /// Mounted read-only with `nosuid,nodev,noexec` (or already mounted).
+    MountedReadOnly,
+    /// Target path does not exist or the kernel omits `efivarfs`.
+    Skipped,
+}
+
+/// Mounts `efivarfs` read-only onto `target` with `nosuid,nodev,noexec` when exposed by the kernel
+/// (`CONFIG_EFIVAR_FS`), enabling Secure Boot telemetry (`oquenad`) without granting UEFI variable
+/// write access. Skips cleanly when `target` is absent or the kernel returns `ENODEV`.
+pub fn mount_efivarfs_readonly(target: &Path) -> Result<EfivarMountOutcome, BootError> {
+    if !target.exists() {
+        return Ok(EfivarMountOutcome::Skipped);
+    }
+    let flags = MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+    match mount("efivarfs", target, "efivarfs", flags, None) {
+        Ok(()) | Err(rustix::io::Errno::BUSY) => Ok(EfivarMountOutcome::MountedReadOnly),
+        Err(rustix::io::Errno::NODEV) => Ok(EfivarMountOutcome::Skipped),
+        Err(err) => Err(BootError::Mount {
+            target: target.display().to_string(),
+            fstype: "efivarfs".to_owned(),
+            message: err.to_string(),
+        }),
+    }
+}
+
 /// Requested PID 1 host power state transition read from `/run/ibitus/power.request`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerAction {
@@ -509,5 +537,23 @@ mod tests {
             Err(BootError::Mount { fstype, .. }) => assert_eq!(fstype, "tmpfs"),
             other => panic!("expected tmpfs BootError::Mount, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mount_efivarfs_readonly_skips_missing_and_attempts_mount_when_present() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("absent-efivars");
+        assert_eq!(
+            mount_efivarfs_readonly(&missing).unwrap(),
+            EfivarMountOutcome::Skipped
+        );
+
+        let present = dir.path().join("efivars");
+        fs::create_dir_all(&present).unwrap();
+        let res = mount_efivarfs_readonly(&present);
+        assert!(
+            matches!(res, Ok(EfivarMountOutcome::Skipped))
+                || matches!(res, Err(BootError::Mount { ref fstype, .. }) if fstype == "efivarfs")
+        );
     }
 }

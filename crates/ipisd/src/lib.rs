@@ -12,7 +12,9 @@ pub mod cli;
 pub mod manifest;
 pub mod supervisor;
 
-pub use bootstrap::{BootPlan, MountSpec, SysctlEntry, SysctlPlan};
+pub use bootstrap::{
+    BootPlan, EfivarMountOutcome, MountSpec, SysctlEntry, SysctlPlan, mount_efivarfs_readonly,
+};
 pub use cgroup::{CgroupError, CgroupV2Manager};
 pub use manifest::{ManifestError, SystemCotisSpec, SystemManifest};
 pub use supervisor::{
