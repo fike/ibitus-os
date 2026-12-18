@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Workload Cotis lifecycle, snapshot/restore, hotplug, and Debug Cotis command handlers (`ibctl`).
+
+use std::collections::HashMap;
+
+use quatiara::spiffe::SpiffeId as ValidatedSpiffeId;
+use quatiara::v0::{
+    CotisRecord, CotisSpec, CotisTier, DiskCacheMode, PrivateMount, ResourceLimits, SpiffeId,
+};
+
+use super::CotisSubcommand;
+use crate::client::IbitusClient;
+use crate::error::IbctlError;
+use crate::format::{
+    OutputFormat, format_cotis_state, format_cotis_tier, format_disk_cache_mode, format_output,
+    render_table,
+};
+
+pub(super) fn parse_env_var(raw: &str) -> Result<(String, String), IbctlError> {
+    let Some((key, val)) = raw.split_once('=') else {
+        return Err(IbctlError::InvalidArgument(format!(
+            "invalid --env '{raw}' (expected KEY=VALUE)"
+        )));
+    };
+    if key.trim().is_empty() || key.contains('\0') || val.contains('\0') {
+        return Err(IbctlError::InvalidArgument(format!(
+            "invalid --env key/value '{raw}'"
+        )));
+    }
+    Ok((key.to_owned(), val.to_owned()))
+}
+
+pub(super) fn parse_mount_spec(raw: &str) -> Result<PrivateMount, IbctlError> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() < 2 || parts.len() > 4 || parts[0].is_empty() || parts[1].is_empty() {
+        return Err(IbctlError::InvalidArgument(format!(
+            "invalid --mount '{raw}' (expected SRC:DST[:ro|:rw[:dax]])"
+        )));
+    }
+    let mut read_only = false;
+    let mut virtio_fs_dax = false;
+    for opt_group in &parts[2..] {
+        for flag in opt_group.split(',') {
+            match flag {
+                "ro" => read_only = true,
+                "rw" => read_only = false,
+                "dax" => virtio_fs_dax = true,
+                _ => {
+                    return Err(IbctlError::InvalidArgument(format!(
+                        "unknown --mount option '{flag}' in '{raw}'"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(PrivateMount {
+        source: parts[0].to_owned(),
+        destination: parts[1].to_owned(),
+        read_only,
+        virtio_fs_dax,
+    })
+}
+
+pub(super) async fn exec_cotis(
+    client: &IbitusClient,
+    out: OutputFormat,
+    cmd: CotisSubcommand,
+) -> Result<String, IbctlError> {
+    match cmd {
+        CotisSubcommand::Allocate {
+            id,
+            tier,
+            image,
+            mut command,
+            command_args,
+            env,
+            mounts,
+            disk_cache_mode,
+            workload_spiffe_id,
+            trusted,
+            io_uring,
+            memory_mb,
+            cpu_quota_micros,
+            cpu_period_micros,
+            pids_max,
+            io_weight,
+        } => {
+            command.extend(command_args);
+            let mut env_map = HashMap::with_capacity(env.len());
+            for item in &env {
+                let (k, v) = parse_env_var(item)?;
+                env_map.insert(k, v);
+            }
+            let mut parsed_mounts = Vec::with_capacity(mounts.len());
+            for m in &mounts {
+                parsed_mounts.push(parse_mount_spec(m)?);
+            }
+            let spiffe = match workload_spiffe_id {
+                Some(raw) => {
+                    let parsed = ValidatedSpiffeId::parse(&raw).map_err(|e| {
+                        IbctlError::InvalidArgument(format!("invalid --workload-spiffe-id: {e}"))
+                    })?;
+                    Some(SpiffeId {
+                        trust_domain: parsed.trust_domain().to_owned(),
+                        path: parsed.path().to_owned(),
+                    })
+                }
+                None => None,
+            };
+
+            let tier_proto: CotisTier = tier.into();
+            let resolved_cache_mode = match disk_cache_mode {
+                Some(explicit) => DiskCacheMode::from(explicit) as i32,
+                None => match tier_proto {
+                    CotisTier::MicrovmEphemeral | CotisTier::MicrovmStateful => {
+                        DiskCacheMode::Writeback as i32
+                    }
+                    _ => DiskCacheMode::Unspecified as i32,
+                },
+            };
+
+            let r = client
+                .allocate_cotis(CotisSpec {
+                    cotis_id: id,
+                    tier: tier_proto as i32,
+                    image_ref: image,
+                    command,
+                    env: env_map,
+                    limits: Some(ResourceLimits {
+                        memory_max_bytes: memory_mb.saturating_mul(1024 * 1024),
+                        cpu_quota_micros,
+                        cpu_period_micros,
+                        pids_max,
+                        io_weight,
+                    }),
+                    mounts: parsed_mounts,
+                    trusted_workload: trusted,
+                    requires_io_uring: io_uring,
+                    disk_cache_mode: resolved_cache_mode,
+                    workload_spiffe_id: spiffe,
+                })
+                .await?
+                .cotis
+                .unwrap_or_default();
+            format_cotis_record(out, &r)
+        }
+        CotisSubcommand::Start { id } => {
+            let r = client.start_cotis(id).await?.cotis.unwrap_or_default();
+            format_cotis_record(out, &r)
+        }
+        CotisSubcommand::Stop { id, grace } => {
+            let r = client
+                .stop_cotis(id, grace)
+                .await?
+                .cotis
+                .unwrap_or_default();
+            format_cotis_record(out, &r)
+        }
+        CotisSubcommand::Freeze { id } => {
+            let r = client.freeze_cotis(id).await?.cotis.unwrap_or_default();
+            format_cotis_record(out, &r)
+        }
+        CotisSubcommand::Thaw { id } => {
+            let r = client.thaw_cotis(id).await?.cotis.unwrap_or_default();
+            format_cotis_record(out, &r)
+        }
+        CotisSubcommand::Free { id } => {
+            let r = client.free_cotis(id.clone()).await?;
+            let view = serde_json::json!({ "cotis_id": id, "removed": r.removed });
+            format_output(out, &view, || {
+                render_table(&["COTIS_ID", "REMOVED"], &[vec![id, r.removed.to_string()]])
+            })
+        }
+        CotisSubcommand::Get { id } => {
+            let r = client.get_cotis(id).await?.cotis.unwrap_or_default();
+            format_cotis_record(out, &r)
+        }
+        CotisSubcommand::List => {
+            let r = client.list_cotes().await?;
+            let items: Vec<serde_json::Value> = r
+                .cotes
+                .iter()
+                .map(|c| {
+                    let id = c.spec.as_ref().map_or("", |s| s.cotis_id.as_str());
+                    let tier = c
+                        .spec
+                        .as_ref()
+                        .map_or("UNSPECIFIED", |s| format_cotis_tier(s.tier));
+                    let pids_max = c
+                        .spec
+                        .as_ref()
+                        .and_then(|s| s.limits.as_ref())
+                        .map_or(0, |l| l.pids_max);
+                    serde_json::json!({
+                        "cotis_id": id,
+                        "tier": tier,
+                        "state": format_cotis_state(c.state),
+                        "pid": c.pid,
+                        "pids_max": pids_max,
+                    })
+                })
+                .collect();
+            format_output(out, &items, || {
+                let rows: Vec<Vec<String>> = r
+                    .cotes
+                    .iter()
+                    .map(|c| {
+                        let id = c.spec.as_ref().map_or("", |s| s.cotis_id.as_str());
+                        let tier = c
+                            .spec
+                            .as_ref()
+                            .map_or("UNSPECIFIED", |s| format_cotis_tier(s.tier));
+                        vec![
+                            id.to_owned(),
+                            tier.to_owned(),
+                            format_cotis_state(c.state).to_owned(),
+                            c.pid.to_string(),
+                        ]
+                    })
+                    .collect();
+                render_table(&["COTIS_ID", "TIER", "STATE", "PID"], &rows)
+            })
+        }
+        CotisSubcommand::Snapshot { id, snapshot_id } => {
+            let r = client.snapshot_cotis(id.clone(), snapshot_id).await?;
+            let view = serde_json::json!({
+                "cotis_id": id,
+                "snapshot_id": r.snapshot_id,
+                "digest_sha256": r.digest_sha256,
+            });
+            format_output(out, &view, || {
+                render_table(
+                    &["COTIS_ID", "SNAPSHOT_ID", "DIGEST_SHA256"],
+                    &[vec![id, r.snapshot_id, r.digest_sha256]],
+                )
+            })
+        }
+        CotisSubcommand::Restore {
+            id,
+            snapshot_id,
+            allow_dirty_disk_restore,
+        } => {
+            let r = client
+                .restore_cotis(id, snapshot_id, allow_dirty_disk_restore)
+                .await?;
+            let rec = r.cotis.unwrap_or_default();
+            format_cotis_record(out, &rec)
+        }
+        CotisSubcommand::Hotplug {
+            id,
+            memory_mb,
+            pids_max,
+            cpu_quota_micros,
+            cpu_period_micros,
+            io_weight,
+        } => {
+            if memory_mb.is_none()
+                && pids_max.is_none()
+                && cpu_quota_micros.is_none()
+                && cpu_period_micros.is_none()
+                && io_weight.is_none()
+            {
+                return Err(IbctlError::InvalidArgument(
+                    "cotis hotplug requires at least one updated resource flag".to_owned(),
+                ));
+            }
+            // Merge explicit flags over existing live limits so unspecified fields stay intact.
+            let current = client
+                .get_cotis(id.clone())
+                .await?
+                .cotis
+                .unwrap_or_default();
+            let base = current
+                .spec
+                .and_then(|s| s.limits)
+                .unwrap_or(ResourceLimits {
+                    memory_max_bytes: 32 * 1024 * 1024,
+                    cpu_quota_micros: 100_000,
+                    cpu_period_micros: 100_000,
+                    pids_max: 32,
+                    io_weight: 100,
+                });
+            let merged = ResourceLimits {
+                memory_max_bytes: memory_mb
+                    .map_or(base.memory_max_bytes, |m| m.saturating_mul(1024 * 1024)),
+                cpu_quota_micros: cpu_quota_micros.unwrap_or(base.cpu_quota_micros),
+                cpu_period_micros: cpu_period_micros.unwrap_or(base.cpu_period_micros),
+                pids_max: pids_max.unwrap_or(base.pids_max),
+                io_weight: io_weight.unwrap_or(base.io_weight),
+            };
+            let r = client
+                .hotplug_resources(id, merged)
+                .await?
+                .cotis
+                .unwrap_or_default();
+            format_cotis_record(out, &r)
+        }
+        CotisSubcommand::Debug {
+            target,
+            image,
+            ttl,
+            ebpf_profiles,
+        } => {
+            let r = client
+                .attach_debug_cotis(target, image, ttl, ebpf_profiles)
+                .await?;
+            let view = serde_json::json!({
+                "debug_cotis_id": r.debug_cotis_id,
+                "expires_unix_ms": r.expires_unix_ms,
+            });
+            format_output(out, &view, || {
+                render_table(
+                    &["DEBUG_COTIS_ID", "EXPIRES_UNIX_MS"],
+                    &[vec![r.debug_cotis_id, r.expires_unix_ms.to_string()]],
+                )
+            })
+        }
+    }
+}
+
+fn format_cotis_record(out: OutputFormat, rec: &CotisRecord) -> Result<String, IbctlError> {
+    let spec = rec.spec.as_ref();
+    let cotis_id = spec.map_or("", |s| s.cotis_id.as_str());
+    let tier = spec.map_or("UNSPECIFIED", |s| format_cotis_tier(s.tier));
+    let state = format_cotis_state(rec.state);
+    let disk_cache_mode = spec.map_or("UNSPECIFIED", |s| format_disk_cache_mode(s.disk_cache_mode));
+    let limits = spec.and_then(|s| s.limits.as_ref());
+    let memory_max_bytes = limits.map_or(0, |l| l.memory_max_bytes);
+    let pids_max = limits.map_or(0, |l| l.pids_max);
+    let cpu_quota_micros = limits.map_or(0, |l| l.cpu_quota_micros);
+    let cpu_period_micros = limits.map_or(0, |l| l.cpu_period_micros);
+    let io_weight = limits.map_or(0, |l| l.io_weight);
+
+    let view = serde_json::json!({
+        "cotis_id": cotis_id,
+        "tier": tier,
+        "state": state,
+        "pid": rec.pid,
+        "memory_max_bytes": memory_max_bytes,
+        "pids_max": pids_max,
+        "cpu_quota_micros": cpu_quota_micros,
+        "cpu_period_micros": cpu_period_micros,
+        "io_weight": io_weight,
+        "disk_cache_mode": disk_cache_mode,
+        "created_unix_ms": rec.created_unix_ms,
+    });
+    format_output(out, &view, || {
+        render_table(
+            &["COTIS_ID", "TIER", "STATE", "PID", "MEM_BYTES", "PIDS_MAX"],
+            &[vec![
+                cotis_id.to_owned(),
+                tier.to_owned(),
+                state.to_owned(),
+                rec.pid.to_string(),
+                memory_max_bytes.to_string(),
+                pids_max.to_string(),
+            ]],
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_env_and_mount_flags_strictly() {
+        assert_eq!(
+            parse_env_var("FOO=bar=baz").unwrap(),
+            ("FOO".to_owned(), "bar=baz".to_owned())
+        );
+        assert!(parse_env_var("MISSING_EQ").is_err());
+        assert!(parse_env_var("=emptykey").is_err());
+
+        let m_ro_dax = parse_mount_spec("/var/lib/ibitus/images/x:/data:ro:dax").unwrap();
+        assert!(m_ro_dax.read_only);
+        assert!(m_ro_dax.virtio_fs_dax);
+
+        let m_rw = parse_mount_spec("/var/lib/ibitus/volumes/v1:/mnt:rw").unwrap();
+        assert!(!m_rw.read_only);
+        assert!(!m_rw.virtio_fs_dax);
+
+        assert!(parse_mount_spec("/only-one").is_err());
+        assert!(parse_mount_spec("/a:/b:badopt").is_err());
+    }
+}

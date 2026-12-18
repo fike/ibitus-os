@@ -10,22 +10,18 @@ authors.workspace = true
 description = "Remote mTLS operator CLI replacing SSH and interactive local shells for IbitusOS"
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
-hyper-util.workspace = true
 quatiara = { workspace = true, features = ["client-transport"] }
 rustls.workspace = true
-rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-rustls.workspace = true
 tonic.workspace = true
-tower.workspace = true
 
 [dev-dependencies]
 arond = { path = "../arond" }
-base64.workspace = true
 maiand = { path = "../maiand" }
 ocad = { path = "../ocad" }
 oquenad.workspace = true

@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Integration tests exercising `ibctl` over mTLS UDS against an in-process `oquenad` server.
+//! Integration tests exercising `ibctl` over mTLS UDS/TCP against in-process IbitusOS daemons.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arond::clock::SystemClockProbe;
 use arond::service::AronState;
@@ -13,7 +18,7 @@ use arond::tpm::MockTpmDevice;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clap::Parser;
-use ibctl::{IbctlCli, execute_cli};
+use ibctl::{IbctlCli, execute_cli, execute_cli_to_writer};
 use maiand::service::MaiandConfig;
 use ocad::runtime::OcadRuntime;
 use oquenad::{
@@ -30,8 +35,41 @@ use tecus::{InMemorySagaStore, JsonlSagaStore, SagaRunner};
 use tempfile::tempdir;
 use tokio::net::{TcpListener, UnixListener};
 
+#[derive(Clone, Default)]
+struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn ibctl_binary_exits_zero_on_help_and_version_and_fails_cleanly_on_bad_flags() {
+    let bin = env!("CARGO_BIN_EXE_ibctl");
+
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: ibctl"));
+    assert!(help.stderr.is_empty());
+
+    let ver = Command::new(bin).arg("--version").output().unwrap();
+    assert_eq!(ver.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&ver.stdout).starts_with("ibctl "));
+    assert!(ver.stderr.is_empty());
+
+    let bad = Command::new(bin).arg("--no-such-flag").output().unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(!bad.stderr.is_empty());
+}
+
 #[tokio::test]
-async fn ibctl_executes_node_and_pisasu_commands_in_table_and_json_over_uds() {
+async fn ibctl_executes_node_and_pisasu_commands_with_global_flags_and_spiffe_pinning() {
     let dir = tempdir().unwrap();
 
     let ca_key = KeyPair::generate().unwrap();
@@ -44,20 +82,27 @@ async fn ibctl_executes_node_and_pisasu_commands_in_table_and_json_over_uds() {
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let issuer = Issuer::from_params(&ca_params, &ca_key);
 
-    let srv_key = KeyPair::generate().unwrap();
-    let mut srv_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    srv_params
-        .extended_key_usages
-        .push(ExtendedKeyUsagePurpose::ServerAuth);
-    srv_params
-        .subject_alt_names
-        .push(SanType::DnsName("localhost".try_into().unwrap()));
-    srv_params.subject_alt_names.push(SanType::URI(
-        "spiffe://ibitus.internal/system/oquenad"
-            .try_into()
-            .unwrap(),
-    ));
-    let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
+    let make_server_cert = |spiffe_uri: &str| {
+        let srv_key = KeyPair::generate().unwrap();
+        let mut srv_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        srv_params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        srv_params
+            .subject_alt_names
+            .push(SanType::DnsName("localhost".try_into().unwrap()));
+        srv_params
+            .subject_alt_names
+            .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        srv_params
+            .subject_alt_names
+            .push(SanType::URI(spiffe_uri.try_into().unwrap()));
+        let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
+        (srv_cert.pem(), srv_key.serialize_pem())
+    };
+    let (srv_pem, srv_key_pem) = make_server_cert("spiffe://ibitus.internal/system/oquenad");
+    let (bad_srv_pem, bad_srv_key_pem) =
+        make_server_cert("spiffe://ibitus.internal/system/impostor");
 
     let cli_key = KeyPair::generate().unwrap();
     let mut cli_params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -78,12 +123,11 @@ async fn ibctl_executes_node_and_pisasu_commands_in_table_and_json_over_uds() {
     fs::write(&cert_path, cli_cert.pem()).unwrap();
     fs::write(&key_path, cli_key.serialize_pem()).unwrap();
 
-    let (tls_cfg, _) = build_mtls_server_config(
+    let (tls_cfg, _) = build_mtls_client_and_server_setup(
         ca_cert.pem().as_bytes(),
-        srv_cert.pem().as_bytes(),
-        srv_key.serialize_pem().as_bytes(),
-    )
-    .unwrap();
+        srv_pem.as_bytes(),
+        srv_key_pem.as_bytes(),
+    );
 
     let runner = SagaRunner::new(Arc::new(InMemorySagaStore::new()));
     let state = Arc::new(NodeState::new("node-cli-01", "ibitus.internal", runner).unwrap());
@@ -94,12 +138,11 @@ async fn ibctl_executes_node_and_pisasu_commands_in_table_and_json_over_uds() {
     let endpoint = format!("unix://{}", uds_path.display());
 
     let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tcp_handle = serve_tcp(tcp_listener, tls_cfg, state).unwrap();
+    let tcp_handle = serve_tcp(tcp_listener, tls_cfg, state.clone()).unwrap();
     let https_endpoint = format!("https://{}", tcp_handle.local_addr().unwrap());
 
-    let run = |ep: &str, extra: &[&str]| {
-        let mut argv = vec![
-            "ibctl",
+    let run = |ep: &str, after_subcmd: bool, sub: &[&str]| {
+        let global = vec![
             "--endpoint",
             ep,
             "--ca-cert",
@@ -109,59 +152,131 @@ async fn ibctl_executes_node_and_pisasu_commands_in_table_and_json_over_uds() {
             "--client-key",
             key_path.to_str().unwrap(),
         ];
-        argv.extend_from_slice(extra);
+        let mut argv = vec!["ibctl"];
+        if after_subcmd {
+            argv.extend_from_slice(sub);
+            argv.extend_from_slice(&global);
+        } else {
+            argv.extend_from_slice(&global);
+            argv.extend_from_slice(sub);
+        }
         let parsed = IbctlCli::try_parse_from(argv).unwrap();
         execute_cli(parsed)
     };
 
-    let info_json = run(&endpoint, &["--output", "json", "node", "info"])
+    // Global options work BEFORE or AFTER subcommands, and TCP SNI derives from endpoint host (`127.0.0.1`).
+    let info_json_str = run(&endpoint, true, &["node", "info", "--output", "json"])
         .await
         .unwrap();
-    assert!(info_json.contains("node-cli-01"));
+    let info_json: serde_json::Value = serde_json::from_str(&info_json_str).unwrap();
+    assert_eq!(info_json["node_id"], "node-cli-01");
+    assert_eq!(info_json["active_slot"], "A");
 
-    let info_tbl = run(&https_endpoint, &["node", "info"]).await.unwrap();
-    assert!(info_tbl.contains("NODE_ID\tTRUST_DOMAIN"));
-
-    let health_tbl = run(&endpoint, &["node", "health"]).await.unwrap();
-    assert!(health_tbl.contains("CLOCK_SYNC"));
-    assert!(health_tbl.contains("IPISD_RSS_BYTES"));
-    let health_json = run(&https_endpoint, &["--output", "json", "node", "health"])
+    let info_tbl = run(&https_endpoint, false, &["node", "info"])
         .await
         .unwrap();
-    assert!(health_json.contains("\"dm_verity_enforced\": true"));
-    assert!(health_json.contains("\"ipisd_rss_bytes\": 0"));
+    assert!(info_tbl.contains("NODE_ID"));
+    assert!(info_tbl.contains("node-cli-01"));
+    assert!(!info_tbl.contains('\t'));
 
-    let cotes_tbl = run(&endpoint, &["node", "system-cotes"]).await.unwrap();
-    assert!(cotes_tbl.contains("oquenad"));
-    assert!(cotes_tbl.contains("arond"));
-    let cotes_json = run(&endpoint, &["--output", "json", "node", "system-cotes"])
+    let health_json: serde_json::Value = serde_json::from_str(
+        &run(
+            &https_endpoint,
+            false,
+            &["--output", "json", "node", "health"],
+        )
         .await
-        .unwrap();
-    assert!(cotes_json.contains("\"name\": \"oquenad\""));
-
-    let status_json = run(&endpoint, &["--output", "json", "pisasu", "status"])
-        .await
-        .unwrap();
-    assert!(status_json.contains("\"boot_confirmed\": false"));
-
-    let confirm_tbl = run(&endpoint, &["pisasu", "confirm-boot", "--notes", "smoke"])
-        .await
-        .unwrap();
-    assert!(confirm_tbl.contains("CONFIRMED_SLOT\tCONFIRMED\tSAGA_ID"));
-
-    let confirm_json = run(
-        &https_endpoint,
-        &["--output", "json", "pisasu", "confirm-boot"],
+        .unwrap(),
     )
-    .await
     .unwrap();
-    assert!(confirm_json.contains("\"confirmed\": true"));
+    assert_eq!(health_json["dm_verity_enforced"], true);
+    assert_eq!(health_json["ipisd_rss_bytes"], 0);
+    assert_eq!(health_json["state"], "HEALTHY");
 
-    let status_after = run(&endpoint, &["pisasu", "status"]).await.unwrap();
-    assert!(status_after.contains("\ttrue\t2"));
+    let cotes_json: serde_json::Value = serde_json::from_str(
+        &run(
+            &endpoint,
+            false,
+            &["--output", "json", "node", "system-cotes"],
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let cotes_arr = cotes_json.as_array().unwrap();
+    assert!(cotes_arr.iter().any(|c| c["name"] == "oquenad"));
+    assert!(cotes_arr.iter().any(|c| c["name"] == "arond"));
+
+    let status_json: serde_json::Value = serde_json::from_str(
+        &run(&endpoint, false, &["--output", "json", "pisasu", "status"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status_json["boot_confirmed"], false);
+    let slots = status_json["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0]["slot"], "A");
+    assert_eq!(slots[1]["slot"], "B");
+
+    let confirm_json: serde_json::Value = serde_json::from_str(
+        &run(
+            &https_endpoint,
+            false,
+            &[
+                "--output",
+                "json",
+                "pisasu",
+                "confirm-boot",
+                "--notes",
+                "smoke",
+            ],
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(confirm_json["confirmed"], true);
+    assert_eq!(confirm_json["confirmed_slot"], "A");
+    assert!(!confirm_json["saga_id"].as_str().unwrap().is_empty());
+
+    let status_after = run(&endpoint, false, &["pisasu", "status"]).await.unwrap();
+    assert!(status_after.contains("true"));
+    assert!(!status_after.contains('\t'));
+
+    // Wrong trust domain must fail SPIFFE SAN pinning on client handshake.
+    let bad_td = run(
+        &https_endpoint,
+        false,
+        &["--trust-domain", "evil.internal", "node", "info"],
+    )
+    .await;
+    assert!(bad_td.is_err());
+
+    // Impostor server SPIFFE identity (`/system/impostor`) must be rejected by client verifier.
+    let (bad_tls_cfg, _) = build_mtls_server_config(
+        ca_cert.pem().as_bytes(),
+        bad_srv_pem.as_bytes(),
+        bad_srv_key_pem.as_bytes(),
+    )
+    .unwrap();
+    let bad_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_handle = serve_tcp(bad_tcp, bad_tls_cfg, state).unwrap();
+    let bad_ep = format!("https://{}", bad_handle.local_addr().unwrap());
+    assert!(run(&bad_ep, false, &["node", "info"]).await.is_err());
+    bad_handle.shutdown().await.unwrap();
 
     handle.shutdown().await.unwrap();
     tcp_handle.shutdown().await.unwrap();
+}
+
+fn build_mtls_client_and_server_setup(
+    ca: &[u8],
+    cert: &[u8],
+    key: &[u8],
+) -> (Arc<rustls::ServerConfig>, ()) {
+    let (cfg, _) = build_mtls_server_config(ca, cert, key).unwrap();
+    (cfg, ())
 }
 
 #[tokio::test]
@@ -186,6 +301,9 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     srv_params
         .subject_alt_names
         .push(SanType::DnsName("localhost".try_into().unwrap()));
+    srv_params
+        .subject_alt_names
+        .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     srv_params.subject_alt_names.push(SanType::URI(
         "spiffe://ibitus.internal/system/oquenad"
             .try_into()
@@ -215,10 +333,30 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     let state_dir = dir.path().join("state");
     fs::create_dir_all(&state_dir).unwrap();
     let cg_root = dir.path().join("cgroup");
-    fs::create_dir_all(cg_root.join("workloads")).unwrap();
+    fs::create_dir_all(cg_root.join("workloads/cg-probe")).unwrap();
+    fs::write(
+        cg_root.join("workloads/cg-probe/memory.current"),
+        "1048576\n",
+    )
+    .unwrap();
+    fs::write(cg_root.join("workloads/cg-probe/memory.max"), "67108864\n").unwrap();
+    fs::write(cg_root.join("workloads/cg-probe/pids.current"), "3\n").unwrap();
+    fs::write(
+        cg_root.join("workloads/cg-probe/cpu.stat"),
+        "usage_usec 4200\n",
+    )
+    .unwrap();
     let kmsg = dir.path().join("kmsg");
     fs::write(&kmsg, "6,1,100,-;Booted\n").unwrap();
     let audit_log = dir.path().join("audit.jsonl");
+    fs::write(
+        &audit_log,
+        concat!(
+            "{\"timestamp_unix_ms\":10,\"cotis_id\":\"c1\",\"hook\":\"cedar\",\"action\":\"CotisRead\",\"allowed\":true,\"detail\":\"ok-allowed\"}\n",
+            "{\"timestamp_unix_ms\":11,\"cotis_id\":\"c1\",\"hook\":\"cedar\",\"action\":\"CotisManage\",\"allowed\":false,\"detail\":\"denied-ev\"}\n",
+        ),
+    )
+    .unwrap();
 
     let pisasu_uds = dir.path().join("pisasud.sock");
     let h_pisasu = pisasud::server::serve_uds_with_shutdown(
@@ -276,12 +414,27 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
         }),
     )
     .unwrap();
+    let proc_net_dev = dir.path().join("proc_net_dev");
+    fs::write(
+        &proc_net_dev,
+        concat!(
+            "Inter-|   Receive                                                |  Transmit\n",
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
+            "  eth0: 100 2 0 7 0 0 0 0 200 3 0 0 0 0 0 0\n",
+        ),
+    )
+    .unwrap();
     ps.sys_net_root = sys_net;
+    ps.proc_net_dev = proc_net_dev;
     let h_pisan = pisand::server::serve_uds_with_shutdown(
         UnixListener::bind(&pisan_uds).unwrap(),
         Arc::new(ps),
         std::future::pending(),
     );
+
+    let mock_tramp = dir.path().join("mock-trampoline");
+    fs::write(&mock_tramp, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+    fs::set_permissions(&mock_tramp, fs::Permissions::from_mode(0o755)).unwrap();
 
     let oca_uds = dir.path().join("ocad.sock");
     let h_oca = ocad::server::serve_uds_with_shutdown(
@@ -290,7 +443,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             OcadRuntime::new(
                 &state_dir,
                 &cg_root,
-                PathBuf::from("/bin/true"),
+                mock_tramp,
                 false,
                 Some(audit_log.clone()),
                 SagaRunner::new(Arc::new(
@@ -308,7 +461,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
         Arc::new(MaiandConfig {
             proc_root: PathBuf::from("/proc"),
             cgroup_root: cg_root,
-            kmsg_path: kmsg,
+            kmsg_path: kmsg.clone(),
             audit_log_path: audit_log.clone(),
         }),
         std::future::pending(),
@@ -363,34 +516,46 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
         execute_cli(parsed)
     };
 
-    assert!(
-        run(&["--output", "json", "storage", "status"])
+    // Storage checks (real parsed JSON values, zero header-only checks).
+    let st_status: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "storage", "status"])
             .await
-            .unwrap()
-            .contains("filesystem")
-    );
-    assert!(
-        run(&[
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!st_status["filesystem"].as_str().unwrap().is_empty());
+
+    let created_vol: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
             "storage",
             "create-volume",
             "--name",
             "cli-vol",
             "--size-bytes",
-            "4096"
+            "4096",
         ])
         .await
-        .unwrap()
-        .contains("cli-vol")
-    );
-    assert!(
-        run(&["storage", "volumes"])
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created_vol["volume_id"], "cli-vol");
+    assert_eq!(created_vol["size_bytes"], 4096);
+
+    let vols: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "storage", "volumes"])
             .await
-            .unwrap()
-            .contains("cli-vol")
-    );
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(vols.as_array().unwrap()[0]["volume_id"], "cli-vol");
+
     let img_digest = format!("sha256:{}", "a".repeat(64));
-    assert!(
-        run(&[
+    let pulled: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
             "storage",
             "pull-image",
             "--image-ref",
@@ -399,36 +564,63 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             &img_digest,
         ])
         .await
-        .unwrap()
-        .contains("oci://img:1")
-    );
-    assert!(
-        run(&["storage", "images"])
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pulled["image_ref"], "oci://img:1");
+    assert_eq!(pulled["digest_sha256"], img_digest);
+
+    let imgs: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "storage", "images"])
             .await
-            .unwrap()
-            .contains("oci://img:1")
-    );
-    assert!(
-        run(&["storage", "prune-images", "--all"])
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(imgs.as_array().unwrap().len(), 1);
+
+    let pruned: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "storage", "prune-images", "--all"])
             .await
-            .unwrap()
-            .contains("REMOVED")
-    );
-    assert!(
-        run(&["storage", "delete-volume", "--name", "cli-vol"])
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pruned["removed_count"], 1);
+    assert_eq!(pruned["reclaimed_bytes"], 4096);
+
+    let del_vol: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "storage",
+            "delete-volume",
+            "--name",
+            "cli-vol",
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(del_vol["deleted"], true);
+
+    // Pisan networking checks.
+    let ifaces: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "pisan", "interfaces"])
             .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        ifaces
+            .as_array()
             .unwrap()
-            .contains("true")
+            .iter()
+            .any(|i| i["name"] == "eth0")
     );
 
-    assert!(
-        run(&["pisan", "interfaces"])
-            .await
-            .unwrap()
-            .contains("eth0")
-    );
-    assert!(
-        run(&[
+    let cfg_iface: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
             "pisan",
             "configure",
             "--name",
@@ -436,58 +628,125 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             "--mtu",
             "1420",
             "--cidr",
-            "10.0.2.15/24"
+            "10.0.2.15/24",
         ])
         .await
-        .unwrap()
-        .contains("1420")
-    );
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg_iface["mtu"], 1420);
+
     let wg_key = STANDARD.encode([3u8; 32]);
-    assert!(
-        run(&[
+    let wg_peer: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
             "pisan",
             "wireguard-peer",
             "--iface",
             "wg0",
             "--pubkey",
             &wg_key,
-            "--endpoint",
-            "198.51.100.1:51820"
+            "--peer-endpoint",
+            "198.51.100.1:51820",
         ])
         .await
-        .unwrap()
-        .contains("true")
-    );
-    assert!(run(&["pisan", "mesh"]).await.unwrap().contains("WIREGUARD"));
-    assert!(run(&["pisan", "stats"]).await.unwrap().contains("DROPPED"));
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wg_peer["configured"], true);
 
+    // Ensure global `--endpoint` placed AFTER `pisan wireguard-peer --peer-endpoint ...` does not collide.
+    let wg_post_global = IbctlCli::try_parse_from([
+        "ibctl",
+        "pisan",
+        "wireguard-peer",
+        "--iface",
+        "wg0",
+        "--pubkey",
+        &wg_key,
+        "--peer-endpoint",
+        "198.51.100.2:51820",
+        "--endpoint",
+        ep.as_str(),
+        "--ca-cert",
+        ca_path.to_str().unwrap(),
+        "--client-cert",
+        cert_path.to_str().unwrap(),
+        "--client-key",
+        key_path.to_str().unwrap(),
+        "--output",
+        "json",
+    ])
+    .unwrap();
+    let wg_post_json: serde_json::Value =
+        serde_json::from_str(&execute_cli(wg_post_global).await.unwrap()).unwrap();
+    assert_eq!(wg_post_json["configured"], true);
+
+    let mesh: serde_json::Value =
+        serde_json::from_str(&run(&["--output", "json", "pisan", "mesh"]).await.unwrap()).unwrap();
+    assert_eq!(mesh["wireguard_active"], true);
+    assert_eq!(mesh["active_peers"], 1);
+
+    let stats: serde_json::Value =
+        serde_json::from_str(&run(&["--output", "json", "pisan", "stats"]).await.unwrap()).unwrap();
+    assert_eq!(stats["dropped_packets"], 7);
+
+    // Aron checks (including DER trust bundle authorities in JSON and non-colliding global `--trust-domain`).
+    let aron_st: serde_json::Value =
+        serde_json::from_str(&run(&["--output", "json", "aron", "status"]).await.unwrap()).unwrap();
+    assert_eq!(aron_st["tpm_resource_manager_ok"], true);
+
+    let aron_bundle_cli = IbctlCli::try_parse_from([
+        "ibctl",
+        "aron",
+        "bundle",
+        "--bundle-trust-domain",
+        "ibitus.internal",
+        "--trust-domain",
+        "ibitus.internal",
+        "--endpoint",
+        ep.as_str(),
+        "--ca-cert",
+        ca_path.to_str().unwrap(),
+        "--client-cert",
+        cert_path.to_str().unwrap(),
+        "--client-key",
+        key_path.to_str().unwrap(),
+        "--output",
+        "json",
+    ])
+    .unwrap();
+    let aron_bundle: serde_json::Value =
+        serde_json::from_str(&execute_cli(aron_bundle_cli).await.unwrap()).unwrap();
+    assert_eq!(aron_bundle["trust_domain"], "ibitus.internal");
+    let der_arr = aron_bundle["x509_authorities_b64"].as_array().unwrap();
+    assert!(!der_arr.is_empty());
     assert!(
-        run(&["aron", "status"])
-            .await
+        !STANDARD
+            .decode(der_arr[0].as_str().unwrap())
             .unwrap()
-            .contains("TPM_RM_OK")
-    );
-    assert!(
-        run(&["aron", "bundle"])
-            .await
-            .unwrap()
-            .contains("ibitus.internal")
-    );
-    assert!(
-        run(&["aron", "clock"])
-            .await
-            .unwrap()
-            .contains("SYNCHRONIZED")
-    );
-    assert!(
-        run(&["--output", "json", "aron", "mint-jwt", "--audience", "aud1"])
-            .await
-            .unwrap()
-            .contains("token")
+            .is_empty()
     );
 
-    assert!(
-        run(&[
+    let clock: serde_json::Value =
+        serde_json::from_str(&run(&["--output", "json", "aron", "clock"]).await.unwrap()).unwrap();
+    assert_eq!(clock["synchronized"], true);
+
+    let jwt_out: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "aron", "mint-jwt", "--audience", "aud1"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(jwt_out["token"].as_str().unwrap().matches('.').count(), 2);
+
+    // Cotis checks: allocate with --env, --mount, --workload-spiffe-id, trailing `-- --arg`,
+    // hotplug preserving non-specified limits, snapshot/restore error paths, debug & free.
+    let alloc: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
             "cotis",
             "allocate",
             "--id",
@@ -497,37 +756,106 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             "--trusted",
             "--image",
             "oci://p",
+            "--env",
+            "MODE=prod",
+            "--mount",
+            "/var/lib/ibitus/volumes/v1:/data:ro",
+            "--workload-spiffe-id",
+            "spiffe://ibitus.internal/workload/c1",
+            "--cpu-quota-micros",
+            "150000",
+            "--io-weight",
+            "250",
             "--cmd",
-            "/usr/libexec/ibitus/ibitus-cotis-probe"
+            "/usr/libexec/ibitus/ibitus-cotis-probe",
+            "--",
+            "--version",
         ])
         .await
-        .unwrap()
-        .contains("c1")
-    );
-    assert!(run(&["cotis", "list"]).await.unwrap().contains("c1"));
-    assert!(
-        run(&["cotis", "get", "--id", "c1"])
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(alloc["cotis_id"], "c1");
+    assert_eq!(alloc["state"], "ALLOCATED");
+    assert_eq!(alloc["cpu_quota_micros"], 150_000);
+    assert_eq!(alloc["io_weight"], 250);
+
+    let c_list: serde_json::Value =
+        serde_json::from_str(&run(&["--output", "json", "cotis", "list"]).await.unwrap()).unwrap();
+    assert_eq!(c_list.as_array().unwrap()[0]["cotis_id"], "c1");
+    assert_eq!(c_list.as_array().unwrap()[0]["tier"], "OCI");
+
+    let started: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "cotis", "start", "--id", "c1"])
             .await
-            .unwrap()
-            .contains("c1")
-    );
-    assert!(
-        run(&[
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(started["state"], "RUNNING");
+
+    let frozen: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "cotis", "freeze", "--id", "c1"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(frozen["state"], "FROZEN");
+
+    let thawed: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "cotis", "thaw", "--id", "c1"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(thawed["state"], "RUNNING");
+
+    let c_get = run(&["cotis", "get", "--id", "c1"]).await.unwrap();
+    assert!(c_get.contains("RUNNING"));
+    assert!(!c_get.contains('\t'));
+
+    let hot: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
             "cotis",
             "hotplug",
             "--id",
             "c1",
             "--memory-mb",
             "64",
-            "--pids-max",
-            "40"
         ])
         .await
-        .unwrap()
-        .contains("c1")
-    );
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hot["memory_max_bytes"], 64 * 1024 * 1024);
+    assert_eq!(hot["cpu_quota_micros"], 150_000);
+    assert_eq!(hot["io_weight"], 250);
+    assert_eq!(hot["pids_max"], 32);
+
     assert!(
-        run(&[
+        run(&["cotis", "snapshot", "--id", "c1", "--snapshot-id", "s1"])
+            .await
+            .is_err()
+    );
+    let restore_err = run(&[
+        "cotis",
+        "restore",
+        "--id",
+        "c1",
+        "--snapshot-id",
+        "s1",
+        "--allow-dirty-disk-restore",
+    ])
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(restore_err.contains("ADR-0006"));
+
+    let dbg: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
             "cotis",
             "debug",
             "--target",
@@ -535,73 +863,272 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             "--image",
             "oci://dbg",
             "--ttl",
-            "30"
+            "30",
+            "--ebpf-profile",
+            "tcp-drop",
         ])
         .await
-        .unwrap()
-        .contains("dbg-c1")
-    );
+        .unwrap(),
+    )
+    .unwrap();
     assert!(
-        run(&["cotis", "free", "--id", "c1"])
-            .await
+        dbg["debug_cotis_id"]
+            .as_str()
             .unwrap()
-            .contains("true")
+            .starts_with("dbg-c1-")
+    );
+    assert!(dbg["expires_unix_ms"].as_u64().unwrap() > 0);
+
+    let stopped: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output", "json", "cotis", "stop", "--id", "c1", "--grace", "1",
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stopped["state"], "STOPPED");
+
+    let freed: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "cotis", "free", "--id", "c1"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(freed["removed"], true);
+
+    // Pisasu + Node power checks.
+    let stage_out: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "pisasu",
+            "stage",
+            "--uri",
+            "0.2.0",
+            "--verity-hash",
+            &"a".repeat(64),
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stage_out["staged"], true);
+    assert_eq!(stage_out["target_slot"], "B");
+
+    let saga_id = stage_out["saga_id"].as_str().unwrap();
+    let saga_status: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "pisasu", "saga", "--id", saga_id])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saga_status["saga_id"], saga_id);
+    assert_eq!(saga_status["state"], "completed");
+
+    let committed: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "pisasu", "commit"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(committed["committed"], true);
+    assert_eq!(committed["next_boot_slot"], "B");
+
+    let rolled: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "pisasu", "rollback"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rolled["rolled_back"], true);
+    assert_eq!(rolled["restored_slot"], "A");
+
+    let rebooted: serde_json::Value =
+        serde_json::from_str(&run(&["--output", "json", "node", "reboot"]).await.unwrap()).unwrap();
+    assert_eq!(rebooted["accepted"], true);
+    assert!(!rebooted["saga_id"].as_str().unwrap().is_empty());
+
+    let shut: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "node", "shutdown"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(shut["accepted"], true);
+    assert!(!shut["saga_id"].as_str().unwrap().is_empty());
+
+    // Inspect checks: processes, capture, --denied-only false & --all, 0600 bundle + symlink refusal.
+    let procs: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "inspect", "processes"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!procs.as_array().unwrap().is_empty());
+
+    let cg_stats: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "inspect",
+            "cgroup",
+            "--cotis-id",
+            "cg-probe",
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cg_stats["cotis_id"], "cg-probe");
+    assert_eq!(cg_stats["memory_current_bytes"], 1_048_576);
+    assert_eq!(cg_stats["cpu_usage_micros"], 4200);
+
+    let kmsg_snap: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "inspect", "kmsg", "--tail", "5"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(kmsg_snap.as_array().unwrap()[0]["message"], "Booted");
+
+    let lsm_denied: serde_json::Value =
+        serde_json::from_str(&run(&["--output", "json", "inspect", "lsm"]).await.unwrap()).unwrap();
+    assert!(
+        lsm_denied
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["allowed"] == false)
     );
 
-    let stage_out = run(&[
-        "--output",
-        "json",
-        "pisasu",
-        "stage",
-        "--uri",
-        "0.2.0",
-        "--verity-hash",
-        &"a".repeat(64),
-    ])
-    .await
+    let lsm_false: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "inspect",
+            "lsm",
+            "--denied-only",
+            "false",
+        ])
+        .await
+        .unwrap(),
+    )
     .unwrap();
-    assert!(stage_out.contains("\"staged\": true"));
     assert!(
-        run(&["pisasu", "commit"])
-            .await
+        lsm_false
+            .as_array()
             .unwrap()
-            .contains("COMMITTED")
+            .iter()
+            .any(|e| e["allowed"] == true && e["detail"] == "ok-allowed")
     );
-    assert!(
-        run(&["pisasu", "rollback"])
+
+    let lsm_all: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "inspect", "lsm", "--all"])
             .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        lsm_all
+            .as_array()
             .unwrap()
-            .contains("ROLLED_BACK")
+            .iter()
+            .any(|e| e["allowed"] == true && e["detail"] == "ok-allowed")
     );
-    assert!(run(&["node", "reboot"]).await.unwrap().contains("ACCEPTED"));
+
     assert!(
-        run(&["node", "shutdown"])
+        run(&["inspect", "capture", "--target", "c1"])
             .await
-            .unwrap()
-            .contains("ACCEPTED")
+            .is_err()
     );
 
     let bundle_path = dir.path().join("out/bundle.tar");
+    let bundle_meta: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "inspect",
+            "bundle",
+            "--out",
+            bundle_path.to_str().unwrap(),
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
     assert!(
-        run(&["inspect", "processes"])
-            .await
+        bundle_meta["bundle_id"]
+            .as_str()
             .unwrap()
-            .contains("PID")
+            .starts_with("bundle-")
     );
+    assert_eq!(
+        fs::metadata(&bundle_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let sym_bundle = dir.path().join("out/sym-bundle.tar");
+    symlink(dir.path().join("victim.tar"), &sym_bundle).unwrap();
     assert!(
-        run(&["inspect", "kmsg", "--tail", "5"])
+        run(&["inspect", "bundle", "--out", sym_bundle.to_str().unwrap(),])
             .await
-            .unwrap()
-            .contains("Booted")
+            .is_err()
     );
-    assert!(run(&["inspect", "lsm"]).await.unwrap().contains("COTIS"));
+
+    // Incremental kmsg --follow streams newly appended lines immediately before EOF.
+    let sink = SharedWriter::default();
+    let mut follow_argv = vec![
+        "ibctl",
+        "--endpoint",
+        ep.as_str(),
+        "--ca-cert",
+        ca_path.to_str().unwrap(),
+        "--client-cert",
+        cert_path.to_str().unwrap(),
+        "--client-key",
+        key_path.to_str().unwrap(),
+        "inspect",
+        "kmsg",
+        "--tail",
+        "1",
+        "--follow",
+        "--output",
+        "json",
+    ];
+    let follow_cli = IbctlCli::try_parse_from(follow_argv.drain(..)).unwrap();
+    let mut task_sink = sink.clone();
+    let follow_task =
+        tokio::spawn(async move { execute_cli_to_writer(follow_cli, &mut task_sink).await });
+
+    let mut saw_booted = false;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if String::from_utf8_lossy(&sink.0.lock().unwrap()).contains("Booted") {
+            saw_booted = true;
+            break;
+        }
+    }
+    assert!(saw_booted, "follow stream never flushed initial kmsg entry");
+
+    {
+        let mut f = OpenOptions::new().append(true).open(&kmsg).unwrap();
+        writeln!(f, "6,2,200,-;live-ibctl-follow").unwrap();
+    }
+    let mut saw_live = false;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if String::from_utf8_lossy(&sink.0.lock().unwrap()).contains("live-ibctl-follow") {
+            saw_live = true;
+            break;
+        }
+    }
     assert!(
-        run(&["inspect", "bundle", "--out", bundle_path.to_str().unwrap()])
-            .await
-            .unwrap()
-            .contains("bundle-")
+        saw_live,
+        "follow stream never flushed newly appended kmsg line"
     );
-    assert!(bundle_path.exists());
+    follow_task.abort();
+    let _ = follow_task.await;
 
     h_gw.shutdown().await.unwrap();
     h_maian.shutdown().await.unwrap();
