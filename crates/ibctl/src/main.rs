@@ -7,9 +7,15 @@ use std::process::ExitCode;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if let Err(err) = ibctl::cli::run_from_args(std::env::args_os()).await {
-        eprintln!("ibctl error: {err}");
-        return ExitCode::FAILURE;
+    match ibctl::cli::run_from_args(std::env::args_os()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(ibctl::IbctlError::Clap(err)) => {
+            let _ = err.print();
+            ExitCode::from(2)
+        }
+        Err(err) => {
+            eprintln!("ibctl error: {err}");
+            ExitCode::FAILURE
+        }
     }
-    ExitCode::SUCCESS
 }

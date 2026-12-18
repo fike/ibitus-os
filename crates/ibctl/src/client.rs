@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! TLS 1.3 mutual-TLS gRPC client connector over `unix://` and `https://` endpoints.
+//! TLS 1.3 mutual-TLS gRPC client connector backed by shared `quatiara::transport`.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use hyper_util::rt::TokioIo;
 use quatiara::v0::aron_service_client::AronServiceClient;
 use quatiara::v0::cotis_service_client::CotisServiceClient;
 use quatiara::v0::inspect_service_client::InspectServiceClient;
@@ -14,7 +12,7 @@ use quatiara::v0::pisasu_service_client::PisasuServiceClient;
 use quatiara::v0::storage_service_client::StorageServiceClient;
 use quatiara::v0::{
     AllocateCotisRequest, AllocateCotisResponse, AttachDebugCotisRequest, AttachDebugCotisResponse,
-    CommitUpdateRequest, CommitUpdateResponse, ConfigureInterfaceRequest,
+    BundleChunk, CommitUpdateRequest, CommitUpdateResponse, ConfigureInterfaceRequest,
     ConfigureInterfaceResponse, ConfigureWireGuardPeerRequest, ConfigureWireGuardPeerResponse,
     ConfirmBootHealthRequest, ConfirmBootHealthResponse, CotisSpec, CreateVolumeRequest,
     CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse, FreeCotisRequest,
@@ -29,107 +27,125 @@ use quatiara::v0::{
     HotplugResourcesResponse, ListCotesRequest, ListCotesResponse, ListImagesRequest,
     ListImagesResponse, ListInterfacesRequest, ListInterfacesResponse, ListProcessesRequest,
     ListProcessesResponse, ListSystemCotesRequest, ListSystemCotesResponse, ListVolumesRequest,
-    ListVolumesResponse, LogEntry, LsmEvent, MintJwtSvidRequest, MintJwtSvidResponse,
+    ListVolumesResponse, LogEntry, LsmEvent, MintJwtSvidRequest, MintJwtSvidResponse, PacketFrame,
     PruneImagesRequest, PruneImagesResponse, PullImageRequest, PullImageResponse, RebootRequest,
-    RebootResponse, ResourceLimits, RollbackUpdateRequest, RollbackUpdateResponse, ShutdownRequest,
-    ShutdownResponse, StageUpdateRequest, StageUpdateResponse, StartCotisRequest,
-    StartCotisResponse, StopCotisRequest, StopCotisResponse, StreamKernelLogsRequest,
-    StreamLsmEventsRequest, ThawCotisRequest, ThawCotisResponse,
+    RebootResponse, ResourceLimits, RestoreCotisRequest, RestoreCotisResponse,
+    RollbackUpdateRequest, RollbackUpdateResponse, ShutdownRequest, ShutdownResponse,
+    SnapshotCotisRequest, SnapshotCotisResponse, StageUpdateRequest, StageUpdateResponse,
+    StartCotisRequest, StartCotisResponse, StartPacketCaptureRequest, StopCotisRequest,
+    StopCotisResponse, StreamKernelLogsRequest, StreamLsmEventsRequest, ThawCotisRequest,
+    ThawCotisResponse,
 };
 use rustls::ClientConfig;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::version::TLS13;
 use thiserror::Error;
-use tokio::net::{TcpStream, UnixStream};
-use tokio_rustls::TlsConnector;
-use tonic::transport::{Channel, Endpoint};
-use tower::service_fn;
+use tonic::transport::Channel;
 
-/// Supported `ibctl` endpoint transport targets.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EndpointTarget {
-    /// Local Unix Domain Socket (`unix:///run/ibitus/oquenad.sock`).
-    Unix(PathBuf),
-    /// Remote TLS TCP endpoint (`https://host:port`).
-    Https(String),
-}
+pub use quatiara::transport::{
+    GatewayEndpoint as EndpointTarget, MtlsClientMaterials, TransportError, TransportTimeouts,
+    expected_oquenad_spiffe,
+};
 
-impl EndpointTarget {
-    /// Parses `unix:///...` or `https://host:port` into an `EndpointTarget`.
-    pub fn parse(raw: &str) -> Result<Self, ClientError> {
-        if let Some(path) = raw.strip_prefix("unix://") {
-            if path.is_empty() {
-                return Err(ClientError::InvalidEndpoint(raw.to_owned()));
-            }
-            return Ok(Self::Unix(PathBuf::from(path)));
-        }
-        if let Some(host_port) = raw.strip_prefix("https://") {
-            let trimmed = host_port.trim_end_matches('/');
-            if trimmed.is_empty() || !trimmed.contains(':') {
-                return Err(ClientError::InvalidEndpoint(raw.to_owned()));
-            }
-            return Ok(Self::Https(trimmed.to_owned()));
-        }
-        Err(ClientError::InvalidEndpoint(raw.to_owned()))
-    }
-}
+/// Maximum downloaded forensic support bundle archive size permitted by `ibctl` (`64 MiB`).
+pub const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Errors produced by `ibctl` TLS setup, endpoint connection, or gRPC calls.
+/// Errors produced by `ibctl` TLS setup, endpoint connection, gRPC calls, or bundle downloads.
 #[derive(Debug, Error)]
 pub enum ClientError {
-    /// Endpoint string is not a valid `unix://` or `https://` URI.
-    #[error("invalid endpoint '{0}' (expected unix:///path or https://host:port)")]
-    InvalidEndpoint(String),
-    /// Failed to parse PEM certificates or private key.
-    #[error("PEM parsing error: {0}")]
-    Pem(String),
-    /// Failed to build TLS 1.3 client configuration.
-    #[error("TLS client configuration error: {0}")]
-    Tls(String),
-    /// Failed to establish mTLS gRPC transport connection.
-    #[error("transport connection error: {0}")]
-    Transport(#[from] tonic::transport::Error),
+    /// Shared `quatiara::transport` endpoint, PEM, SNI, SPIFFE, or TLS setup error.
+    #[error(transparent)]
+    Transport(#[from] TransportError),
     /// Remote RPC returned a gRPC error status.
     #[error("gRPC error: {0}")]
     Rpc(#[from] tonic::Status),
+    /// Downloaded support bundle stream violated offset/EOF/ID/size integrity invariants.
+    #[error("support bundle integrity error: {0}")]
+    BundleIntegrity(String),
 }
 
-/// Builds a TLS 1.3-only `rustls::ClientConfig` presenting a SPIFFE client certificate.
+/// Builds a PQ-TLS 1.3 `rustls::ClientConfig` enforcing `h2` ALPN, key zeroization, and server
+/// SPIFFE SAN pinning against `spiffe://<trust_domain>/system/oquenad`.
 pub fn build_mtls_client_config(
-    ca_pem: &[u8],
-    client_cert_pem: &[u8],
-    client_key_pem: &[u8],
+    materials: &MtlsClientMaterials,
+    trust_domain: &str,
 ) -> Result<Arc<ClientConfig>, ClientError> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let expected = expected_oquenad_spiffe(trust_domain)?;
+    Ok(quatiara::transport::build_mtls_client_config(
+        materials, &expected,
+    )?)
+}
 
-    let mut root_store = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(ca_pem) {
-        let der = cert.map_err(|e| ClientError::Pem(e.to_string()))?;
-        root_store
-            .add(der)
-            .map_err(|e| ClientError::Tls(e.to_string()))?;
+/// Stateful validator/assembler for streamed `BundleChunk` support bundle frames.
+#[derive(Default)]
+struct BundleAssembler {
+    bundle_id: String,
+    data: Vec<u8>,
+    expected_offset: u64,
+    saw_eof: bool,
+}
+
+impl BundleAssembler {
+    fn push(&mut self, chunk: BundleChunk) -> Result<(), ClientError> {
+        if self.saw_eof {
+            return Err(ClientError::BundleIntegrity(
+                "received unexpected BundleChunk after eof=true".to_owned(),
+            ));
+        }
+        if chunk.bundle_id.trim().is_empty() {
+            return Err(ClientError::BundleIntegrity(
+                "missing bundle_id in BundleChunk".to_owned(),
+            ));
+        }
+        if self.bundle_id.is_empty() {
+            self.bundle_id.clone_from(&chunk.bundle_id);
+        } else if chunk.bundle_id != self.bundle_id {
+            return Err(ClientError::BundleIntegrity(format!(
+                "bundle_id changed mid-stream from '{}' to '{}'",
+                self.bundle_id, chunk.bundle_id
+            )));
+        }
+        if chunk.offset != self.expected_offset {
+            return Err(ClientError::BundleIntegrity(format!(
+                "chunk offset mismatch: expected {}, got {}",
+                self.expected_offset, chunk.offset
+            )));
+        }
+        let next_size = self.data.len().checked_add(chunk.data.len());
+        if next_size.is_none_or(|total| total > MAX_BUNDLE_BYTES) {
+            return Err(ClientError::BundleIntegrity(format!(
+                "support bundle exceeds {MAX_BUNDLE_BYTES} byte limit"
+            )));
+        }
+        let chunk_len = u64::try_from(chunk.data.len()).unwrap_or(u64::MAX);
+        self.expected_offset = self
+            .expected_offset
+            .checked_add(chunk_len)
+            .ok_or_else(|| ClientError::BundleIntegrity("bundle offset overflow".to_owned()))?;
+        self.data.extend_from_slice(&chunk.data);
+        self.saw_eof = chunk.eof;
+        Ok(())
     }
 
-    let certs = CertificateDer::pem_slice_iter(client_cert_pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| ClientError::Pem(e.to_string()))?;
-    if certs.is_empty() {
-        return Err(ClientError::Pem("missing client certificate".to_owned()));
+    fn finish(self) -> Result<(String, Vec<u8>), ClientError> {
+        if !self.saw_eof || self.bundle_id.is_empty() {
+            return Err(ClientError::BundleIntegrity(
+                "support bundle stream terminated prematurely without eof=true".to_owned(),
+            ));
+        }
+        Ok((self.bundle_id, self.data))
     }
+}
 
-    let key = PrivateKeyDer::from_pem_slice(client_key_pem)
-        .map_err(|e| ClientError::Pem(e.to_string()))?;
-
-    let cfg = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&TLS13])
-        .map_err(|e| ClientError::Tls(e.to_string()))?
-        .with_root_certificates(root_store)
-        .with_client_auth_cert(certs, key)
-        .map_err(|e| ClientError::Tls(e.to_string()))?;
-
-    Ok(Arc::new(cfg))
+/// Validates contiguous `offset`, matching `bundle_id`, bounded size, and trailing `eof=true`
+/// across a sequence of `BundleChunk` frames.
+pub fn validate_and_assemble_bundle_chunks<I>(chunks: I) -> Result<(String, Vec<u8>), ClientError>
+where
+    I: IntoIterator<Item = BundleChunk>,
+{
+    let mut assembler = BundleAssembler::default();
+    for chunk in chunks {
+        assembler.push(chunk)?;
+    }
+    assembler.finish()
 }
 
 /// High-level mTLS gRPC client for `oquenad` covering all 7 `quatiara.v0` services.
@@ -139,48 +155,17 @@ pub struct IbitusClient {
 }
 
 impl IbitusClient {
-    /// Connects to `target` over TLS 1.3 mTLS verifying `server_name` against `client_tls`.
+    /// Connects to `target` over PQ-TLS 1.3 mTLS with explicit timeouts and endpoint-derived or
+    /// overridden SNI.
     pub async fn connect(
-        target: EndpointTarget,
+        target: &EndpointTarget,
         client_tls: Arc<ClientConfig>,
-        server_name: &str,
+        sni_override: Option<&str>,
+        timeouts: TransportTimeouts,
     ) -> Result<Self, ClientError> {
-        let sni = ServerName::try_from(server_name.to_owned())
-            .map_err(|e| ClientError::Tls(e.to_string()))?;
-        let connector = TlsConnector::from(client_tls);
-
-        let channel = match target {
-            EndpointTarget::Unix(path) => {
-                Endpoint::from_shared("https://localhost")?
-                    .connect_with_connector(service_fn(move |_| {
-                        let path = path.clone();
-                        let connector = connector.clone();
-                        let sni = sni.clone();
-                        async move {
-                            let raw = UnixStream::connect(&path).await?;
-                            let tls = connector.connect(sni, raw).await?;
-                            Ok::<_, std::io::Error>(TokioIo::new(tls))
-                        }
-                    }))
-                    .await?
-            }
-            EndpointTarget::Https(host_port) => {
-                let uri = format!("https://{host_port}");
-                Endpoint::from_shared(uri)?
-                    .connect_with_connector(service_fn(move |_| {
-                        let addr = host_port.clone();
-                        let connector = connector.clone();
-                        let sni = sni.clone();
-                        async move {
-                            let raw = TcpStream::connect(&addr).await?;
-                            let tls = connector.connect(sni, raw).await?;
-                            Ok::<_, std::io::Error>(TokioIo::new(tls))
-                        }
-                    }))
-                    .await?
-            }
-        };
-
+        let channel =
+            quatiara::transport::connect_mtls_channel(target, client_tls, sni_override, timeouts)
+                .await?;
         Ok(Self { channel })
     }
 
@@ -556,6 +541,38 @@ impl IbitusClient {
             .into_inner())
     }
 
+    /// Invokes `CotisService.SnapshotCotis`.
+    pub async fn snapshot_cotis(
+        &self,
+        cotis_id: String,
+        snapshot_id: String,
+    ) -> Result<SnapshotCotisResponse, ClientError> {
+        Ok(CotisServiceClient::new(self.channel.clone())
+            .snapshot_cotis(SnapshotCotisRequest {
+                cotis_id,
+                snapshot_id,
+            })
+            .await?
+            .into_inner())
+    }
+
+    /// Invokes `CotisService.RestoreCotis`.
+    pub async fn restore_cotis(
+        &self,
+        cotis_id: String,
+        snapshot_id: String,
+        allow_dirty_disk_restore: bool,
+    ) -> Result<RestoreCotisResponse, ClientError> {
+        Ok(CotisServiceClient::new(self.channel.clone())
+            .restore_cotis(RestoreCotisRequest {
+                cotis_id,
+                snapshot_id,
+                allow_dirty_disk_restore,
+            })
+            .await?
+            .into_inner())
+    }
+
     /// Invokes `CotisService.HotplugResources`.
     pub async fn hotplug_resources(
         &self,
@@ -577,13 +594,14 @@ impl IbitusClient {
         target_cotis_id: String,
         debug_image_ref: String,
         ttl_seconds: u32,
+        ebpf_profiles: Vec<String>,
     ) -> Result<AttachDebugCotisResponse, ClientError> {
         Ok(CotisServiceClient::new(self.channel.clone())
             .attach_debug_cotis(AttachDebugCotisRequest {
                 target_cotis_id,
                 debug_image_ref,
                 ttl_seconds,
-                ebpf_profiles: Vec::new(),
+                ebpf_profiles,
             })
             .await?
             .into_inner())
@@ -613,16 +631,25 @@ impl IbitusClient {
             .into_inner())
     }
 
-    /// Collects entries from `InspectService.StreamKernelLogs`.
+    /// Opens the `InspectService.StreamKernelLogs` response stream for incremental reading.
+    pub async fn stream_kmsg(
+        &self,
+        tail_lines: u32,
+        follow: bool,
+    ) -> Result<tonic::Streaming<LogEntry>, ClientError> {
+        Ok(InspectServiceClient::new(self.channel.clone())
+            .stream_kernel_logs(StreamKernelLogsRequest { follow, tail_lines })
+            .await?
+            .into_inner())
+    }
+
+    /// Collects all snapshot entries from `InspectService.StreamKernelLogs`.
     pub async fn kmsg_logs(
         &self,
         tail_lines: u32,
         follow: bool,
     ) -> Result<Vec<LogEntry>, ClientError> {
-        let mut stream = InspectServiceClient::new(self.channel.clone())
-            .stream_kernel_logs(StreamKernelLogsRequest { follow, tail_lines })
-            .await?
-            .into_inner();
+        let mut stream = self.stream_kmsg(tail_lines, follow).await?;
         let mut items = Vec::new();
         while let Some(entry) = stream.message().await? {
             items.push(entry);
@@ -650,7 +677,24 @@ impl IbitusClient {
         Ok(items)
     }
 
-    /// Downloads all archive bytes from `InspectService.GenerateSupportBundle`.
+    /// Opens the `InspectService.StartPacketCapture` response stream.
+    pub async fn stream_packet_capture(
+        &self,
+        target_cotis_id: String,
+        max_packets: u32,
+        snaplen_bytes: u32,
+    ) -> Result<tonic::Streaming<PacketFrame>, ClientError> {
+        Ok(InspectServiceClient::new(self.channel.clone())
+            .start_packet_capture(StartPacketCaptureRequest {
+                target_cotis_id,
+                max_packets,
+                snaplen_bytes,
+            })
+            .await?
+            .into_inner())
+    }
+
+    /// Downloads and integrity-verifies all chunks from `InspectService.GenerateSupportBundle`.
     pub async fn generate_support_bundle(
         &self,
         cotis_id: String,
@@ -663,20 +707,18 @@ impl IbitusClient {
             })
             .await?
             .into_inner();
-        let mut bundle_id = String::new();
-        let mut data = Vec::new();
+        let mut assembler = BundleAssembler::default();
         while let Some(chunk) = stream.message().await? {
-            if bundle_id.is_empty() {
-                bundle_id = chunk.bundle_id;
-            }
-            data.extend_from_slice(&chunk.data);
+            assembler.push(chunk)?;
         }
-        Ok((bundle_id, data))
+        assembler.finish()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -687,10 +729,137 @@ mod tests {
         );
         assert_eq!(
             EndpointTarget::parse("https://127.0.0.1:7443/").unwrap(),
-            EndpointTarget::Https("127.0.0.1:7443".to_owned())
+            EndpointTarget::Https {
+                host: "127.0.0.1".to_owned(),
+                port: 7443,
+            }
         );
         assert!(EndpointTarget::parse("http://insecure:80").is_err());
         assert!(EndpointTarget::parse("unix://").is_err());
+        assert!(EndpointTarget::parse("unix://relative/sock").is_err());
         assert!(EndpointTarget::parse("https://missing-port").is_err());
+        assert!(EndpointTarget::parse("https://[::1]").is_err());
+        assert!(EndpointTarget::parse("https://:7443").is_err());
+    }
+
+    #[test]
+    fn validates_support_bundle_chunk_integrity_offsets_ids_and_eof() {
+        let valid = vec![
+            BundleChunk {
+                bundle_id: "bundle-abc".to_owned(),
+                offset: 0,
+                data: b"hello ".to_vec(),
+                eof: false,
+            },
+            BundleChunk {
+                bundle_id: "bundle-abc".to_owned(),
+                offset: 6,
+                data: b"world".to_vec(),
+                eof: true,
+            },
+        ];
+        let (id, bytes) = validate_and_assemble_bundle_chunks(valid).unwrap();
+        assert_eq!(id, "bundle-abc");
+        assert_eq!(bytes, b"hello world");
+
+        // Missing EOF (truncated stream).
+        assert!(matches!(
+            validate_and_assemble_bundle_chunks(vec![BundleChunk {
+                bundle_id: "bundle-abc".to_owned(),
+                offset: 0,
+                data: b"part".to_vec(),
+                eof: false,
+            }]),
+            Err(ClientError::BundleIntegrity(_))
+        ));
+
+        // Offset gap/mismatch.
+        assert!(matches!(
+            validate_and_assemble_bundle_chunks(vec![BundleChunk {
+                bundle_id: "bundle-abc".to_owned(),
+                offset: 4,
+                data: b"bad".to_vec(),
+                eof: true,
+            }]),
+            Err(ClientError::BundleIntegrity(_))
+        ));
+
+        // Conflicting bundle_id mid-stream.
+        assert!(matches!(
+            validate_and_assemble_bundle_chunks(vec![
+                BundleChunk {
+                    bundle_id: "bundle-a".to_owned(),
+                    offset: 0,
+                    data: b"aa".to_vec(),
+                    eof: false,
+                },
+                BundleChunk {
+                    bundle_id: "bundle-b".to_owned(),
+                    offset: 2,
+                    data: b"bb".to_vec(),
+                    eof: true,
+                },
+            ]),
+            Err(ClientError::BundleIntegrity(_))
+        ));
+
+        // Extra trailing frame after eof=true.
+        assert!(matches!(
+            validate_and_assemble_bundle_chunks(vec![
+                BundleChunk {
+                    bundle_id: "bundle-a".to_owned(),
+                    offset: 0,
+                    data: b"aa".to_vec(),
+                    eof: true,
+                },
+                BundleChunk {
+                    bundle_id: "bundle-a".to_owned(),
+                    offset: 2,
+                    data: b"bb".to_vec(),
+                    eof: true,
+                },
+            ]),
+            Err(ClientError::BundleIntegrity(_))
+        ));
+
+        // Empty bundle_id.
+        assert!(matches!(
+            validate_and_assemble_bundle_chunks(vec![BundleChunk {
+                bundle_id: "   ".to_owned(),
+                offset: 0,
+                data: b"x".to_vec(),
+                eof: true,
+            }]),
+            Err(ClientError::BundleIntegrity(_))
+        ));
+
+        // Exact MAX_BUNDLE_BYTES succeeds (64 MiB); exceeding by 1 byte fails.
+        assert_eq!(MAX_BUNDLE_BYTES, 64 * 1024 * 1024);
+        let (_, exact) = validate_and_assemble_bundle_chunks(vec![BundleChunk {
+            bundle_id: "bundle-exact".to_owned(),
+            offset: 0,
+            data: vec![0u8; MAX_BUNDLE_BYTES],
+            eof: true,
+        }])
+        .unwrap();
+        assert_eq!(exact.len(), MAX_BUNDLE_BYTES);
+
+        assert!(matches!(
+            validate_and_assemble_bundle_chunks(vec![
+                BundleChunk {
+                    bundle_id: "bundle-over".to_owned(),
+                    offset: 0,
+                    data: vec![0u8; MAX_BUNDLE_BYTES],
+                    eof: false,
+                },
+                BundleChunk {
+                    bundle_id: "bundle-over".to_owned(),
+                    offset: u64::try_from(MAX_BUNDLE_BYTES).unwrap(),
+                    data: vec![1u8],
+                    eof: true,
+                },
+            ]),
+            Err(ClientError::BundleIntegrity(_))
+        ));
     }
 }
