@@ -2,8 +2,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! End-to-end UDS integration test for `ocad` (`CotisService` + real trampoline child process).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,8 +16,8 @@ use quatiara::v0::cotis_service_client::CotisServiceClient;
 use quatiara::v0::{
     AllocateCotisRequest, AttachDebugCotisRequest, CotisSpec, CotisState, CotisTier, DiskCacheMode,
     FreeCotisRequest, FreezeCotisRequest, GetCotisRequest, HotplugResourcesRequest,
-    ListCotesRequest, ResourceLimits, RestoreCotisRequest, SnapshotCotisRequest, StartCotisRequest,
-    StopCotisRequest, ThawCotisRequest,
+    ListCotesRequest, PrivateMount, ResourceLimits, RestoreCotisRequest, SnapshotCotisRequest,
+    StartCotisRequest, StopCotisRequest, ThawCotisRequest,
 };
 use tecus::{JsonlSagaStore, SagaRunner};
 use tempfile::tempdir;
@@ -125,6 +127,107 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
             .unwrap_err()
             .code(),
         Code::InvalidArgument
+    );
+
+    // Reject interpreter/canonicalization bypasses and host secret mounts before spawning.
+    for bypass_cmd in ["//bin/sh", "/usr/bin/env", "/bin/busybox"] {
+        assert_eq!(
+            client
+                .allocate_cotis(AllocateCotisRequest {
+                    spec: Some(CotisSpec {
+                        cotis_id: "shell-bypass".to_owned(),
+                        tier: CotisTier::Oci as i32,
+                        image_ref: "oci://local/bad".to_owned(),
+                        command: vec![bypass_cmd.to_owned()],
+                        trusted_workload: true,
+                        limits: Some(ResourceLimits {
+                            memory_max_bytes: 32 * 1024 * 1024,
+                            cpu_quota_micros: 100_000,
+                            cpu_period_micros: 100_000,
+                            pids_max: 16,
+                            io_weight: 100,
+                        }),
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument,
+            "must reject {bypass_cmd}"
+        );
+    }
+    assert_eq!(
+        client
+            .allocate_cotis(AllocateCotisRequest {
+                spec: Some(CotisSpec {
+                    cotis_id: "secret-mount".to_owned(),
+                    tier: CotisTier::Oci as i32,
+                    image_ref: "oci://local/bad".to_owned(),
+                    command: vec![probe_bin.display().to_string()],
+                    trusted_workload: true,
+                    mounts: vec![PrivateMount {
+                        source: "/var/lib/ibitus/aron".to_owned(),
+                        destination: "/leak".to_owned(),
+                        read_only: true,
+                        virtio_fs_dax: false,
+                    }],
+                    limits: Some(ResourceLimits {
+                        memory_max_bytes: 32 * 1024 * 1024,
+                        cpu_quota_micros: 100_000,
+                        cpu_period_micros: 100_000,
+                        pids_max: 16,
+                        io_weight: 100,
+                    }),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    // Direct trampoline invocation with any leaked env var (LD_PRELOAD) must fail closed.
+    let leaked_env = Command::new(&runtime.trampoline_bin)
+        .arg("--cotis-trampoline")
+        .arg("--config-stdin")
+        .env("LD_PRELOAD", "/tmp/evil.so")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!leaked_env.status.success());
+
+    // Fail-closed cgroup requirement: runtime without cgroup workloads dir must refuse spawn.
+    let no_cg_rt = OcadRuntime::new(
+        dir.path(),
+        dir.path().join("missing-cgroup"),
+        runtime.trampoline_bin.clone(),
+        false,
+        None,
+        SagaRunner::new(Arc::new(tecus::InMemorySagaStore::new())),
+    )
+    .unwrap();
+    assert!(
+        no_cg_rt
+            .spawn_tier1_workload(&CotisSpec {
+                cotis_id: "cg-fail".to_owned(),
+                tier: CotisTier::Oci as i32,
+                image_ref: "oci://local/probe".to_owned(),
+                command: vec![probe_bin.display().to_string()],
+                trusted_workload: true,
+                limits: Some(ResourceLimits {
+                    memory_max_bytes: 16 * 1024 * 1024,
+                    cpu_quota_micros: 100_000,
+                    cpu_period_micros: 100_000,
+                    pids_max: 8,
+                    io_weight: 100,
+                }),
+                ..Default::default()
+            })
+            .is_err()
     );
 
     // Allocate & reject duplicate allocation or non-Tier1 start.
@@ -324,6 +427,7 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
                     pids_max: 16,
                     io_weight: 100,
                 }),
+                env: HashMap::from([("IBITUS_SENTINEL".to_owned(), "workload-only".to_owned())]),
                 ..Default::default()
             }),
         })
@@ -381,7 +485,12 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
     tokio::time::sleep(Duration::from_millis(120)).await;
     let log_output = fs::read_to_string(workload_log_path(dir.path(), "probe-01")).unwrap();
     assert!(
-        log_output.contains("no_new_privs=1 ready"),
+        log_output.contains("no_new_privs=1")
+            && log_output.contains("seccomp=2")
+            && log_output.contains("cap_eff=0000000000000000")
+            && log_output.contains("unshare_blocked=true")
+            && log_output.contains("env_sentinel=workload-only")
+            && !log_output.contains("uid=0 "),
         "unexpected workload output: {log_output}"
     );
 

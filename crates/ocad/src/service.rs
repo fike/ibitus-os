@@ -362,7 +362,9 @@ impl CotisService for OcadServiceImpl {
         let entry = map
             .get_mut(&req.cotis_id)
             .ok_or_else(|| Status::not_found(format!("unknown Cotis '{}'", req.cotis_id)))?;
-        self.runtime.apply_cgroup_limits(&req.cotis_id, &limits);
+        self.runtime
+            .apply_cgroup_limits(&req.cotis_id, &limits)
+            .map_err(Status::internal)?;
         entry.spec.limits = Some(limits);
         Ok(Response::new(HotplugResourcesResponse {
             cotis: Some(entry.to_proto()),

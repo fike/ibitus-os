@@ -22,11 +22,47 @@ pub const FORBIDDEN_EXECUTABLES: &[&str] = &[
     "/bin/dash",
     "/usr/bin/sh",
     "/usr/bin/bash",
+    "/usr/bin/ash",
+    "/usr/bin/dash",
+    "/usr/bin/env",
+    "/bin/busybox",
+    "/usr/bin/busybox",
     "/usr/sbin/sshd",
     "/usr/bin/ssh",
     "/usr/bin/sudo",
     "/usr/bin/su",
 ];
+
+/// Executable basenames unconditionally prohibited inside Cotis commands regardless of path prefix.
+pub const FORBIDDEN_BASENAMES: &[&str] = &[
+    "sh", "bash", "ash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox", "toybox", "env",
+    "ssh", "sshd", "sudo", "su", "doas", "pkexec", "chroot", "unshare", "nsenter", "setpriv",
+    "mount", "umount", "kmod", "insmod", "modprobe", "kexec",
+];
+
+/// Host source directory prefixes allowed for Tier 1 private bind mounts.
+pub const ALLOWED_MOUNT_SOURCE_PREFIXES: &[&str] = &[
+    "/var/lib/ibitus/volumes/",
+    "/var/lib/ibitus/images/",
+    "/var/lib/ibitus/shared/",
+];
+
+/// Sensitive host source path prefixes unconditionally prohibited for workload bind mounts.
+pub const PROHIBITED_MOUNT_SOURCE_PREFIXES: &[&str] = &[
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run/ibitus",
+    "/var/lib/ibitus/aron",
+    "/var/lib/ibitus/tecus",
+    "/etc",
+    "/boot",
+    "/root",
+    "/usr/lib/ibitus/certs",
+];
+
+/// Sensitive container destination path prefixes managed internally by the Tier 1 trampoline.
+pub const PROHIBITED_MOUNT_DEST_PREFIXES: &[&str] = &["/proc", "/sys", "/dev", "/.old_root"];
 
 /// Hard upper bound on `AttachDebugCotis` TTL (matches Cedar policy `<= 900s`).
 pub const MAX_DEBUG_TTL_SECS: u32 = 900;
@@ -155,28 +191,78 @@ pub fn validate_cotis_spec(spec: &CotisSpec) -> Result<(), PolicyValidationError
     let Some(bin) = spec.command.first() else {
         return Err(PolicyValidationError::InvalidCommand("<empty>".to_owned()));
     };
-    if bin.is_empty()
-        || !Path::new(bin).is_absolute()
-        || bin.contains("..")
-        || FORBIDDEN_EXECUTABLES.contains(&bin.as_str())
-    {
-        return Err(PolicyValidationError::InvalidCommand(bin.clone()));
-    }
+    validate_executable_path(bin)?;
 
     for mount in &spec.mounts {
-        if !Path::new(&mount.source).is_absolute()
-            || !Path::new(&mount.destination).is_absolute()
-            || mount.source.contains("..")
-            || mount.destination.contains("..")
-            || (mount.virtio_fs_dax && !mount.read_only)
-        {
-            return Err(PolicyValidationError::InvalidMount(format!(
-                "{}:{}",
-                mount.source, mount.destination
-            )));
-        }
+        validate_private_mount(
+            &mount.source,
+            &mount.destination,
+            mount.read_only,
+            mount.virtio_fs_dax,
+        )?;
     }
 
+    Ok(())
+}
+
+fn is_invalid_nonroot_path(raw: &str) -> bool {
+    if raw.is_empty() || !raw.starts_with('/') || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return true;
+    }
+    raw.split('/')
+        .skip(1)
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    let trimmed = prefix.trim_end_matches('/');
+    path == trimmed || path.starts_with(&format!("{trimmed}/"))
+}
+
+/// Validates a Cotis entrypoint executable path, blocking canonicalization bypasses and forbidden shells/interpreters.
+pub fn validate_executable_path(bin: &str) -> Result<(), PolicyValidationError> {
+    if is_invalid_nonroot_path(bin) || FORBIDDEN_EXECUTABLES.contains(&bin) {
+        return Err(PolicyValidationError::InvalidCommand(bin.to_owned()));
+    }
+    let Some(basename) = Path::new(bin).file_name().and_then(|s| s.to_str()) else {
+        return Err(PolicyValidationError::InvalidCommand(bin.to_owned()));
+    };
+    let lower = basename.to_ascii_lowercase();
+    if FORBIDDEN_BASENAMES.contains(&lower.as_str()) {
+        return Err(PolicyValidationError::InvalidCommand(bin.to_owned()));
+    }
+    Ok(())
+}
+
+/// Validates a workload private bind mount against traversal, prohibited host paths, and allowlisted prefixes.
+pub fn validate_private_mount(
+    source: &str,
+    destination: &str,
+    read_only: bool,
+    virtio_fs_dax: bool,
+) -> Result<(), PolicyValidationError> {
+    let err = || PolicyValidationError::InvalidMount(format!("{source}:{destination}"));
+    if is_invalid_nonroot_path(source)
+        || is_invalid_nonroot_path(destination)
+        || (virtio_fs_dax && !read_only)
+    {
+        return Err(err());
+    }
+    if PROHIBITED_MOUNT_SOURCE_PREFIXES
+        .iter()
+        .any(|prefix| path_matches_prefix(source, prefix))
+        || !ALLOWED_MOUNT_SOURCE_PREFIXES
+            .iter()
+            .any(|prefix| source.starts_with(prefix))
+    {
+        return Err(err());
+    }
+    if PROHIBITED_MOUNT_DEST_PREFIXES
+        .iter()
+        .any(|prefix| path_matches_prefix(destination, prefix))
+    {
+        return Err(err());
+    }
     Ok(())
 }
 
@@ -323,17 +409,68 @@ mod tests {
             validate_cotis_spec(&trav_cmd),
             Err(PolicyValidationError::InvalidCommand(_))
         ));
+        for bypass in [
+            "//bin/sh",
+            "/usr/bin/./sh",
+            "/usr/bin/env",
+            "/bin/busybox",
+            "/bin/dash",
+            "/opt/tools/SH",
+            "/usr/libexec/ibitus/",
+            "/usr/libexec/ibitus/app\n",
+            "/usr/libexec/ibitus/app\x1f",
+        ] {
+            let mut bad_cmd = valid_oci_spec();
+            bad_cmd.command = vec![bypass.to_owned()];
+            assert!(
+                matches!(
+                    validate_cotis_spec(&bad_cmd),
+                    Err(PolicyValidationError::InvalidCommand(_))
+                ),
+                "command '{bypass}' must be rejected"
+            );
+        }
 
         for (src, dst, ro, dax, expect_ok) in [
-            ("/ro/src", "/ro/dst", true, true, true),
-            ("/rw/src", "/rw/dst", false, false, true),
+            ("/var/lib/ibitus/volumes/v1", "/data", true, true, true),
+            ("/var/lib/ibitus/volumes/v 1", "/data", true, false, true),
+            ("/var/lib/ibitus/shared/rw", "/rw/dst", false, false, true),
+            ("/var/lib/ibitus/images/img1", "/app", true, false, true),
             ("", "/dst", true, false, false),
-            ("/ro/src", "", true, false, false),
+            ("/var/lib/ibitus/volumes/v1", "", true, false, false),
             ("rel/src", "/dst", true, false, false),
-            ("/src", "rel/dst", true, false, false),
-            ("/src/../x", "/dst", true, false, false),
-            ("/src", "/dst/../x", true, false, false),
-            ("/rw/src", "/rw/dst", false, true, false),
+            ("/var/lib/ibitus/volumes/v1", "rel/dst", true, false, false),
+            (
+                "/var/lib/ibitus/volumes/../aron",
+                "/dst",
+                true,
+                false,
+                false,
+            ),
+            (
+                "/var/lib/ibitus/volumes/v1",
+                "/dst/../x",
+                true,
+                false,
+                false,
+            ),
+            ("/var/lib/ibitus/volumes/./v1", "/dst", true, false, false),
+            ("/var/lib/ibitus//volumes/v1", "/dst", true, false, false),
+            ("/var/lib/ibitus/shared/rw", "/rw/dst", false, true, false),
+            ("/var/lib/ibitus/aron", "/secrets", true, false, false),
+            ("/var/lib/ibitus/aron/jwt", "/secrets", true, false, false),
+            ("/run/ibitus", "/sock", true, false, false),
+            ("/sys/fs/cgroup", "/cg", true, false, false),
+            ("/", "/host", true, false, false),
+            ("/tmp/evil", "/dst", true, false, false),
+            ("/var/lib/ibitus/volumes/v1", "/proc", true, false, false),
+            (
+                "/var/lib/ibitus/volumes/v1",
+                "/.old_root",
+                true,
+                false,
+                false,
+            ),
         ] {
             let mut spec = valid_oci_spec();
             spec.mounts.push(PrivateMount {

@@ -94,9 +94,14 @@ dependencies = [
  "clap",
  "hyper-util",
  "ibitus-cotis-rt",
+ "libc",
  "quatiara",
  "rcgen",
+ "rtime-clock",
+ "rustix",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
@@ -104,6 +109,8 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -1352,6 +1359,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "miette"
 version = "7.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1408,6 +1424,19 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
 
 [[package]]
 name = "nom"
@@ -1487,8 +1516,10 @@ dependencies = [
  "clap",
  "hyper-util",
  "ibitus-cotis-rt",
+ "libc",
  "quatiara",
  "rustix",
+ "seccompiler",
  "serde",
  "serde_json",
  "tecus",
@@ -1983,6 +2014,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtime-clock"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccf89a7916db307f1d381e464015d130854f58f55e64db7fb5aacc05653492b0"
+dependencies = [
+ "libc",
+ "nix",
+ "rtime-core",
+ "thiserror",
+]
+
+[[package]]
+name = "rtime-core"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735b5e4573e681bf76c032b9cddc158ee530f77166ef45b74250e1176bcbcff0"
+dependencies = [
+ "serde",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "rustc-literal-escaper"
 version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2090,6 +2144,15 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "semver"

@@ -8,13 +8,20 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use ocad::server::{OcadArgs, run_cli};
-use ocad::trampoline::run_trampoline_args;
+use ocad::trampoline::{run_trampoline_main, run_trampoline_stage2_main};
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
     if raw_args.get(1).map(String::as_str) == Some("--cotis-trampoline") {
-        if let Err(err) = run_trampoline_args(&raw_args[2..]) {
+        if let Err(err) = run_trampoline_main(&raw_args[2..]) {
             eprintln!("ocad trampoline error: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+    if raw_args.get(1).map(String::as_str) == Some("--cotis-trampoline-stage2") {
+        if let Err(err) = run_trampoline_stage2_main(&raw_args[2..]) {
+            eprintln!("ocad trampoline stage2 error: {err}");
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
