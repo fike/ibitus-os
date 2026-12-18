@@ -36,6 +36,9 @@ pub struct SysctlEntry {
     pub key: &'static str,
     /// Expected string value written to `/proc/sys/...`.
     pub value: &'static str,
+    /// When `true`, skip cleanly if the sysctl node is absent (e.g. `kernel.sysrq`
+    /// when `CONFIG_MAGIC_SYSRQ` is compiled out of the kernel).
+    pub optional_when_absent: bool,
 }
 
 /// Complete sysctl baseline protecting the Horizon 1 Linux kernel surface.
@@ -53,30 +56,37 @@ impl Default for SysctlPlan {
                 SysctlEntry {
                     key: "kernel.io_uring_disabled",
                     value: "2",
+                    optional_when_absent: false,
                 },
                 SysctlEntry {
                     key: "kernel.kptr_restrict",
                     value: "2",
+                    optional_when_absent: false,
                 },
                 SysctlEntry {
                     key: "kernel.dmesg_restrict",
                     value: "1",
+                    optional_when_absent: false,
                 },
                 SysctlEntry {
                     key: "kernel.unprivileged_bpf_disabled",
                     value: "1",
+                    optional_when_absent: false,
                 },
                 SysctlEntry {
                     key: "fs.protected_hardlinks",
                     value: "1",
+                    optional_when_absent: false,
                 },
                 SysctlEntry {
                     key: "fs.protected_symlinks",
                     value: "1",
+                    optional_when_absent: false,
                 },
                 SysctlEntry {
                     key: "kernel.sysrq",
                     value: "0",
+                    optional_when_absent: true,
                 },
             ],
         }
@@ -192,16 +202,24 @@ pub fn sysctl_path(proc_sys_root: &Path, key: &str) -> Result<PathBuf, BootError
 pub fn apply_sysctls_to_root(proc_sys_root: &Path, plan: &SysctlPlan) -> Result<(), BootError> {
     for entry in &plan.entries {
         let target = sysctl_path(proc_sys_root, entry.key)?;
+        if entry.optional_when_absent && !target.exists() {
+            continue;
+        }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|source| BootError::SysctlIo {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
-        fs::write(&target, format!("{}\n", entry.value)).map_err(|source| BootError::SysctlIo {
-            path: target,
-            source,
-        })?;
+        if let Err(source) = fs::write(&target, format!("{}\n", entry.value)) {
+            if entry.optional_when_absent && source.kind() == std::io::ErrorKind::NotFound {
+                continue;
+            }
+            return Err(BootError::SysctlIo {
+                path: target,
+                source,
+            });
+        }
     }
     Ok(())
 }
@@ -423,11 +441,14 @@ mod tests {
             m.target == "/sys/fs/cgroup" && m.fstype == "cgroup2" && m.options == Some("nsdelegate")
         }));
         assert!(plan.mounts.iter().any(|m| m.target == "/run" && m.no_suid));
+        assert!(plan.sysctls.entries.iter().any(|e| {
+            e.key == "kernel.io_uring_disabled" && e.value == "2" && !e.optional_when_absent
+        }));
         assert!(
             plan.sysctls
                 .entries
                 .iter()
-                .any(|e| { e.key == "kernel.io_uring_disabled" && e.value == "2" })
+                .any(|e| e.key == "kernel.sysrq" && e.value == "0" && e.optional_when_absent)
         );
     }
 
@@ -449,6 +470,29 @@ mod tests {
             fs::read_to_string(dir.path().join("fs/protected_symlinks")).unwrap(),
             "1\n"
         );
+    }
+
+    #[test]
+    fn optional_sysrq_writes_when_present_and_skips_when_absent() {
+        let dir = tempdir().unwrap();
+        let plan = SysctlPlan::default();
+        apply_sysctls_to_root(dir.path(), &plan).expect("writes mandatory sysctls");
+
+        let sysrq_path = dir.path().join("kernel/sysrq");
+        assert!(
+            !sysrq_path.exists(),
+            "optional kernel.sysrq must not be fabricated when absent"
+        );
+
+        fs::write(&sysrq_path, "1\n").unwrap();
+        apply_sysctls_to_root(dir.path(), &plan).expect("overwrites existing sysrq");
+        assert_eq!(fs::read_to_string(&sysrq_path).unwrap(), "0\n");
+
+        // Mandatory entries remain strictly fail-closed when writing fails (e.g., target is a directory).
+        let fail_dir = tempdir().unwrap();
+        fs::create_dir_all(fail_dir.path().join("kernel/io_uring_disabled")).unwrap();
+        let err = apply_sysctls_to_root(fail_dir.path(), &plan).unwrap_err();
+        assert!(matches!(err, BootError::SysctlIo { .. }));
     }
 
     #[test]
