@@ -97,6 +97,8 @@ Runs synchronously on `rustix` (`#![deny(unsafe_code)]`) with **zero async runti
 
 Each daemon runs in its own `/sys/fs/cgroup/system/<name>` cgroup v2 leaf under `#![forbid(unsafe_code)]`, listening on a UDS consumed by `oquenad`:
 
+![IbitusOS Durable tecus Saga Recovery and Zero-SSH Diagnostics Pipeline](../assets/tecus-saga-and-zero-ssh-debug.svg)
+
 - **`pisasud`**: `--uds /run/ibitus/pisasud.sock`, `--state-dir /var/lib/ibitus`, `--os-version <STR>`, `--verity-root-hash <HEX>` — persists slot state, volumes, and image records across warm reboots.
 - **`arond`**: `--uds /run/ibitus/arond.sock`, `--tpmrm /dev/tpmrm0`, `--ca-cert <PEM>`, `--state-dir /var/lib/ibitus`, `--trust-domain ibitus.internal`, `--node-id ibitus-node-01`, `--spire-endpoint <URL>`, `--simulated-skew-micros 0` — executes CRB commands against TPM 2.0 and mints ES256 Factotum JWT-SVIDs using a `0600` private key.
 - **`pisand`**: `--uds /run/ibitus/pisand.sock`, `--state-dir /var/lib/ibitus` — speaks `NETLINK_ROUTE` via `rustix::net` for interface inspection/MTU/CIDR updates, parses sysfs/`/proc/net/dev`, and persists WireGuard peer entries.

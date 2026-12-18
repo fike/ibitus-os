@@ -18,6 +18,12 @@
 
 ---
 
+## Architecture Overview
+
+![IbitusOS Compartmentalized Control Plane and Two-Horizon Substrate](./docs/assets/architecture-control-plane.svg)
+
+---
+
 ## Empirical PoC-1 & Dogfood E2E Telemetry
 
 ![IbitusOS Empirical Validation Telemetry vs Go/No-Go Gates](./docs/assets/poc1-empirical-gates.svg)

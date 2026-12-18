@@ -4,6 +4,8 @@
 
 This tutorial walks through running the complete Phase 1 / PoC-1 pipeline on an Ubuntu `x86_64` host: compiling a hardened Linux `6.12.121` kernel, building `static-pie` `musl` binaries of `ipisd` and `oquenad`, packing a deterministic zero-shell EROFS + `dm-verity` root filesystem inside a signed Unified Kernel Image (UKI), booting it under QEMU/KVM + OVMF UEFI + `swtpm` TPM 2.0, and executing authenticated `ibctl` calls over post-quantum TLS 1.3 mTLS.
 
+![IbitusOS Measured Immutable Boot Chain and 5 GiB GPT A/B Layout](../assets/boot-chain-immutable-ab.svg)
+
 ## Prerequisites
 
 All four sibling repositories should sit under the same parent directory (`quatiara/`, `ibitus-os/`, `monangar/`, `boasaba/`), with `/dev/kvm` accessible and `rustup` installed:

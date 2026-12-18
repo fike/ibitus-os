@@ -4,6 +4,8 @@
 
 `monangar` constructs IbitusOS disk images deterministically without requiring `sudo`, loopback block devices, interactive shells, or desktop/sound drivers.
 
+![IbitusOS Measured Immutable Boot Chain and 5 GiB GPT A/B Layout](../assets/boot-chain-immutable-ab.svg)
+
 ## 1. Hardened Linux 6.12+ KSPP Kernel
 
 `monangar/kernel/linux-6.12-kspp.config` applies Kernel Self Protection Project defaults on top of `x86_64_defconfig` via `scripts/build-kernel.sh`:

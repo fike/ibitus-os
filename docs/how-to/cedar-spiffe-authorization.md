@@ -7,6 +7,8 @@ IbitusOS enforces **zero unauthenticated endpoints**. Every gRPC call to `oquena
 1. **Transport Authentication (`oquenad::tls`):** Mandatory TLS 1.3 backed by `rustls` with the `aws_lc_rs` post-quantum key-exchange provider and strict client certificate verification (`WebPkiClientVerifier`).
 2. **Authorization (`oquenad::auth` + `quatiara::policy`):** Extracts the peer's single `spiffe://` Uniform Resource Identifier (URI) SAN via `x509-parser`, derives role attributes from the SPIFFE path, and evaluates Cedar default-deny policies (`default-deny.cedar`).
 
+![IbitusOS PQ-mTLS Gateway, Cedar Default-Deny Engine, and arond Factotum Custody](../assets/authz-mtls-cedar-arond.svg)
+
 ## How SPIFFE Role Mapping Works
 
 In `quatiara/src/spiffe.rs`, `SpiffeId::parse` rejects malformed trust domains (`> 255` bytes, empty, or non-lowercase characters), userinfo (`@`), query/fragment components, empty or `.`/`..` path segments, trailing slashes, and URIs exceeding `2048` bytes (while allowing bare trust-domain URIs with empty paths per the SPIFFE ID specification). Separately, `oquenad::tls::extract_spiffe_id` rejects client certificates with zero or multiple `spiffe://` URI SANs:

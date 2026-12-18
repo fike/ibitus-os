@@ -4,6 +4,8 @@
 
 ## Four-Repository Topology (ADR-0001)
 
+![IbitusOS Four-Repository Architecture and Least-Awareness Boundaries](../assets/four-repo-topology.svg)
+
 | Repository | Crate(s) / Artifacts | Responsibility & Dependency Rule | Current Phase Status |
 | :--- | :--- | :--- | :--- |
 | **`quatiara`** | `quatiara` (`#![forbid(unsafe_code)]`), `proto/`, `wit/`, `policy/cedar/`, `fuzz/` | Contract standard library, SPIFFE parser, Cedar PEP, ADRs, Threat Model | **Phase 0 Complete** |
