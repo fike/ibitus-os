@@ -15,9 +15,9 @@ use rustix::thread::{
 };
 
 use crate::bootstrap::{
-    PowerAction, StateMountOutcome, apply_sysctls_to_root, check_power_request,
+    EfivarMountOutcome, PowerAction, StateMountOutcome, apply_sysctls_to_root, check_power_request,
     ensure_runtime_dirs, execute_host_power_action, execute_mounts, is_pid_one,
-    mount_state_partition,
+    mount_efivarfs_readonly, mount_state_partition,
 };
 use crate::manifest::validate_exec_path;
 use crate::{
@@ -126,6 +126,11 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     let boot_plan = BootPlan::default();
     execute_mounts(&boot_plan).map_err(|e| e.to_string())?;
     println!("ipisd: mounts ready");
+    match mount_efivarfs_readonly(Path::new("/sys/firmware/efi/efivars")) {
+        Ok(EfivarMountOutcome::MountedReadOnly) => println!("ipisd: efivarfs mounted (ro)"),
+        Ok(EfivarMountOutcome::Skipped) => {}
+        Err(err) => eprintln!("ipisd warning: efivarfs mount failed: {err}"),
+    }
 
     let state_path = Path::new("/var/lib/ibitus");
     match mount_state_partition(Path::new(state_device), state_path).map_err(|e| e.to_string())? {
