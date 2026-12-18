@@ -28,6 +28,7 @@
 - [Core Concepts & Glossary](explanation/concepts-and-glossary.md)
 - [Component Architecture: What Each Component Does](explanation/components-deep-dive.md)
 - [Architecture & Two-Horizon Evolution](explanation/architecture-and-two-horizons.md)
+- [Horizon 2: Rust Framekernel Evolution](explanation/horizon-2-framekernel.md)
 - [Empirical Precedents & Benchmarks](explanation/benchmarks-and-precedents.md)
 - [Phased Engineering Roadmap](explanation/roadmap.md)
 - [Security Assurance Case](security/assurance-case.md)

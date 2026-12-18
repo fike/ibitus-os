@@ -16,7 +16,7 @@ license: Apache-2.0
 
 2. **Audit Ground Truth Before Writing:**
    - Verify CLI flags directly in `crates/{ibctl,oquenad,ipisd}/src/cli.rs` and RPC/policy contracts in `../quatiara/{proto,wit,policy}`.
-   - Cross-check PoC-1 measurements against `../monangar/benchmarks/poc1-gate.toml` and verified test outputs (`6.182 s` cold boot, `0.79 MiB` `ipisd` RSS, Linux `6.12.121` KSPP). Always label Phase 2–4 components explicitly as planned.
+   - Cross-check PoC-1 & Dogfood measurements against `../monangar/benchmarks/poc1-gate.toml` and verified test outputs (`6.211 s` PoC-1 / `6.163 s` 6-Cotis Dogfood cold boot, `0.75–0.79 MiB` `ipisd` RSS, Linux `6.12.121` KSPP). Always label Phase 2–4 capabilities explicitly as planned.
 
 3. **Keep Navigation & Cross-Links Synchronized:**
    - Register every added or renamed page in both `docs/README.md` and `docs/SUMMARY.md`.
