@@ -17,7 +17,7 @@ env:
 
 jobs:
   verify:
-    name: Verify Workspace & Portal (`ipisd`, 6 System Cotes, `ibctl`)
+    name: Verify Workspace (`tecus`, `ipisd`, `oquenad`, `ibctl`)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -41,7 +41,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends protobuf-compiler cmake shellcheck
 
       - name: Setup mdBook
-        uses: peaceiris/actions-mdbook@ee69d230fe19748b7abf22df32acaa93833fad08 # v2
+        uses: peaceiris/actions-mdbook@ee69d230fe19748b7abf22df32acaa93833fad08 # v2.0.0
         with:
           mdbook-version: "0.5.4"
 
