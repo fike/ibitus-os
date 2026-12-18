@@ -118,7 +118,7 @@ IbitusOS trades interactive SSH debugging for structured read-only APIs:
 ### Two-Horizon Kernel Evolution
 
 - **Horizon 1 (Production Foundation — `v0.1.0` Verified):** Hardened Linux `6.12+` LTS (`KSPP`, `lockdown=integrity`, `kernel.io_uring_disabled = 2`, pure cgroup v2) delivers datacenter driver support, KVM hypervisors, and `dm-verity` today.
-- **Horizon 2 (Research Path — Phase 4):** Because `quatiara` contracts, `ipisd`, and all System Cotes adhere strictly to Linux ABI and typed RPCs, IbitusOS preserves an additive migration path toward a memory-safe **Rust Framekernel** (`Asterinas` / `OSTD`, isolating `unsafe` hardware primitives inside ~14% of the kernel) once datacenter parity matures.
+- **Horizon 2 (Research Path — Phase 4):** Because `quatiara` contracts and typed RPC boundaries remain decoupled from kernel internals, IbitusOS preserves an additive migration path toward a memory-safe **Rust Framekernel** (referencing `Asterinas` / `OSTD`, isolating `unsafe` hardware primitives inside a compact OS framework crate — ~14% of Asterinas's VM-scope kernel LOC in the USENIX ATC 2025 evaluation). See [Horizon 2: Rust Framekernel Evolution](./horizon-2-framekernel.md) for the exact `v0.1.0` crate coupling audit, incremental stages, and Go/No-Go gates.
 
 ---
 
@@ -134,7 +134,7 @@ IbitusOS trades interactive SSH debugging for structured read-only APIs:
 | **eBPF `sockmap` (`raicus`)** | Planned Phase 2–3 kernel-space intra-node TCP short-circuiting and LSM/KRSI audit hooks (`aya`). | [Roadmap](./roadmap.md) |
 | **EROFS** | Read-only compressed (`zstd`) filesystem packed deterministically with fixed `SOURCE_DATE_EPOCH`. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
 | **Factotum Custody** | Plan 9 pattern keeping private keys and TPM access confined inside `arond`; workloads receive only short-lived tokens. | [`arond` deep-dive](./components-deep-dive.md) |
-| **Framekernel (`OSTD`)** | Rust kernel design isolating `unsafe` MMU/IOMMU primitives inside a minimal core (Horizon 2 research). | [Two Horizons](./architecture-and-two-horizons.md) |
+| **Framekernel (`OSTD`)** | Rust kernel design isolating `unsafe` MMU/IOMMU primitives inside a compact framework crate (Horizon 2 research). | [Horizon 2 Guide](./horizon-2-framekernel.md) |
 | **`init.scope`** | Cgroup v2 leaf housing `ipisd` (PID 1) so `+cpu +memory +io +pids` can be delegated cleanly to children. | [`ipisd` reference](../reference/cli-and-daemons.md) |
 | **Least Awareness** | Design rule ensuring nodes never store cluster-scheduler schemas; external control lives strictly in `boasaba`. | [Taxonomy & Repos](../reference/taxonomy-and-repositories.md) |
 | **ML-KEM (`--require-pq`)** | Post-quantum hybrid TLS 1.3 key-exchange groups (`X25519MLKEM768`, `SECP256R1MLKEM768`) via `aws-lc-rs`. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
