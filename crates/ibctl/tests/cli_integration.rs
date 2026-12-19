@@ -130,7 +130,8 @@ async fn ibctl_executes_node_and_pisasu_commands_with_global_flags_and_spiffe_pi
     );
 
     let runner = SagaRunner::new(Arc::new(InMemorySagaStore::new()));
-    let state = Arc::new(NodeState::new("node-cli-01", "ibitus.internal", runner).unwrap());
+    let state =
+        Arc::new(NodeState::new_synthetic("node-cli-01", "ibitus.internal", runner).unwrap());
 
     let uds_path = dir.path().join("oquenad.sock");
     let listener = UnixListener::bind(&uds_path).unwrap();
@@ -190,8 +191,9 @@ async fn ibctl_executes_node_and_pisasu_commands_with_global_flags_and_spiffe_pi
     )
     .unwrap();
     assert_eq!(health_json["dm_verity_enforced"], true);
+    assert_eq!(health_json["clock_synchronized"], false);
     assert_eq!(health_json["ipisd_rss_bytes"], 0);
-    assert_eq!(health_json["state"], "HEALTHY");
+    assert_eq!(health_json["state"], "DEGRADED");
 
     let cotes_json: serde_json::Value = serde_json::from_str(
         &run(
@@ -732,6 +734,11 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     let clock: serde_json::Value =
         serde_json::from_str(&run(&["--output", "json", "aron", "clock"]).await.unwrap()).unwrap();
     assert_eq!(clock["synchronized"], true);
+
+    let health_all7: serde_json::Value =
+        serde_json::from_str(&run(&["--output", "json", "node", "health"]).await.unwrap()).unwrap();
+    assert_eq!(health_all7["clock_synchronized"], true);
+    assert_eq!(health_all7["state"], "HEALTHY");
 
     let jwt_out: serde_json::Value = serde_json::from_str(
         &run(&["--output", "json", "aron", "mint-jwt", "--audience", "aud1"])

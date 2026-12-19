@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! TLS 1.3 mTLS accept loop with Slowloris timeout/concurrency bounds and `tonic` gRPC wiring.
+//! TLS 1.3 mTLS accept loop with Slowloris timeout/concurrency bounds, HTTP/2 limits, and `tonic` gRPC wiring.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -15,6 +15,7 @@ use quatiara::v0::node_service_server::NodeServiceServer;
 use quatiara::v0::pisan_service_server::PisanServiceServer;
 use quatiara::v0::pisasu_service_server::PisasuServiceServer;
 use quatiara::v0::storage_service_server::StorageServiceServer;
+use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -37,11 +38,37 @@ use crate::tls::{PeerIdentity, extract_spiffe_id};
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum concurrent in-flight TLS handshakes permitted per listener before load shedding.
 pub const MAX_CONCURRENT_HANDSHAKES: usize = 64;
+/// Maximum concurrent active mTLS connections permitted per listener before load shedding.
+pub const MAX_ACTIVE_CONNECTIONS: usize = 256;
+/// Maximum concurrent in-flight gRPC requests allowed per HTTP/2 connection.
+pub const MAX_CONCURRENT_REQUESTS_PER_CONN: usize = 64;
+/// HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` cap per connection.
+pub const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 64;
+/// Per-request server handler timeout applied across all gRPC services.
+pub const GRPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Interval between HTTP/2 keepalive PING frames.
+pub const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Timeout waiting for an HTTP/2 keepalive PING acknowledgement before dropping the connection.
+pub const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum decoded gRPC message size (4 MiB) enforced on server endpoints and backend clients.
+pub const MAX_GRPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Error returned by [`OquenadHandle::shutdown`] when the gRPC server task fails or panics.
+#[derive(Debug, Error)]
+pub enum ServerShutdownError {
+    /// Underlying `tonic` transport error returned by the server loop.
+    #[error("gRPC server transport error: {0}")]
+    Transport(#[from] tonic::transport::Error),
+    /// Server task panicked or was cancelled before clean completion.
+    #[error("gRPC server task join error: {0}")]
+    Join(#[from] tokio::task::JoinError),
+}
 
 /// Verified mutual-TLS stream exposing peer SPIFFE identity via `tonic::transport::server::Connected`.
 pub struct MtlsStream<IO> {
     inner: TlsStream<IO>,
     peer: PeerIdentity,
+    _conn_permit: OwnedSemaphorePermit,
 }
 
 impl<IO> AsyncRead for MtlsStream<IO>
@@ -90,6 +117,7 @@ where
 }
 
 /// Handle returned when launching `oquenad` in the background (`serve_uds` / `serve_tcp`).
+#[derive(Debug)]
 pub struct OquenadHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: JoinHandle<Result<(), tonic::transport::Error>>,
@@ -103,22 +131,24 @@ impl OquenadHandle {
         self.local_addr
     }
 
-    /// Signals graceful shutdown and awaits server exit.
-    pub async fn shutdown(mut self) -> Result<(), tonic::transport::Error> {
+    /// Signals graceful shutdown and awaits server exit, propagating transport and task join errors.
+    pub async fn shutdown(mut self) -> Result<(), ServerShutdownError> {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
         match self.join_handle.await {
-            Ok(res) => res,
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(ServerShutdownError::Transport(err)),
             Err(err) => {
                 warn!("oquenad join error: {err}");
-                Ok(())
+                Err(ServerShutdownError::Join(err))
             }
         }
     }
 }
 
-/// Starts `oquenad` over a bound `UnixListener` enforcing mandatory TLS 1.3 mTLS, bounded handshakes, and Cedar PEP.
+/// Starts `oquenad` over a bound `UnixListener` enforcing mandatory TLS 1.3 mTLS, bounded
+/// handshakes/connections, HTTP/2 DoS limits, and Cedar PEP.
 pub fn serve_uds(
     listener: UnixListener,
     tls_config: Arc<rustls::ServerConfig>,
@@ -126,6 +156,7 @@ pub fn serve_uds(
 ) -> OquenadHandle {
     let acceptor = TlsAcceptor::from(tls_config);
     let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let active_conn_sem = Arc::new(Semaphore::new(MAX_ACTIVE_CONNECTIONS));
     let (tx, rx) = mpsc::channel::<Result<MtlsStream<tokio::net::UnixStream>, std::io::Error>>(128);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let (accept_stop_tx, mut accept_stop_rx) = oneshot::channel::<()>();
@@ -137,10 +168,25 @@ pub fn serve_uds(
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _)) => {
-                            if let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() {
-                                spawn_tls_handshake(stream, acceptor.clone(), tx.clone(), permit);
-                            } else {
-                                warn!("UDS listener handshake limit reached; shedding connection");
+                            match (
+                                Arc::clone(&active_conn_sem).try_acquire_owned(),
+                                Arc::clone(&handshake_sem).try_acquire_owned(),
+                            ) {
+                                (Ok(conn_permit), Ok(handshake_permit)) => {
+                                    spawn_tls_handshake(
+                                        stream,
+                                        acceptor.clone(),
+                                        tx.clone(),
+                                        handshake_permit,
+                                        conn_permit,
+                                    );
+                                }
+                                (Err(_), _) => {
+                                    warn!("UDS listener active connection limit reached; shedding connection");
+                                }
+                                (_, Err(_)) => {
+                                    warn!("UDS listener handshake limit reached; shedding connection");
+                                }
                             }
                         }
                         Err(err) => {
@@ -165,7 +211,8 @@ pub fn serve_uds(
     }
 }
 
-/// Starts `oquenad` over a bound `TcpListener` enforcing mandatory TLS 1.3 mTLS, bounded handshakes, and Cedar PEP.
+/// Starts `oquenad` over a bound `TcpListener` enforcing mandatory TLS 1.3 mTLS, bounded
+/// handshakes/connections, HTTP/2 DoS limits, and Cedar PEP.
 pub fn serve_tcp(
     listener: TcpListener,
     tls_config: Arc<rustls::ServerConfig>,
@@ -174,6 +221,7 @@ pub fn serve_tcp(
     let local_addr = listener.local_addr()?;
     let acceptor = TlsAcceptor::from(tls_config);
     let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let active_conn_sem = Arc::new(Semaphore::new(MAX_ACTIVE_CONNECTIONS));
     let (tx, rx) = mpsc::channel::<Result<MtlsStream<tokio::net::TcpStream>, std::io::Error>>(128);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let (accept_stop_tx, mut accept_stop_rx) = oneshot::channel::<()>();
@@ -185,10 +233,25 @@ pub fn serve_tcp(
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _)) => {
-                            if let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() {
-                                spawn_tls_handshake(stream, acceptor.clone(), tx.clone(), permit);
-                            } else {
-                                warn!("TCP listener handshake limit reached; shedding connection");
+                            match (
+                                Arc::clone(&active_conn_sem).try_acquire_owned(),
+                                Arc::clone(&handshake_sem).try_acquire_owned(),
+                            ) {
+                                (Ok(conn_permit), Ok(handshake_permit)) => {
+                                    spawn_tls_handshake(
+                                        stream,
+                                        acceptor.clone(),
+                                        tx.clone(),
+                                        handshake_permit,
+                                        conn_permit,
+                                    );
+                                }
+                                (Err(_), _) => {
+                                    warn!("TCP listener active connection limit reached; shedding connection");
+                                }
+                                (_, Err(_)) => {
+                                    warn!("TCP listener handshake limit reached; shedding connection");
+                                }
                             }
                         }
                         Err(err) => {
@@ -217,12 +280,12 @@ fn spawn_tls_handshake<IO>(
     stream: IO,
     acceptor: TlsAcceptor,
     tx: mpsc::Sender<Result<MtlsStream<IO>, std::io::Error>>,
-    permit: OwnedSemaphorePermit,
+    handshake_permit: OwnedSemaphorePermit,
+    conn_permit: OwnedSemaphorePermit,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let _permit = permit;
         let tls_stream =
             match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
                 Ok(Ok(s)) => s,
@@ -235,6 +298,7 @@ fn spawn_tls_handshake<IO>(
                     return;
                 }
             };
+        drop(handshake_permit);
 
         let spiffe_res = tls_stream
             .get_ref()
@@ -252,6 +316,7 @@ fn spawn_tls_handshake<IO>(
                     tx.send(Ok(MtlsStream {
                         inner: tls_stream,
                         peer,
+                        _conn_permit: conn_permit,
                     })),
                 )
                 .await;
@@ -272,24 +337,50 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
-    let node_svc = OquenadNodeService::new(state.clone());
-    let pisasu_svc = OquenadPisasuService::new(state.clone());
-    let storage_svc = OquenadStorageService::new(state.clone());
-    let pisan_svc = OquenadPisanService::new(state.clone());
-    let aron_svc = OquenadAronService::new(state.clone());
-    let cotis_svc = OquenadCotisService::new(state.clone());
+    let node_svc = OquenadNodeService::new(Arc::clone(&state));
+    let pisasu_svc = OquenadPisasuService::new(Arc::clone(&state));
+    let storage_svc = OquenadStorageService::new(Arc::clone(&state));
+    let pisan_svc = OquenadPisanService::new(Arc::clone(&state));
+    let aron_svc = OquenadAronService::new(Arc::clone(&state));
+    let cotis_svc = OquenadCotisService::new(Arc::clone(&state));
     let inspect_svc = OquenadInspectService::new(state);
     let incoming = ReceiverStream::new(rx);
 
     tokio::spawn(async move {
         Server::builder()
-            .add_service(NodeServiceServer::new(node_svc))
-            .add_service(PisasuServiceServer::new(pisasu_svc))
-            .add_service(StorageServiceServer::new(storage_svc))
-            .add_service(PisanServiceServer::new(pisan_svc))
-            .add_service(AronServiceServer::new(aron_svc))
-            .add_service(CotisServiceServer::new(cotis_svc))
-            .add_service(InspectServiceServer::new(inspect_svc))
+            .concurrency_limit_per_connection(MAX_CONCURRENT_REQUESTS_PER_CONN)
+            .load_shed(true)
+            .max_concurrent_streams(Some(HTTP2_MAX_CONCURRENT_STREAMS))
+            .timeout(GRPC_REQUEST_TIMEOUT)
+            .http2_keepalive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(HTTP2_KEEPALIVE_TIMEOUT))
+            .tcp_nodelay(true)
+            .add_service(
+                NodeServiceServer::new(node_svc).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+            )
+            .add_service(
+                PisasuServiceServer::new(pisasu_svc)
+                    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+            )
+            .add_service(
+                StorageServiceServer::new(storage_svc)
+                    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+            )
+            .add_service(
+                PisanServiceServer::new(pisan_svc)
+                    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+            )
+            .add_service(
+                AronServiceServer::new(aron_svc).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+            )
+            .add_service(
+                CotisServiceServer::new(cotis_svc)
+                    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+            )
+            .add_service(
+                InspectServiceServer::new(inspect_svc)
+                    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+            )
             .serve_with_incoming_shutdown(incoming, shutdown)
             .await
     })

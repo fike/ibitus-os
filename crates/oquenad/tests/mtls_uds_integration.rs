@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use hyper_util::rt::TokioIo;
-use oquenad::{NodeState, ReloadableCertResolver, build_mtls_server_config, serve_tcp, serve_uds};
+use oquenad::{
+    NodeState, ReloadableCertResolver, build_mtls_server_config,
+    build_mtls_server_config_reloadable, serve_tcp, serve_uds,
+};
 use quatiara::v0::node_service_client::NodeServiceClient;
 use quatiara::v0::pisasu_service_client::PisasuServiceClient;
 use quatiara::v0::{
@@ -148,10 +151,22 @@ async fn connect_tcp_mtls(addr: SocketAddr, client_tls: Arc<ClientConfig>) -> Ch
         .expect("TCP mTLS connect succeeds")
 }
 
-fn setup_state() -> Arc<NodeState> {
+fn setup_state() -> (Arc<NodeState>, tempfile::TempDir) {
+    let sysroot = tempdir().unwrap();
+    std::fs::create_dir_all(sysroot.path().join("proc")).unwrap();
+    std::fs::write(
+        sysroot.path().join("proc/mounts"),
+        "/dev/dm-0 / erofs ro,relatime 0 0\n",
+    )
+    .unwrap();
     let store = Arc::new(InMemorySagaStore::new());
     let runner = SagaRunner::new(store);
-    Arc::new(NodeState::new("node-test-01", "ibitus.internal", runner).unwrap())
+    let state = Arc::new(
+        NodeState::new("node-test-01", "ibitus.internal", runner)
+            .unwrap()
+            .with_sysroot(sysroot.path()),
+    );
+    (state, sysroot)
 }
 
 #[tokio::test]
@@ -164,7 +179,7 @@ async fn uds_and_tcp_enforce_mtls_and_cedar_rbac() {
         pki.issue_client("spiffe://ibitus.internal/workload/unprivileged");
 
     let (tls_cfg, _resolver) = build_mtls_server_config(&pki.ca_pem, &srv_cert, &srv_key).unwrap();
-    let state = setup_state();
+    let (state, _sysroot) = setup_state();
 
     let dir = tempdir().unwrap();
     let uds_path = dir.path().join("oquenad.sock");
@@ -204,6 +219,11 @@ async fn uds_and_tcp_enforce_mtls_and_cedar_rbac() {
         .unwrap()
         .into_inner();
     assert!(health.dm_verity_enforced);
+    assert!(!health.clock_synchronized);
+    assert_eq!(
+        health.overall.unwrap().state,
+        quatiara::v0::HealthState::Degraded as i32
+    );
 
     let cotes = node_op
         .list_system_cotes(ListSystemCotesRequest {})
@@ -263,11 +283,50 @@ async fn uds_and_tcp_enforce_mtls_and_cedar_rbac() {
     );
     assert_eq!(
         pisasu_op
+            .commit_update(CommitUpdateRequest {
+                saga_id: String::new(),
+                reboot_immediately: true,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        pisasu_op
             .rollback_update(RollbackUpdateRequest::default())
             .await
             .unwrap_err()
             .code(),
         Code::Unimplemented
+    );
+
+    // Updater role can invoke non-rebooting CommitUpdate but is denied reboot_immediately: true.
+    let (upd_cert, upd_key) = pki.issue_client("spiffe://ibitus.internal/role/updater/ci-bot");
+    let upd_tls = build_client_tls(&pki.ca_pem, &upd_cert, &upd_key);
+    let upd_chan = connect_tcp_mtls(tcp_addr, upd_tls).await;
+    let mut pisasu_upd = PisasuServiceClient::new(upd_chan);
+    assert_eq!(
+        pisasu_upd
+            .commit_update(CommitUpdateRequest {
+                saga_id: String::new(),
+                reboot_immediately: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unimplemented
+    );
+    assert_eq!(
+        pisasu_upd
+            .commit_update(CommitUpdateRequest {
+                saga_id: String::new(),
+                reboot_immediately: true,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
     );
     assert_eq!(
         node_op
@@ -319,7 +378,7 @@ async fn uds_and_tcp_enforce_mtls_and_cedar_rbac() {
     );
     drop(slow_tcp);
 
-    // Cotis target canonicalization normalizes slashes/case/ipisd/host-root aliases.
+    // Cotis target canonicalization normalizes slashes/case/ipisd/reserved/host-root aliases.
     for (raw, exp_sys, exp_root) in [
         ("ipisd", true, false),
         ("AROND", true, false),
@@ -327,6 +386,12 @@ async fn uds_and_tcp_enforce_mtls_and_cedar_rbac() {
         ("host/", false, true),
         ("//host", false, true),
         ("/", false, true),
+        ("init.scope", false, true),
+        ("system", false, true),
+        ("workloads", false, true),
+        ("ntpd-rs", false, true),
+        ("root", false, true),
+        ("admin", false, true),
     ] {
         match oquenad::gateway::canonicalize_cotis_target(raw, "ibitus.internal") {
             quatiara::policy::TargetResource::Cotis {
@@ -395,7 +460,7 @@ async fn survives_100_consecutive_hot_tls_rotations_with_zero_failed_handshakes(
 
     let (tls_cfg, resolver): (Arc<_>, Arc<ReloadableCertResolver>) =
         build_mtls_server_config(&pki.ca_pem, &srv_cert, &srv_key).unwrap();
-    let state = setup_state();
+    let (state, _sysroot) = setup_state();
 
     let dir = tempdir().unwrap();
     let uds_path = dir.path().join("oquenad-rotate.sock");
@@ -417,6 +482,72 @@ async fn survives_100_consecutive_hot_tls_rotations_with_zero_failed_handshakes(
             .into_inner();
         assert_eq!(resp.node_id, "node-test-01");
     }
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn hot_rotates_ca_trust_bundle_without_listener_restart() {
+    let pki1 = TestPki::new();
+    let pki2 = TestPki::new();
+    let (srv_cert, srv_key) = pki1.issue_server("spiffe://ibitus.internal/system/oquenad");
+    let (op1_cert, op1_key) = pki1.issue_client("spiffe://ibitus.internal/role/operator/alice");
+    let (op2_cert, op2_key) = pki2.issue_client("spiffe://ibitus.internal/role/operator/bob");
+
+    let (tls_cfg, handles) =
+        build_mtls_server_config_reloadable(&pki1.ca_pem, &srv_cert, &srv_key, true).unwrap();
+    let (state, _sysroot) = setup_state();
+
+    let dir = tempdir().unwrap();
+    let uds_path = dir.path().join("oquenad-ca-rotate.sock");
+    let listener = UnixListener::bind(&uds_path).unwrap();
+    let handle = serve_uds(listener, tls_cfg, state);
+
+    let op1_tls = build_client_tls(&pki1.ca_pem, &op1_cert, &op1_key);
+    let op2_tls = build_client_tls(&pki1.ca_pem, &op2_cert, &op2_key);
+
+    // Before reload: CA1 client succeeds, CA2 client fails (server sends TLS alert after Finished).
+    let ch1 = connect_uds_mtls(uds_path.clone(), op1_tls.clone()).await;
+    assert!(
+        NodeServiceClient::new(ch1)
+            .get_node_info(GetNodeInfoRequest {})
+            .await
+            .is_ok()
+    );
+    let connector2 = TlsConnector::from(op2_tls.clone());
+    let raw2 = UnixStream::connect(&uds_path).await.unwrap();
+    let sni = ServerName::try_from("localhost").unwrap().to_owned();
+    let rejected2 = match connector2.connect(sni, raw2).await {
+        Err(_) => true,
+        Ok(mut stream) => {
+            let mut buf = [0u8; 64];
+            matches!(stream.read(&mut buf).await, Err(_) | Ok(0))
+        }
+    };
+    assert!(rejected2, "CA2 client must be rejected before CA reload");
+
+    // Reload CA trust bundle to CA2 (tickets are disabled so no session resumption bypass).
+    handles.ca_verifier.reload_ca_pem(&pki2.ca_pem).unwrap();
+
+    // After reload: CA2 client succeeds, CA1 client is rejected on a fresh handshake.
+    let ch2 = connect_uds_mtls(uds_path.clone(), op2_tls).await;
+    assert!(
+        NodeServiceClient::new(ch2)
+            .get_node_info(GetNodeInfoRequest {})
+            .await
+            .is_ok()
+    );
+    let connector1 = TlsConnector::from(op1_tls);
+    let raw1 = UnixStream::connect(&uds_path).await.unwrap();
+    let sni = ServerName::try_from("localhost").unwrap().to_owned();
+    let rejected1 = match connector1.connect(sni, raw1).await {
+        Err(_) => true,
+        Ok(mut stream) => {
+            let mut buf = [0u8; 64];
+            matches!(stream.read(&mut buf).await, Err(_) | Ok(0))
+        }
+    };
+    assert!(rejected1, "CA1 client must be rejected after CA reload");
 
     handle.shutdown().await.unwrap();
 }

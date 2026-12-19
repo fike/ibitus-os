@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use quatiara::policy::{Action, RequestContext, TargetResource};
+use quatiara::spiffe::{RESERVED_COTIS_NAMES, SYSTEM_COTIS_NAMES, SpiffeId};
 use quatiara::v0::aron_service_client::AronServiceClient;
 use quatiara::v0::aron_service_server::AronService;
 use quatiara::v0::cotis_service_client::CotisServiceClient;
@@ -39,19 +40,14 @@ use quatiara::v0::{
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::auth::authorize_request_with_context;
+use crate::auth::{authorize_request_with_context, record_cedar_denial};
+use crate::server::MAX_GRPC_MESSAGE_BYTES;
 use crate::service::NodeState;
-
-const SYSTEM_COTIS_NAMES: &[&str] = &[
-    "ipisd", "arond", "oquenad", "ocad", "pisand", "maiand", "pisasud",
-];
-const RESERVED_MINT_SUBJECTS: &[&str] = &[
-    "ipisd", "arond", "oquenad", "ocad", "pisand", "maiand", "pisasud", "system", "node", "host",
-    "root", "admin", "operator", "viewer",
-];
+use crate::tls::PeerIdentity;
 
 /// Canonicalizes a target Cotis identifier into a Cedar [`TargetResource`], normalizing whitespace,
-/// slashes, case, System Cotis names (including `ipisd`), and host-root aliases (`HOST`, `host/`, `//host`).
+/// slashes, case, System Cotis names (from [`SYSTEM_COTIS_NAMES`]), and reserved/host-root names
+/// (from [`RESERVED_COTIS_NAMES`], including `init.scope`, `system`, `workloads`, and `ntpd-rs`).
 #[must_use]
 pub fn canonicalize_cotis_target(raw: &str, trust_domain: &str) -> TargetResource {
     let ws_trimmed = raw.trim();
@@ -61,8 +57,6 @@ pub fn canonicalize_cotis_target(raw: &str, trust_domain: &str) -> TargetResourc
         || trimmed.is_empty()
         || trimmed.contains('/')
         || ws_trimmed.contains("..")
-        || lower == "host"
-        || lower == "root"
     {
         return TargetResource::Cotis {
             id: raw.to_owned(),
@@ -74,7 +68,20 @@ pub fn canonicalize_cotis_target(raw: &str, trust_domain: &str) -> TargetResourc
     if SYSTEM_COTIS_NAMES.contains(&lower.as_str()) {
         return TargetResource::system_cotis(lower, trust_domain);
     }
+    if RESERVED_COTIS_NAMES.contains(&lower.as_str()) {
+        return TargetResource::Cotis {
+            id: raw.to_owned(),
+            trust_domain: trust_domain.to_owned(),
+            is_system_cotis: false,
+            is_host_root: true,
+        };
+    }
     TargetResource::workload_cotis(trimmed, trust_domain)
+}
+
+fn require_peer(ext: &tonic::Extensions) -> Result<&PeerIdentity, Status> {
+    ext.get::<PeerIdentity>()
+        .ok_or_else(|| Status::unauthenticated("missing verified SPIFFE mTLS peer identity"))
 }
 
 fn authz_node(state: &NodeState, ext: &tonic::Extensions, action: Action) -> Result<(), Status> {
@@ -94,7 +101,7 @@ fn authz_cotis(
     ext: &tonic::Extensions,
     action: Action,
     cotis_id: &str,
-    ttl_seconds: i64,
+    ctx: RequestContext,
 ) -> Result<(), Status> {
     let target = canonicalize_cotis_target(cotis_id, &state.trust_domain);
     authorize_request_with_context(
@@ -102,7 +109,7 @@ fn authz_cotis(
         ext,
         action,
         &target,
-        RequestContext::with_ttl(ttl_seconds),
+        ctx,
         state.backends.audit_log.as_deref(),
     )
     .map(|_| ())
@@ -132,7 +139,7 @@ impl OquenadStorageService {
             .state
             .backend_pool
             .channel(&self.state.backends.pisasud, "pisasud")?;
-        Ok(StorageServiceClient::new(ch))
+        Ok(StorageServiceClient::new(ch).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES))
     }
 }
 
@@ -142,7 +149,7 @@ impl StorageService for OquenadStorageService {
         &self,
         request: Request<GetStatePartitionStatusRequest>,
     ) -> Result<Response<GetStatePartitionStatusResponse>, Status> {
-        authz_node(&self.state, request.extensions(), Action::StorageManage)?;
+        authz_node(&self.state, request.extensions(), Action::StorageRead)?;
         self.client()
             .await?
             .get_state_partition_status(request.into_inner())
@@ -161,7 +168,7 @@ impl StorageService for OquenadStorageService {
         &self,
         request: Request<ListImagesRequest>,
     ) -> Result<Response<ListImagesResponse>, Status> {
-        authz_node(&self.state, request.extensions(), Action::StorageManage)?;
+        authz_node(&self.state, request.extensions(), Action::StorageRead)?;
         self.client().await?.list_images(request.into_inner()).await
     }
 
@@ -202,7 +209,7 @@ impl StorageService for OquenadStorageService {
         &self,
         request: Request<ListVolumesRequest>,
     ) -> Result<Response<ListVolumesResponse>, Status> {
-        authz_node(&self.state, request.extensions(), Action::StorageManage)?;
+        authz_node(&self.state, request.extensions(), Action::StorageRead)?;
         self.client()
             .await?
             .list_volumes(request.into_inner())
@@ -228,7 +235,7 @@ impl OquenadPisanService {
             .state
             .backend_pool
             .channel(&self.state.backends.pisand, "pisand")?;
-        Ok(PisanServiceClient::new(ch))
+        Ok(PisanServiceClient::new(ch).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES))
     }
 }
 
@@ -238,7 +245,7 @@ impl PisanService for OquenadPisanService {
         &self,
         request: Request<ListInterfacesRequest>,
     ) -> Result<Response<ListInterfacesResponse>, Status> {
-        authz_node(&self.state, request.extensions(), Action::PisanManage)?;
+        authz_node(&self.state, request.extensions(), Action::PisanRead)?;
         self.client()
             .await?
             .list_interfaces(request.into_inner())
@@ -271,7 +278,7 @@ impl PisanService for OquenadPisanService {
         &self,
         request: Request<GetMeshStatusRequest>,
     ) -> Result<Response<GetMeshStatusResponse>, Status> {
-        authz_node(&self.state, request.extensions(), Action::PisanManage)?;
+        authz_node(&self.state, request.extensions(), Action::PisanRead)?;
         self.client()
             .await?
             .get_mesh_status(request.into_inner())
@@ -282,7 +289,7 @@ impl PisanService for OquenadPisanService {
         &self,
         request: Request<GetDatapathStatsRequest>,
     ) -> Result<Response<GetDatapathStatsResponse>, Status> {
-        authz_node(&self.state, request.extensions(), Action::PisanManage)?;
+        authz_node(&self.state, request.extensions(), Action::PisanRead)?;
         self.client()
             .await?
             .get_datapath_stats(request.into_inner())
@@ -308,7 +315,7 @@ impl OquenadAronService {
             .state
             .backend_pool
             .channel(&self.state.backends.arond, "arond")?;
-        Ok(AronServiceClient::new(ch))
+        Ok(AronServiceClient::new(ch).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES))
     }
 }
 
@@ -340,44 +347,57 @@ impl AronService for OquenadAronService {
         &self,
         request: Request<MintJwtSvidRequest>,
     ) -> Result<Response<MintJwtSvidResponse>, Status> {
-        let peer = authorize_request_with_context(
-            &self.state.evaluator,
-            request.extensions(),
-            Action::AronMintJwt,
-            &TargetResource::node(&self.state.node_id, &self.state.trust_domain),
-            RequestContext::none(),
-            self.state.backends.audit_log.as_deref(),
-        )?;
-        let req = request.into_inner();
-        let subject = req.subject_cotis_id.trim();
-        if subject.is_empty() || subject != req.subject_cotis_id {
+        let _ = require_peer(request.extensions())?;
+        let subject_raw = &request.get_ref().subject_cotis_id;
+        let subject = subject_raw.trim();
+        if subject.is_empty() || subject != subject_raw {
             return Err(Status::invalid_argument(
                 "subject_cotis_id must be a non-empty valid Cotis identifier",
             ));
         }
-        let normalized = subject.to_ascii_lowercase();
-        if RESERVED_MINT_SUBJECTS.contains(&normalized.as_str()) {
-            return Err(Status::permission_denied(format!(
-                "reserved System Cotis subject '{subject}' cannot be minted via MintJwtSvid"
-            )));
-        }
+
+        let target = canonicalize_cotis_target(subject, &self.state.trust_domain);
+        let peer = authorize_request_with_context(
+            &self.state.evaluator,
+            request.extensions(),
+            Action::AronMintJwt,
+            &target,
+            RequestContext::none(),
+            self.state.backends.audit_log.as_deref(),
+        )?;
+
         if let Some(caller_wl) = peer.spiffe_id.path().strip_prefix("/workload/")
             && caller_wl != subject
         {
-            return Err(Status::permission_denied(format!(
-                "workload caller '{caller_wl}' cannot mint JWT-SVID for '{subject}'"
-            )));
+            let detail =
+                format!("workload caller '{caller_wl}' cannot mint JWT-SVID for '{subject}'");
+            record_cedar_denial(
+                self.state.backends.audit_log.as_deref(),
+                &target,
+                Action::AronMintJwt,
+                &detail,
+            );
+            return Err(Status::permission_denied(detail));
         }
         if peer.spiffe_id.path().starts_with("/system/") {
-            return Err(Status::permission_denied(
-                "System Cotis principals cannot mint workload JWT-SVIDs over oquenad",
-            ));
+            let detail = "System Cotis principals cannot mint workload JWT-SVIDs over oquenad";
+            record_cedar_denial(
+                self.state.backends.audit_log.as_deref(),
+                &target,
+                Action::AronMintJwt,
+                detail,
+            );
+            return Err(Status::permission_denied(detail));
         }
 
-        let mut fwd = Request::new(req);
-        if let Ok(val) = tonic::metadata::MetadataValue::try_from(peer.spiffe_id.to_string()) {
-            fwd.metadata_mut().insert("x-ibitus-attested-caller", val);
-        }
+        let val = tonic::metadata::MetadataValue::try_from(peer.spiffe_id.to_string()).map_err(
+            |err| {
+                tracing::error!(error = %err, "failed encoding x-ibitus-attested-caller metadata");
+                Status::internal("failed encoding attested caller identity")
+            },
+        )?;
+        let mut fwd = Request::new(request.into_inner());
+        fwd.metadata_mut().insert("x-ibitus-attested-caller", val);
         self.client().await?.mint_jwt_svid(fwd).await
     }
 
@@ -411,7 +431,7 @@ impl OquenadCotisService {
             .state
             .backend_pool
             .channel(&self.state.backends.ocad, "ocad")?;
-        Ok(CotisServiceClient::new(ch))
+        Ok(CotisServiceClient::new(ch).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES))
     }
 }
 
@@ -421,18 +441,40 @@ impl CotisService for OquenadCotisService {
         &self,
         request: Request<AllocateCotisRequest>,
     ) -> Result<Response<AllocateCotisResponse>, Status> {
-        let target_id = request
+        let _ = require_peer(request.extensions())?;
+        let spec = request
             .get_ref()
             .spec
             .as_ref()
-            .map_or("", |s| s.cotis_id.as_str());
+            .ok_or_else(|| Status::invalid_argument("AllocateCotisRequest.spec is required"))?;
+
         authz_cotis(
             &self.state,
             request.extensions(),
             Action::CotisManage,
-            target_id,
-            300,
+            &spec.cotis_id,
+            RequestContext::none(),
         )?;
+
+        if let Some(proto_spiffe) = spec.workload_spiffe_id.as_ref() {
+            let spiffe = SpiffeId::try_from(proto_spiffe).map_err(|e| {
+                Status::invalid_argument(format!("invalid workload_spiffe_id: {e}"))
+            })?;
+            let expected_path = format!("/workload/{}", spec.cotis_id.trim());
+            if spiffe.trust_domain() != self.state.trust_domain || spiffe.path() != expected_path {
+                let target = canonicalize_cotis_target(&spec.cotis_id, &self.state.trust_domain);
+                let detail =
+                    "workload_spiffe_id must match spiffe://<trust_domain>/workload/<cotis_id>";
+                record_cedar_denial(
+                    self.state.backends.audit_log.as_deref(),
+                    &target,
+                    Action::CotisManage,
+                    detail,
+                );
+                return Err(Status::permission_denied(detail));
+            }
+        }
+
         self.client()
             .await?
             .allocate_cotis(request.into_inner())
@@ -448,7 +490,7 @@ impl CotisService for OquenadCotisService {
             request.extensions(),
             Action::CotisManage,
             &request.get_ref().cotis_id,
-            300,
+            RequestContext::none(),
         )?;
         self.client().await?.start_cotis(request.into_inner()).await
     }
@@ -462,7 +504,7 @@ impl CotisService for OquenadCotisService {
             request.extensions(),
             Action::CotisManage,
             &request.get_ref().cotis_id,
-            300,
+            RequestContext::none(),
         )?;
         self.client().await?.stop_cotis(request.into_inner()).await
     }
@@ -476,7 +518,7 @@ impl CotisService for OquenadCotisService {
             request.extensions(),
             Action::CotisManage,
             &request.get_ref().cotis_id,
-            300,
+            RequestContext::none(),
         )?;
         self.client()
             .await?
@@ -493,7 +535,7 @@ impl CotisService for OquenadCotisService {
             request.extensions(),
             Action::CotisManage,
             &request.get_ref().cotis_id,
-            300,
+            RequestContext::none(),
         )?;
         self.client().await?.thaw_cotis(request.into_inner()).await
     }
@@ -507,7 +549,7 @@ impl CotisService for OquenadCotisService {
             request.extensions(),
             Action::CotisManage,
             &request.get_ref().cotis_id,
-            300,
+            RequestContext::none(),
         )?;
         self.client().await?.free_cotis(request.into_inner()).await
     }
@@ -519,9 +561,9 @@ impl CotisService for OquenadCotisService {
         authz_cotis(
             &self.state,
             request.extensions(),
-            Action::CotisManage,
+            Action::CotisRead,
             &request.get_ref().cotis_id,
-            300,
+            RequestContext::none(),
         )?;
         self.client().await?.get_cotis(request.into_inner()).await
     }
@@ -530,13 +572,7 @@ impl CotisService for OquenadCotisService {
         &self,
         request: Request<ListCotesRequest>,
     ) -> Result<Response<ListCotesResponse>, Status> {
-        authz_cotis(
-            &self.state,
-            request.extensions(),
-            Action::CotisManage,
-            "*",
-            300,
-        )?;
+        authz_node(&self.state, request.extensions(), Action::CotisRead)?;
         self.client().await?.list_cotes(request.into_inner()).await
     }
 
@@ -549,7 +585,7 @@ impl CotisService for OquenadCotisService {
             request.extensions(),
             Action::CotisManage,
             &request.get_ref().cotis_id,
-            300,
+            RequestContext::none(),
         )?;
         self.client()
             .await?
@@ -566,7 +602,7 @@ impl CotisService for OquenadCotisService {
             request.extensions(),
             Action::CotisManage,
             &request.get_ref().cotis_id,
-            300,
+            RequestContext::none(),
         )?;
         self.client()
             .await?
@@ -583,7 +619,7 @@ impl CotisService for OquenadCotisService {
             request.extensions(),
             Action::CotisManage,
             &request.get_ref().cotis_id,
-            300,
+            RequestContext::none(),
         )?;
         self.client()
             .await?
@@ -601,7 +637,7 @@ impl CotisService for OquenadCotisService {
             request.extensions(),
             Action::CotisDebug,
             &req.target_cotis_id,
-            i64::from(req.ttl_seconds),
+            RequestContext::with_ttl(i64::from(req.ttl_seconds)),
         )?;
         self.client()
             .await?
@@ -633,7 +669,7 @@ impl OquenadInspectService {
             .state
             .backend_pool
             .channel(&self.state.backends.maiand, "maiand")?;
-        Ok(InspectServiceClient::new(ch))
+        Ok(InspectServiceClient::new(ch).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES))
     }
 }
 
@@ -696,7 +732,13 @@ impl InspectService for OquenadInspectService {
         &self,
         request: Request<StartPacketCaptureRequest>,
     ) -> Result<Response<Self::StartPacketCaptureStream>, Status> {
-        authz_node(&self.state, request.extensions(), Action::InspectCapture)?;
+        authz_cotis(
+            &self.state,
+            request.extensions(),
+            Action::InspectCapture,
+            &request.get_ref().target_cotis_id,
+            RequestContext::none(),
+        )?;
         let resp = self
             .client()
             .await?
@@ -709,14 +751,28 @@ impl InspectService for OquenadInspectService {
         &self,
         request: Request<GenerateSupportBundleRequest>,
     ) -> Result<Response<Self::GenerateSupportBundleStream>, Status> {
-        let action = if request.get_ref().sanitize_secrets {
-            Action::InspectRead
+        let req_ref = request.get_ref();
+        let unsanitized = !req_ref.sanitize_secrets;
+        if req_ref.sanitize_secrets {
+            authz_node(&self.state, request.extensions(), Action::InspectRead)?;
+        } else if req_ref.cotis_id.trim().is_empty() {
+            authz_node(
+                &self.state,
+                request.extensions(),
+                Action::InspectExportUnsanitized,
+            )?;
         } else {
-            Action::InspectExportUnsanitized
-        };
-        authz_node(&self.state, request.extensions(), action)?;
+            authz_cotis(
+                &self.state,
+                request.extensions(),
+                Action::InspectExportUnsanitized,
+                &req_ref.cotis_id,
+                RequestContext::none(),
+            )?;
+        }
+
         let mut fwd = Request::new(request.into_inner());
-        if action == Action::InspectExportUnsanitized {
+        if unsanitized {
             fwd.metadata_mut().insert(
                 "x-ibitus-allow-unsanitized",
                 tonic::metadata::MetadataValue::from_static("true"),
