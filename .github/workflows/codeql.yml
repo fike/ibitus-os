@@ -28,28 +28,11 @@ jobs:
             source-root: .
           - language: rust
             build-mode: none
-            source-root: ibitus-os
+            source-root: .
     steps:
-      - name: Checkout ibitus-os (actions)
-        if: matrix.language == 'actions'
+      - name: Checkout ibitus-os
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-
-      - name: Checkout ibitus-os (rust)
-        if: matrix.language == 'rust'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: ibitus-os
-          persist-credentials: false
-
-      - name: Checkout sibling quatiara contracts
-        if: matrix.language == 'rust'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: fike/quatiara
-          ref: d91bbc1e022613a02d6f7fcaad96f43f67dcd6cd # main
-          path: quatiara
           persist-credentials: false
 
       - name: Install protoc and cmake
