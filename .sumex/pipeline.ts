@@ -71,7 +71,7 @@ export default definePipeline({
     }),
     step("fuzz-clippy", {
       command: ["cargo", "clippy", "--manifest-path", "fuzz/Cargo.toml", "--bins", "--", "-D", "warnings"],
-      inputs: ["Cargo.toml", "Cargo.lock", "fuzz/Cargo.toml", "fuzz/fuzz_targets/**/*.rs", "crates/**/*.rs"],
+      inputs: ["Cargo.toml", "Cargo.lock", "fuzz/Cargo.toml", "fuzz/Cargo.lock", "fuzz/fuzz_targets/**/*.rs", "crates/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 180000 },
@@ -188,7 +188,6 @@ export default definePipeline({
     }),
     step("publish-gh-pages", {
       stage: "post_merge",
-      isolation: "ephemeral_vm",
       depends_on: ["verify-site", "sast-uirapia"],
       cache_policy: "disabled",
       env_allowlist: [
@@ -254,7 +253,7 @@ export default definePipeline({
         "COSIGN_KEY",
         "COSIGN_PASSWORD",
       ],
-      command: ["./scripts/package-release.sh"],
+      command: ["./scripts/package-release.sh", "--offline"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
