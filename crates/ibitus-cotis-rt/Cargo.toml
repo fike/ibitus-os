@@ -10,12 +10,14 @@ authors.workspace = true
 description = "Shared System Cotis runtime: 0600/0660 UDS binding, SO_PEERCRED auth, SIGTERM shutdown, and tracing"
 
 [dependencies]
+libc = { workspace = true }
 rustix = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 hyper-util = { workspace = true }
