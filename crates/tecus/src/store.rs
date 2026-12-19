@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Schema-versioned WAL event definitions and storage backends (`InMemorySagaStore`, `JsonlSagaStore`).
+//! Schema-versioned, CRC32C-framed WAL event definitions and storage backends
+//! (`InMemorySagaStore`, `JsonlSagaStore`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use rustix::fs::{FlockOperation, Mode, OFlags, fchmod, flock, open};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
@@ -15,6 +18,45 @@ use crate::error::SagaError;
 
 /// Current WAL event schema version for safe cross-A/B-upgrade replay.
 pub const SCHEMA_VERSION: u32 = 1;
+/// Default WAL event count threshold triggering automatic compaction on append.
+pub const DEFAULT_AUTO_COMPACT_EVENTS: usize = 1024;
+/// Default number of newest terminal sagas preserved during WAL compaction.
+pub const DEFAULT_MAX_TERMINAL_SAGAS: usize = 256;
+
+const CRC32C_POLY_REFLECTED: u32 = 0x82F6_3B78;
+
+const fn build_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0usize;
+        while bit < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ CRC32C_POLY_REFLECTED;
+            } else {
+                crc >>= 1;
+            }
+            bit = bit.saturating_add(1);
+        }
+        table[i] = crc;
+        i = i.saturating_add(1);
+    }
+    table
+}
+
+const CRC32C_TABLE: [u32; 256] = build_crc32c_table();
+
+/// Computes the Castagnoli CRC32C checksum (RFC 3720) in pure safe Rust.
+#[must_use]
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        let idx = usize::from((crc as u8) ^ byte);
+        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+    }
+    !crc
+}
 
 /// Unique sortable identifier for a transactional saga instance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -93,11 +135,17 @@ pub enum SagaEventKind {
     StepStarted {
         /// Name of the step about to execute.
         step: String,
+        /// Optional serialized compensation context captured prior to side effects.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<serde_json::Value>,
     },
     /// A forward step succeeded.
     StepSucceeded {
         /// Name of the step that completed.
         step: String,
+        /// Optional serialized compensation context captured after execution.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<serde_json::Value>,
     },
     /// A forward step failed and compensation began.
     StepFailed {
@@ -105,6 +153,11 @@ pub enum SagaEventKind {
         step: String,
         /// Failure diagnostic.
         error: String,
+    },
+    /// A reverse compensation step is about to execute (intent persisted before undo side effects).
+    CompensateStarted {
+        /// Name of the step being compensated.
+        step: String,
     },
     /// A reverse compensation step succeeded.
     CompensateSucceeded {
@@ -151,6 +204,19 @@ impl SagaEvent {
     }
 }
 
+#[derive(Deserialize)]
+struct SchemaVersionHeader {
+    schema_version: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WalFrame {
+    schema_version: u32,
+    crc32c: u32,
+    payload: String,
+}
+
 /// Reconstructed state of a saga from WAL replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SagaRecord {
@@ -164,8 +230,12 @@ pub struct SagaRecord {
     pub completed_steps: Vec<String>,
     /// Forward steps started in the WAL without a matching succeeded/failed event.
     pub in_flight_steps: Vec<String>,
+    /// Compensation steps started in the WAL without a matching succeeded/failed event.
+    pub in_flight_compensations: Vec<String>,
     /// Ordered list of steps whose compensation succeeded.
     pub compensated_steps: Vec<String>,
+    /// Last persisted compensation context JSON per step name.
+    pub step_contexts: HashMap<String, serde_json::Value>,
     /// Last recorded error, if any.
     pub last_error: Option<String>,
     /// Highest event sequence observed.
@@ -179,65 +249,141 @@ pub trait SagaStore: Send + Sync {
 
     /// Loads all valid WAL events in append order.
     fn load_events(&self) -> Result<Vec<SagaEvent>, SagaError>;
+
+    /// Returns the reconstructed record for `saga_id` using cached state when supported.
+    fn get_record(&self, saga_id: &SagaId) -> Result<Option<SagaRecord>, SagaError> {
+        let events = self.load_events()?;
+        let mut records = reconstruct_records(&events);
+        Ok(records.remove(saga_id))
+    }
+
+    /// Compacts terminal sagas retaining at most `max_terminal_sagas` newest terminal records.
+    /// Returns the number of events dropped.
+    fn compact(&self, _max_terminal_sagas: usize) -> Result<usize, SagaError> {
+        Ok(0)
+    }
+}
+
+fn apply_event(records: &mut HashMap<SagaId, SagaRecord>, entry: &SagaEvent) {
+    let rec = records
+        .entry(entry.saga_id.clone())
+        .or_insert_with(|| SagaRecord {
+            saga_id: entry.saga_id.clone(),
+            saga_name: String::new(),
+            state: SagaState::Running,
+            completed_steps: Vec::new(),
+            in_flight_steps: Vec::new(),
+            in_flight_compensations: Vec::new(),
+            compensated_steps: Vec::new(),
+            step_contexts: HashMap::new(),
+            last_error: None,
+            last_seq: entry.seq,
+        });
+    rec.last_seq = entry.seq;
+
+    match &entry.event {
+        SagaEventKind::Started { saga_name } => {
+            rec.saga_name.clone_from(saga_name);
+            rec.state = SagaState::Running;
+            rec.in_flight_steps.clear();
+            rec.in_flight_compensations.clear();
+        }
+        SagaEventKind::StepStarted { step, context } => {
+            rec.in_flight_steps.push(step.clone());
+            if let Some(ctx) = context {
+                rec.step_contexts.insert(step.clone(), ctx.clone());
+            }
+        }
+        SagaEventKind::StepSucceeded { step, context } => {
+            if let Some(pos) = rec.in_flight_steps.iter().rposition(|s| s == step) {
+                rec.in_flight_steps.remove(pos);
+            }
+            rec.completed_steps.push(step.clone());
+            if let Some(ctx) = context {
+                rec.step_contexts.insert(step.clone(), ctx.clone());
+            }
+        }
+        SagaEventKind::StepFailed { step, error } => {
+            if let Some(pos) = rec.in_flight_steps.iter().rposition(|s| s == step) {
+                rec.in_flight_steps.remove(pos);
+            }
+            rec.state = SagaState::Compensating;
+            rec.last_error = Some(format!("{step}: {error}"));
+        }
+        SagaEventKind::CompensateStarted { step } => {
+            rec.state = SagaState::Compensating;
+            rec.in_flight_compensations.push(step.clone());
+        }
+        SagaEventKind::CompensateSucceeded { step } => {
+            if let Some(pos) = rec.in_flight_compensations.iter().rposition(|s| s == step) {
+                rec.in_flight_compensations.remove(pos);
+            }
+            rec.compensated_steps.push(step.clone());
+        }
+        SagaEventKind::CompensateFailed { step, error } => {
+            if let Some(pos) = rec.in_flight_compensations.iter().rposition(|s| s == step) {
+                rec.in_flight_compensations.remove(pos);
+            }
+            rec.state = SagaState::Failed;
+            rec.last_error = Some(format!("compensate {step}: {error}"));
+        }
+        SagaEventKind::Finished { final_state } => {
+            rec.in_flight_steps.clear();
+            rec.in_flight_compensations.clear();
+            rec.state = *final_state;
+        }
+    }
 }
 
 /// Reconstructs per-saga status records from a sequence of WAL events.
 #[must_use]
 pub fn reconstruct_records(events: &[SagaEvent]) -> HashMap<SagaId, SagaRecord> {
     let mut records: HashMap<SagaId, SagaRecord> = HashMap::new();
-
     for entry in events {
-        let rec = records
-            .entry(entry.saga_id.clone())
-            .or_insert_with(|| SagaRecord {
-                saga_id: entry.saga_id.clone(),
-                saga_name: String::new(),
-                state: SagaState::Running,
-                completed_steps: Vec::new(),
-                in_flight_steps: Vec::new(),
-                compensated_steps: Vec::new(),
-                last_error: None,
-                last_seq: entry.seq,
-            });
-        rec.last_seq = entry.seq;
+        apply_event(&mut records, entry);
+    }
+    records
+}
 
-        match &entry.event {
-            SagaEventKind::Started { saga_name } => {
-                rec.saga_name.clone_from(saga_name);
-                rec.state = SagaState::Running;
-                rec.in_flight_steps.clear();
-            }
-            SagaEventKind::StepStarted { step } => {
-                rec.in_flight_steps.push(step.clone());
-            }
-            SagaEventKind::StepSucceeded { step } => {
-                if let Some(pos) = rec.in_flight_steps.iter().rposition(|s| s == step) {
-                    rec.in_flight_steps.remove(pos);
-                }
-                rec.completed_steps.push(step.clone());
-            }
-            SagaEventKind::StepFailed { step, error } => {
-                if let Some(pos) = rec.in_flight_steps.iter().rposition(|s| s == step) {
-                    rec.in_flight_steps.remove(pos);
-                }
-                rec.state = SagaState::Compensating;
-                rec.last_error = Some(format!("{step}: {error}"));
-            }
-            SagaEventKind::CompensateSucceeded { step } => {
-                rec.compensated_steps.push(step.clone());
-            }
-            SagaEventKind::CompensateFailed { step, error } => {
-                rec.state = SagaState::Failed;
-                rec.last_error = Some(format!("compensate {step}: {error}"));
-            }
-            SagaEventKind::Finished { final_state } => {
-                rec.in_flight_steps.clear();
-                rec.state = *final_state;
-            }
+fn compact_events(events: &[SagaEvent], max_terminal_sagas: usize) -> Vec<SagaEvent> {
+    let records = reconstruct_records(events);
+    let mut terminal_order: Vec<SagaId> = Vec::new();
+    let mut seen: HashSet<&SagaId> = HashSet::new();
+    for ev in events {
+        if seen.insert(&ev.saga_id)
+            && let Some(rec) = records.get(&ev.saga_id)
+            && matches!(
+                rec.state,
+                SagaState::Completed | SagaState::Compensated | SagaState::Failed
+            )
+        {
+            terminal_order.push(ev.saga_id.clone());
         }
     }
 
-    records
+    let drop_count = terminal_order.len().saturating_sub(max_terminal_sagas);
+    let kept_terminal: HashSet<SagaId> = terminal_order.into_iter().skip(drop_count).collect();
+
+    events
+        .iter()
+        .filter(|ev| {
+            let Some(rec) = records.get(&ev.saga_id) else {
+                return false;
+            };
+            match rec.state {
+                SagaState::Running | SagaState::Compensating => true,
+                SagaState::Completed | SagaState::Compensated | SagaState::Failed => {
+                    kept_terminal.contains(&ev.saga_id)
+                        && !matches!(
+                            ev.event,
+                            SagaEventKind::StepStarted { .. }
+                                | SagaEventKind::CompensateStarted { .. }
+                        )
+                }
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 /// Thread-safe in-memory WAL store for fast unit and integration testing.
@@ -269,37 +415,174 @@ impl SagaStore for InMemorySagaStore {
         })?;
         Ok(guard.clone())
     }
+
+    fn compact(&self, max_terminal_sagas: usize) -> Result<usize, SagaError> {
+        let mut guard = self.events.lock().map_err(|_| {
+            SagaError::Io(std::io::Error::other("in-memory saga store lock poisoned"))
+        })?;
+        let before = guard.len();
+        *guard = compact_events(&guard, max_terminal_sagas);
+        Ok(before.saturating_sub(guard.len()))
+    }
 }
 
-/// Durable append-only JSON Lines WAL backed by `File::sync_data()`.
+type FileSig = (u64, u64, u64, i64, i64);
+
+#[derive(Debug, Default)]
+struct WalCache {
+    events: Vec<SagaEvent>,
+    records: HashMap<SagaId, SagaRecord>,
+    file_sig: Option<FileSig>,
+}
+
+fn file_sig(meta: &fs::Metadata) -> FileSig {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    )
+}
+
+fn create_missing_dirs_0700(dir: &Path) -> Result<(), SagaError> {
+    if dir.as_os_str().is_empty() || dir.exists() {
+        return Ok(());
+    }
+    let mut to_create = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() && !cur.exists() {
+        to_create.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    for ancestor in to_create.into_iter().rev() {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&ancestor) {
+            Ok(()) => {
+                // Ensure exact 0o700 regardless of process umask on dirs we created ourselves.
+                fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700))?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(SagaError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), SagaError> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let fd = open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    File::from(fd).sync_all()?;
+    Ok(())
+}
+
+fn open_secure_file(path: &Path, flags: OFlags) -> Result<File, SagaError> {
+    let mode = Mode::from_raw_mode(0o600);
+    let fd = open(path, flags | OFlags::NOFOLLOW, mode)
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    let _ = fchmod(&fd, mode);
+    Ok(File::from(fd))
+}
+
+fn lock_path_for(wal_path: &Path) -> PathBuf {
+    let mut raw = wal_path.as_os_str().to_os_string();
+    raw.push(".lock");
+    PathBuf::from(raw)
+}
+
+fn encode_frame(event: &SagaEvent) -> Result<String, SagaError> {
+    let payload = serde_json::to_string(event).map_err(|e| SagaError::WalCorruption {
+        line: 0,
+        message: e.to_string(),
+    })?;
+    let frame = WalFrame {
+        schema_version: event.schema_version,
+        crc32c: crc32c(payload.as_bytes()),
+        payload,
+    };
+    let mut line = serde_json::to_string(&frame).map_err(|e| SagaError::WalCorruption {
+        line: 0,
+        message: e.to_string(),
+    })?;
+    line.push('\n');
+    Ok(line)
+}
+
+/// Durable append-only CRC32C-framed JSON Lines WAL with `flock`, `O_NOFOLLOW`, `0o600` file
+/// permissions, parent-directory `sync_all()`, in-memory caching, and atomic compaction.
 #[derive(Debug)]
 pub struct JsonlSagaStore {
     path: PathBuf,
-    write_lock: Mutex<()>,
+    lock_path: PathBuf,
+    cache: Mutex<WalCache>,
+    auto_compact_events: usize,
+    max_terminal_sagas: usize,
 }
 
 impl JsonlSagaStore {
-    /// Opens or creates a JSONL WAL file at `path`, healing any uncommitted torn trailing line.
+    /// Opens or creates a JSONL WAL file at `path`, healing any uncommitted torn UTF-8/JSON tail.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SagaError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            // Only enforce 0o700 on newly created directories so shared sticky dirs (e.g.
+            // /var/lib/ibitus/tecus at 0o1770) never fail with EPERM.
+            create_missing_dirs_0700(parent)?;
         }
-        let _ = OpenOptions::new().create(true).append(true).open(&path)?;
 
-        let (_, torn_offset) = scan_wal(&path)?;
+        let lock_path = lock_path_for(&path);
+        let lock_file = open_secure_file(&lock_path, OFlags::CREATE | OFlags::RDWR)?;
+        flock(&lock_file, FlockOperation::LockExclusive)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+
+        let wal_file = open_secure_file(&path, OFlags::CREATE | OFlags::RDWR)?;
+        sync_parent_dir(&path)?;
+
+        let (events, torn_offset) = scan_wal_file(&path)?;
         if let Some(truncate_offset) = torn_offset {
-            let file = OpenOptions::new().write(true).open(&path)?;
-            file.set_len(truncate_offset)?;
-            file.sync_data()?;
+            wal_file.set_len(truncate_offset)?;
+            wal_file.sync_all()?;
         }
+        drop(wal_file);
 
+        let sig = fs::metadata(&path).ok().map(|m| file_sig(&m));
+        let records = reconstruct_records(&events);
         Ok(Self {
             path,
-            write_lock: Mutex::new(()),
+            lock_path,
+            cache: Mutex::new(WalCache {
+                events,
+                records,
+                file_sig: sig,
+            }),
+            auto_compact_events: DEFAULT_AUTO_COMPACT_EVENTS,
+            max_terminal_sagas: DEFAULT_MAX_TERMINAL_SAGAS,
         })
+    }
+
+    /// Configures automatic compaction thresholds (`0` disables auto-compaction).
+    #[must_use]
+    pub const fn with_compaction_policy(
+        mut self,
+        auto_compact_events: usize,
+        max_terminal_sagas: usize,
+    ) -> Self {
+        self.auto_compact_events = auto_compact_events;
+        self.max_terminal_sagas = max_terminal_sagas;
+        self
     }
 
     /// Returns the filesystem path of the WAL file.
@@ -307,72 +590,225 @@ impl JsonlSagaStore {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    fn acquire_file_lock(&self) -> Result<File, SagaError> {
+        let lock_file = open_secure_file(&self.lock_path, OFlags::CREATE | OFlags::RDWR)?;
+        flock(&lock_file, FlockOperation::LockExclusive)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+        Ok(lock_file)
+    }
+
+    fn refresh_cache_locked(&self, cache: &mut WalCache) -> Result<(), SagaError> {
+        let cur_sig = fs::metadata(&self.path).ok().map(|m| file_sig(&m));
+        if cur_sig.is_some() && cur_sig == cache.file_sig {
+            return Ok(());
+        }
+        let (events, _) = scan_wal_file(&self.path)?;
+        cache.records = reconstruct_records(&events);
+        cache.events = events;
+        cache.file_sig = cur_sig;
+        Ok(())
+    }
+
+    fn compact_locked(
+        &self,
+        cache: &mut WalCache,
+        max_terminal_sagas: usize,
+    ) -> Result<usize, SagaError> {
+        let before = cache.events.len();
+        let compacted = compact_events(&cache.events, max_terminal_sagas);
+        if compacted.len() >= before {
+            return Ok(0);
+        }
+
+        let tmp_path = {
+            let mut raw = self.path.as_os_str().to_os_string();
+            raw.push(format!(
+                ".compact.{}.{}.tmp",
+                std::process::id(),
+                Ulid::generate()
+            ));
+            PathBuf::from(raw)
+        };
+        let mut tmp_file =
+            open_secure_file(&tmp_path, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)?;
+        for ev in &compacted {
+            let line = encode_frame(ev)?;
+            tmp_file.write_all(line.as_bytes())?;
+        }
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+
+        fs::rename(&tmp_path, &self.path)?;
+        sync_parent_dir(&self.path)?;
+
+        let sig = fs::metadata(&self.path).ok().map(|m| file_sig(&m));
+        let dropped = before.saturating_sub(compacted.len());
+        cache.records = reconstruct_records(&compacted);
+        cache.events = compacted;
+        cache.file_sig = sig;
+        Ok(dropped)
+    }
 }
 
 impl SagaStore for JsonlSagaStore {
     fn append(&self, event: SagaEvent) -> Result<(), SagaError> {
-        let _guard = self
-            .write_lock
+        let mut cache = self
+            .cache
             .lock()
             .map_err(|_| SagaError::Io(std::io::Error::other("WAL write lock poisoned")))?;
-        let mut line = serde_json::to_string(&event).map_err(|e| SagaError::WalCorruption {
-            line: 0,
-            message: e.to_string(),
-        })?;
-        line.push('\n');
+        let _flock = self.acquire_file_lock()?;
+        self.refresh_cache_locked(&mut cache)?;
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let line = encode_frame(&event)?;
+        let mut file =
+            open_secure_file(&self.path, OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY)?;
         file.write_all(line.as_bytes())?;
         file.sync_data()?;
+        let sig = file.metadata().ok().map(|m| file_sig(&m));
+        drop(file);
+
+        apply_event(&mut cache.records, &event);
+        cache.events.push(event);
+        cache.file_sig = sig;
+
+        if self.auto_compact_events > 0 && cache.events.len() > self.auto_compact_events {
+            let _ = self.compact_locked(&mut cache, self.max_terminal_sagas)?;
+        }
         Ok(())
     }
 
     fn load_events(&self) -> Result<Vec<SagaEvent>, SagaError> {
-        let _guard = self
-            .write_lock
+        let mut cache = self
+            .cache
             .lock()
             .map_err(|_| SagaError::Io(std::io::Error::other("WAL write lock poisoned")))?;
-        scan_wal(&self.path).map(|(events, _)| events)
+        let _flock = self.acquire_file_lock()?;
+        self.refresh_cache_locked(&mut cache)?;
+        Ok(cache.events.clone())
+    }
+
+    fn get_record(&self, saga_id: &SagaId) -> Result<Option<SagaRecord>, SagaError> {
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| SagaError::Io(std::io::Error::other("WAL write lock poisoned")))?;
+        let _flock = self.acquire_file_lock()?;
+        self.refresh_cache_locked(&mut cache)?;
+        Ok(cache.records.get(saga_id).cloned())
+    }
+
+    fn compact(&self, max_terminal_sagas: usize) -> Result<usize, SagaError> {
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| SagaError::Io(std::io::Error::other("WAL write lock poisoned")))?;
+        let _flock = self.acquire_file_lock()?;
+        self.refresh_cache_locked(&mut cache)?;
+        self.compact_locked(&mut cache, max_terminal_sagas)
     }
 }
 
-fn scan_wal(path: &Path) -> Result<(Vec<SagaEvent>, Option<u64>), SagaError> {
-    let content = std::fs::read_to_string(path)?;
+fn scan_wal_file(path: &Path) -> Result<(Vec<SagaEvent>, Option<u64>), SagaError> {
+    let mut file = open_secure_file(path, OFlags::RDONLY)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    scan_wal_bytes(&bytes)
+}
+
+fn scan_wal_bytes(bytes: &[u8]) -> Result<(Vec<SagaEvent>, Option<u64>), SagaError> {
     let mut events = Vec::new();
     let mut offset = 0u64;
-    let mut lines = content.split_inclusive('\n').enumerate().peekable();
+    let mut lines = bytes
+        .split_inclusive(|&b| b == b'\n')
+        .enumerate()
+        .peekable();
 
     while let Some((idx, raw_line)) = lines.next() {
         let line_start = offset;
-        offset += raw_line.len() as u64;
-        let line_num = idx + 1;
+        let line_len = u64::try_from(raw_line.len()).unwrap_or(u64::MAX);
+        offset = offset.saturating_add(line_len);
+        let line_num = idx.saturating_add(1);
 
-        let has_newline = raw_line.ends_with('\n');
-        let trimmed = raw_line.trim();
+        let has_newline = raw_line.ends_with(b"\n");
+        let is_last = lines.peek().is_none();
+
+        let Ok(text) = std::str::from_utf8(raw_line) else {
+            if !has_newline && is_last {
+                return Ok((events, Some(line_start)));
+            }
+            return Err(SagaError::WalCorruption {
+                line: line_num,
+                message: "invalid UTF-8 sequence in WAL record".to_owned(),
+            });
+        };
+
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
         }
 
-        match serde_json::from_str::<SagaEvent>(trimmed) {
-            Ok(parsed) => {
-                if parsed.schema_version != SCHEMA_VERSION {
+        // Parse schema_version envelope FIRST so future/unknown versions fail cleanly
+        // without attempting to deserialize unknown SagaEventKind variants.
+        let header: SchemaVersionHeader = match serde_json::from_str(trimmed) {
+            Ok(h) => h,
+            Err(err) => {
+                if !has_newline && is_last {
+                    return Ok((events, Some(line_start)));
+                }
+                return Err(SagaError::WalCorruption {
+                    line: line_num,
+                    message: err.to_string(),
+                });
+            }
+        };
+        if header.schema_version != SCHEMA_VERSION {
+            return Err(SagaError::WalCorruption {
+                line: line_num,
+                message: format!(
+                    "unsupported WAL schema_version {} (expected {SCHEMA_VERSION})",
+                    header.schema_version
+                ),
+            });
+        }
+
+        if let Ok(frame) = serde_json::from_str::<WalFrame>(trimmed) {
+            if crc32c(frame.payload.as_bytes()) != frame.crc32c {
+                if !has_newline && is_last {
+                    return Ok((events, Some(line_start)));
+                }
+                return Err(SagaError::WalCorruption {
+                    line: line_num,
+                    message: "CRC32C checksum mismatch".to_owned(),
+                });
+            }
+            let parsed: SagaEvent = match serde_json::from_str(&frame.payload) {
+                Ok(ev) => ev,
+                Err(err) => {
+                    if !has_newline && is_last {
+                        return Ok((events, Some(line_start)));
+                    }
                     return Err(SagaError::WalCorruption {
                         line: line_num,
-                        message: format!(
-                            "unsupported WAL schema_version {} (expected {SCHEMA_VERSION})",
-                            parsed.schema_version
-                        ),
+                        message: err.to_string(),
                     });
                 }
-                events.push(parsed);
+            };
+            if parsed.schema_version != frame.schema_version {
+                return Err(SagaError::WalCorruption {
+                    line: line_num,
+                    message: "WAL frame schema_version mismatch".to_owned(),
+                });
             }
+            events.push(parsed);
+            continue;
+        }
+
+        // Backwards-compatible reader for legacy unframed v1 JSONL lines.
+        match serde_json::from_str::<SagaEvent>(trimmed) {
+            Ok(parsed) => events.push(parsed),
             Err(err) => {
-                // If the final line lacks a newline (torn write during abrupt power loss),
-                // mark its start offset for truncation and recover the intact prefix safely.
-                if !has_newline && lines.peek().is_none() {
+                if !has_newline && is_last {
                     return Ok((events, Some(line_start)));
                 }
                 return Err(SagaError::WalCorruption {
@@ -391,6 +827,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn crc32c_matches_rfc3720_test_vector() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c(b""), 0);
+    }
+
+    #[test]
     fn step_failed_clears_matching_in_flight_step() {
         let id = SagaId::from_string("S-FAIL");
         let events = vec![
@@ -406,6 +848,7 @@ mod tests {
                 2,
                 SagaEventKind::StepStarted {
                     step: "s1".to_owned(),
+                    context: Some(serde_json::json!({"k": "v"})),
                 },
             ),
             SagaEvent::new(
@@ -413,6 +856,7 @@ mod tests {
                 3,
                 SagaEventKind::StepStarted {
                     step: "s2".to_owned(),
+                    context: None,
                 },
             ),
             SagaEvent::new(
@@ -427,5 +871,9 @@ mod tests {
         let records = reconstruct_records(&events);
         let rec = records.get(&id).unwrap();
         assert_eq!(rec.in_flight_steps, vec!["s1".to_owned()]);
+        assert_eq!(
+            rec.step_contexts.get("s1"),
+            Some(&serde_json::json!({"k": "v"}))
+        );
     }
 }

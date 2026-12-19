@@ -15,7 +15,7 @@ use std::time::Duration;
 use quatiara::v0::{CotisRecord, CotisSpec, CotisState, PrivateMount, ResourceLimits, SpiffeId};
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
-use tecus::SagaRunner;
+use tecus::{RecoveryReport, SagaError, SagaRunner, SagaStep};
 use tracing::warn;
 
 use crate::policy::{validate_cotis_spec, validate_resource_limits};
@@ -374,6 +374,85 @@ impl OcadRuntime {
         if kill_file.exists() {
             let _ = fs::write(&kill_file, "1\n");
         }
+    }
+
+    /// Replays and compensates any incomplete `tecus` Cotis lifecycle sagas persisted before a crash.
+    pub fn recover_incomplete_sagas(&self) -> Result<RecoveryReport, SagaError> {
+        fn valid_recovery_cotis_id(val: Option<&serde_json::Value>) -> Option<&str> {
+            let id = val?.get("cotis_id")?.as_str()?;
+            if id.is_empty()
+                || id.len() > 64
+                || id.contains('/')
+                || id.contains("..")
+                || id.contains('\\')
+            {
+                return None;
+            }
+            Some(id)
+        }
+
+        struct MetaRecoveryStep<'a> {
+            runtime: &'a OcadRuntime,
+        }
+        impl SagaStep<()> for MetaRecoveryStep<'_> {
+            fn name(&self) -> &'static str {
+                "persist_cotis_meta"
+            }
+            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate_recovered(
+                &self,
+                _ctx: &mut (),
+                persisted_context: Option<&serde_json::Value>,
+            ) -> Result<(), String> {
+                if let Some(cotis_id) = valid_recovery_cotis_id(persisted_context) {
+                    self.runtime.cleanup_disk_artifacts(cotis_id);
+                    if let Ok(mut guard) = self.runtime.workloads.lock() {
+                        guard.remove(cotis_id);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        struct SpawnRecoveryStep<'a> {
+            runtime: &'a OcadRuntime,
+        }
+        impl SagaStep<()> for SpawnRecoveryStep<'_> {
+            fn name(&self) -> &'static str {
+                "spawn_tier1_trampoline"
+            }
+            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate_recovered(
+                &self,
+                _ctx: &mut (),
+                persisted_context: Option<&serde_json::Value>,
+            ) -> Result<(), String> {
+                if let Some(cotis_id) = valid_recovery_cotis_id(persisted_context) {
+                    self.runtime.kill_workload_cgroup(cotis_id);
+                    let _ = fs::remove_dir(self.runtime.workload_cgroup_dir(cotis_id));
+                }
+                Ok(())
+            }
+        }
+
+        let s_meta = MetaRecoveryStep { runtime: self };
+        let s_spawn = SpawnRecoveryStep { runtime: self };
+        let mut registry: HashMap<&str, &dyn SagaStep<()>> = HashMap::new();
+        registry.insert(s_meta.name(), &s_meta);
+        registry.insert(s_spawn.name(), &s_spawn);
+        let mut ctx = ();
+        self.saga_runner
+            .recover_incomplete_report(&registry, &mut ctx)
     }
 
     /// Provisions or updates `memory.max`, `pids.max`, `cpu.max`, and `io.weight` fail-closed.
@@ -838,5 +917,50 @@ mod tests {
         };
         assert!(bad_rt.spawn_tier1_workload(&bad_spec).is_err());
         assert!(!bad_rt.workload_cgroup_dir("leak-check").exists());
+    }
+
+    #[test]
+    fn recovers_incomplete_persist_meta_saga_and_cleans_artifacts() {
+        use tecus::{SagaEvent, SagaEventKind, SagaId, SagaStore};
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(InMemorySagaStore::new());
+        let rt = OcadRuntime::new(
+            dir.path(),
+            dir.path().join("cg"),
+            PathBuf::from("/usr/libexec/ibitus/ocad"),
+            false,
+            None,
+            SagaRunner::new(store.clone()),
+        )
+        .unwrap();
+
+        let orphan_dir = dir.path().join("cotes/orphan-01");
+        fs::create_dir_all(&orphan_dir).unwrap();
+        let saga_id = SagaId::from_string("OCAD-CRASH-1");
+        store
+            .append(SagaEvent::new(
+                saga_id.clone(),
+                1,
+                SagaEventKind::Started {
+                    saga_name: "allocate_cotis".to_owned(),
+                },
+            ))
+            .unwrap();
+        store
+            .append(SagaEvent::new(
+                saga_id.clone(),
+                2,
+                SagaEventKind::StepStarted {
+                    step: "persist_cotis_meta".to_owned(),
+                    context: Some(serde_json::json!({ "cotis_id": "orphan-01" })),
+                },
+            ))
+            .unwrap();
+
+        let report = rt.recover_incomplete_sagas().unwrap();
+        assert_eq!(report.recovered, vec![saga_id]);
+        assert!(report.failed.is_empty());
+        assert!(!orphan_dir.exists());
     }
 }

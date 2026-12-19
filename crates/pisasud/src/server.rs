@@ -152,6 +152,20 @@ pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?,
     );
+    match state.recover_incomplete_sagas() {
+        Ok(report) => {
+            if !report.recovered.is_empty() || !report.failed.is_empty() {
+                tracing::info!(
+                    recovered = report.recovered.len(),
+                    failed = report.failed.len(),
+                    "pisasud completed startup tecus saga recovery"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "pisasud startup tecus saga recovery failed");
+        }
+    }
 
     let handle = serve_uds_with_policy(listener, state, policy, shutdown_signal());
     tracing::info!(uds = %args.uds.display(), socket_mode = %args.socket_mode, "pisasud ready");
