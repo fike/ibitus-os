@@ -154,12 +154,30 @@ if [[ "$REPO_ID" == "ibitus-os" ]]; then
   ./scripts/bootstrap-github-repos.sh --help >/dev/null
   if command -v mdbook >/dev/null 2>&1; then
     ./scripts/build-site.sh
+    ./scripts/publish-gh-pages.sh --dry-run
   elif [[ "$STRICT" -eq 1 ]]; then
     echo "ERROR: mdbook not found on PATH (--strict)" >&2
     exit 1
   else
     echo "[info] mdbook not found; skipped site build"
   fi
+fi
+
+if [[ -f scripts/run-scorecard.sh ]]; then
+  ./scripts/run-scorecard.sh --dry-run
+fi
+if [[ "${SKIP_UIRAPIA:-0}" -eq 0 ]] && command -v uirapia >/dev/null 2>&1; then
+  if [[ -f scripts/package-release.sh ]]; then
+    ./scripts/package-release.sh --dry-run
+  fi
+  if [[ -f scripts/upload-sarif.sh ]]; then
+    ./scripts/upload-sarif.sh --dry-run
+  fi
+elif [[ "$STRICT" -eq 1 && "${SKIP_UIRAPIA:-0}" -eq 0 ]]; then
+  echo "ERROR: uirapia not found on PATH (--strict)" >&2
+  exit 1
+else
+  echo "[info] skipping package-release/upload-sarif --dry-run (uirapia unavailable or --skip-uirapia)"
 fi
 
 echo "==> [${REPO_ID}] Step 5/5: Uirapia AppSec scan"

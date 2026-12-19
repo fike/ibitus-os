@@ -11,7 +11,7 @@ Before publishing or tagging any repository (`quatiara`, `ibitus-os`, `monangar`
 - **Legal & Governance Files:** `LICENSE` (`Apache-2.0`), `NOTICE`, `SECURITY.md`, `GOVERNANCE.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `.github/CODEOWNERS`.
 - **Supply-Chain & Policy Manifests:** `deny.toml` (Rust license/advisory allowlists in `quatiara`, `ibitus-os`, `boasaba`), `uirapia.toml` (`fail_on = "medium"`, `git_history = "auto"`, and `[advisories]` across all four repositories), and `.uirapia-baseline.json` (OpenVEX v0.2.0 audited triage for transitive advisories in the three Rust repositories).
 - **Automated Steward & Harness:** Every repository includes `.agents/subagents/release-governance-steward.md`, `.agents/subagents/uirapia-appsec-reviewer.md`, `.agents/skills/oss-governance-and-release/SKILL.md`, and the Uirapia v0.3.0 AppSec skills pack, projected cleanly via `./scripts/test-sync-agents.sh`.
-- **DCO, AppSec SARIF & Verifiable Release Workflows:** All repositories ship `.github/workflows/dco.yml`, `.github/workflows/ci.yml` (including a dedicated `uirapia` `v0.3.0` job that syncs live OSV/EPSS/KEV data on Cargo workspaces and uploads SARIF 2.1.0 to GitHub Code Scanning), `.github/workflows/codeql.yml`, `.github/workflows/scorecard.yml`, and `.github/workflows/release.yml` (attaching CycloneDX 1.6 `.cdx.json` SBOMs alongside deterministic archives) with actions pinned to 40-character commit SHAs and minimal `permissions`.
+- **Sumex-First Execution Plane & Minimal GitHub Actions Plane:** All four repositories run their primary verification, AppSec SARIF (`uirapia scan . --format sarif` with `distiller: "sarif"`), local OpenSSF Scorecard (`scripts/run-scorecard.sh`), deterministic release packaging / CycloneDX 1.6 SBOM / keyed Cosign signing (`scripts/package-release.sh`), and optional `post_merge` Code Scanning SARIF upload (`scripts/upload-sarif.sh`) and `gh-pages` publishing (`ibitus-os/scripts/publish-gh-pages.sh`) from `.sumex/pipeline.ts` (`pre_pr` -> `post_merge` -> `release` -> `scheduled`). GitHub Actions retains `.github/workflows/dco.yml` and `.github/workflows/scorecard.yml` (official OIDC publication to `api.securityscorecards.dev`), with actions pinned to 40-character commit SHAs and minimal `permissions`. During the Stage 1 transition before `sumex-ci-fike` cutover, existing `ci.yml`/`codeql.yml`/`release.yml`/`docs.yml` workflows remain intact.
 
 Run the unified pre-PR and pre-release gates per repository:
 
@@ -25,9 +25,7 @@ Look up per-check details in `AGENTS.md` and `.sumex/pipeline.ts` (`pre_pr` -> `
 
 ## 2. Mandatory Public Launch Order (`quatiara` First)
 
-The GitHub Actions workflows in `ibitus-os` (`.github/workflows/ci.yml`) and `boasaba` check out the sibling repository `fike/quatiara` during CI and release builds. Attempting to initialize `ibitus-os` or `boasaba` before `quatiara` exists on GitHub causes immediate first-push CI failures.
-
-Always create and push repositories in exact dependency order:
+`ibitus-os` and `boasaba` consume `fike/quatiara` via a pinned `git` dependency + `rev` commit SHA in `Cargo.toml` (declared under `allow-git` in `deny.toml`), so CI and Sumex `VirtualWorkspace` runs do not require a sibling `../quatiara` checkout. Still, create and push repositories in dependency order so the pinned upstream repository exists first:
 
 1. `fike/quatiara`
 2. `fike/ibitus-os`

@@ -91,19 +91,16 @@ required = [
     "CONTRIBUTING.md",
     "CHANGELOG.md",
     "uirapia.toml",
+    ".sumex/pipeline.ts",
     ".github/CODEOWNERS",
     ".github/dependabot.yml",
-    ".github/workflows/ci.yml",
-    ".github/workflows/codeql.yml",
     ".github/workflows/dco.yml",
     ".github/workflows/scorecard.yml",
-    ".github/workflows/release.yml",
 ]
 if repo_id != "monangar":
     required.append("deny.toml")
 if repo_id == "ibitus-os":
     required.extend([
-        ".github/workflows/docs.yml",
         "PRODUCT.md",
         "DESIGN.md",
         ".impeccable/surfaces/site-index-html.md",
@@ -174,20 +171,24 @@ if wf_errors:
         print(f"  - {err}", file=sys.stderr)
     raise SystemExit(1)
 
-# Verify DCO trailers across non-merge git history reachable from HEAD.
-commits = subprocess.check_output(["git", "-C", root, "rev-list", "--no-merges", "HEAD"], text=True).splitlines()
-dco_re = re.compile(r"^Signed-off-by:\s+.+\s+<[^@\s]+@[^@\s]+>\s*$", re.MULTILINE)
-bad_dco = []
-for sha in commits:
-    body = subprocess.check_output(["git", "-C", root, "show", "-s", "--format=%B", sha], text=True)
-    if not dco_re.search(body):
-        subj = subprocess.check_output(["git", "-C", root, "show", "-s", "--format=%s", sha], text=True).strip()
-        bad_dco.append(f"{sha[:12]} {subj}")
-if bad_dco:
-    print("ERROR: commits missing valid DCO 'Signed-off-by:' trailer:", file=sys.stderr)
-    for item in bad_dco:
-        print(f"  - {item}", file=sys.stderr)
-    raise SystemExit(1)
+# Verify DCO trailers across non-merge git history reachable from HEAD when .git is present.
+if os.path.exists(os.path.join(root, ".git")):
+    commits = subprocess.check_output(["git", "-C", root, "rev-list", "--no-merges", "HEAD"], text=True).splitlines()
+    dco_re = re.compile(r"^Signed-off-by:\s+.+\s+<[^@\s]+@[^@\s]+>\s*$", re.MULTILINE)
+    bad_dco = []
+    for sha in commits:
+        body = subprocess.check_output(["git", "-C", root, "show", "-s", "--format=%B", sha], text=True)
+        if not dco_re.search(body):
+            subj = subprocess.check_output(["git", "-C", root, "show", "-s", "--format=%s", sha], text=True).strip()
+            bad_dco.append(f"{sha[:12]} {subj}")
+    if bad_dco:
+        print("ERROR: commits missing valid DCO 'Signed-off-by:' trailer:", file=sys.stderr)
+        for item in bad_dco:
+            print(f"  - {item}", file=sys.stderr)
+        raise SystemExit(1)
+else:
+    commits = []
+    print("[info] .git metadata absent (e.g. Sumex VirtualWorkspace); skipped git DCO history check")
 
 # Verify local relative Markdown links across README.md and docs/**/*.md.
 md_files = []
