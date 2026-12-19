@@ -933,12 +933,14 @@ dependencies = [
 name = "ibitus-cotis-rt"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rustix",
  "thiserror",
  "tokio",
  "tokio-stream",
  "tonic",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

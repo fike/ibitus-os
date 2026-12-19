@@ -990,6 +990,7 @@ name = "ibitus-cotis-rt"
 version = "0.1.0"
 dependencies = [
  "hyper-util",
+ "libc",
  "rustix",
  "tempfile",
  "thiserror",
@@ -998,6 +999,7 @@ dependencies = [
  "tonic",
  "tower",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

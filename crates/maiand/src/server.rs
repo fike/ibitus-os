@@ -7,14 +7,15 @@ use std::sync::Arc;
 
 use clap::Parser;
 use ibitus_cotis_rt::{
-    CotisServerHandle, PeerAuthPolicy, bind_secure_uds, parse_socket_mode,
+    CotisServerHandle, PeerAuthPolicy, bind_secure_uds, grpc_server_builder, parse_socket_mode,
     serve_router_with_shutdown, shutdown_signal,
 };
 use quatiara::v0::inspect_service_server::InspectServiceServer;
 use tokio::net::UnixListener;
-use tonic::transport::Server;
 
 use crate::service::{MaiandConfig, MaiandServiceImpl};
+
+const MAX_GRPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Command-line flags for the `maiand` observability System Cotis.
 #[derive(Debug, Parser)]
@@ -36,6 +37,10 @@ pub struct MaiandArgs {
     #[arg(long = "allowed-peer-uid")]
     pub allowed_peer_uids: Vec<u32>,
 
+    /// Optional allowed cgroup v2 path(s) enforced on accepted UDS peers.
+    #[arg(long = "allowed-peer-cgroup")]
+    pub allowed_peer_cgroups: Vec<String>,
+
     /// Hardened UDS permissions (`0600` or `0660`).
     #[arg(long, default_value = "0600")]
     pub socket_mode: String,
@@ -55,7 +60,9 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let svc = MaiandServiceImpl::new(cfg);
-    let router = Server::builder().add_service(InspectServiceServer::new(svc));
+    let router = grpc_server_builder("maiand").add_service(
+        InspectServiceServer::new(svc).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+    );
     serve_router_with_shutdown(listener, policy, router, shutdown)
 }
 
@@ -75,7 +82,10 @@ where
 pub async fn run_cli(args: MaiandArgs) -> Result<(), String> {
     let (sock_mode, parent_mode) =
         parse_socket_mode(&args.socket_mode).map_err(|e| e.to_string())?;
-    let policy = PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids);
+    let mut policy = PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids);
+    if !args.allowed_peer_cgroups.is_empty() {
+        policy = policy.with_cgroup_allowlist(args.allowed_peer_cgroups.clone());
+    }
     let listener = bind_secure_uds(&args.uds, sock_mode, parent_mode).map_err(|e| e.to_string())?;
 
     let cfg = Arc::new(MaiandConfig {
@@ -104,9 +114,12 @@ mod tests {
 
     #[tokio::test]
     async fn parses_default_args_rejects_empty_uds_and_unauthorized_peercred() {
-        let parsed = MaiandArgs::try_parse_from(["maiand"]).unwrap();
+        let parsed =
+            MaiandArgs::try_parse_from(["maiand", "--allowed-peer-cgroup", "/system/oquenad"])
+                .unwrap();
         assert_eq!(parsed.uds, PathBuf::from("/run/ibitus/maiand.sock"));
         assert_eq!(parsed.socket_mode, "0600");
+        assert_eq!(parsed.allowed_peer_cgroups, vec!["/system/oquenad"]);
 
         let dir = tempdir().unwrap();
         let err = run_cli(MaiandArgs {
@@ -114,6 +127,7 @@ mod tests {
             audit_log: dir.path().join("audit.jsonl"),
             kmsg_path: dir.path().join("kmsg"),
             allowed_peer_uids: vec![],
+            allowed_peer_cgroups: vec![],
             socket_mode: "0600".to_owned(),
         })
         .await

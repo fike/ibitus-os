@@ -1,31 +1,43 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Shared System Cotis runtime helpers (`#![forbid(unsafe_code)]`).
 //!
-//! Unifies secure UDS binding (`0700`/`0750` parent dirs, `0600`/`0660` sockets, symlink
-//! rejection), kernel `SO_PEERCRED` peer UID/cgroup authorization, graceful `SIGTERM` + `SIGINT`
-//! shutdown, `JoinError` propagation, and `now_unix_ms` across backend System Cotes.
+//! Unifies secure UDS binding (`0700`/`0750` parent dirs, atomic temp-bind + rename, symlink
+//! rejection), kernel `SO_PEERCRED` + `pidfd`-verified cgroup v2 peer authorization, bounded
+//! graceful `SIGTERM` + `SIGINT` shutdown, JSON `tracing`, and `now_unix_ms` across System Cotes.
 
 #![forbid(unsafe_code)]
 
 use std::fs::{self, OpenOptions, Permissions};
 use std::future::Future;
 use std::io::{self, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{FlockOperation, flock};
-use rustix::process::geteuid;
+use rustix::process::{Pid, PidfdFlags, geteuid, pidfd_open};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_stream::Stream;
+use tonic::transport::Server;
 use tonic::transport::server::{Connected, Router};
+use tracing_subscriber::EnvFilter;
+
+/// Default bounded graceful shutdown drain window before forcing server task exit.
+pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default maximum audit JSONL file size before rotation to `<path>.1` (4 MiB).
+pub const DEFAULT_AUDIT_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+static UDS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Errors produced while binding hardened UDS listeners or supervising System Cotis servers.
 #[derive(Debug, Error)]
@@ -59,8 +71,42 @@ pub struct PeerCredentials {
     pub gid: u32,
     /// Peer PID if reported by the kernel.
     pub pid: Option<i32>,
-    /// Peer cgroup v2 path read from `/proc/<pid>/cgroup` if available.
+    /// Peer cgroup v2 path read from `/proc/<pid>/cgroup` after `pidfd` + UID verification.
     pub cgroup_path: Option<String>,
+}
+
+/// Matches a peer cgroup v2 path against an allowlisted pattern using exact or hierarchical
+/// component boundaries (never raw substring matching).
+#[must_use]
+pub fn cgroup_path_matches(actual: &str, allowed: &str) -> bool {
+    if actual.is_empty()
+        || allowed.is_empty()
+        || !actual.starts_with('/')
+        || !allowed.starts_with('/')
+        || actual.contains("..")
+        || allowed.contains("..")
+        || actual.contains('\0')
+        || allowed.contains('\0')
+    {
+        return false;
+    }
+    let norm_actual = if actual == "/" {
+        "/"
+    } else {
+        actual.trim_end_matches('/')
+    };
+    let norm_allowed = if allowed == "/" {
+        "/"
+    } else {
+        allowed.trim_end_matches('/')
+    };
+    if norm_allowed == "/" {
+        return norm_actual == "/";
+    }
+    norm_actual == norm_allowed
+        || norm_actual
+            .strip_prefix(norm_allowed)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Fail-closed authorization policy enforced on accepted UDS peer connections via `SO_PEERCRED`.
@@ -99,11 +145,18 @@ impl PeerAuthPolicy {
         }
     }
 
-    /// Restricts connections further so the peer's cgroup v2 path must match at least one pattern.
+    /// Restricts connections further so the peer's cgroup v2 path must match at least one path
+    /// by exact or hierarchical component boundary.
     #[must_use]
     pub fn with_cgroup_allowlist(mut self, patterns: Vec<String>) -> Self {
         self.allowed_cgroup_substrings = patterns;
         self
+    }
+
+    /// Returns `true` when this policy requires a verified peer cgroup v2 path.
+    #[must_use]
+    pub fn requires_cgroup(&self) -> bool {
+        !self.allowed_cgroup_substrings.is_empty()
     }
 
     /// Evaluates whether `creds` satisfies both UID and optional cgroup v2 constraints.
@@ -119,7 +172,7 @@ impl PeerAuthPolicy {
             if !self
                 .allowed_cgroup_substrings
                 .iter()
-                .any(|pat| cg.contains(pat.as_str()))
+                .any(|pat| cgroup_path_matches(cg, pat))
             {
                 return false;
             }
@@ -137,27 +190,62 @@ pub fn parse_socket_mode(raw: &str) -> Result<(u32, u32), CotisRuntimeError> {
     }
 }
 
-/// Reads the cgroup v2 path for `pid` under `/proc`.
+/// Reads the cgroup v2 unified (`0::`) path for `pid` under a custom `proc_root`.
+/// Fails closed (returns `None`) when only legacy cgroup v1 entries are present.
+#[must_use]
+pub fn read_pid_cgroup_from(proc_root: &Path, pid: i32) -> Option<String> {
+    let raw = fs::read_to_string(proc_root.join(pid.to_string()).join("cgroup")).ok()?;
+    raw.lines().find_map(|line| {
+        let path = line.strip_prefix("0::")?.trim();
+        path.starts_with('/').then(|| path.to_owned())
+    })
+}
+
+/// Reads the effective UID (second column of `Uid:`) from `<proc_root>/<pid>/status`.
+#[must_use]
+pub fn read_pid_euid_from(proc_root: &Path, pid: i32) -> Option<u32> {
+    let raw = fs::read_to_string(proc_root.join(pid.to_string()).join("status")).ok()?;
+    raw.lines().find_map(|line| {
+        let rest = line.strip_prefix("Uid:")?;
+        rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+    })
+}
+
+/// Reads the cgroup v2 path for `pid` under `/proc` (without `pidfd` check).
 #[must_use]
 pub fn read_pid_cgroup(pid: i32) -> Option<String> {
     read_pid_cgroup_from(Path::new("/proc"), pid)
 }
 
-/// Reads the cgroup v2 path for `pid` under a custom `proc_root` (testable without `/proc`).
+/// Reads and verifies `pid`'s cgroup v2 path using a pinned `pidfd` and effective UID match to
+/// mitigate PID-reuse races between `SO_PEERCRED` and `/proc/<pid>/cgroup`.
 #[must_use]
-pub fn read_pid_cgroup_from(proc_root: &Path, pid: i32) -> Option<String> {
-    let raw = fs::read_to_string(proc_root.join(pid.to_string()).join("cgroup")).ok()?;
-    for line in raw.lines() {
-        if let Some(path) = line.strip_prefix("0::") {
-            return Some(path.trim().to_owned());
-        }
+pub fn read_verified_peer_cgroup(pid: i32, expected_uid: u32) -> Option<String> {
+    let rustix_pid = Pid::from_raw(pid)?;
+    let pidfd = pidfd_open(rustix_pid, PidfdFlags::NONBLOCK).ok()?;
+    let proc_root = Path::new("/proc");
+    if read_pid_euid_from(proc_root, pid) != Some(expected_uid) {
+        return None;
     }
-    raw.lines()
-        .find_map(|line| line.splitn(3, ':').nth(2).map(|p| p.trim().to_owned()))
+    let cg = read_pid_cgroup_from(proc_root, pid)?;
+    let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let _ = poll(&mut fds, Some(&zero)).ok()?;
+    if fds
+        .first()
+        .is_none_or(|pfd| pfd.revents().contains(PollFlags::IN))
+    {
+        return None;
+    }
+    Some(cg)
 }
 
 /// Binds a Unix Domain Socket with hardened parent (`0700`/`0750`) and socket (`0600`/`0660`) modes,
-/// rejecting symlinks and non-socket files before unlinking/binding.
+/// rejecting symlinks and non-socket files, avoiding `EPERM` on shared directories owned by another
+/// UID, and eliminating the bind-to-chmod permission window via temp-bind + `chmod` + atomic rename.
 pub fn bind_secure_uds(
     path: &Path,
     socket_mode: u32,
@@ -169,11 +257,39 @@ pub fn bind_secure_uds(
         ));
     }
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-        fs::set_permissions(parent, Permissions::from_mode(parent_mode))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return Err(CotisRuntimeError::RefusedSymlink(
+                    parent.display().to_string(),
+                ));
+            }
+            if !ft.is_dir() {
+                return Err(CotisRuntimeError::InvalidSocketPath(format!(
+                    "parent '{}' is not a directory",
+                    parent.display()
+                )));
+            }
+            if meta.uid() == geteuid().as_raw() {
+                let effective_mode = parent_mode | (meta.mode() & 0o2000);
+                fs::set_permissions(parent, Permissions::from_mode(effective_mode))?;
+            } else if (meta.mode() & 0o002) != 0 {
+                return Err(CotisRuntimeError::InvalidSocketPath(format!(
+                    "shared parent '{}' is world-writable",
+                    parent.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent)?;
+            fs::set_permissions(parent, Permissions::from_mode(parent_mode))?;
+        }
+        Err(err) => return Err(CotisRuntimeError::Io(err)),
     }
 
     match fs::symlink_metadata(path) {
@@ -190,15 +306,53 @@ pub fn bind_secure_uds(
                     path.display()
                 )));
             }
-            fs::remove_file(path)?;
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(CotisRuntimeError::Io(err)),
     }
 
-    let listener = UnixListener::bind(path)?;
-    fs::set_permissions(path, Permissions::from_mode(socket_mode))?;
+    let seq = UDS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".s.{}.{seq}", std::process::id()));
+    let listener = UnixListener::bind(&tmp_path)?;
+    if let Err(err) = fs::set_permissions(&tmp_path, Permissions::from_mode(socket_mode)) {
+        drop(listener);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CotisRuntimeError::Io(err));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        drop(listener);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CotisRuntimeError::Io(err));
+    }
     Ok(listener)
+}
+
+/// Initializes structured JSON `tracing` output honoring `RUST_LOG` (defaulting to `info`).
+/// Idempotent when called more than once in the same process.
+pub fn init_json_tracing(service_name: &'static str) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(filter)
+        .with_current_span(true)
+        .try_init();
+    tracing::debug!(
+        service = service_name,
+        "structured JSON tracing initialized"
+    );
+}
+
+/// Returns a hardened `tonic` `Server` builder configured with HTTP/2 keepalives, per-request
+/// timeout, and per-RPC tracing spans.
+#[must_use]
+pub fn grpc_server_builder(service_name: &'static str) -> Server {
+    Server::builder()
+        .http2_keepalive_interval(Some(Duration::from_secs(30)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+        .timeout(Duration::from_secs(60))
+        .trace_fn(move |req| {
+            tracing::info_span!("grpc_rpc", service = service_name, path = %req.uri().path())
+        })
 }
 
 /// Accepted UDS stream carrying kernel-verified `PeerCredentials` as `tonic` `ConnectInfo`.
@@ -243,53 +397,84 @@ impl Connected for AuthenticatedUnixStream {
     }
 }
 
-/// Incoming UDS stream that enforces `PeerAuthPolicy` via kernel `SO_PEERCRED` before accepting.
+/// Incoming UDS stream that enforces `PeerAuthPolicy` via `SO_PEERCRED` + `pidfd`-verified
+/// cgroup v2 checks off the async reactor thread via `spawn_blocking`.
 pub struct AuthenticatedUnixIncoming {
-    listener: UnixListener,
-    policy: PeerAuthPolicy,
+    rx: mpsc::Receiver<Result<AuthenticatedUnixStream, io::Error>>,
+    accept_task: JoinHandle<()>,
 }
 
 impl AuthenticatedUnixIncoming {
     /// Wraps `listener` with mandatory `SO_PEERCRED` `policy` enforcement.
     #[must_use]
     pub fn new(listener: UnixListener, policy: PeerAuthPolicy) -> Self {
-        Self { listener, policy }
+        let (tx, rx) = mpsc::channel(64);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                        break;
+                    }
+                    Ok((stream, _addr)) => {
+                        let Ok(peer_cred) = stream.peer_cred() else {
+                            tracing::warn!("rejected UDS peer: failed reading SO_PEERCRED");
+                            continue;
+                        };
+                        let uid = peer_cred.uid();
+                        let gid = peer_cred.gid();
+                        let pid = peer_cred.pid();
+                        let cgroup_path = match pid {
+                            Some(raw_pid) => tokio::task::spawn_blocking(move || {
+                                read_verified_peer_cgroup(raw_pid, uid)
+                            })
+                            .await
+                            .ok()
+                            .flatten(),
+                            None => None,
+                        };
+                        let creds = PeerCredentials {
+                            uid,
+                            gid,
+                            pid,
+                            cgroup_path,
+                        };
+                        if policy.authorize(&creds) {
+                            if tx
+                                .send(Ok(AuthenticatedUnixStream { stream, creds }))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        } else {
+                            tracing::warn!(
+                                uid = creds.uid,
+                                gid = creds.gid,
+                                pid = ?creds.pid,
+                                cgroup = ?creds.cgroup_path,
+                                "rejected unauthorized UDS peer"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+        Self { rx, accept_task }
+    }
+}
+
+impl Drop for AuthenticatedUnixIncoming {
+    fn drop(&mut self) {
+        self.accept_task.abort();
     }
 }
 
 impl Stream for AuthenticatedUnixIncoming {
     type Item = Result<AuthenticatedUnixStream, io::Error>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        loop {
-            match self.listener.poll_accept(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => return Poll::Ready(Some(Err(err))),
-                Poll::Ready(Ok((stream, _addr))) => {
-                    let Ok(peer_cred) = stream.peer_cred() else {
-                        tracing::warn!("rejected UDS peer: failed reading SO_PEERCRED");
-                        continue;
-                    };
-                    let pid = peer_cred.pid();
-                    let creds = PeerCredentials {
-                        uid: peer_cred.uid(),
-                        gid: peer_cred.gid(),
-                        pid,
-                        cgroup_path: pid.and_then(read_pid_cgroup),
-                    };
-                    if self.policy.authorize(&creds) {
-                        return Poll::Ready(Some(Ok(AuthenticatedUnixStream { stream, creds })));
-                    }
-                    tracing::warn!(
-                        uid = creds.uid,
-                        gid = creds.gid,
-                        pid = ?creds.pid,
-                        cgroup = ?creds.cgroup_path,
-                        "rejected unauthorized UDS peer"
-                    );
-                }
-            }
-        }
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
     }
 }
 
@@ -317,7 +502,7 @@ impl CotisServerHandle {
 }
 
 /// Serves a pre-configured `tonic` `Router` over `listener`, enforcing `SO_PEERCRED` `policy`
-/// and graceful shutdown on `shutdown`.
+/// and a bounded graceful shutdown drain window (`DEFAULT_SHUTDOWN_DRAIN_TIMEOUT`).
 pub fn serve_router_with_shutdown<F>(
     listener: UnixListener,
     policy: PeerAuthPolicy,
@@ -328,17 +513,31 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let (drain_tx, drain_rx) = oneshot::channel::<()>();
     let incoming = AuthenticatedUnixIncoming::new(listener, policy);
 
     let join_handle = tokio::spawn(async move {
-        router
-            .serve_with_incoming_shutdown(incoming, async move {
-                tokio::select! {
-                    _ = shutdown => {}
-                    _ = shutdown_rx => {}
-                }
-            })
-            .await
+        let serve_fut = router.serve_with_incoming_shutdown(incoming, async move {
+            tokio::select! {
+                _ = shutdown => {}
+                _ = shutdown_rx => {}
+            }
+            let _ = drain_tx.send(());
+        });
+        tokio::pin!(serve_fut);
+        tokio::select! {
+            res = &mut serve_fut => res,
+            _ = async {
+                let _ = drain_rx.await;
+                tokio::time::sleep(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT).await;
+            } => {
+                tracing::warn!(
+                    timeout_secs = DEFAULT_SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                    "shutdown drain window elapsed; exiting server task"
+                );
+                Ok(())
+            }
+        }
     });
 
     CotisServerHandle {
@@ -374,12 +573,7 @@ pub async fn shutdown_signal() {
     }
 }
 
-/// Default maximum audit JSONL file size before rotation to `<path>.1` (4 MiB).
-pub const DEFAULT_AUDIT_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Appends one serialized JSON line to `path` under an exclusive `flock(2)`, rotating to
-/// `<path>.1` before exceeding `max_bytes`, and refusing symlinks or non-regular files.
-pub fn append_bounded_jsonl(path: &Path, line: &str, max_bytes: u64) -> io::Result<()> {
+fn reject_symlink_or_non_regular(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -391,36 +585,93 @@ pub fn append_bounded_jsonl(path: &Path, line: &str, max_bytes: u64) -> io::Resu
                     ),
                 ));
             }
+            Ok(())
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
+}
 
+/// Appends one serialized JSON line to `path` serialized by a sidecar `<path>.lock` `flock(2)`,
+/// rotating to `<path>.1` before exceeding `max_bytes`, refusing symlinks on active/lock/backup
+/// paths, opening with `O_NOFOLLOW | O_CLOEXEC`, and enforcing `0600` (or `0660` in group-writable
+/// shared audit dirs).
+pub fn append_bounded_jsonl(path: &Path, line: &str, max_bytes: u64) -> io::Result<()> {
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let backup = PathBuf::from(format!("{}.1", path.display()));
+    reject_symlink_or_non_regular(path)?;
+    reject_symlink_or_non_regular(&lock_path)?;
+    reject_symlink_or_non_regular(&backup)?;
+
+    let mut file_mode = 0o600u32;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
+        if let Ok(meta) = fs::symlink_metadata(parent)
+            && (meta.mode() & 0o020) != 0
+        {
+            file_mode = 0o660;
+        }
     }
 
-    let clean_line = line.replace(['\n', '\r'], " ");
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    flock(&file, FlockOperation::LockExclusive).map_err(io::Error::from)?;
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(file_mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)?;
+    let lock_meta = lock_file.metadata()?;
+    if !lock_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("lockfile '{}' is not a regular file", lock_path.display()),
+        ));
+    }
+    if (lock_meta.mode() & 0o777) != file_mode {
+        let _ = lock_file.set_permissions(Permissions::from_mode(file_mode));
+    }
+    flock(&lock_file, FlockOperation::LockExclusive).map_err(io::Error::from)?;
 
-    let current_len = file.metadata()?.len();
+    let clean_line = line.replace(['\n', '\r'], " ");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(file_mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("JSONL path '{}' is not a regular file", path.display()),
+        ));
+    }
+    let current_len = meta.len();
+    if current_len == 0 {
+        let _ = file.set_permissions(Permissions::from_mode(file_mode));
+    }
     let record_len = u64::try_from(clean_line.len().saturating_add(1)).unwrap_or(u64::MAX);
     if max_bytes > 0 && current_len > 0 && current_len.saturating_add(record_len) > max_bytes {
-        let backup = PathBuf::from(format!("{}.1", path.display()));
-        let _ = fs::rename(path, &backup);
-        let mut rotated = OpenOptions::new().create(true).append(true).open(path)?;
-        flock(&rotated, FlockOperation::LockExclusive).map_err(io::Error::from)?;
+        drop(file);
+        fs::rename(path, &backup)?;
+        let mut rotated = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(file_mode)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let _ = rotated.set_permissions(Permissions::from_mode(file_mode));
         writeln!(rotated, "{clean_line}")?;
         rotated.flush()?;
-        drop(file);
+        drop(lock_file);
         return Ok(());
     }
 
     writeln!(file, "{clean_line}")?;
     file.flush()?;
+    drop(lock_file);
     Ok(())
 }
 
@@ -446,7 +697,7 @@ mod tests {
     use tempfile::tempdir;
     use tonic::body::Body;
     use tonic::server::NamedService;
-    use tonic::transport::{Endpoint, Server};
+    use tonic::transport::Endpoint;
     use tower::{Service, service_fn};
 
     use super::*;
@@ -473,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_socket_modes_and_enforces_peer_policy_and_proc_cgroup() {
+    fn parses_socket_modes_and_enforces_exact_cgroup_v2_policy() {
         assert_eq!(parse_socket_mode("0600").unwrap(), (0o600, 0o700));
         assert_eq!(parse_socket_mode("600").unwrap(), (0o600, 0o700));
         assert_eq!(parse_socket_mode("0660").unwrap(), (0o660, 0o750));
@@ -487,6 +738,27 @@ mod tests {
             Err(CotisRuntimeError::InvalidSocketMode(_))
         ));
 
+        // Exact/hierarchical cgroup v2 matching blocks substring spoofing and empty patterns.
+        assert!(cgroup_path_matches("/system/oquenad", "/system/oquenad"));
+        assert!(cgroup_path_matches(
+            "/system/oquenad/sub",
+            "/system/oquenad"
+        ));
+        assert!(!cgroup_path_matches(
+            "/workloads/system/oquenad",
+            "/system/oquenad"
+        ));
+        assert!(!cgroup_path_matches(
+            "/system/oquenad-evil",
+            "/system/oquenad"
+        ));
+        assert!(!cgroup_path_matches("/system/oquenad", ""));
+        assert!(!cgroup_path_matches("", "/system/oquenad"));
+        assert!(!cgroup_path_matches("system/oquenad", "/system/oquenad"));
+        assert!(!cgroup_path_matches("/system/../evil", "/system"));
+        assert!(cgroup_path_matches("/", "/"));
+        assert!(!cgroup_path_matches("/system/oquenad", "/"));
+
         let dir = tempdir().unwrap();
         let proc_pid_dir = dir.path().join("42");
         fs::create_dir_all(&proc_pid_dir).unwrap();
@@ -495,15 +767,19 @@ mod tests {
             "0::/system/oquenad\n1:name=systemd:/\n",
         )
         .unwrap();
+        fs::write(
+            proc_pid_dir.join("status"),
+            "Name:\toquenad\nUid:\t1000\t1001\t1001\t1001\n",
+        )
+        .unwrap();
         assert_eq!(
             read_pid_cgroup_from(dir.path(), 42).as_deref(),
             Some("/system/oquenad")
         );
+        assert_eq!(read_pid_euid_from(dir.path(), 42), Some(1001));
+        // Legacy cgroup v1 lines must fail closed (None).
         fs::write(proc_pid_dir.join("cgroup"), "1:blkio:/system/legacy\n").unwrap();
-        assert_eq!(
-            read_pid_cgroup_from(dir.path(), 42).as_deref(),
-            Some("/system/legacy")
-        );
+        assert_eq!(read_pid_cgroup_from(dir.path(), 42), None);
         assert_eq!(read_pid_cgroup_from(dir.path(), 999_999), None);
 
         let deny_all = PeerAuthPolicy::allow_uids(Vec::new());
@@ -516,6 +792,7 @@ mod tests {
         assert!(!deny_all.authorize(&sample));
 
         let uid_only = PeerAuthPolicy::from_allowed_or_current(&[1000]);
+        assert!(!uid_only.requires_cgroup());
         assert!(uid_only.authorize(&sample));
         assert!(!uid_only.authorize(&PeerCredentials {
             uid: 1001,
@@ -523,9 +800,14 @@ mod tests {
         }));
 
         let with_cg = uid_only.with_cgroup_allowlist(vec!["/system/oquenad".to_owned()]);
+        assert!(with_cg.requires_cgroup());
         assert!(with_cg.authorize(&sample));
         assert!(!with_cg.authorize(&PeerCredentials {
-            cgroup_path: Some("/workloads/evil".to_owned()),
+            cgroup_path: Some("/workloads/system/oquenad".to_owned()),
+            ..sample.clone()
+        }));
+        assert!(!with_cg.authorize(&PeerCredentials {
+            cgroup_path: Some("/system/oquenad-evil".to_owned()),
             ..sample.clone()
         }));
         assert!(!with_cg.authorize(&PeerCredentials {
@@ -541,10 +823,13 @@ mod tests {
             cgroup_path: None,
         }));
         assert!(now_unix_ms() > 1_700_000_000_000);
+
+        init_json_tracing("test-rt");
+        init_json_tracing("test-rt");
     }
 
     #[tokio::test]
-    async fn bind_secure_uds_enforces_modes_rejects_symlinks_and_peercred_blocks_unauthorized() {
+    async fn bind_secure_uds_enforces_modes_preserves_sgid_and_peercred_blocks_unauthorized() {
         let dir = tempdir().unwrap();
         assert!(matches!(
             bind_secure_uds(Path::new(""), 0o600, 0o700),
@@ -553,6 +838,16 @@ mod tests {
 
         let sock_dir = dir.path().join("run_ibitus");
         let sock_path = sock_dir.join("test.sock");
+
+        // Symlink parent dir must fail closed.
+        let real_parent = dir.path().join("real_parent");
+        fs::create_dir_all(&real_parent).unwrap();
+        let sym_parent = dir.path().join("sym_parent");
+        symlink(&real_parent, &sym_parent).unwrap();
+        assert!(matches!(
+            bind_secure_uds(&sym_parent.join("a.sock"), 0o600, 0o700),
+            Err(CotisRuntimeError::RefusedSymlink(_))
+        ));
 
         // Regular file at target path must fail closed.
         fs::create_dir_all(&sock_dir).unwrap();
@@ -571,7 +866,23 @@ mod tests {
         ));
         fs::remove_file(&sock_path).unwrap();
 
-        // Fresh non-existent socket path exercises the NotFound arm and binds cleanly.
+        // Preserve SGID bit (0o2000) on owned parent directory.
+        let sgid_dir = dir.path().join("sgid_dir");
+        fs::create_dir_all(&sgid_dir).unwrap();
+        fs::set_permissions(&sgid_dir, Permissions::from_mode(0o2750)).unwrap();
+        let sgid_sock = sgid_dir.join("svc.sock");
+        let sgid_listener = bind_secure_uds(&sgid_sock, 0o660, 0o750).unwrap();
+        assert_eq!(
+            fs::metadata(&sgid_dir).unwrap().permissions().mode() & 0o7777,
+            0o2750
+        );
+        assert_eq!(
+            fs::metadata(&sgid_sock).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+        drop(sgid_listener);
+
+        // Fresh non-existent socket path binds cleanly via temp-bind + rename.
         let fresh_sock = sock_dir.join("fresh.sock");
         let fresh_listener = bind_secure_uds(&fresh_sock, 0o600, 0o700).unwrap();
         drop(fresh_listener);
@@ -584,7 +895,7 @@ mod tests {
             Err(CotisRuntimeError::Io(_))
         ));
 
-        // Pre-existing stale socket is cleanly unlinked and re-bound with 0600 / 0700.
+        // Pre-existing stale socket is cleanly replaced with 0600 / 0700.
         let stale = StdUnixListener::bind(&sock_path).unwrap();
         drop(stale);
         let listener = bind_secure_uds(&sock_path, 0o600, 0o700).unwrap();
@@ -593,15 +904,14 @@ mod tests {
         assert_eq!(parent_mode, 0o700);
         assert_eq!(sock_mode, 0o600);
 
-        // Unauthorized SO_PEERCRED policy (requiring different UID) must reject connection before gRPC.
-        let deny_router = Server::builder().add_service(DummyGrpcService);
+        // Unauthorized SO_PEERCRED policy must reject connection before gRPC.
+        let deny_router = grpc_server_builder("test").add_service(DummyGrpcService);
         let deny_handle = serve_router_with_shutdown(
             listener,
             PeerAuthPolicy::allow_uids(vec![u32::MAX - 1]),
             deny_router,
             std::future::pending(),
         );
-
         let connect_res = Endpoint::from_shared("http://localhost")
             .unwrap()
             .connect_with_connector(service_fn({
@@ -615,16 +925,13 @@ mod tests {
                 }
             }))
             .await;
-        if let Ok(ch) = connect_res {
-            let mut client = ch;
+        if let Ok(mut client) = connect_res {
             let req = tonic::codegen::http::Request::new(Body::empty());
-            let ready = std::future::poll_fn(|cx| client.poll_ready(cx)).await;
-            if ready.is_ok() {
-                let resp = client.call(req).await;
-                assert!(
-                    resp.is_err(),
-                    "unauthorized UDS peer must not complete HTTP/2 RPC"
-                );
+            if std::future::poll_fn(|cx| client.poll_ready(cx))
+                .await
+                .is_ok()
+            {
+                assert!(client.call(req).await.is_err());
             }
         }
         deny_handle.shutdown().await.unwrap();
@@ -639,7 +946,7 @@ mod tests {
             fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777,
             0o660
         );
-        let allow_router = Server::builder().add_service(DummyGrpcService);
+        let allow_router = grpc_server_builder("test").add_service(DummyGrpcService);
         let allow_handle = serve_router_with_shutdown(
             allow_listener,
             PeerAuthPolicy::allow_current_uid(),
@@ -674,21 +981,14 @@ mod tests {
         assert_eq!(resp.status(), 200);
         allow_handle.shutdown().await.unwrap();
 
-        // Live cgroup v2 allowlist check exercises read_pid_cgroup() over SO_PEERCRED.
-        let my_cgroup = fs::read_to_string("/proc/self/cgroup")
-            .ok()
-            .and_then(|raw| {
-                raw.lines()
-                    .find_map(|l| l.strip_prefix("0::"))
-                    .map(|p| p.trim().to_owned())
-            })
-            .unwrap_or_else(|| "/".to_owned());
+        // Live cgroup v2 allowlist check exercises read_verified_peer_cgroup() over SO_PEERCRED + pidfd.
+        let my_cgroup = read_pid_cgroup(i32::try_from(std::process::id()).unwrap()).unwrap();
         let cg_deny_listener = bind_secure_uds(&sock_path, 0o600, 0o700).unwrap();
         let cg_deny_handle = serve_router_with_shutdown(
             cg_deny_listener,
             PeerAuthPolicy::allow_current_uid()
                 .with_cgroup_allowlist(vec!["/nonexistent-ibitus-cgroup-xyz".to_owned()]),
-            Server::builder().add_service(DummyGrpcService),
+            grpc_server_builder("test").add_service(DummyGrpcService),
             std::future::pending(),
         );
         if let Ok(mut ch) = Endpoint::from_shared("http://localhost")
@@ -706,8 +1006,11 @@ mod tests {
             .await
             && std::future::poll_fn(|cx| ch.poll_ready(cx)).await.is_ok()
         {
-            let req = tonic::codegen::http::Request::new(Body::empty());
-            assert!(ch.call(req).await.is_err());
+            assert!(
+                ch.call(tonic::codegen::http::Request::new(Body::empty()))
+                    .await
+                    .is_err()
+            );
         }
         cg_deny_handle.shutdown().await.unwrap();
 
@@ -715,7 +1018,7 @@ mod tests {
         let cg_allow_handle = serve_router_with_shutdown(
             cg_allow_listener,
             PeerAuthPolicy::allow_current_uid().with_cgroup_allowlist(vec![my_cgroup]),
-            Server::builder().add_service(DummyGrpcService),
+            grpc_server_builder("test").add_service(DummyGrpcService),
             std::future::pending(),
         );
         let mut ch = Endpoint::from_shared("http://localhost")
@@ -748,7 +1051,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn server_handle_propagates_join_error_and_wait() {
+    async fn server_handle_propagates_join_error_and_hardens_bounded_jsonl() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio_stream::StreamExt;
 
@@ -789,20 +1092,60 @@ mod tests {
         client.read_to_end(&mut buf).await.unwrap();
         assert_eq!(buf, b"ping");
 
-        // Bounded JSONL logger rotates to `<path>.1`, bounds active size, and refuses symlinks.
-        let log_path = dir.path().join("nested/audit.jsonl");
+        // Private parent dir -> 0600 JSONL + sidecar lockfile + rotation.
+        let priv_dir = dir.path().join("priv");
+        fs::create_dir_all(&priv_dir).unwrap();
+        fs::set_permissions(&priv_dir, Permissions::from_mode(0o700)).unwrap();
+        let log_path = priv_dir.join("audit.jsonl");
         let rec1 = r#"{"seq":1,"event":"denied"}"#;
         let rec2 = r#"{"seq":2,"event":"denied-again"}"#;
         append_bounded_jsonl(&log_path, rec1, 40).unwrap();
+        assert_eq!(
+            fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(priv_dir.join("audit.jsonl.lock").exists());
         append_bounded_jsonl(&log_path, rec2, 40).unwrap();
         let active = fs::read_to_string(&log_path).unwrap();
-        let backup = fs::read_to_string(dir.path().join("nested/audit.jsonl.1")).unwrap();
+        let backup = fs::read_to_string(priv_dir.join("audit.jsonl.1")).unwrap();
         assert_eq!(active.trim(), rec2);
         assert_eq!(backup.trim(), rec1);
         assert!(active.len() <= 40);
 
+        // Shared group-writable parent dir -> 0660 JSONL + sidecar lockfile (even under restrictive umask).
+        let shared_dir = dir.path().join("shared");
+        fs::create_dir_all(&shared_dir).unwrap();
+        fs::set_permissions(&shared_dir, Permissions::from_mode(0o2770)).unwrap();
+        let shared_log = shared_dir.join("events.jsonl");
+        let shared_lock = shared_dir.join("events.jsonl.lock");
+        append_bounded_jsonl(&shared_log, rec1, 1024).unwrap();
+        assert_eq!(
+            fs::metadata(&shared_log).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+        assert_eq!(
+            fs::metadata(&shared_lock).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+        // Simulate restrictive umask-created lockfile and confirm append restores 0660.
+        fs::set_permissions(&shared_lock, Permissions::from_mode(0o640)).unwrap();
+        append_bounded_jsonl(&shared_log, rec2, 1024).unwrap();
+        assert_eq!(
+            fs::metadata(&shared_lock).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+
+        // Reject symlinks on active path, sidecar lockfile, and rotation backup.
         let sym_log = dir.path().join("sym-audit.jsonl");
         symlink(&log_path, &sym_log).unwrap();
         assert!(append_bounded_jsonl(&sym_log, rec1, 1024).is_err());
+
+        let lock_sym_target = dir.path().join("lock-sym.jsonl");
+        symlink(&log_path, dir.path().join("lock-sym.jsonl.lock")).unwrap();
+        assert!(append_bounded_jsonl(&lock_sym_target, rec1, 1024).is_err());
+
+        let bak_sym_target = dir.path().join("bak-sym.jsonl");
+        symlink(&log_path, dir.path().join("bak-sym.jsonl.1")).unwrap();
+        assert!(append_bounded_jsonl(&bak_sym_target, rec1, 1024).is_err());
     }
 }

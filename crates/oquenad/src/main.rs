@@ -10,7 +10,7 @@ use oquenad::cli::{OquenadArgs, run_cli};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt::init();
+    ibitus_cotis_rt::init_json_tracing("oquenad");
     let args = OquenadArgs::parse();
     if let Err(err) = run_cli(args).await {
         eprintln!("oquenad fatal error: {err}");
