@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Persistent atomic state management for A/B update slots, volumes, and OCI image metadata.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::digest;
 use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::{ImageRecord, SlotId, SlotMetadata, VolumeRecord};
-use rustix::fs::statvfs;
+use rustix::fs::{Mode, OFlags, fchmod, open, statvfs};
 use serde::{Deserialize, Serialize};
 use tecus::{RecoveryReport, SagaError, SagaRunner, SagaStep};
 use thiserror::Error;
+use ulid::Ulid;
 
 const MAX_LOCAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -74,8 +76,11 @@ impl From<&SlotEntry> for SlotMetadata {
 /// Root persisted A/B slot table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotState {
-    /// Active `SlotId` (`1` = A, `2` = B).
+    /// Currently booted/running `SlotId` (`1` = A, `2` = B). Never flipped before reboot.
     pub active_slot: i32,
+    /// Optional target slot committed for the next reboot (`None` when not pending reboot).
+    #[serde(default)]
+    pub next_boot_slot: Option<i32>,
     /// True once the current boot was confirmed healthy via `ConfirmBootHealth`.
     pub boot_confirmed: bool,
     /// Slot currently staged for next commit/reboot (`0` if none staged).
@@ -179,6 +184,8 @@ pub struct PisasuState {
     pub saga_runner: SagaRunner,
     /// Synchronized A/B slot state loaded from/written to `<state_dir>/pisasu/slots.json`.
     pub slots: Arc<Mutex<SlotState>>,
+    /// Serializes multi-step A/B update RPCs (`stage`, `commit`, `rollback`, `confirm`).
+    pub ab_op_lock: Arc<tokio::sync::Mutex<()>>,
     /// Synchronized volume/image registry mutations.
     pub storage_lock: Mutex<()>,
 }
@@ -199,10 +206,14 @@ impl PisasuState {
         let slots_path = state_dir.join("pisasu/slots.json");
         let slot_state = if slots_path.exists() {
             let raw = fs::read_to_string(&slots_path).map_err(|e| StateError::Io(e.to_string()))?;
-            serde_json::from_str::<SlotState>(&raw).map_err(|e| StateError::Io(e.to_string()))?
+            let loaded = serde_json::from_str::<SlotState>(&raw)
+                .map_err(|e| StateError::Io(e.to_string()))?;
+            validate_slot_state(&loaded)?;
+            loaded
         } else {
             let seeded = SlotState {
                 active_slot: SlotId::A as i32,
+                next_boot_slot: None,
                 boot_confirmed: false,
                 staged_slot: 0,
                 slots: [
@@ -239,6 +250,7 @@ impl PisasuState {
             power_request_path: None,
             saga_runner,
             slots: Arc::new(Mutex::new(slot_state)),
+            ab_op_lock: Arc::new(tokio::sync::Mutex::new(())),
             storage_lock: Mutex::new(()),
         })
     }
@@ -276,9 +288,43 @@ impl PisasuState {
                 };
                 let prev: SlotState = serde_json::from_value(val.clone())
                     .map_err(|e| format!("invalid persisted slot snapshot: {e}"))?;
+                validate_slot_state(&prev).map_err(|e| e.to_string())?;
                 let mut guard = self.slots.lock().map_err(|e| e.to_string())?;
                 atomic_write_json(&self.slots_path, &prev).map_err(|e| e.to_string())?;
                 *guard = prev;
+                Ok(())
+            }
+        }
+
+        struct PowerRequestRecoveryStep {
+            expected_path: Option<PathBuf>,
+        }
+        impl SagaStep<()> for PowerRequestRecoveryStep {
+            fn name(&self) -> &'static str {
+                "write_power_request"
+            }
+            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate_recovered(
+                &self,
+                _ctx: &mut (),
+                persisted_context: Option<&serde_json::Value>,
+            ) -> Result<(), String> {
+                let Some(expected) = &self.expected_path else {
+                    return Ok(());
+                };
+                if persisted_context
+                    .and_then(|v| v.get("path"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|p| Path::new(p) == expected.as_path())
+                    && expected.exists()
+                {
+                    let _ = fs::remove_file(expected);
+                }
                 Ok(())
             }
         }
@@ -304,12 +350,16 @@ impl PisasuState {
             slots_path: path,
             slots: Arc::clone(&self.slots),
         };
+        let s_power = PowerRequestRecoveryStep {
+            expected_path: self.power_request_path.clone(),
+        };
 
         let mut registry: HashMap<&str, &dyn SagaStep<()>> = HashMap::new();
         registry.insert(s_stage.name(), &s_stage);
         registry.insert(s_commit.name(), &s_commit);
         registry.insert(s_rollback.name(), &s_rollback);
         registry.insert(s_confirm.name(), &s_confirm);
+        registry.insert(s_power.name(), &s_power);
 
         let mut ctx = ();
         self.saga_runner
@@ -328,7 +378,7 @@ impl PisasuState {
             detect_mount_for_path_with_sysfs(&mountinfo, &self.state_dir, &self.sys_block_root);
         let tpm_pcr_sealed = encrypted
             && self.tpm_device_path.exists()
-            && self.state_dir.join("aron/jwt-signer.sealed").exists();
+            && self.state_dir.join("pisasu/luks-tpm2.token").exists();
 
         Ok(StatePartitionInfo {
             encrypted,
@@ -345,6 +395,10 @@ impl PisasuState {
             .storage_lock
             .lock()
             .map_err(|e| StateError::Io(e.to_string()))?;
+        self.read_volumes_unlocked()
+    }
+
+    fn read_volumes_unlocked(&self) -> Result<Vec<StoredVolume>, StateError> {
         let dir = self.state_dir.join("volumes");
         let entries = fs::read_dir(&dir).map_err(|e| StateError::Io(e.to_string()))?;
         let mut volumes = Vec::new();
@@ -378,7 +432,7 @@ impl PisasuState {
         Ok(volumes)
     }
 
-    /// Creates a volume directory and atomic metadata file without wedging on partial metadata failure.
+    /// Creates a volume directory (`0o700`) and atomic metadata file after checking free capacity.
     pub fn create_volume(
         &self,
         volume_id: &str,
@@ -392,10 +446,26 @@ impl PisasuState {
         }
 
         let part_info = self.probe_state_partition()?;
+        if size_bytes > part_info.free_bytes {
+            return Err(StateError::PreconditionFailed(format!(
+                "requested volume size ({size_bytes} bytes) exceeds available free space ({} bytes)",
+                part_info.free_bytes
+            )));
+        }
         let _guard = self
             .storage_lock
             .lock()
             .map_err(|e| StateError::Io(e.to_string()))?;
+        let existing_allocated = self
+            .read_volumes_unlocked()?
+            .iter()
+            .fold(0u64, |acc, v| acc.saturating_add(v.size_bytes));
+        if existing_allocated.saturating_add(size_bytes) > part_info.total_bytes {
+            return Err(StateError::PreconditionFailed(format!(
+                "total allocated volume quotas would exceed partition capacity ({} bytes)",
+                part_info.total_bytes
+            )));
+        }
         let meta_path = self
             .state_dir
             .join("volumes")
@@ -405,7 +475,13 @@ impl PisasuState {
             return Err(StateError::AlreadyExists(volume_id.to_owned()));
         }
 
-        fs::create_dir_all(&data_dir).map_err(|e| StateError::Io(e.to_string()))?;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(&data_dir)
+            .map_err(|e| StateError::Io(e.to_string()))?;
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| StateError::Io(e.to_string()))?;
         let volume = StoredVolume {
             volume_id: volume_id.to_owned(),
             size_bytes,
@@ -443,7 +519,8 @@ impl PisasuState {
         Ok(true)
     }
 
-    /// Registers an OCI/WASI image or hashes a local `file://` artifact with mandatory cryptographic verification.
+    /// Registers an OCI/WASI image or hashes a confined `<state_dir>/images/` `file://` artifact
+    /// with mandatory SHA-256 verification.
     pub fn pull_image(
         &self,
         image_ref: &str,
@@ -452,17 +529,25 @@ impl PisasuState {
         if image_ref.trim().is_empty() || image_ref.contains("..") {
             return Err(StateError::InvalidIdentifier(image_ref.to_owned()));
         }
+        if expected_digest_sha256.trim().is_empty() {
+            return Err(StateError::InvalidDigest(
+                "expected_digest_sha256 is required for all images".to_owned(),
+            ));
+        }
+        validate_prefixed_digest(expected_digest_sha256)?;
 
         let (digest, size_bytes) = if let Some(local_path) = image_ref.strip_prefix("file://") {
-            pull_local_file_image(local_path, expected_digest_sha256, MAX_LOCAL_IMAGE_BYTES)?
+            let allowed_root = fs::canonicalize(self.state_dir.join("images"))
+                .map_err(|e| StateError::Io(e.to_string()))?;
+            pull_local_file_image(
+                local_path,
+                &allowed_root,
+                expected_digest_sha256,
+                MAX_LOCAL_IMAGE_BYTES,
+            )?
         } else {
-            if expected_digest_sha256.trim().is_empty() {
-                return Err(StateError::InvalidDigest(
-                    "expected_digest_sha256 is required for remote OCI/WASI images".to_owned(),
-                ));
-            }
-            validate_prefixed_digest(expected_digest_sha256)?;
-            (expected_digest_sha256.to_ascii_lowercase(), 4096)
+            // Remote metadata registration does not fetch layer blobs yet; do not fabricate size.
+            (expected_digest_sha256.trim().to_ascii_lowercase(), 0)
         };
 
         let _guard = self
@@ -496,7 +581,8 @@ impl PisasuState {
         Ok(reg.images)
     }
 
-    /// Prunes image records and returns `(removed_count, reclaimed_bytes)`.
+    /// Prunes image records (retaining images referenced by `<state_dir>/cotes/*/meta.json` when
+    /// `unused_only` is true) and returns `(removed_count, reclaimed_bytes)`.
     pub fn prune_images(&self, unused_only: bool) -> Result<(u32, u64), StateError> {
         let _guard = self
             .storage_lock
@@ -504,40 +590,106 @@ impl PisasuState {
             .map_err(|e| StateError::Io(e.to_string()))?;
         let reg_path = self.state_dir.join("images/registry.json");
         let mut reg = load_image_registry(&reg_path)?;
+        if unused_only {
+            let referenced = collect_referenced_images(&self.state_dir.join("cotes"));
+            let mut kept = Vec::with_capacity(reg.images.len());
+            let mut removed_count = 0u32;
+            let mut reclaimed = 0u64;
+            for entry in reg.images {
+                if referenced.contains(&entry.image_ref) {
+                    kept.push(entry);
+                } else {
+                    removed_count = removed_count.saturating_add(1);
+                    reclaimed = reclaimed.saturating_add(entry.size_bytes);
+                }
+            }
+            if removed_count == 0 {
+                return Ok((0, 0));
+            }
+            reg.images = kept;
+            atomic_write_json(&reg_path, &reg)?;
+            return Ok((removed_count, reclaimed));
+        }
         let count = u32::try_from(reg.images.len()).unwrap_or(u32::MAX);
         let bytes = reg
             .images
             .iter()
             .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-        if unused_only {
-            if reg.images.len() <= 1 {
-                return Ok((0, 0));
-            }
-            let removed = reg.images.drain(1..).collect::<Vec<_>>();
-            let removed_count = u32::try_from(removed.len()).unwrap_or(u32::MAX);
-            let reclaimed = removed
-                .iter()
-                .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-            atomic_write_json(&reg_path, &reg)?;
-            return Ok((removed_count, reclaimed));
-        }
         reg.images.clear();
         atomic_write_json(&reg_path, &reg)?;
         Ok((count, bytes))
     }
 }
 
+fn collect_referenced_images(cotes_dir: &Path) -> HashSet<String> {
+    let mut used = HashSet::new();
+    let Ok(entries) = fs::read_dir(cotes_dir) else {
+        return used;
+    };
+    for entry in entries.flatten() {
+        let meta_path = entry.path().join("meta.json");
+        let Ok(raw) = fs::read_to_string(&meta_path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(image_ref) = doc
+            .get("spec")
+            .and_then(|s| s.get("image_ref"))
+            .and_then(serde_json::Value::as_str)
+            && !image_ref.is_empty()
+        {
+            used.insert(image_ref.to_owned());
+        }
+    }
+    used
+}
+
 fn pull_local_file_image(
     local_path: &str,
+    allowed_root: &Path,
     expected_digest_sha256: &str,
     max_bytes: u64,
 ) -> Result<(String, u64), StateError> {
+    validate_prefixed_digest(expected_digest_sha256)?;
     let p = Path::new(local_path);
     if !p.is_absolute() || local_path.contains("..") {
         return Err(StateError::InvalidIdentifier(local_path.to_owned()));
     }
-    let meta = fs::symlink_metadata(p).map_err(|e| StateError::Io(e.to_string()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let Some(parent) = p.parent() else {
+        return Err(StateError::InvalidIdentifier(local_path.to_owned()));
+    };
+    let canon_parent = fs::canonicalize(parent).map_err(|e| StateError::Io(e.to_string()))?;
+    if !canon_parent.starts_with(allowed_root) {
+        return Err(StateError::InvalidIdentifier(format!(
+            "local image '{local_path}' must reside under '{}'",
+            allowed_root.display()
+        )));
+    }
+    let Some(file_name) = p.file_name() else {
+        return Err(StateError::InvalidIdentifier(local_path.to_owned()));
+    };
+    let confined_path = canon_parent.join(file_name);
+
+    // Open with O_NOFOLLOW and inspect/hash on the exact same descriptor (no symlink/TOCTOU race).
+    let fd = open(
+        &confined_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        if e == rustix::io::Errno::LOOP {
+            StateError::InvalidIdentifier(format!(
+                "local image '{local_path}' must be a regular non-symlink file"
+            ))
+        } else {
+            StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+        }
+    })?;
+    let mut f = File::from(fd);
+    let meta = f.metadata().map_err(|e| StateError::Io(e.to_string()))?;
+    if !meta.file_type().is_file() {
         return Err(StateError::InvalidIdentifier(format!(
             "local image '{local_path}' must be a regular non-symlink file"
         )));
@@ -549,7 +701,6 @@ fn pull_local_file_image(
     }
 
     let mut ctx = digest::Context::new(&digest::SHA256);
-    let mut f = File::open(p).map_err(|e| StateError::Io(e.to_string()))?;
     let mut buf = [0u8; 8192];
     let mut total = 0u64;
     loop {
@@ -573,13 +724,10 @@ fn pull_local_file_image(
         let _ = write!(hex, "{b:02x}");
     }
     let computed = format!("sha256:{hex}");
-    if !expected_digest_sha256.trim().is_empty() {
-        validate_prefixed_digest(expected_digest_sha256)?;
-        if !computed.eq_ignore_ascii_case(expected_digest_sha256.trim()) {
-            return Err(StateError::InvalidDigest(format!(
-                "digest mismatch: expected '{expected_digest_sha256}', got '{computed}'"
-            )));
-        }
+    if !computed.eq_ignore_ascii_case(expected_digest_sha256.trim()) {
+        return Err(StateError::InvalidDigest(format!(
+            "digest mismatch: expected '{expected_digest_sha256}', got '{computed}'"
+        )));
     }
     Ok((computed, total))
 }
@@ -618,26 +766,92 @@ pub fn validate_identifier(name: &str) -> Result<(), StateError> {
     Ok(())
 }
 
-/// Atomically writes JSON to `path`, syncing file data and parent directory metadata after rename.
-pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), StateError> {
-    let encoded = serde_json::to_vec_pretty(value).map_err(|e| StateError::Io(e.to_string()))?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut f = File::create(&tmp).map_err(|e| StateError::Io(e.to_string()))?;
-        f.write_all(&encoded)
-            .map_err(|e| StateError::Io(e.to_string()))?;
-        f.write_all(b"\n")
-            .map_err(|e| StateError::Io(e.to_string()))?;
-        f.sync_all().map_err(|e| StateError::Io(e.to_string()))?;
+/// Validates persisted A/B slot state invariants fail-closed.
+pub fn validate_slot_state(state: &SlotState) -> Result<(), StateError> {
+    let slot_a = SlotId::A as i32;
+    let slot_b = SlotId::B as i32;
+    if state.active_slot != slot_a && state.active_slot != slot_b {
+        return Err(StateError::PreconditionFailed(format!(
+            "invalid active_slot {}",
+            state.active_slot
+        )));
     }
-    fs::rename(&tmp, path).map_err(|e| StateError::Io(e.to_string()))?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
+    if state.staged_slot != 0 && state.staged_slot != slot_a && state.staged_slot != slot_b {
+        return Err(StateError::PreconditionFailed(format!(
+            "invalid staged_slot {}",
+            state.staged_slot
+        )));
+    }
+    if state.staged_slot != 0 && state.staged_slot == state.active_slot {
+        return Err(StateError::PreconditionFailed(
+            "staged_slot cannot equal active_slot".to_owned(),
+        ));
+    }
+    if let Some(next) = state.next_boot_slot
+        && next != slot_a
+        && next != slot_b
     {
-        let dir = File::open(parent).map_err(|e| StateError::Io(e.to_string()))?;
-        dir.sync_all().map_err(|e| StateError::Io(e.to_string()))?;
+        return Err(StateError::PreconditionFailed(format!(
+            "invalid next_boot_slot {next}"
+        )));
+    }
+    if state.slots[0].slot != slot_a || state.slots[1].slot != slot_b {
+        return Err(StateError::PreconditionFailed(
+            "slots table must contain Slot A at index 0 and Slot B at index 1".to_owned(),
+        ));
     }
     Ok(())
+}
+
+/// Atomically writes raw bytes to `path` using a unique `O_CREAT|O_EXCL|O_NOFOLLOW` `0o600` temp
+/// file, `sync_all()`, rename, and parent directory `sync_all()`.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let tmp = {
+        let mut raw = path.as_os_str().to_os_string();
+        raw.push(format!(".{}.{}.tmp", std::process::id(), Ulid::generate()));
+        PathBuf::from(raw)
+    };
+    let mode = Mode::from_raw_mode(0o600);
+    let fd = open(
+        &tmp,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW,
+        mode,
+    )
+    .map_err(|e| StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string()))?;
+    let _ = fchmod(&fd, mode);
+    let mut f = File::from(fd);
+    if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(StateError::Io(err.to_string()));
+    }
+    drop(f);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(StateError::Io(err.to_string()));
+    }
+    let dir_fd = open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string()))?;
+    File::from(dir_fd)
+        .sync_all()
+        .map_err(|e| StateError::Io(e.to_string()))?;
+    Ok(())
+}
+
+/// Atomically writes JSON to `path`, syncing file data and parent directory metadata after rename.
+pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), StateError> {
+    let mut encoded =
+        serde_json::to_vec_pretty(value).map_err(|e| StateError::Io(e.to_string()))?;
+    encoded.push(b'\n');
+    atomic_write_bytes(path, &encoded)
 }
 
 /// Parses `/proc/self/mountinfo` + `/sys/block` returning `(filesystem, luks_dm_crypt_encrypted)`.
@@ -687,7 +901,8 @@ pub fn detect_mount_for_path_with_sysfs(
     (best_fs, best_enc)
 }
 
-fn is_encrypted_block_device(dev_id: &str, source: &str, sys_block_root: &Path) -> bool {
+fn is_encrypted_block_device(dev_id: &str, _source: &str, sys_block_root: &Path) -> bool {
+    // Trust only kernel sysfs device-mapper UUID metadata (never spoofable path substrings).
     if let Ok(entries) = fs::read_dir(sys_block_root) {
         for entry in entries.flatten() {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -707,10 +922,7 @@ fn is_encrypted_block_device(dev_id: &str, source: &str, sys_block_root: &Path) 
             }
         }
     }
-
-    source.contains("dm-crypt")
-        || source.contains("/dev/mapper/luks-")
-        || source.contains("/dev/mapper/crypt-")
+    false
 }
 
 fn load_image_registry(path: &Path) -> Result<ImageRegistry, StateError> {
@@ -807,7 +1019,7 @@ mod tests {
             ),
             ("ext4".to_owned(), false)
         );
-        // More-specific mount before `/` still wins longest-prefix match, and fallback LUKS names work.
+        // More-specific mount before `/` still wins longest-prefix match; spoofed mapper names must NOT report encrypted!
         let reversed_mountinfo = "\
 31 24 252:6 / /var/lib/ibitus rw - ext4 /dev/mapper/crypt-data rw\n\
 24 1 254:0 / / ro - erofs /dev/dm-0 ro\n";
@@ -817,7 +1029,7 @@ mod tests {
                 Path::new("/var/lib/ibitus/sub"),
                 &sys_block,
             ),
-            ("ext4".to_owned(), true)
+            ("ext4".to_owned(), false)
         );
         assert_eq!(
             detect_mount_for_path_with_sysfs(
@@ -825,7 +1037,7 @@ mod tests {
                 Path::new("/var/lib/ibitus"),
                 &sys_block,
             ),
-            ("ext4".to_owned(), true)
+            ("ext4".to_owned(), false)
         );
         assert_eq!(
             detect_mount_for_path_with_sysfs(
@@ -833,19 +1045,20 @@ mod tests {
                 Path::new("/var/lib/ibitus"),
                 &sys_block,
             ),
-            ("ext4".to_owned(), true)
+            ("ext4".to_owned(), false)
         );
         let live_root = detect_mount_for_path(sample_mountinfo, Path::new("/etc/ibitus"));
         assert_eq!(live_root.0, "erofs");
         assert!(
-            detect_mount_for_path(
+            !detect_mount_for_path(
                 "35 24 254:99 / /var/lib/ibitus rw - ext4 /dev/mapper/luks-root rw\n",
                 Path::new("/var/lib/ibitus"),
             )
             .1
         );
 
-        // Plaintext jwt-signer.pkcs8 must NEVER report tpm_pcr_sealed: true.
+        // Neither plaintext jwt-signer.pkcs8 nor aron/jwt-signer.sealed may report tpm_pcr_sealed: true;
+        // only real LUKS sysfs CRYPT- + TPM device + pisasu/luks-tpm2.token qualifies.
         let state_root = dir.path().join("state_part");
         let mut st = PisasuState::open(
             &state_root,
@@ -859,7 +1072,7 @@ mod tests {
         fs::write(
             &m_info,
             format!(
-                "40 1 254:2 / {} rw - ext4 /dev/mapper/luks-state rw\n",
+                "40 1 254:2 / {} rw - ext4 /dev/mapper/ibitus-state rw\n",
                 mount_path.display()
             ),
         )
@@ -872,11 +1085,12 @@ mod tests {
 
         fs::create_dir_all(state_root.join("aron")).unwrap();
         fs::write(state_root.join("aron/jwt-signer.pkcs8"), b"raw").unwrap();
+        fs::write(state_root.join("aron/jwt-signer.sealed"), b"sealed").unwrap();
         let unsealed_part = st.probe_state_partition().unwrap();
         assert!(unsealed_part.encrypted);
         assert!(!unsealed_part.tpm_pcr_sealed);
 
-        fs::write(state_root.join("aron/jwt-signer.sealed"), b"sealed").unwrap();
+        fs::write(state_root.join("pisasu/luks-tpm2.token"), b"tpm2-token").unwrap();
         let sealed_part = st.probe_state_partition().unwrap();
         assert!(sealed_part.tpm_pcr_sealed);
 
@@ -933,46 +1147,100 @@ mod tests {
             Err(StateError::InvalidIdentifier(_))
         ));
         assert!(matches!(
-            state.pull_image("file://relative/image.img", ""),
+            state.pull_image("file://relative/image.img", &valid_digest),
             Err(StateError::InvalidIdentifier(_))
         ));
         assert!(matches!(
             state.pull_image(
                 &format!("file://{}/../rootfs.img", dir.path().display()),
-                ""
+                &valid_digest
             ),
             Err(StateError::InvalidIdentifier(_))
         ));
         assert!(matches!(
-            state.pull_image(&format!("file://{}", dir.path().display()), ""),
+            state.pull_image(&format!("file://{}", dir.path().display()), &valid_digest),
             Err(StateError::InvalidIdentifier(_))
         ));
-        // Remote OCI images without expected digest must fail closed (no fake LCG digest).
+        // Remote and local file:// images require expected_digest_sha256; file:// is confined to <state_dir>/images/.
+        let images_root = fs::canonicalize(dir.path().join("images")).unwrap();
         assert!(matches!(
             state.pull_image("oci://example/app:1", ""),
             Err(StateError::InvalidDigest(_))
         ));
+        let outside_artifact = dir.path().join("outside.img");
+        fs::write(&outside_artifact, b"secret-host-bytes").unwrap();
+        assert!(matches!(
+            state.pull_image(
+                &format!("file://{}", outside_artifact.display()),
+                &valid_digest
+            ),
+            Err(StateError::InvalidIdentifier(_))
+        ));
+        let symlink_artifact = dir.path().join("images/link.img");
+        std::os::unix::fs::symlink(&outside_artifact, &symlink_artifact).unwrap();
+        assert!(matches!(
+            state.pull_image(
+                &format!("file://{}", symlink_artifact.display()),
+                &valid_digest
+            ),
+            Err(StateError::InvalidIdentifier(_))
+        ));
 
-        // Local file:// image computes genuine SHA-256 and verifies expected digest & size bounds.
-        let artifact = dir.path().join("rootfs.img");
+        let artifact = dir.path().join("images/rootfs.img");
         fs::write(&artifact, b"ibitus-real-image-payload").unwrap();
         let file_uri = format!("file://{}", artifact.display());
-        let img1 = state.pull_image(&file_uri, "").unwrap();
-        assert_eq!(img1.size_bytes, 25);
-        assert!(pull_local_file_image(&artifact.display().to_string(), "", 25).is_ok());
+        let expected_art_digest = {
+            let sum = digest::digest(&digest::SHA256, b"ibitus-real-image-payload");
+            let mut hex = String::with_capacity(64);
+            for b in sum.as_ref() {
+                let _ = write!(hex, "{b:02x}");
+            }
+            format!("sha256:{hex}")
+        };
         assert!(matches!(
-            pull_local_file_image(&artifact.display().to_string(), "", 24),
+            state.pull_image(&file_uri, ""),
+            Err(StateError::InvalidDigest(_))
+        ));
+        let img1 = state.pull_image(&file_uri, &expected_art_digest).unwrap();
+        assert_eq!(img1.size_bytes, 25);
+        assert!(
+            pull_local_file_image(
+                &artifact.display().to_string(),
+                &images_root,
+                &expected_art_digest,
+                25
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            pull_local_file_image(
+                &artifact.display().to_string(),
+                &images_root,
+                &expected_art_digest,
+                24
+            ),
             Err(StateError::PreconditionFailed(_))
         ));
-        let medium_artifact = dir.path().join("medium-rootfs.img");
-        fs::write(&medium_artifact, vec![b'x'; 1_200_000]).unwrap();
+        let medium_payload = vec![b'x'; 1_200_000];
+        let medium_artifact = dir.path().join("images/medium-rootfs.img");
+        fs::write(&medium_artifact, &medium_payload).unwrap();
+        let medium_digest = {
+            let sum = digest::digest(&digest::SHA256, &medium_payload);
+            let mut hex = String::with_capacity(64);
+            for b in sum.as_ref() {
+                let _ = write!(hex, "{b:02x}");
+            }
+            format!("sha256:{hex}")
+        };
         assert!(
             state
-                .pull_image(&format!("file://{}", medium_artifact.display()), "")
+                .pull_image(
+                    &format!("file://{}", medium_artifact.display()),
+                    &medium_digest
+                )
                 .is_ok()
         );
         assert!(validate_prefixed_digest(&img1.digest_sha256).is_ok());
-        assert!(state.pull_image(&file_uri, &img1.digest_sha256).is_ok());
         assert!(matches!(
             state.pull_image(&file_uri, &format!("sha256:{}", "0".repeat(64))),
             Err(StateError::InvalidDigest(_))
@@ -982,6 +1250,22 @@ mod tests {
             .pull_image("oci://example/app:2", &format!("sha256:{}", "f".repeat(64)))
             .unwrap();
         assert_eq!(img2.digest_sha256, format!("sha256:{}", "f".repeat(64)));
+        assert_eq!(img2.size_bytes, 0);
+
+        // Volume exceeding free space fails closed.
+        assert!(matches!(
+            state.create_volume("too-huge", u64::MAX),
+            Err(StateError::PreconditionFailed(_))
+        ));
+
+        // Seed ocad Cotis metadata referencing img1; prune_images(true) keeps img1 and removes unused entries.
+        let cotis_meta_dir = dir.path().join("cotes/app-1");
+        fs::create_dir_all(&cotis_meta_dir).unwrap();
+        fs::write(
+            cotis_meta_dir.join("meta.json"),
+            serde_json::json!({ "spec": { "image_ref": file_uri } }).to_string(),
+        )
+        .unwrap();
 
         let reopened =
             PisasuState::open(dir.path(), SagaRunner::new(store), "9.9.9", "ignored").unwrap();
@@ -989,12 +1273,33 @@ mod tests {
         assert_eq!(reopened.list_images().unwrap().len(), 3);
 
         let (removed, reclaimed) = reopened.prune_images(true).unwrap();
-        assert_eq!((removed, reclaimed), (2, 1_204_096));
+        assert_eq!((removed, reclaimed), (2, 1_200_000));
+        assert_eq!(reopened.list_images().unwrap()[0].image_ref, file_uri);
         assert_eq!(reopened.prune_images(true).unwrap(), (0, 0));
         let (removed_all, reclaimed_all) = reopened.prune_images(false).unwrap();
         assert_eq!((removed_all, reclaimed_all), (1, 25));
         assert!(reopened.delete_volume("pg-data").unwrap());
         assert!(reopened.delete_volume("pg-data").is_err());
+
+        // Invalid slots.json fails closed on open().
+        let bad_dir = tempdir().unwrap();
+        fs::create_dir_all(bad_dir.path().join("pisasu")).unwrap();
+        let mut bad_slots = reopened.slots.lock().unwrap().clone();
+        bad_slots.active_slot = 99;
+        fs::write(
+            bad_dir.path().join("pisasu/slots.json"),
+            serde_json::to_string(&bad_slots).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            PisasuState::open(
+                bad_dir.path(),
+                SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+                "0.1.0",
+                &"0".repeat(64)
+            )
+            .is_err()
+        );
     }
 
     #[test]

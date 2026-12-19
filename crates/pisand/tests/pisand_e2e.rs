@@ -45,11 +45,13 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
     fs::create_dir_all(&eth0).unwrap();
     fs::write(eth0.join("ifindex"), "2\n").unwrap();
     fs::write(eth0.join("mtu"), "1500\n").unwrap();
-    fs::write(eth0.join("operstate"), "up\n").unwrap();
+    fs::write(eth0.join("operstate"), "down\n").unwrap();
+    fs::write(eth0.join("flags"), "0x1003\n").unwrap();
 
     let mock_nl = Arc::new(MockNetlinkDriver {
         addrs: Mutex::new(HashMap::from([(2u32, vec!["10.0.2.15/24".to_owned()])])),
         mtus: Mutex::new(HashMap::new()),
+        admin_up_calls: Mutex::new(HashMap::new()),
     });
 
     let mut state = PisanState::new(dir.path(), mock_nl).unwrap();
@@ -84,9 +86,25 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
         .interface
         .unwrap();
     assert_eq!(configured.mtu, 1420);
+    assert!(configured.up);
     assert_eq!(
         configured.cidr_addrs,
         vec!["10.0.2.15/24".to_owned(), "10.42.0.10/24".to_owned()]
+    );
+
+    // IPv6 MTU < 1280 rejected per RFC 8200.
+    assert_eq!(
+        client
+            .configure_interface(ConfigureInterfaceRequest {
+                name: "eth0".to_owned(),
+                mtu: 1200,
+                cidr_addrs: vec!["fd00::1/64".to_owned()],
+                vlan_id: 0,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
     );
 
     assert_eq!(
@@ -181,13 +199,14 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
             .wireguard_active
     );
 
-    // Bring wg0 UP (`flags=0x91`) and re-configure peer idempotently.
+    // Bring wg0 UP (`flags=0x91`) and re-configure peer idempotently; configured stays false
+    // until live NETLINK_GENERIC kernel programming lands (#16).
     fs::write(wg0.join("flags"), "0x91\n").unwrap();
     assert!(
-        client
+        !client
             .configure_wire_guard_peer(ConfigureWireGuardPeerRequest {
                 interface_name: "wg0".to_owned(),
-                peer_public_key_b64: pubkey,
+                peer_public_key_b64: pubkey.clone(),
                 endpoint: "198.51.100.11:51820".to_owned(),
                 allowed_ips: vec!["10.100.0.0/24".to_owned()],
                 persistent_keepalive_secs: 15,
@@ -196,6 +215,32 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
             .unwrap()
             .into_inner()
             .configured
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(dir.path().join("pisan/wireguard.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    // persistent_keepalive_secs > u16::MAX rejected.
+    assert_eq!(
+        client
+            .configure_wire_guard_peer(ConfigureWireGuardPeerRequest {
+                interface_name: "wg0".to_owned(),
+                peer_public_key_b64: pubkey,
+                endpoint: "198.51.100.11:51820".to_owned(),
+                allowed_ips: vec!["10.100.0.0/24".to_owned()],
+                persistent_keepalive_secs: u32::from(u16::MAX) + 1,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
     );
 
     // Reject A2.7 inputs: all-zero key, whitespace-padded key, `..` iface, `:` endpoint, missing port, bad CIDR.
@@ -249,7 +294,7 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
         .unwrap()
         .into_inner();
     assert!(mesh.wireguard_active);
-    assert_eq!(mesh.active_peers, 1);
+    assert_eq!(mesh.active_peers, 0);
 
     let stats = client
         .get_datapath_stats(GetDatapathStatsRequest {})

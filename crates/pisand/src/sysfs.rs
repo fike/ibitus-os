@@ -213,11 +213,14 @@ pub fn read_interfaces_from_sysfs(
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(0);
-        let operstate = fs::read_to_string(dir.join("operstate")).unwrap_or_default();
-        let up = match operstate.trim() {
-            "up" => true,
-            "unknown" => read_iff_up_flag(&dir.join("flags")),
-            _ => false,
+        let flags_path = dir.join("flags");
+        let up = if flags_path.exists() {
+            read_iff_up_flag(&flags_path)
+        } else {
+            fs::read_to_string(dir.join("operstate"))
+                .unwrap_or_default()
+                .trim()
+                == "up"
         };
         let cidr_addrs = addrs_by_ifindex.get(&ifindex).cloned().unwrap_or_default();
         interfaces.push(NetworkInterface {
@@ -371,6 +374,12 @@ mod tests {
         fs::write(wg0.join("flags"), "0x91\n").unwrap();
         let ifaces_up = read_interfaces_from_sysfs(&sys_net, &addrs);
         assert!(ifaces_up[1].up);
+
+        // NO-CARRIER (`operstate=down`, `flags=0x1003` with IFF_UP set) still reports up=true.
+        fs::write(wg0.join("operstate"), "down\n").unwrap();
+        fs::write(wg0.join("flags"), "0x1003\n").unwrap();
+        let ifaces_nocarrier = read_interfaces_from_sysfs(&sys_net, &addrs);
+        assert!(ifaces_nocarrier[1].up);
 
         let dev_path = dir.path().join("proc_net_dev");
         fs::write(

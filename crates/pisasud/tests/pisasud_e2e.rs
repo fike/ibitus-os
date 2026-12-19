@@ -114,10 +114,21 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         Code::FailedPrecondition
     );
 
-    // Reject commit/rollback before inactive slot is staged.
+    // Reject commit with empty saga_id, commit/rollback before staging.
+    assert_eq!(
+        pisasu
+            .commit_update(CommitUpdateRequest {
+                saga_id: String::new(),
+                reboot_immediately: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
     let err = pisasu
         .commit_update(CommitUpdateRequest {
-            saga_id: String::new(),
+            saga_id: "nonexistent-saga".to_owned(),
             reboot_immediately: false,
         })
         .await
@@ -205,7 +216,7 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
     assert_eq!(
         pisasu
             .commit_update(CommitUpdateRequest {
-                saga_id: String::new(),
+                saga_id: "after-abort".to_owned(),
                 reboot_immediately: false,
             })
             .await
@@ -250,6 +261,36 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
     assert_eq!(committed.next_boot_slot, SlotId::B as i32);
     assert_eq!(fs::read_to_string(&power_req).unwrap(), "reboot\n");
 
+    // Pre-reboot commit MUST NOT flip active_slot; a second stage_update still targets inactive Slot B!
+    let pre_reboot_status = pisasu
+        .get_slot_status(GetSlotStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pre_reboot_status.active_slot, SlotId::A as i32);
+    assert!(!pre_reboot_status.boot_confirmed);
+
+    let restaged = pisasu
+        .stage_update(StageUpdateRequest {
+            tuf_target: "0.2.1".to_owned(),
+            expected_verity_root_hash: "e".repeat(64),
+            dry_run: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(restaged.target_slot, SlotId::B as i32);
+    let recommitted = pisasu
+        .commit_update(CommitUpdateRequest {
+            saga_id: restaged.saga_id,
+            reboot_immediately: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(recommitted.next_boot_slot, SlotId::B as i32);
+
+    // Rollback cancels pending next_boot_slot without prematurely setting boot_confirmed = true.
     let rolled = pisasu
         .rollback_update(RollbackUpdateRequest {
             reason: "canary-failure".to_owned(),
@@ -266,7 +307,25 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         .unwrap()
         .into_inner();
     assert_eq!(status.active_slot, SlotId::A as i32);
-    assert!(status.boot_confirmed);
+    assert!(!status.boot_confirmed);
+
+    // Post-reboot rollback (with no staged_slot or next_boot_slot) schedules opposite slot with boot_confirmed = false.
+    let post_rb = pisasu
+        .rollback_update(RollbackUpdateRequest {
+            reason: "post-boot-failure".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(post_rb.restored_slot, SlotId::B as i32);
+    assert!(
+        !pisasu
+            .get_slot_status(GetSlotStatusRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .boot_confirmed
+    );
 
     // StorageService checks.
     let part = storage
@@ -310,12 +369,21 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
             .code(),
         Code::InvalidArgument
     );
-    let artifact = dir.path().join("local-art.img");
+    let artifact = dir.path().join("images/local-art.img");
     fs::write(&artifact, b"hello-ibitus-oci").unwrap();
+    let art_digest = {
+        use std::fmt::Write as _;
+        let sum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"hello-ibitus-oci");
+        let mut hex = String::with_capacity(64);
+        for b in sum.as_ref() {
+            let _ = write!(hex, "{b:02x}");
+        }
+        format!("sha256:{hex}")
+    };
     let pulled = storage
         .pull_image(PullImageRequest {
             image_ref: format!("file://{}", artifact.display()),
-            expected_digest_sha256: String::new(),
+            expected_digest_sha256: art_digest,
         })
         .await
         .unwrap()
@@ -346,13 +414,13 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(pruned_unused.removed_count, 1);
+    assert_eq!(pruned_unused.removed_count, 2);
     let pruned = storage
         .prune_images(PruneImagesRequest { unused_only: false })
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(pruned.removed_count, 1);
+    assert_eq!(pruned.removed_count, 0);
 
     assert_eq!(
         storage

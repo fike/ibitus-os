@@ -2,8 +2,9 @@
 //! gRPC `PisanService` implementation managing interfaces, WireGuard peer config, and stats.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -13,8 +14,10 @@ use quatiara::v0::{
     ConfigureWireGuardPeerResponse, GetDatapathStatsRequest, GetDatapathStatsResponse,
     GetMeshStatusRequest, GetMeshStatusResponse, ListInterfacesRequest, ListInterfacesResponse,
 };
+use rustix::fs::{Mode, OFlags, fchmod, open};
 use serde::{Deserialize, Serialize};
 use tonic::{Request, Response, Status};
+use ulid::Ulid;
 
 use crate::netlink::NetlinkDriver;
 use crate::sysfs::{
@@ -34,7 +37,7 @@ pub struct StoredWireGuardPeer {
     pub endpoint: String,
     /// Routed CIDR ranges permitted for this peer.
     pub allowed_ips: Vec<String>,
-    /// Persistent keepalive interval in seconds.
+    /// Persistent keepalive interval in seconds (`0..=65535`).
     pub persistent_keepalive_secs: u32,
 }
 
@@ -89,31 +92,66 @@ impl PisanState {
     }
 
     fn save_peers(&self, peers: &[StoredWireGuardPeer]) -> Result<(), Status> {
-        let encoded =
+        let mut encoded =
             serde_json::to_vec_pretty(peers).map_err(|e| Status::internal(e.to_string()))?;
+        encoded.push(b'\n');
         let p = self.peers_path();
-        let tmp = p.with_extension("json.tmp");
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)
-                .map_err(|e| Status::internal(e.to_string()))?;
-            file.write_all(&encoded)
-                .map_err(|e| Status::internal(e.to_string()))?;
-            file.sync_all()
-                .map_err(|e| Status::internal(e.to_string()))?;
+        let parent = match p.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        let tmp = {
+            let mut raw = p.as_os_str().to_os_string();
+            raw.push(format!(".{}.{}.tmp", std::process::id(), Ulid::generate()));
+            PathBuf::from(raw)
+        };
+        let mode = Mode::from_raw_mode(0o600);
+        let fd = open(
+            &tmp,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW,
+            mode,
+        )
+        .map_err(|e| {
+            Status::internal(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+        })?;
+        let _ = fchmod(&fd, mode);
+        let mut file = File::from(fd);
+        if let Err(err) = file.write_all(&encoded).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(Status::internal(err.to_string()));
         }
-        fs::rename(&tmp, &p).map_err(|e| Status::internal(e.to_string()))?;
-        if let Some(parent) = p.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let dir = fs::File::open(parent).map_err(|e| Status::internal(e.to_string()))?;
-            dir.sync_all()
-                .map_err(|e| Status::internal(e.to_string()))?;
+        drop(file);
+        if let Err(err) = fs::rename(&tmp, &p) {
+            let _ = fs::remove_file(&tmp);
+            return Err(Status::internal(err.to_string()));
         }
+        let dir_fd = open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            Status::internal(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+        })?;
+        File::from(dir_fd)
+            .sync_all()
+            .map_err(|e| Status::internal(e.to_string()))?;
         Ok(())
+    }
+
+    fn current_interfaces(&self) -> Result<Vec<quatiara::v0::NetworkInterface>, Status> {
+        let addrs = self
+            .netlink
+            .dump_addrs()
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let mut interfaces = read_interfaces_from_sysfs(&self.sys_net_root, &addrs);
+        for iface in &mut interfaces {
+            if let Some(mtu) = self.netlink.reported_mtu(iface.ifindex) {
+                iface.mtu = mtu;
+            }
+        }
+        Ok(interfaces)
     }
 }
 
@@ -129,21 +167,16 @@ impl PisandServiceImpl {
     pub fn new(state: Arc<PisanState>) -> Self {
         Self { state }
     }
+}
 
-    fn current_interfaces(&self) -> Result<Vec<quatiara::v0::NetworkInterface>, Status> {
-        let addrs = self
-            .state
-            .netlink
-            .dump_addrs()
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let mut interfaces = read_interfaces_from_sysfs(&self.state.sys_net_root, &addrs);
-        for iface in &mut interfaces {
-            if let Some(mtu) = self.state.netlink.reported_mtu(iface.ifindex) {
-                iface.mtu = mtu;
-            }
-        }
-        Ok(interfaces)
-    }
+async fn run_blocking<F, R>(f: F) -> Result<R, Status>
+where
+    F: FnOnce() -> Result<R, Status> + Send + 'static,
+    R: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Status::internal(format!("pisand worker join error: {e}")))?
 }
 
 #[tonic::async_trait]
@@ -152,9 +185,9 @@ impl PisanService for PisandServiceImpl {
         &self,
         _request: Request<ListInterfacesRequest>,
     ) -> Result<Response<ListInterfacesResponse>, Status> {
-        Ok(Response::new(ListInterfacesResponse {
-            interfaces: self.current_interfaces()?,
-        }))
+        let st = Arc::clone(&self.state);
+        let interfaces = run_blocking(move || st.current_interfaces()).await?;
+        Ok(Response::new(ListInterfacesResponse { interfaces }))
     }
 
     async fn configure_interface(
@@ -181,25 +214,46 @@ impl PisanService for PisandServiceImpl {
             parsed_cidrs.push(parse_cidr(c).map_err(map_val_err)?);
         }
 
-        let current = self.current_interfaces()?;
-        let target = current
-            .into_iter()
-            .find(|i| i.name == req.name)
-            .ok_or_else(|| {
-                Status::not_found(format!("network interface '{}' not found", req.name))
-            })?;
+        let st = Arc::clone(&self.state);
+        let updated = run_blocking(move || {
+            let current = st.current_interfaces()?;
+            let target = current
+                .into_iter()
+                .find(|i| i.name == req.name)
+                .ok_or_else(|| {
+                    Status::not_found(format!("network interface '{}' not found", req.name))
+                })?;
 
-        let admin_up = target.up || !parsed_cidrs.is_empty();
-        self.state
-            .netlink
-            .apply_interface(target.ifindex, req.mtu, admin_up, &parsed_cidrs)
-            .map_err(|e| Status::internal(e.to_string()))?;
+            let has_ipv6 = parsed_cidrs
+                .iter()
+                .any(|(ip, _)| matches!(ip, IpAddr::V6(_)))
+                || target
+                    .cidr_addrs
+                    .iter()
+                    .any(|c| parse_cidr(c).is_ok_and(|(ip, _)| matches!(ip, IpAddr::V6(_))));
+            if req.mtu != 0 && req.mtu < 1280 && has_ipv6 {
+                return Err(Status::invalid_argument(
+                    "IPv6 requires MTU >= 1280 (RFC 8200)",
+                ));
+            }
 
-        let updated = self
-            .current_interfaces()?
-            .into_iter()
-            .find(|i| i.name == req.name)
-            .unwrap_or(target);
+            // Preserve existing IFF_UP flag on MTU-only updates; bring UP when already UP or assigning CIDRs.
+            let set_up = if target.up || !parsed_cidrs.is_empty() {
+                Some(true)
+            } else {
+                None
+            };
+            st.netlink
+                .apply_interface(target.ifindex, req.mtu, set_up, &parsed_cidrs)
+                .map_err(|e| Status::internal(e.to_string()))?;
+
+            Ok(st
+                .current_interfaces()?
+                .into_iter()
+                .find(|i| i.name == req.name)
+                .unwrap_or(target))
+        })
+        .await?;
 
         Ok(Response::new(ConfigureInterfaceResponse {
             interface: Some(updated),
@@ -219,36 +273,48 @@ impl PisanService for PisandServiceImpl {
         for cidr in &req.allowed_ips {
             let _ = parse_cidr(cidr).map_err(map_val_err)?;
         }
-
-        let iface_name = req.interface_name.clone();
-        let _guard = self
-            .state
-            .lock
-            .lock()
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let mut peers = self.state.load_peers()?;
-        let next = StoredWireGuardPeer {
-            interface_name: req.interface_name,
-            peer_public_key_b64: req.peer_public_key_b64,
-            endpoint: req.endpoint,
-            allowed_ips: req.allowed_ips,
-            persistent_keepalive_secs: req.persistent_keepalive_secs,
-        };
-        if let Some(existing) = peers.iter_mut().find(|p| {
-            p.interface_name == next.interface_name
-                && p.peer_public_key_b64 == next.peer_public_key_b64
-        }) {
-            *existing = next;
-        } else {
-            peers.push(next);
+        if req.persistent_keepalive_secs > u32::from(u16::MAX) {
+            return Err(Status::invalid_argument(format!(
+                "persistent_keepalive_secs {} exceeds maximum {}",
+                req.persistent_keepalive_secs,
+                u16::MAX
+            )));
         }
-        self.state.save_peers(&peers)?;
 
-        let kernel_wg_present = self.state.sys_net_root.join(&iface_name).is_dir()
-            && is_wireguard_interface(&self.state.sys_net_root, &iface_name);
+        let st = Arc::clone(&self.state);
+        run_blocking(move || {
+            let iface_name = req.interface_name.clone();
+            let _guard = st
+                .lock
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let mut peers = st.load_peers()?;
+            let next = StoredWireGuardPeer {
+                interface_name: req.interface_name,
+                peer_public_key_b64: req.peer_public_key_b64,
+                endpoint: req.endpoint,
+                allowed_ips: req.allowed_ips,
+                persistent_keepalive_secs: req.persistent_keepalive_secs,
+            };
+            if let Some(existing) = peers.iter_mut().find(|p| {
+                p.interface_name == next.interface_name
+                    && p.peer_public_key_b64 == next.peer_public_key_b64
+            }) {
+                *existing = next;
+            } else {
+                peers.push(next);
+            }
+            st.save_peers(&peers)?;
+            tracing::warn!(
+                interface = %iface_name,
+                "WireGuard peer persisted to disk, but live NETLINK_GENERIC programming is not implemented yet (#16)"
+            );
+            Ok(())
+        })
+        .await?;
 
         Ok(Response::new(ConfigureWireGuardPeerResponse {
-            configured: kernel_wg_present,
+            configured: false,
         }))
     }
 
@@ -256,38 +322,32 @@ impl PisanService for PisandServiceImpl {
         &self,
         _request: Request<GetMeshStatusRequest>,
     ) -> Result<Response<GetMeshStatusResponse>, Status> {
-        let peers = {
-            let _guard = self
-                .state
-                .lock
-                .lock()
-                .map_err(|e| Status::internal(e.to_string()))?;
-            self.state.load_peers()?
-        };
-        let ifaces = self.current_interfaces()?;
-        let active_wg_ifaces: HashSet<&str> = ifaces
-            .iter()
-            .filter(|i| i.up && is_wireguard_interface(&self.state.sys_net_root, &i.name))
-            .map(|i| i.name.as_str())
-            .collect();
-        let active_peers = peers
-            .iter()
-            .filter(|p| active_wg_ifaces.contains(p.interface_name.as_str()))
-            .count();
-
-        Ok(Response::new(GetMeshStatusResponse {
-            wireguard_active: !active_wg_ifaces.is_empty(),
-            asoium_l4_mtls_active: Path::new(&self.state.asoium_uds).exists(),
-            raicus_sockmap_loaded: probe_raicus_bpf_loaded(&self.state.bpf_root),
-            active_peers: u32::try_from(active_peers).unwrap_or(u32::MAX),
-        }))
+        let st = Arc::clone(&self.state);
+        let status = run_blocking(move || {
+            let ifaces = st.current_interfaces()?;
+            let active_wg_ifaces: HashSet<&str> = ifaces
+                .iter()
+                .filter(|i| i.up && is_wireguard_interface(&st.sys_net_root, &i.name))
+                .map(|i| i.name.as_str())
+                .collect();
+            // Do not fabricate active kernel peers from persisted JSON until NETLINK_GENERIC queries land (#16).
+            Ok(GetMeshStatusResponse {
+                wireguard_active: !active_wg_ifaces.is_empty(),
+                asoium_l4_mtls_active: Path::new(&st.asoium_uds).exists(),
+                raicus_sockmap_loaded: probe_raicus_bpf_loaded(&st.bpf_root),
+                active_peers: 0,
+            })
+        })
+        .await?;
+        Ok(Response::new(status))
     }
 
     async fn get_datapath_stats(
         &self,
         _request: Request<GetDatapathStatsRequest>,
     ) -> Result<Response<GetDatapathStatsResponse>, Status> {
-        let dropped_packets = read_dropped_packets(&self.state.proc_net_dev);
+        let proc_net_dev = self.state.proc_net_dev.clone();
+        let dropped_packets = run_blocking(move || Ok(read_dropped_packets(&proc_net_dev))).await?;
         Ok(Response::new(GetDatapathStatsResponse {
             sockmap_bypassed_packets: 0,
             asoium_mtls_connections: 0,
