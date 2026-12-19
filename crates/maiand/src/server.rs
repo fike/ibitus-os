@@ -41,6 +41,10 @@ pub struct MaiandArgs {
     #[arg(long = "allowed-peer-cgroup")]
     pub allowed_peer_cgroups: Vec<String>,
 
+    /// UDS UID(s) attested as `oquenad` gateway callers permitted to pass `x-ibitus-allow-unsanitized`.
+    #[arg(long = "gateway-peer-uid")]
+    pub gateway_peer_uids: Vec<u32>,
+
     /// Hardened UDS permissions (`0600` or `0660`).
     #[arg(long, default_value = "0600")]
     pub socket_mode: String,
@@ -88,9 +92,18 @@ pub async fn run_cli(args: MaiandArgs) -> Result<(), String> {
     }
     let listener = bind_secure_uds(&args.uds, sock_mode, parent_mode).map_err(|e| e.to_string())?;
 
+    let trusted_gateway_uids = if !args.gateway_peer_uids.is_empty() {
+        args.gateway_peer_uids
+    } else if !args.allowed_peer_uids.is_empty() {
+        args.allowed_peer_uids.clone()
+    } else {
+        vec![rustix::process::geteuid().as_raw()]
+    };
     let cfg = Arc::new(MaiandConfig {
         audit_log_path: args.audit_log,
         kmsg_path: args.kmsg_path,
+        trusted_gateway_uids,
+        trusted_gateway_cgroups: args.allowed_peer_cgroups.clone(),
         ..MaiandConfig::default()
     });
 
@@ -128,6 +141,7 @@ mod tests {
             kmsg_path: dir.path().join("kmsg"),
             allowed_peer_uids: vec![],
             allowed_peer_cgroups: vec![],
+            gateway_peer_uids: vec![],
             socket_mode: "0600".to_owned(),
         })
         .await

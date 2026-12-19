@@ -66,6 +66,24 @@ fn ibctl_binary_exits_zero_on_help_and_version_and_fails_cleanly_on_bad_flags() 
     let bad = Command::new(bin).arg("--no-such-flag").output().unwrap();
     assert_eq!(bad.status.code(), Some(2));
     assert!(!bad.stderr.is_empty());
+
+    let ansi_err = Command::new(bin)
+        .args([
+            "--endpoint",
+            "http://\x1b[31minjected\x1b[0m:80",
+            "--ca-cert",
+            "/nonexistent-ca.pem",
+            "--client-cert",
+            "/nonexistent-cert.pem",
+            "--client-key",
+            "/nonexistent-key.pem",
+            "node",
+            "info",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ansi_err.status.code(), Some(1));
+    assert!(!ansi_err.stderr.contains(&0x1b));
 }
 
 #[tokio::test]
@@ -466,6 +484,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             cgroup_root: cg_root,
             kmsg_path: kmsg.clone(),
             audit_log_path: audit_log.clone(),
+            ..MaiandConfig::default()
         }),
         std::future::pending(),
     );
@@ -842,6 +861,12 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     assert_eq!(hot["pids_max"], 32);
 
     assert!(
+        run(&["cotis", "hotplug", "--id", "c1", "--memory-mb", "0"])
+            .await
+            .is_err()
+    );
+
+    assert!(
         run(&["cotis", "snapshot", "--id", "c1", "--snapshot-id", "s1"])
             .await
             .is_err()
@@ -1082,6 +1107,55 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
         run(&["inspect", "bundle", "--out", sym_bundle.to_str().unwrap(),])
             .await
             .is_err()
+    );
+
+    // FIFO targets must be refused before downloading/writing a support bundle.
+    let fifo_bundle = dir.path().join("out/fifo-bundle.tar");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo_bundle,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    assert!(
+        run(&["inspect", "bundle", "--out", fifo_bundle.to_str().unwrap()])
+            .await
+            .is_err()
+    );
+
+    // Explicit --timeout-secs 1 on kmsg --follow exits cleanly on DeadlineExceeded.
+    let mut timed_argv = vec![
+        "ibctl",
+        "--endpoint",
+        ep.as_str(),
+        "--ca-cert",
+        ca_path.to_str().unwrap(),
+        "--client-cert",
+        cert_path.to_str().unwrap(),
+        "--client-key",
+        key_path.to_str().unwrap(),
+        "--timeout-secs",
+        "1",
+        "inspect",
+        "kmsg",
+        "--tail",
+        "1",
+        "--follow",
+        "--output",
+        "json",
+    ];
+    let timed_cli = IbctlCli::try_parse_from(timed_argv.drain(..)).unwrap();
+    let timed_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        execute_cli_to_writer(timed_cli, &mut SharedWriter::default()),
+    )
+    .await
+    .expect("timed kmsg follow should finish cleanly");
+    assert!(
+        timed_res.is_ok(),
+        "expected clean exit on follow deadline: {timed_res:?}"
     );
 
     // Incremental kmsg --follow streams newly appended lines immediately before EOF.

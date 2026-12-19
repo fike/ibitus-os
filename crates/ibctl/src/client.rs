@@ -39,6 +39,7 @@ use quatiara::v0::{
 use rustls::ClientConfig;
 use thiserror::Error;
 use tonic::transport::Channel;
+use zeroize::Zeroizing;
 
 pub use quatiara::transport::{
     GatewayEndpoint as EndpointTarget, MtlsClientMaterials, TransportError, TransportTimeouts,
@@ -47,6 +48,10 @@ pub use quatiara::transport::{
 
 /// Maximum downloaded forensic support bundle archive size permitted by `ibctl` (`64 MiB`).
 pub const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum kernel log records buffered into memory by `IbitusClient::kmsg_logs`.
+pub const MAX_KMSG_COLLECT_ENTRIES: usize = 4_096;
+/// Maximum LSM audit events buffered into memory by `IbitusClient::lsm_events`.
+pub const MAX_LSM_COLLECT_EVENTS: usize = 10_000;
 
 /// Errors produced by `ibctl` TLS setup, endpoint connection, gRPC calls, or bundle downloads.
 #[derive(Debug, Error)]
@@ -60,6 +65,9 @@ pub enum ClientError {
     /// Downloaded support bundle stream violated offset/EOF/ID/size integrity invariants.
     #[error("support bundle integrity error: {0}")]
     BundleIntegrity(String),
+    /// Buffered collection RPC exceeded safety bounds (use streaming APIs instead).
+    #[error("stream collection limit exceeded: {0}")]
+    StreamLimitExceeded(String),
 }
 
 /// Builds a PQ-TLS 1.3 `rustls::ClientConfig` enforcing `h2` ALPN, key zeroization, and server
@@ -78,7 +86,7 @@ pub fn build_mtls_client_config(
 #[derive(Default)]
 struct BundleAssembler {
     bundle_id: String,
-    data: Vec<u8>,
+    data: Zeroizing<Vec<u8>>,
     expected_offset: u64,
     saw_eof: bool,
 }
@@ -125,7 +133,7 @@ impl BundleAssembler {
         Ok(())
     }
 
-    fn finish(self) -> Result<(String, Vec<u8>), ClientError> {
+    fn finish(self) -> Result<(String, Zeroizing<Vec<u8>>), ClientError> {
         if !self.saw_eof || self.bundle_id.is_empty() {
             return Err(ClientError::BundleIntegrity(
                 "support bundle stream terminated prematurely without eof=true".to_owned(),
@@ -136,8 +144,10 @@ impl BundleAssembler {
 }
 
 /// Validates contiguous `offset`, matching `bundle_id`, bounded size, and trailing `eof=true`
-/// across a sequence of `BundleChunk` frames.
-pub fn validate_and_assemble_bundle_chunks<I>(chunks: I) -> Result<(String, Vec<u8>), ClientError>
+/// across a sequence of `BundleChunk` frames, returning a zeroizing byte buffer.
+pub fn validate_and_assemble_bundle_chunks<I>(
+    chunks: I,
+) -> Result<(String, Zeroizing<Vec<u8>>), ClientError>
 where
     I: IntoIterator<Item = BundleChunk>,
 {
@@ -643,35 +653,60 @@ impl IbitusClient {
             .into_inner())
     }
 
-    /// Collects all snapshot entries from `InspectService.StreamKernelLogs`.
+    /// Collects bounded snapshot entries from `InspectService.StreamKernelLogs` (rejecting
+    /// `follow = true`, which must use [`Self::stream_kmsg`]).
     pub async fn kmsg_logs(
         &self,
         tail_lines: u32,
         follow: bool,
     ) -> Result<Vec<LogEntry>, ClientError> {
-        let mut stream = self.stream_kmsg(tail_lines, follow).await?;
+        if follow {
+            return Err(ClientError::StreamLimitExceeded(
+                "kmsg_logs does not buffer follow=true streams; use stream_kmsg".to_owned(),
+            ));
+        }
+        let mut stream = self.stream_kmsg(tail_lines, false).await?;
         let mut items = Vec::new();
         while let Some(entry) = stream.message().await? {
+            if items.len() >= MAX_KMSG_COLLECT_ENTRIES {
+                return Err(ClientError::StreamLimitExceeded(format!(
+                    "kernel log snapshot exceeded {MAX_KMSG_COLLECT_ENTRIES} entries; use stream_kmsg"
+                )));
+            }
             items.push(entry);
         }
         Ok(items)
     }
 
-    /// Collects entries from `InspectService.StreamLsmEvents`.
-    pub async fn lsm_events(
+    /// Opens the `InspectService.StreamLsmEvents` response stream for incremental reading.
+    pub async fn stream_lsm_events(
         &self,
         cotis_id: String,
         denied_only: bool,
-    ) -> Result<Vec<LsmEvent>, ClientError> {
-        let mut stream = InspectServiceClient::new(self.channel.clone())
+    ) -> Result<tonic::Streaming<LsmEvent>, ClientError> {
+        Ok(InspectServiceClient::new(self.channel.clone())
             .stream_lsm_events(StreamLsmEventsRequest {
                 cotis_id,
                 denied_only,
             })
             .await?
-            .into_inner();
+            .into_inner())
+    }
+
+    /// Collects bounded entries from `InspectService.StreamLsmEvents`.
+    pub async fn lsm_events(
+        &self,
+        cotis_id: String,
+        denied_only: bool,
+    ) -> Result<Vec<LsmEvent>, ClientError> {
+        let mut stream = self.stream_lsm_events(cotis_id, denied_only).await?;
         let mut items = Vec::new();
         while let Some(entry) = stream.message().await? {
+            if items.len() >= MAX_LSM_COLLECT_EVENTS {
+                return Err(ClientError::StreamLimitExceeded(format!(
+                    "LSM event stream exceeded {MAX_LSM_COLLECT_EVENTS} events; use stream_lsm_events"
+                )));
+            }
             items.push(entry);
         }
         Ok(items)
@@ -699,7 +734,7 @@ impl IbitusClient {
         &self,
         cotis_id: String,
         sanitize_secrets: bool,
-    ) -> Result<(String, Vec<u8>), ClientError> {
+    ) -> Result<(String, Zeroizing<Vec<u8>>), ClientError> {
         let mut stream = InspectServiceClient::new(self.channel.clone())
             .generate_support_bundle(GenerateSupportBundleRequest {
                 cotis_id,
@@ -760,7 +795,7 @@ mod tests {
         ];
         let (id, bytes) = validate_and_assemble_bundle_chunks(valid).unwrap();
         assert_eq!(id, "bundle-abc");
-        assert_eq!(bytes, b"hello world");
+        assert_eq!(bytes.as_slice(), b"hello world");
 
         // Missing EOF (truncated stream).
         assert!(matches!(

@@ -22,7 +22,11 @@ pub(super) fn parse_env_var(raw: &str) -> Result<(String, String), IbctlError> {
             "invalid --env '{raw}' (expected KEY=VALUE)"
         )));
     };
-    if key.trim().is_empty() || key.contains('\0') || val.contains('\0') {
+    if key.is_empty()
+        || key.trim() != key
+        || key.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
+        || val.contains('\0')
+    {
         return Err(IbctlError::InvalidArgument(format!(
             "invalid --env key/value '{raw}'"
         )));
@@ -37,13 +41,27 @@ pub(super) fn parse_mount_spec(raw: &str) -> Result<PrivateMount, IbctlError> {
             "invalid --mount '{raw}' (expected SRC:DST[:ro|:rw[:dax]])"
         )));
     }
-    let mut read_only = false;
+    let mut access_mode: Option<bool> = None;
     let mut virtio_fs_dax = false;
     for opt_group in &parts[2..] {
         for flag in opt_group.split(',') {
             match flag {
-                "ro" => read_only = true,
-                "rw" => read_only = false,
+                "ro" => {
+                    if access_mode == Some(false) {
+                        return Err(IbctlError::InvalidArgument(format!(
+                            "contradictory --mount access flags in '{raw}'"
+                        )));
+                    }
+                    access_mode = Some(true);
+                }
+                "rw" => {
+                    if access_mode == Some(true) {
+                        return Err(IbctlError::InvalidArgument(format!(
+                            "contradictory --mount access flags in '{raw}'"
+                        )));
+                    }
+                    access_mode = Some(false);
+                }
                 "dax" => virtio_fs_dax = true,
                 _ => {
                     return Err(IbctlError::InvalidArgument(format!(
@@ -53,6 +71,7 @@ pub(super) fn parse_mount_spec(raw: &str) -> Result<PrivateMount, IbctlError> {
             }
         }
     }
+    let read_only = access_mode.unwrap_or(false);
     Ok(PrivateMount {
         source: parts[0].to_owned(),
         destination: parts[1].to_owned(),
@@ -264,32 +283,26 @@ pub(super) async fn exec_cotis(
                     "cotis hotplug requires at least one updated resource flag".to_owned(),
                 ));
             }
-            // Merge explicit flags over existing live limits so unspecified fields stay intact.
-            let current = client
-                .get_cotis(id.clone())
-                .await?
-                .cotis
-                .unwrap_or_default();
-            let base = current
-                .spec
-                .and_then(|s| s.limits)
-                .unwrap_or(ResourceLimits {
-                    memory_max_bytes: 32 * 1024 * 1024,
-                    cpu_quota_micros: 100_000,
-                    cpu_period_micros: 100_000,
-                    pids_max: 32,
-                    io_weight: 100,
-                });
-            let merged = ResourceLimits {
-                memory_max_bytes: memory_mb
-                    .map_or(base.memory_max_bytes, |m| m.saturating_mul(1024 * 1024)),
-                cpu_quota_micros: cpu_quota_micros.unwrap_or(base.cpu_quota_micros),
-                cpu_period_micros: cpu_period_micros.unwrap_or(base.cpu_period_micros),
-                pids_max: pids_max.unwrap_or(base.pids_max),
-                io_weight: io_weight.unwrap_or(base.io_weight),
+            if memory_mb == Some(0)
+                || pids_max == Some(0)
+                || cpu_quota_micros == Some(0)
+                || cpu_period_micros == Some(0)
+                || io_weight == Some(0)
+            {
+                return Err(IbctlError::InvalidArgument(
+                    "cotis hotplug resource flag values must be positive".to_owned(),
+                ));
+            }
+            // Send a single atomic partial patch; `ocad` merges positive fields under its lock.
+            let patch = ResourceLimits {
+                memory_max_bytes: memory_mb.unwrap_or(0).saturating_mul(1024 * 1024),
+                cpu_quota_micros: cpu_quota_micros.unwrap_or(0),
+                cpu_period_micros: cpu_period_micros.unwrap_or(0),
+                pids_max: pids_max.unwrap_or(0),
+                io_weight: io_weight.unwrap_or(0),
             };
             let r = client
-                .hotplug_resources(id, merged)
+                .hotplug_resources(id, patch)
                 .await?
                 .cotis
                 .unwrap_or_default();
@@ -371,6 +384,9 @@ mod tests {
         );
         assert!(parse_env_var("MISSING_EQ").is_err());
         assert!(parse_env_var("=emptykey").is_err());
+        assert!(parse_env_var(" FOO=1").is_err());
+        assert!(parse_env_var("FOO =1").is_err());
+        assert!(parse_env_var("FOO\tBAR=1").is_err());
 
         let m_ro_dax = parse_mount_spec("/var/lib/ibitus/images/x:/data:ro:dax").unwrap();
         assert!(m_ro_dax.read_only);
@@ -380,6 +396,9 @@ mod tests {
         assert!(!m_rw.read_only);
         assert!(!m_rw.virtio_fs_dax);
 
+        assert!(parse_mount_spec("/a:/b:ro:rw").is_err());
+        assert!(parse_mount_spec("/a:/b:rw:ro").is_err());
+        assert!(parse_mount_spec("/a:/b:ro,rw").is_err());
         assert!(parse_mount_spec("/only-one").is_err());
         assert!(parse_mount_spec("/a:/b:badopt").is_err());
     }

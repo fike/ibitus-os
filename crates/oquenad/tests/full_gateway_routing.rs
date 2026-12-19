@@ -255,6 +255,7 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
         cgroup_root: cg_root,
         kmsg_path: kmsg,
         audit_log_path: audit_log.clone(),
+        ..MaiandConfig::default()
     });
     let h_maian = maiand::server::serve_uds_with_shutdown(
         UnixListener::bind(&maian_uds).unwrap(),

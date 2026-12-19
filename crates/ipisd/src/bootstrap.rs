@@ -588,7 +588,7 @@ pub fn prepare_cotis_runtime_ownership(
                 }
                 let workloads_cg = cgroup_root.join("workloads");
                 if workloads_cg.exists() {
-                    do_chown(&workloads_cg, u, g, Some(0o0750))?;
+                    do_chown(&workloads_cg, u, ipc_gid, Some(0o0750))?;
                     for node in ["cgroup.procs", "cgroup.subtree_control", "cgroup.threads"] {
                         let p = workloads_cg.join(node);
                         if p.exists() {

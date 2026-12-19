@@ -123,7 +123,8 @@ if missing_files:
 wf_dir = os.path.join(root, ".github", "workflows")
 sha_pin_re = re.compile(r"@[0-9a-f]{40}$")
 uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
-run_key_re = re.compile(r"^(\s*)(?:-\s*)?run:\s*(.*)$")
+run_key_re = re.compile(r"^(\s*(?:-\s*)?)run:\s*(.*)$")
+block_scalar_re = re.compile(r"^[|>][+-]?\d*(?:\s+#.*)?$")
 wf_errors = []
 
 for fn in sorted(os.listdir(wf_dir)):
@@ -162,7 +163,7 @@ for fn in sorted(os.listdir(wf_dir)):
         if m_run:
             run_indent = len(m_run.group(1))
             rest = m_run.group(2).strip()
-            if rest in ("|", "|-", "|+", ">", ">-", ">+"):
+            if block_scalar_re.match(rest):
                 in_run = True
             elif "${{" in rest:
                 wf_errors.append(f"{rel}:{idx}: direct '${{{{ ... }}}}' expression in single-line run")

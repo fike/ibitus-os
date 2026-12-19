@@ -585,6 +585,30 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
         .unwrap();
     assert_eq!(hot.spec.unwrap().limits.unwrap().pids_max, 32);
 
+    // Partial HotplugResources updates only positive fields while preserving existing limits atomically.
+    let partial = client
+        .hotplug_resources(HotplugResourcesRequest {
+            cotis_id: "probe-01".to_owned(),
+            updated_limits: Some(ResourceLimits {
+                memory_max_bytes: 96 * 1024 * 1024,
+                cpu_quota_micros: 0,
+                cpu_period_micros: 0,
+                pids_max: 0,
+                io_weight: 0,
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    let partial_limits = partial.spec.unwrap().limits.unwrap();
+    assert_eq!(partial_limits.memory_max_bytes, 96 * 1024 * 1024);
+    assert_eq!(partial_limits.cpu_quota_micros, 200_000);
+    assert_eq!(partial_limits.cpu_period_micros, 100_000);
+    assert_eq!(partial_limits.pids_max, 32);
+    assert_eq!(partial_limits.io_weight, 200);
+
     // Invalid io_weight / CPU quota rejected on both AllocateCotis and HotplugResources.
     assert_eq!(
         client

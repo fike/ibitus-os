@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::{LogEntry, LsmEvent};
@@ -14,6 +14,8 @@ use serde::Deserialize;
 
 /// Maximum kernel log records returned by an unbounded snapshot read.
 pub const MAX_KMSG_SNAPSHOT_ENTRIES: usize = 4096;
+/// Maximum `tail_lines` accepted per kernel log stream request.
+pub const MAX_KMSG_TAIL_LINES: usize = MAX_KMSG_SNAPSHOT_ENTRIES;
 /// Maximum `read()` loop iterations when draining `/dev/kmsg`.
 pub const MAX_KMSG_READ_ITERATIONS: usize = 16_384;
 /// Maximum un-terminated remainder bytes retained for a single kmsg record.
@@ -135,10 +137,11 @@ impl KmsgReader {
     }
 
     /// Drains currently available kernel records keeping at most the newest `max_keep` entries
-    /// (or `MAX_KMSG_SNAPSHOT_ENTRIES` when `max_keep == 0`), recovering from `EPIPE` ring overwrites.
+    /// (clamped to `MAX_KMSG_TAIL_LINES`; defaults to `MAX_KMSG_SNAPSHOT_ENTRIES` when `max_keep == 0`),
+    /// recovering from `EPIPE` ring overwrites.
     pub fn drain_available(&mut self, max_keep: usize) -> Result<Vec<LogEntry>, String> {
         let cap = if max_keep > 0 {
-            max_keep
+            max_keep.min(MAX_KMSG_TAIL_LINES)
         } else {
             MAX_KMSG_SNAPSHOT_ENTRIES
         };
@@ -167,7 +170,7 @@ impl KmsgReader {
                     }
                 }
                 Err(err) if err.kind() == ErrorKind::BrokenPipe => {
-                    epipe_retries += 1;
+                    epipe_retries = epipe_retries.saturating_add(1);
                     if epipe_retries > MAX_EPIPE_RETRIES {
                         break;
                     }
@@ -203,14 +206,27 @@ struct RawAuditEvent {
     detail: String,
 }
 
-/// Reads bounded persisted JSONL audit/LSM denial events recorded by `oquenad` / `ocad`.
-#[must_use]
-pub fn read_audit_events(path: &Path, cotis_filter: &str, denied_only: bool) -> Vec<LsmEvent> {
-    let Ok(file) = File::open(path) else {
-        return Vec::new();
+fn read_single_audit_file(
+    path: &Path,
+    cotis_filter: &str,
+    denied_only: bool,
+    events: &mut VecDeque<LsmEvent>,
+) {
+    let Ok(fd) = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return;
     };
+    let file = File::from(fd);
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if !meta.file_type().is_file() {
+        return;
+    }
     let mut reader = BufReader::new(file.take(MAX_AUDIT_READ_BYTES));
-    let mut events = VecDeque::new();
     let mut line = String::new();
     loop {
         line.clear();
@@ -240,6 +256,17 @@ pub fn read_audit_events(path: &Path, cotis_filter: &str, denied_only: bool) -> 
             }
         }
     }
+}
+
+/// Reads bounded persisted JSONL audit/LSM denial events recorded by `oquenad` / `ocad`,
+/// reading rotated `<path>.1` before `<path>` in chronological order while rejecting symlinks
+/// and non-regular files.
+#[must_use]
+pub fn read_audit_events(path: &Path, cotis_filter: &str, denied_only: bool) -> Vec<LsmEvent> {
+    let mut events = VecDeque::new();
+    let rotated = PathBuf::from(format!("{}.1", path.display()));
+    read_single_audit_file(&rotated, cotis_filter, denied_only, &mut events);
+    read_single_audit_file(path, cotis_filter, denied_only, &mut events);
     events.into_iter().collect()
 }
 
@@ -324,5 +351,36 @@ mod tests {
         let denied = read_audit_events(&audit, "", true);
         assert_eq!(denied.len(), 1);
         assert_eq!(denied[0].cotis_id, "b");
+
+        // Rotated audit.jsonl.1 is read oldest-first before current audit.jsonl.
+        let rotated = dir.path().join("audit.jsonl.1");
+        fs::write(
+            &rotated,
+            "{\"timestamp_unix_ms\":5,\"cotis_id\":\"old\",\"hook\":\"cedar\",\"action\":\"NodeRead\",\"allowed\":false,\"detail\":\"rotated\"}\n",
+        )
+        .unwrap();
+        let combined = read_audit_events(&audit, "", true);
+        assert_eq!(combined.len(), 2);
+        assert_eq!(combined[0].cotis_id, "old");
+        assert_eq!(combined[1].cotis_id, "b");
+
+        // Symlink audit log files are refused fail-closed.
+        let sym_audit = dir.path().join("sym-audit.jsonl");
+        std::os::unix::fs::symlink(&audit, &sym_audit).unwrap();
+        assert!(read_audit_events(&sym_audit, "", false).is_empty());
+
+        // Tail requests exceeding MAX_KMSG_TAIL_LINES are clamped safely.
+        let many_kmsg = dir.path().join("many-kmsg");
+        let mut many_buf = String::new();
+        for seq in 1..=(MAX_KMSG_TAIL_LINES + 50) {
+            many_buf.push_str(&format!("6,{seq},1000,-;m-{seq}\n"));
+        }
+        fs::write(&many_kmsg, many_buf).unwrap();
+        let clamped = read_kmsg_tail(&many_kmsg, usize::MAX).unwrap();
+        assert_eq!(clamped.len(), MAX_KMSG_TAIL_LINES);
+        assert_eq!(
+            clamped.last().unwrap().message,
+            format!("m-{}", MAX_KMSG_TAIL_LINES + 50)
+        );
     }
 }

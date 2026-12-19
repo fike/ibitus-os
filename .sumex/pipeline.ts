@@ -109,6 +109,11 @@ export default definePipeline({
       inputs: ["Cargo.toml", "Cargo.lock", "deny.toml"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
+    step("deny-check-fuzz", {
+      command: ["cargo", "deny", "--manifest-path", "fuzz/Cargo.toml", "check"],
+      inputs: ["fuzz/Cargo.toml", "fuzz/Cargo.lock", "deny.toml"],
+      resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
+    }),
     step("sast-uirapia", {
       command: ["uirapia", "scan", ".", "--git-history=auto"],
       inputs: [
@@ -143,7 +148,7 @@ export default definePipeline({
     // Stage: release — Unified pre-release parity & governance gate
     step("release-check", {
       stage: "release",
-      depends_on: ["verify-agents", "verify-site", "clippy", "rustdoc", "test-coverage", "deny-check", "sast-uirapia"],
+      depends_on: ["verify-agents", "verify-site", "clippy", "rustdoc", "test-coverage", "deny-check", "deny-check-fuzz", "sast-uirapia"],
       cache_policy: "disabled",
       command: ["./scripts/release-check.sh"],
       inputs: [

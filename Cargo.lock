@@ -966,6 +966,7 @@ name = "ibctl"
 version = "0.1.0"
 dependencies = [
  "arond",
+ "aws-lc-rs",
  "base64 0.22.1",
  "clap",
  "maiand",
@@ -975,6 +976,7 @@ dependencies = [
  "pisasud",
  "quatiara",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -983,6 +985,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tonic",
+ "zeroize",
 ]
 
 [[package]]

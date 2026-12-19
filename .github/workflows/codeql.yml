@@ -48,6 +48,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: fike/quatiara
+          ref: d91bbc1e022613a02d6f7fcaad96f43f67dcd6cd # main
           path: quatiara
           persist-credentials: false
 

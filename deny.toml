@@ -10,7 +10,7 @@ yanked = "deny"
 unmaintained = "all"
 unsound = "all"
 ignore = [
-    # Transitive-only via `quatiara` `policy` feature (`cedar-policy-core 4.15.0`);
+    # Transitive-only via `quatiara` `policy` feature (`cedar-policy-core 4.16.0`);
     # no upstream non-chrono upgrade exists yet.
     "RUSTSEC-2026-0543",
 ]

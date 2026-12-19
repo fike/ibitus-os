@@ -3,9 +3,10 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use quatiara::v0::{GetCgroupStatsResponse, ProcessSummary};
+use rustix::fs::{Mode, OFlags, open};
 use thiserror::Error;
 
 const MAX_PROC_READ_BYTES: u64 = 64 * 1024;
@@ -81,12 +82,15 @@ pub fn read_cgroup_stats(
         return Err(InspectIoError::InvalidCotisId(cotis_id.to_owned()));
     }
 
-    let candidate_dirs = [
-        cgroup_root.join("workloads").join(cotis_id),
-        cgroup_root.join("system").join(cotis_id),
-        cgroup_root.join(cotis_id),
-    ];
-    let Some(dir) = candidate_dirs.into_iter().find(|p| p.is_dir()) else {
+    let candidates: [&[&str]; 3] = [&["workloads", cotis_id], &["system", cotis_id], &[cotis_id]];
+    let mut found = None;
+    for segs in candidates {
+        if let Some(dir) = resolve_confined_cgroup_dir(cgroup_root, segs)? {
+            found = Some(dir);
+            break;
+        }
+    }
+    let Some(dir) = found else {
         return Err(InspectIoError::CgroupNotFound(cotis_id.to_owned()));
     };
 
@@ -117,29 +121,25 @@ pub fn read_cgroup_stats(
     })
 }
 
-/// Resolves which `Cotis` owns a process from `/proc/<pid>/cgroup` content.
+/// Resolves which `Cotis` owns a process from `/proc/<pid>/cgroup` content, including nested
+/// systemd slices such as `/ibitus.slice/workloads/<id>` and `/ibitus.slice/system/<id>`.
 #[must_use]
 pub fn parse_cotis_from_cgroup(cgroup_content: &str) -> String {
     for line in cgroup_content.lines() {
         let Some((_, path)) = line.rsplit_once(':') else {
             continue;
         };
-        let trimmed = path.trim();
-        if let Some(name) = trimmed.strip_prefix("/system/") {
-            return first_segment(name);
+        let segs: Vec<&str> = path.trim().split('/').filter(|s| !s.is_empty()).collect();
+        for pair in segs.windows(2) {
+            if matches!(pair[0], "system" | "workloads") && is_valid_segment(pair[1]) {
+                return pair[1].to_owned();
+            }
         }
-        if let Some(name) = trimmed.strip_prefix("/workloads/") {
-            return first_segment(name);
-        }
-        if trimmed == "/init.scope" {
+        if segs.last() == Some(&"init.scope") {
             return "ipisd".to_owned();
         }
     }
     "host".to_owned()
-}
-
-fn first_segment(s: &str) -> String {
-    s.split('/').next().unwrap_or(s).to_owned()
 }
 
 fn parse_proc_status_fields(status: &str) -> (String, u32, u64) {
@@ -171,7 +171,19 @@ fn parse_kv_u64(text: &str, key: &str) -> Option<u64> {
 }
 
 fn read_bounded_to_string(path: &Path) -> std::io::Result<String> {
-    let file = File::open(path)?;
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    let file = File::from(fd);
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refused non-regular inspection file",
+        ));
+    }
     let mut raw = String::new();
     file.take(MAX_PROC_READ_BYTES).read_to_string(&mut raw)?;
     Ok(raw)
@@ -194,51 +206,63 @@ fn is_valid_segment(s: &str) -> bool {
         && s != ".."
 }
 
-/// Joins relative `sub` beneath `base` after enforcing lexical and canonical symlink containment.
-pub fn safe_join_sub(base: &Path, sub: &str) -> Result<PathBuf, InspectIoError> {
-    if sub.is_empty() || sub.contains('\0') {
-        return Err(InspectIoError::UnsafePath(sub.to_owned()));
-    }
-    let rel = Path::new(sub);
-    if rel.is_absolute() {
-        return Err(InspectIoError::UnsafePath(sub.to_owned()));
-    }
-
-    let canon_base = fs::canonicalize(base).map_err(|e| InspectIoError::Io(e.to_string()))?;
-    let mut cur = canon_base.clone();
-    let mut pushed_any = false;
-
-    for comp in rel.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                cur.push(seg);
-                pushed_any = true;
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            return Err(InspectIoError::UnsafePath(sub.to_owned()));
-                        }
-                        let canon = fs::canonicalize(&cur)
-                            .map_err(|e| InspectIoError::Io(e.to_string()))?;
-                        if !canon.starts_with(&canon_base) {
-                            return Err(InspectIoError::UnsafePath(sub.to_owned()));
-                        }
+fn resolve_confined_cgroup_dir(
+    cgroup_root: &Path,
+    segments: &[&str],
+) -> Result<Option<PathBuf>, InspectIoError> {
+    let canon_root = match fs::canonicalize(cgroup_root) {
+        Ok(root) => root,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(InspectIoError::Io(err.to_string())),
+    };
+    let mut cur = canon_root.clone();
+    for seg in segments {
+        if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
+            || seg.contains('\0')
+            || seg.contains('/')
+            || seg.contains('\\')
+        {
+            return Err(InspectIoError::UnsafePath((*seg).to_owned()));
+        }
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(InspectIoError::UnsafePath((*seg).to_owned()));
+                }
+                if !meta.file_type().is_dir() {
+                    return Ok(None);
+                }
+                let canon = match fs::canonicalize(&cur) {
+                    Ok(c) => c,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        return Ok(None);
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                     Err(err) => return Err(InspectIoError::Io(err.to_string())),
+                };
+                if !canon.starts_with(&canon_root) {
+                    return Err(InspectIoError::UnsafePath((*seg).to_owned()));
                 }
             }
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(InspectIoError::UnsafePath(sub.to_owned()));
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(None);
             }
+            Err(err) => return Err(InspectIoError::Io(err.to_string())),
         }
     }
-
-    if !pushed_any {
-        return Err(InspectIoError::UnsafePath(sub.to_owned()));
-    }
-    Ok(cur)
+    Ok(Some(cur))
 }
 
 #[cfg(test)]
@@ -300,30 +324,65 @@ mod tests {
             read_cgroup_stats(&cg_root, "missing"),
             Err(InspectIoError::CgroupNotFound(_))
         ));
+        assert!(matches!(
+            read_cgroup_stats(&cg_root, "."),
+            Err(InspectIoError::InvalidCotisId(_))
+        ));
 
-        let safe_root = dir.path().join("safe_root");
-        let outside = dir.path().join("outside.txt");
-        fs::create_dir_all(safe_root.join("nested")).unwrap();
-        fs::write(&outside, "secret").unwrap();
-        std::os::unix::fs::symlink(&outside, safe_root.join("escape")).unwrap();
+        // Nested systemd slices resolve properly instead of falling back to "host".
+        assert_eq!(
+            parse_cotis_from_cgroup("0::/ibitus.slice/workloads/app-01\n"),
+            "app-01"
+        );
+        assert_eq!(
+            parse_cotis_from_cgroup("0::/ibitus.slice/system/oquenad/sub\n"),
+            "oquenad"
+        );
+        assert_eq!(
+            parse_cotis_from_cgroup("0::/ibitus.slice/init.scope\n"),
+            "ipisd"
+        );
+        assert_eq!(parse_cotis_from_cgroup("0::/other/slice\n"), "host");
 
-        let joined = safe_join_sub(&safe_root, "nested/new.log").unwrap();
-        assert!(joined.ends_with("nested/new.log"));
+        // Symlink escape under cgroup_root and symlinked stat files are rejected.
+        let outside_dir = dir.path().join("outside_cg");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_secret = dir.path().join("outside.txt");
+        fs::write(&outside_secret, "999999\n").unwrap();
+        fs::create_dir_all(cg_root.join("workloads")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, cg_root.join("workloads/escape")).unwrap();
         assert!(matches!(
-            safe_join_sub(&safe_root, "../outside.txt"),
+            read_cgroup_stats(&cg_root, "escape"),
             Err(InspectIoError::UnsafePath(_))
         ));
-        assert!(matches!(
-            safe_join_sub(&safe_root, "/etc/passwd"),
-            Err(InspectIoError::UnsafePath(_))
-        ));
-        assert!(matches!(
-            safe_join_sub(&safe_root, "escape"),
-            Err(InspectIoError::UnsafePath(_))
-        ));
-        assert!(matches!(
-            safe_join_sub(&safe_root, ""),
-            Err(InspectIoError::UnsafePath(_))
-        ));
+
+        let sym_stat_cg = cg_root.join("workloads/symstat");
+        fs::create_dir_all(&sym_stat_cg).unwrap();
+        std::os::unix::fs::symlink(&outside_secret, sym_stat_cg.join("memory.current")).unwrap();
+        let sym_stats = read_cgroup_stats(&cg_root, "symstat").unwrap();
+        assert_eq!(sym_stats.memory_current_bytes, 0);
+    }
+
+    #[test]
+    fn skips_inaccessible_sibling_cgroup_subtree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let cg_root = dir.path().join("cgroup");
+        let workloads_dir = cg_root.join("workloads");
+        let oq_cg = cg_root.join("system/oquenad");
+        fs::create_dir_all(&workloads_dir).unwrap();
+        fs::create_dir_all(&oq_cg).unwrap();
+        fs::write(oq_cg.join("memory.current"), "2048\n").unwrap();
+
+        if rustix::process::geteuid().as_raw() != 0 {
+            fs::set_permissions(&workloads_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let res = read_cgroup_stats(&cg_root, "oquenad");
+        if rustix::process::geteuid().as_raw() != 0 {
+            fs::set_permissions(&workloads_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let stats = res.unwrap();
+        assert_eq!(stats.memory_current_bytes, 2048);
     }
 }

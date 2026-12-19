@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Zero-SSH observability, live streaming, packet capture, and 0600 bundle download (`ibctl`).
 
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs::{self, File, Permissions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use aws_lc_rs::rand::{SystemRandom, generate};
 use quatiara::v0::{LogEntry, PacketFrame};
+use rustix::fs::{Mode, OFlags, open};
 
 use super::InspectSubcommand;
 use crate::client::IbitusClient;
@@ -18,6 +20,7 @@ pub(super) async fn exec_inspect_to_writer(
     out: OutputFormat,
     cmd: InspectSubcommand,
     writer: &mut (dyn Write + Send),
+    stream_timeout_secs: u64,
 ) -> Result<(), IbctlError> {
     match cmd {
         InspectSubcommand::Processes { cotis_id } => {
@@ -120,15 +123,39 @@ pub(super) async fn exec_inspect_to_writer(
         }
         InspectSubcommand::Kmsg { tail, follow: true } => {
             let mut stream = client.stream_kmsg(tail, true).await?;
+            let deadline = tokio::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(stream_timeout_secs));
             loop {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => break,
-                    frame = stream.message() => {
-                        let Some(entry) = frame.map_err(crate::client::ClientError::from)? else {
-                            break;
-                        };
-                        write_kmsg_stream_frame(out, &entry, writer)?;
-                        writer.flush()?;
+                    res = async {
+                        match deadline {
+                            Some(dl) => tokio::time::timeout_at(dl, stream.message()).await,
+                            None => Ok(stream.message().await),
+                        }
+                    } => {
+                        match res {
+                            Ok(Ok(Some(entry))) => {
+                                write_kmsg_stream_frame(out, &entry, writer)?;
+                                writer.flush()?;
+                            }
+                            Ok(Ok(None)) => break,
+                            Ok(Err(status)) if status.code() == tonic::Code::DeadlineExceeded => {
+                                eprintln!(
+                                    "ibctl: kmsg follow stream reached configured {stream_timeout_secs}s timeout; reconnect to continue"
+                                );
+                                break;
+                            }
+                            Ok(Err(status)) => {
+                                return Err(crate::client::ClientError::from(status).into());
+                            }
+                            Err(_elapsed) => {
+                                eprintln!(
+                                    "ibctl: kmsg follow stream reached configured {stream_timeout_secs}s timeout; reconnect to continue"
+                                );
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -178,15 +205,39 @@ pub(super) async fn exec_inspect_to_writer(
             let mut stream = client
                 .stream_packet_capture(target, max_packets, snaplen)
                 .await?;
+            let deadline = tokio::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(stream_timeout_secs));
             loop {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => break,
-                    frame = stream.message() => {
-                        let Some(pkt) = frame.map_err(crate::client::ClientError::from)? else {
-                            break;
-                        };
-                        write_capture_stream_frame(out, &pkt, writer)?;
-                        writer.flush()?;
+                    res = async {
+                        match deadline {
+                            Some(dl) => tokio::time::timeout_at(dl, stream.message()).await,
+                            None => Ok(stream.message().await),
+                        }
+                    } => {
+                        match res {
+                            Ok(Ok(Some(pkt))) => {
+                                write_capture_stream_frame(out, &pkt, writer)?;
+                                writer.flush()?;
+                            }
+                            Ok(Ok(None)) => break,
+                            Ok(Err(status)) if status.code() == tonic::Code::DeadlineExceeded => {
+                                eprintln!(
+                                    "ibctl: packet capture stream reached configured {stream_timeout_secs}s timeout; reconnect to continue"
+                                );
+                                break;
+                            }
+                            Ok(Err(status)) => {
+                                return Err(crate::client::ClientError::from(status).into());
+                            }
+                            Err(_elapsed) => {
+                                eprintln!(
+                                    "ibctl: packet capture stream reached configured {stream_timeout_secs}s timeout; reconnect to continue"
+                                );
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -196,6 +247,7 @@ pub(super) async fn exec_inspect_to_writer(
             cotis_id,
             no_sanitize,
         } => {
+            validate_bundle_output_path(&path)?;
             let (bundle_id, data) = client
                 .generate_support_bundle(cotis_id, !no_sanitize)
                 .await?;
@@ -276,25 +328,35 @@ fn write_capture_stream_frame(
     Ok(())
 }
 
-/// Refuses symlinks/directories, writes bundle atomically to a `0600` temp file (`O_CREAT|O_EXCL`),
-/// fsyncs, and atomically renames into `path` so support archives are never world-readable.
-pub(crate) fn write_secure_bundle_file(path: &Path, data: &[u8]) -> Result<(), IbctlError> {
-    if path.as_os_str().is_empty() {
+/// Validates that a bundle `--out` path is non-empty, has a regular filename, does not traverse
+/// symlinked parent directories, and does not target a symlink, directory, FIFO, socket, or device.
+pub(crate) fn validate_bundle_output_path(path: &Path) -> Result<(), IbctlError> {
+    if path.as_os_str().is_empty() || path.file_name().is_none() {
         return Err(IbctlError::InvalidArgument(
-            "bundle output path must not be empty".to_owned(),
+            "bundle output path must name a regular file".to_owned(),
         ));
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(IbctlError::InvalidArgument(format!(
+                        "refusing symlink or non-directory parent '{}'",
+                        parent.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(IbctlError::Io(err)),
+        }
     }
-
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || meta.is_dir() {
+            if !meta.file_type().is_file() {
                 return Err(IbctlError::InvalidArgument(format!(
-                    "refusing symlink or directory target '{}'",
+                    "refusing symlink or non-regular target '{}'",
                     path.display()
                 )));
             }
@@ -302,32 +364,58 @@ pub(crate) fn write_secure_bundle_file(path: &Path, data: &[u8]) -> Result<(), I
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => return Err(IbctlError::Io(err)),
     }
+    Ok(())
+}
 
-    let pid = std::process::id();
-    for attempt in 0..16u32 {
-        let tmp = path.with_file_name(format!(".ibctl-bundle-{pid}-{attempt}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-        {
-            Ok(mut file) => {
-                let res = (|| -> Result<(), std::io::Error> {
+/// Refuses symlinks/non-regular targets, writes bundle atomically to a randomly named `0600` temp
+/// file (`O_CREAT|O_EXCL|O_NOFOLLOW`), fsyncs file and parent dir, and renames into `path`.
+pub(crate) fn write_secure_bundle_file(path: &Path, data: &[u8]) -> Result<(), IbctlError> {
+    validate_bundle_output_path(path)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.exists() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let rng = SystemRandom::new();
+    for _attempt in 0..16u32 {
+        let rand_bytes = generate::<[u8; 12]>(&rng).map_err(|_| {
+            IbctlError::InvalidArgument("CSPRNG failure generating temp name".to_owned())
+        })?;
+        let mut suffix = String::with_capacity(24);
+        for b in rand_bytes.expose() {
+            suffix.push_str(&format!("{b:02x}"));
+        }
+        let tmp = parent.join(format!(".ibctl-bundle-{suffix}.tmp"));
+        match open(
+            &tmp,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => {
+                let mut file = File::from(fd);
+                let res = (|| -> Result<(), IbctlError> {
                     file.set_permissions(Permissions::from_mode(0o600))?;
                     file.write_all(data)?;
                     file.sync_all()?;
+                    drop(file);
+                    validate_bundle_output_path(path)?;
                     fs::rename(&tmp, path)?;
+                    if let Ok(dir) = File::open(parent) {
+                        let _ = dir.sync_all();
+                    }
                     Ok(())
                 })();
                 if let Err(err) = res {
                     let _ = fs::remove_file(&tmp);
-                    return Err(IbctlError::Io(err));
+                    return Err(err);
                 }
                 return Ok(());
             }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(IbctlError::Io(err)),
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(err) => return Err(IbctlError::Io(std::io::Error::from(err))),
         }
     }
 

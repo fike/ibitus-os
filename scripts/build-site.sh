@@ -103,6 +103,7 @@ DOCS_OUT="${OUT_DIR}/docs"
 mdbook build "${MDBOOK_DIR}" -d "${DOCS_OUT}"
 
 python3 - "${SITE_DIR}" "${MDBOOK_DIR}" "${OUT_DIR}" "${DOCS_OUT}" "${REPO_ROOT}/docs" <<'PY'
+import base64
 import hashlib
 import html
 import os
@@ -130,6 +131,9 @@ replacements_site = [
     ('./styles/main.css"', f'./styles/main.css?v={css_hash}"'),
     ('./scripts/main.js"', f'./scripts/main.js?v={js_hash}"'),
     ('./scripts/theme-init.js"', f'./scripts/theme-init.js?v={theme_init_hash}"'),
+    ('/ibitus-os/styles/main.css"', f'/ibitus-os/styles/main.css?v={css_hash}"'),
+    ('/ibitus-os/scripts/main.js"', f'/ibitus-os/scripts/main.js?v={js_hash}"'),
+    ('/ibitus-os/scripts/theme-init.js"', f'/ibitus-os/scripts/theme-init.js?v={theme_init_hash}"'),
 ]
 
 for name in ("index.html", "404.html"):
@@ -192,14 +196,31 @@ stock_font_link_re = re.compile(r'[ \t]*<link[^>]+href="[^"]*fonts/fonts[^"]*\.c
 title_re = re.compile(r"<title>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 empty_desc_re = re.compile(r'<meta\s+name="description"\s+content=""\s*/?>', re.IGNORECASE)
 charset_re = re.compile(r'(<meta\s+charset="UTF-8"\s*/?>)', re.IGNORECASE)
-docs_csp = (
-    '<meta http-equiv="Content-Security-Policy" '
-    'content="default-src \'self\'; script-src \'self\' \'unsafe-inline\'; '
-    'style-src \'self\' \'unsafe-inline\'; img-src \'self\' data:; font-src \'self\'; '
-    'object-src \'none\'; base-uri \'self\'; form-action \'self\'">'
-)
+inline_script_re = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.IGNORECASE | re.DOTALL)
+script_src_attr_re = re.compile(r"\bsrc\s*=", re.IGNORECASE)
 edit_url_src = 'https://github.com/fike/ibitus-os/edit/main/docs/../../docs/'
 edit_url_dst = 'https://github.com/fike/ibitus-os/edit/main/docs/'
+
+
+def build_docs_csp(html_text: str) -> str:
+    hashes: set[str] = set()
+    for match in inline_script_re.finditer(html_text):
+        attrs, body = match.group(1), match.group(2)
+        if script_src_attr_re.search(attrs):
+            continue
+        normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+        if not normalized.strip():
+            continue
+        digest = base64.b64encode(hashlib.sha256(normalized.encode("utf-8")).digest()).decode("ascii")
+        hashes.add(f"'sha256-{digest}'")
+    script_src = " ".join(["'self'"] + sorted(hashes))
+    return (
+        '<meta http-equiv="Content-Security-Policy" '
+        f'content="default-src \'self\'; script-src {script_src}; '
+        'style-src \'self\' \'unsafe-inline\'; img-src \'self\' data:; font-src \'self\'; '
+        'object-src \'none\'; base-uri \'self\'; form-action \'self\'">'
+    )
+
 
 for walk_root, _, files in os.walk(docs_out):
     for fn in files:
@@ -216,9 +237,11 @@ for walk_root, _, files in os.walk(docs_out):
         raw_title = html.unescape(m_title.group(1)).strip() if m_title else "IbitusOS Documentation"
         clean_title = re.sub(r"\s+", " ", raw_title)
         escaped_desc = html.escape(f"IbitusOS Documentation — {clean_title}.", quote=True)
-        updated = empty_desc_re.sub(f'<meta name="description" content="{escaped_desc}">', updated)
+        desc_tag = f'<meta name="description" content="{escaped_desc}">'
+        updated = empty_desc_re.sub(lambda _m, tag=desc_tag: tag, updated)
         if 'http-equiv="Content-Security-Policy"' not in updated:
-            updated = charset_re.sub(r"\1\n        " + docs_csp, updated, count=1)
+            page_csp = build_docs_csp(updated)
+            updated = charset_re.sub(lambda m, csp=page_csp: m.group(1) + "\n        " + csp, updated, count=1)
         if updated != text:
             with open(fp, "w", encoding="utf-8") as fh:
                 fh.write(updated)
@@ -271,8 +294,13 @@ def check_html_links(rel_name: str) -> None:
         if url.startswith(("http://", "https://", "mailto:", "#")):
             continue
         clean = unquote(url.split("#", 1)[0].split("?", 1)[0])
-        if not clean:
+        if not clean or clean in ("/ibitus-os", "/ibitus-os/"):
             resolved = os.path.join(out_dir, "index.html")
+        elif clean.startswith("/ibitus-os/"):
+            rel_clean = clean[len("/ibitus-os/"):]
+            resolved = os.path.normpath(os.path.join(out_dir, rel_clean))
+            if clean.endswith("/"):
+                resolved = os.path.join(resolved, "index.html")
         else:
             resolved = os.path.normpath(os.path.join(out_dir, clean.lstrip("/")))
             if clean.endswith("/"):
@@ -318,7 +346,7 @@ class PortalDomValidator(HTMLParser):
         self.svg_depth = 0
         self.errors: list[str] = []
         self.descriptions: list[str] = []
-        self.has_csp = False
+        self.csp_values: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -327,7 +355,7 @@ class PortalDomValidator(HTMLParser):
             if attr_map.get("name", "").lower() == "description":
                 self.descriptions.append(attr_map.get("content", ""))
             if attr_map.get("http-equiv", "").lower() == "content-security-policy":
-                self.has_csp = True
+                self.csp_values.append(attr_map.get("content", ""))
         if t in VOID_TAGS:
             return
         if t == "figure" and "p" in self.stack:
@@ -343,7 +371,7 @@ class PortalDomValidator(HTMLParser):
             if attr_map.get("name", "").lower() == "description":
                 self.descriptions.append(attr_map.get("content", ""))
             if attr_map.get("http-equiv", "").lower() == "content-security-policy":
-                self.has_csp = True
+                self.csp_values.append(attr_map.get("content", ""))
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -368,8 +396,14 @@ class PortalDomValidator(HTMLParser):
             self.errors.append(f"{self.rel_path}: unclosed element(s): {self.stack}")
         if self.rel_path != "docs/toc.html" and (not self.descriptions or any(not d.strip() for d in self.descriptions)):
             self.errors.append(f"{self.rel_path}: missing or empty <meta name=\"description\">")
-        if not self.has_csp:
+        if not self.csp_values:
             self.errors.append(f"{self.rel_path}: missing Content-Security-Policy <meta>")
+        else:
+            for csp in self.csp_values:
+                for directive in csp.split(";"):
+                    d = directive.strip()
+                    if d.lower().startswith("script-src") and "'unsafe-inline'" in d:
+                        self.errors.append(f"{self.rel_path}: CSP script-src must not allow 'unsafe-inline'")
         return self.errors
 
 

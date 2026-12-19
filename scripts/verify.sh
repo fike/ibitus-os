@@ -7,13 +7,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 STRICT=0
+SKIP_UIRAPIA=0
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [--strict] [-h|--help]
+Usage: $(basename "$0") [--strict] [--skip-uirapia] [-h|--help]
 
 Runs unified local verification checks modeled on CI/Sumex gates.
-  --strict   Require optional tools (shellcheck, cargo-deny, mdbook, uirapia) to be installed.
+  --strict        Require optional tools (shellcheck, cargo-deny, mdbook, uirapia) to be installed.
+  --skip-uirapia  Skip Step 5 (used when CI runs Uirapia in a dedicated job with full git history).
 EOF
 }
 
@@ -21,6 +23,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --strict)
       STRICT=1
+      shift
+      ;;
+    --skip-uirapia)
+      SKIP_UIRAPIA=1
       shift
       ;;
     -h|--help)
@@ -157,7 +163,9 @@ if [[ "$REPO_ID" == "ibitus-os" ]]; then
 fi
 
 echo "==> [${REPO_ID}] Step 5/5: Uirapia AppSec scan"
-if command -v uirapia >/dev/null 2>&1; then
+if [[ "$SKIP_UIRAPIA" -eq 1 ]]; then
+  echo "[info] uirapia scan skipped (--skip-uirapia)"
+elif command -v uirapia >/dev/null 2>&1; then
   uirapia_ver="$(uirapia --version 2>&1 || true)"
   if python3 - "$uirapia_ver" <<'PY'
 import re, sys
