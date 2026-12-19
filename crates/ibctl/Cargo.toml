@@ -24,7 +24,7 @@ tonic.workspace = true
 arond = { path = "../arond" }
 maiand = { path = "../maiand" }
 ocad = { path = "../ocad" }
-oquenad.workspace = true
+oquenad = { workspace = true, features = ["synthetic-telemetry"] }
 pisand = { path = "../pisand" }
 pisasud = { path = "../pisasud" }
 rcgen.workspace = true
