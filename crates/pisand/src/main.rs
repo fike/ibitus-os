@@ -10,7 +10,7 @@ use pisand::server::{PisandArgs, run_cli};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt::init();
+    ibitus_cotis_rt::init_json_tracing("pisand");
     let args = PisandArgs::parse();
     if let Err(err) = run_cli(args).await {
         eprintln!("pisand fatal error: {err}");

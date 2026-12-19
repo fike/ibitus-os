@@ -10,7 +10,7 @@ use maiand::server::{MaiandArgs, run_cli};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt::init();
+    ibitus_cotis_rt::init_json_tracing("maiand");
     let args = MaiandArgs::parse();
     if let Err(err) = run_cli(args).await {
         eprintln!("maiand fatal error: {err}");
