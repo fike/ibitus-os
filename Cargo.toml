@@ -39,7 +39,7 @@ dbg_macro = "deny"
 todo = "warn"
 
 [workspace.dependencies]
-quatiara = { path = "../quatiara", version = "0.1.0", default-features = false, features = ["grpc-transport"] }
+quatiara = { git = "https://github.com/fike/quatiara", rev = "523910eca28e9216f034064b34333349c0ab7fda", version = "0.1.0", default-features = false, features = ["grpc-transport"] }
 ibitus-cotis-rt = { path = "crates/ibitus-cotis-rt", version = "0.1.0" }
 tecus = { path = "crates/tecus", version = "0.1.0" }
 oquenad = { path = "crates/oquenad", version = "0.1.0" }

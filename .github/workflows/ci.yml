@@ -25,15 +25,6 @@ jobs:
       - name: Checkout ibitus-os
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: ibitus-os
-          persist-credentials: false
-
-      - name: Checkout sibling quatiara contracts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: fike/quatiara
-          ref: d91bbc1e022613a02d6f7fcaad96f43f67dcd6cd # main
-          path: quatiara
           persist-credentials: false
 
       - name: Install protoc, cmake, and shellcheck
@@ -57,11 +48,9 @@ jobs:
           tool: cargo-llvm-cov@0.9.4,cargo-deny@0.22.3
 
       - name: Run unified verification gates
-        working-directory: ibitus-os
         run: ./scripts/verify.sh --strict --skip-uirapia
 
       - name: Enforce >= 80% statement coverage
-        working-directory: ibitus-os
         run: cargo llvm-cov --workspace --summary-only --fail-under-lines 80
 
   uirapia:

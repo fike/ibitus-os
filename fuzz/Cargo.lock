@@ -1712,6 +1712,7 @@ dependencies = [
 [[package]]
 name = "quatiara"
 version = "0.1.0"
+source = "git+https://github.com/fike/quatiara?rev=523910eca28e9216f034064b34333349c0ab7fda#523910eca28e9216f034064b34333349c0ab7fda"
 dependencies = [
  "cedar-policy",
  "prost",

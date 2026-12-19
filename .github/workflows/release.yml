@@ -31,16 +31,7 @@ jobs:
       - name: Checkout ibitus-os
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: ibitus-os
           ref: ${{ inputs.tag || github.ref }}
-          persist-credentials: false
-
-      - name: Checkout sibling quatiara contracts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: fike/quatiara
-          path: quatiara
-          ref: ${{ inputs.tag || github.ref_name }}
           persist-credentials: false
 
       - name: Install protoc, cmake, and musl toolchain
@@ -54,11 +45,9 @@ jobs:
           targets: x86_64-unknown-linux-musl
 
       - name: Run workspace unit and integration tests
-        working-directory: ibitus-os
         run: cargo test --workspace --locked
 
       - name: Build static-pie System Cotes and host CLI
-        working-directory: ibitus-os
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
@@ -67,11 +56,9 @@ jobs:
           cargo build --release --locked -p ibctl
 
       - name: Smoke-test ibctl CLI
-        working-directory: ibitus-os
         run: ./target/release/ibctl --help > /dev/null
 
       - name: Package deterministic release archive
-        working-directory: ibitus-os
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
@@ -114,7 +101,6 @@ jobs:
           echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
 
       - name: Generate CycloneDX 1.6 SBOM with VEX
-        working-directory: ibitus-os
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
@@ -132,8 +118,8 @@ jobs:
         with:
           name: ibitus-os-release-x86_64
           path: |
-            ibitus-os/dist/*.tar.gz
-            ibitus-os/dist/*.cdx.json
+            dist/*.tar.gz
+            dist/*.cdx.json
           if-no-files-found: error
 
   publish:
