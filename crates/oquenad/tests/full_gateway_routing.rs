@@ -212,6 +212,7 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
         Arc::new(MockNetlinkDriver {
             addrs: Mutex::new(HashMap::from([(2u32, vec!["10.0.2.15/24".to_owned()])])),
             mtus: Mutex::new(HashMap::new()),
+            admin_up_calls: Mutex::new(HashMap::new()),
         }),
     )
     .unwrap();

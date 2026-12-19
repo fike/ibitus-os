@@ -2,7 +2,7 @@
 //! gRPC `PisasuService` and `StorageService` implementations for `pisasud`.
 
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use quatiara::v0::pisasu_service_server::PisasuService;
@@ -20,7 +20,9 @@ use quatiara::v0::{
 use tecus::SagaStep;
 use tonic::{Request, Response, Status};
 
-use crate::state::{PisasuState, SlotState, StateError, atomic_write_json, validate_verity_hash};
+use crate::state::{
+    PisasuState, SlotState, StateError, atomic_write_bytes, atomic_write_json, validate_verity_hash,
+};
 
 /// `PisasuService` handler backed by durable `slots.json` and `tecus::SagaRunner`.
 #[derive(Clone)]
@@ -93,16 +95,45 @@ where
     }
 }
 
-fn write_power_request(path: &Path) -> Result<(), Status> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| Status::internal(e.to_string()))?;
+struct WritePowerRequestStep {
+    path: PathBuf,
+}
+
+impl SagaStep<Option<SlotState>> for WritePowerRequestStep {
+    fn name(&self) -> &'static str {
+        "write_power_request"
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, "reboot\n").map_err(|e| Status::internal(e.to_string()))?;
-    fs::rename(&tmp, path).map_err(|e| Status::internal(e.to_string()))?;
-    Ok(())
+
+    fn execute(&self, _ctx: &mut Option<SlotState>) -> Result<(), String> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        atomic_write_bytes(&self.path, b"reboot\n").map_err(|e| e.to_string())
+    }
+
+    fn compensate(&self, _ctx: &mut Option<SlotState>) -> Result<(), String> {
+        if self.path.exists() {
+            let _ = fs::remove_file(&self.path);
+        }
+        Ok(())
+    }
+
+    fn context_json(&self, _ctx: &Option<SlotState>) -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "path": self.path.display().to_string() }))
+    }
+}
+
+async fn run_storage_blocking<F, R>(f: F) -> Result<R, Status>
+where
+    F: FnOnce() -> Result<R, StateError> + Send + 'static,
+    R: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Status::internal(format!("storage task join error: {e}")))?
+        .map_err(map_state_err)
 }
 
 #[tonic::async_trait]
@@ -133,6 +164,7 @@ impl PisasuService for PisasudUpdateService {
         }
         validate_verity_hash(&req.expected_verity_root_hash).map_err(map_state_err)?;
 
+        let _ab_guard = self.state.ab_op_lock.lock().await;
         let inactive_slot = {
             let guard = self
                 .state
@@ -161,12 +193,14 @@ impl PisasuService for PisasudUpdateService {
                     name: "write_staged_slot_metadata",
                     state: st,
                     mutate: move |slots: &mut SlotState| {
+                        // Always stage onto the non-booted inactive slot and clear any stale pending reboot.
                         let target_idx = slot_index(opposite_slot(slots.active_slot));
                         slots.slots[target_idx].bootable = true;
                         slots.slots[target_idx].os_version.clone_from(&version);
                         slots.slots[target_idx].verity_root_hash.clone_from(&verity);
                         slots.slots[target_idx].boot_attempts_remaining = 3;
                         slots.staged_slot = slots.slots[target_idx].slot;
+                        slots.next_boot_slot = None;
                         slots.staged_saga_id = None;
                         Ok(())
                     },
@@ -204,39 +238,49 @@ impl PisasuService for PisasudUpdateService {
         request: Request<CommitUpdateRequest>,
     ) -> Result<Response<CommitUpdateResponse>, Status> {
         let req = request.into_inner();
+        let expected_saga = req.saga_id.trim().to_owned();
+        if expected_saga.is_empty() {
+            return Err(Status::invalid_argument(
+                "saga_id is required to commit a staged update",
+            ));
+        }
         if req.reboot_immediately && self.state.power_request_path.is_none() {
             return Err(Status::failed_precondition(
                 "reboot_immediately requested without configured power_request_path",
             ));
         }
-        let expected_saga = req.saga_id.trim().to_owned();
 
+        let _ab_guard = self.state.ab_op_lock.lock().await;
+        let power_path = if req.reboot_immediately {
+            self.state.power_request_path.clone()
+        } else {
+            None
+        };
         let st = Arc::clone(&self.state);
         let outcome = self
             .state
             .saga_runner
             .execute_blocking(move |runner| {
-                let step = PersistSlotMutationStep {
+                let slot_step = PersistSlotMutationStep {
                     name: "switch_active_slot_next_boot",
                     state: st,
                     mutate: move |slots: &mut SlotState| {
                         if slots.staged_slot == 0 {
                             return Err("no staged update pending commit".to_owned());
                         }
-                        if !expected_saga.is_empty()
-                            && slots.staged_saga_id.as_deref() != Some(&expected_saga)
-                        {
+                        if slots.staged_saga_id.as_deref() != Some(&expected_saga) {
                             return Err(format!("staged saga_id mismatch: '{expected_saga}'"));
                         }
                         let target_slot = slots.staged_slot;
+                        if target_slot == slots.active_slot {
+                            return Err("staged_slot matches currently running slot".to_owned());
+                        }
                         let target_idx = slot_index(target_slot);
                         if !slots.slots[target_idx].bootable {
                             return Err("target slot is not staged/bootable".to_owned());
                         }
-                        for entry in &mut slots.slots {
-                            entry.active = entry.slot == target_slot;
-                        }
-                        slots.active_slot = target_slot;
+                        // Never flip active_slot or entry.active before reboot!
+                        slots.next_boot_slot = Some(target_slot);
                         slots.staged_slot = 0;
                         slots.staged_saga_id = None;
                         slots.boot_confirmed = false;
@@ -244,7 +288,12 @@ impl PisasuService for PisasudUpdateService {
                     },
                 };
                 let mut ctx = None;
-                runner.execute("commit_update", &[&step], &mut ctx)
+                if let Some(path) = power_path {
+                    let power_step = WritePowerRequestStep { path };
+                    runner.execute("commit_update", &[&slot_step, &power_step], &mut ctx)
+                } else {
+                    runner.execute("commit_update", &[&slot_step], &mut ctx)
+                }
             })
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
@@ -256,13 +305,8 @@ impl PisasuService for PisasudUpdateService {
             .slots
             .lock()
             .map_err(|e| Status::internal(e.to_string()))?
-            .active_slot;
-
-        if req.reboot_immediately
-            && let Some(power_path) = &self.state.power_request_path
-        {
-            write_power_request(power_path)?;
-        }
+            .next_boot_slot
+            .unwrap_or(0);
 
         Ok(Response::new(CommitUpdateResponse {
             saga_id: outcome.saga_id.to_string(),
@@ -278,6 +322,7 @@ impl PisasuService for PisasudUpdateService {
         let req = request.into_inner();
         let reason = (!req.reason.trim().is_empty()).then_some(req.reason);
 
+        let _ab_guard = self.state.ab_op_lock.lock().await;
         let st = Arc::clone(&self.state);
         let outcome = self
             .state
@@ -289,7 +334,7 @@ impl PisasuService for PisasudUpdateService {
                     mutate: move |slots: &mut SlotState| {
                         slots.last_rollback_reason.clone_from(&reason);
                         if slots.staged_slot != 0 {
-                            // Abort uncommitted staging: clear staged slot without flipping active_slot!
+                            // Case 1: abort uncommitted staging without touching active_slot.
                             let staged_idx = slot_index(slots.staged_slot);
                             slots.slots[staged_idx].bootable = false;
                             slots.slots[staged_idx].os_version.clear();
@@ -299,17 +344,20 @@ impl PisasuService for PisasudUpdateService {
                             slots.staged_saga_id = None;
                             return Ok(());
                         }
+                        if slots.next_boot_slot.is_some() {
+                            // Case 2: cancel pre-reboot committed switch without faking boot_confirmed.
+                            slots.next_boot_slot = None;
+                            return Ok(());
+                        }
 
+                        // Case 3: post-reboot rollback schedules opposite bootable slot for next boot.
                         let target_slot = opposite_slot(slots.active_slot);
                         let target_idx = slot_index(target_slot);
                         if !slots.slots[target_idx].bootable {
                             return Err("previous slot is not bootable".to_owned());
                         }
-                        for entry in &mut slots.slots {
-                            entry.active = entry.slot == target_slot;
-                        }
-                        slots.active_slot = target_slot;
-                        slots.boot_confirmed = true;
+                        slots.next_boot_slot = Some(target_slot);
+                        slots.boot_confirmed = false;
                         Ok(())
                     },
                 };
@@ -321,12 +369,14 @@ impl PisasuService for PisasudUpdateService {
         if let Some(cause) = outcome.failure_cause {
             return Err(Status::failed_precondition(cause));
         }
-        let restored = self
-            .state
-            .slots
-            .lock()
-            .map_err(|e| Status::internal(e.to_string()))?
-            .active_slot;
+        let restored = {
+            let guard = self
+                .state
+                .slots
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            guard.next_boot_slot.unwrap_or(guard.active_slot)
+        };
 
         Ok(Response::new(RollbackUpdateResponse {
             saga_id: outcome.saga_id.to_string(),
@@ -342,6 +392,7 @@ impl PisasuService for PisasudUpdateService {
         let req = request.into_inner();
         let notes = (!req.notes.trim().is_empty()).then_some(req.notes);
 
+        let _ab_guard = self.state.ab_op_lock.lock().await;
         let st = Arc::clone(&self.state);
         let outcome = self
             .state
@@ -352,6 +403,7 @@ impl PisasuService for PisasudUpdateService {
                     state: st,
                     mutate: move |slots: &mut SlotState| {
                         slots.boot_confirmed = true;
+                        slots.next_boot_slot = None;
                         slots.last_health_notes.clone_from(&notes);
                         let idx = slot_index(slots.active_slot);
                         slots.slots[idx].boot_attempts_remaining = 3;
@@ -410,7 +462,8 @@ impl StorageService for PisasudStorageService {
         &self,
         _request: Request<GetStatePartitionStatusRequest>,
     ) -> Result<Response<GetStatePartitionStatusResponse>, Status> {
-        let info = self.state.probe_state_partition().map_err(map_state_err)?;
+        let st = Arc::clone(&self.state);
+        let info = run_storage_blocking(move || st.probe_state_partition()).await?;
         Ok(Response::new(GetStatePartitionStatusResponse {
             encrypted: info.encrypted,
             tpm_pcr_sealed: info.tpm_pcr_sealed,
@@ -425,10 +478,11 @@ impl StorageService for PisasudStorageService {
         request: Request<PullImageRequest>,
     ) -> Result<Response<PullImageResponse>, Status> {
         let req = request.into_inner();
-        let entry = self
-            .state
-            .pull_image(&req.image_ref, &req.expected_digest_sha256)
-            .map_err(map_state_err)?;
+        let st = Arc::clone(&self.state);
+        let entry = run_storage_blocking(move || {
+            st.pull_image(&req.image_ref, &req.expected_digest_sha256)
+        })
+        .await?;
         Ok(Response::new(PullImageResponse {
             image: Some(ImageRecord::from(&entry)),
         }))
@@ -438,7 +492,8 @@ impl StorageService for PisasudStorageService {
         &self,
         _request: Request<ListImagesRequest>,
     ) -> Result<Response<ListImagesResponse>, Status> {
-        let images = self.state.list_images().map_err(map_state_err)?;
+        let st = Arc::clone(&self.state);
+        let images = run_storage_blocking(move || st.list_images()).await?;
         Ok(Response::new(ListImagesResponse {
             images: images.iter().map(ImageRecord::from).collect(),
         }))
@@ -448,10 +503,10 @@ impl StorageService for PisasudStorageService {
         &self,
         request: Request<PruneImagesRequest>,
     ) -> Result<Response<PruneImagesResponse>, Status> {
-        let (removed_count, reclaimed_bytes) = self
-            .state
-            .prune_images(request.into_inner().unused_only)
-            .map_err(map_state_err)?;
+        let unused_only = request.into_inner().unused_only;
+        let st = Arc::clone(&self.state);
+        let (removed_count, reclaimed_bytes) =
+            run_storage_blocking(move || st.prune_images(unused_only)).await?;
         Ok(Response::new(PruneImagesResponse {
             reclaimed_bytes,
             removed_count,
@@ -463,10 +518,9 @@ impl StorageService for PisasudStorageService {
         request: Request<CreateVolumeRequest>,
     ) -> Result<Response<CreateVolumeResponse>, Status> {
         let req = request.into_inner();
-        let vol = self
-            .state
-            .create_volume(&req.volume_id, req.size_bytes)
-            .map_err(map_state_err)?;
+        let st = Arc::clone(&self.state);
+        let vol =
+            run_storage_blocking(move || st.create_volume(&req.volume_id, req.size_bytes)).await?;
         Ok(Response::new(CreateVolumeResponse {
             volume: Some(VolumeRecord::from(&vol)),
         }))
@@ -476,10 +530,9 @@ impl StorageService for PisasudStorageService {
         &self,
         request: Request<DeleteVolumeRequest>,
     ) -> Result<Response<DeleteVolumeResponse>, Status> {
-        let deleted = self
-            .state
-            .delete_volume(&request.into_inner().volume_id)
-            .map_err(map_state_err)?;
+        let volume_id = request.into_inner().volume_id;
+        let st = Arc::clone(&self.state);
+        let deleted = run_storage_blocking(move || st.delete_volume(&volume_id)).await?;
         Ok(Response::new(DeleteVolumeResponse { deleted }))
     }
 
@@ -487,7 +540,8 @@ impl StorageService for PisasudStorageService {
         &self,
         _request: Request<ListVolumesRequest>,
     ) -> Result<Response<ListVolumesResponse>, Status> {
-        let vols = self.state.list_volumes().map_err(map_state_err)?;
+        let st = Arc::clone(&self.state);
+        let vols = run_storage_blocking(move || st.list_volumes()).await?;
         Ok(Response::new(ListVolumesResponse {
             volumes: vols.iter().map(VolumeRecord::from).collect(),
         }))
