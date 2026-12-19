@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! UDS listener, optional read-only JWKS HTTP endpoint, and CLI startup for `arond`.
+//! UDS listener, bounded dynamic JWKS HTTP endpoint, and CLI startup for `arond`.
 
-use std::fs;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -10,19 +9,23 @@ use std::time::Duration;
 
 use clap::Parser;
 use ibitus_cotis_rt::{
-    CotisServerHandle, PeerAuthPolicy, bind_secure_uds, parse_socket_mode,
+    CotisServerHandle, PeerAuthPolicy, bind_secure_uds, grpc_server_builder, parse_socket_mode,
     serve_router_with_shutdown, shutdown_signal,
 };
 use quatiara::v0::aron_service_server::AronServiceServer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
-use tonic::transport::Server;
 
 use crate::clock::SystemClockProbe;
+use crate::jwt::KeyCustodyPolicy;
 use crate::service::{AronState, ArondServiceImpl};
 use crate::tpm::LinuxTpmrmDevice;
+
+const MAX_JWKS_CONNECTIONS: usize = 32;
+const MAX_JWKS_REQUEST_BYTES: usize = 4_096;
+const MAX_GRPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Command-line flags for the `arond` System Cotis.
 #[derive(Debug, Parser)]
@@ -63,7 +66,8 @@ pub struct ArondArgs {
     #[arg(long)]
     pub spire_endpoint: Vec<String>,
 
-    /// Simulated clock offset in microseconds (for PoC-2 clock skew validation).
+    /// Simulated clock offset in microseconds (gated to `test-hooks` builds for PoC-2 skew testing).
+    #[cfg(any(test, feature = "test-hooks"))]
     #[arg(long, default_value_t = 0)]
     pub simulated_skew_micros: i64,
 
@@ -72,9 +76,17 @@ pub struct ArondArgs {
     #[arg(long, default_value_t = false)]
     pub allow_unsynced_rtc: bool,
 
+    /// Explicit opt-in allowing unencrypted `0600` PKCS#8 Factotum key custody when TPM 2.0 is unavailable.
+    #[arg(long, default_value_t = false)]
+    pub allow_software_key_custody: bool,
+
     /// Allowed `SO_PEERCRED` peer UID(s) permitted to connect (defaults to current UID when empty).
     #[arg(long = "allowed-peer-uid")]
     pub allowed_peer_uids: Vec<u32>,
+
+    /// Optional allowed cgroup v2 path(s) enforced on accepted UDS peers.
+    #[arg(long = "allowed-peer-cgroup")]
+    pub allowed_peer_cgroups: Vec<String>,
 
     /// UDS UID(s) attested as `oquenad` gateway callers authorized to mint delegated JWT-SVIDs.
     #[arg(long = "gateway-peer-uid")]
@@ -103,7 +115,8 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let svc = ArondServiceImpl::new(state);
-    let router = Server::builder().add_service(AronServiceServer::new(svc));
+    let router = grpc_server_builder("arond")
+        .add_service(AronServiceServer::new(svc).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES));
     serve_router_with_shutdown(listener, policy, router, shutdown)
 }
 
@@ -124,15 +137,17 @@ where
     )
 }
 
-/// Serves a bounded read-only HTTP endpoint responding `200 OK` on `GET /.well-known/jwks.json`.
+/// Serves a bounded read-only HTTP endpoint dynamically serializing `state.signer.jwks_json()`
+/// on `GET /.well-known/jwks.json`.
 pub fn serve_jwks_http<F>(
     listener: TcpListener,
-    jwks_json: Arc<String>,
+    state: Arc<AronState>,
     shutdown: F,
 ) -> JoinHandle<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let sem = Arc::new(Semaphore::new(MAX_JWKS_CONNECTIONS));
     tokio::spawn(async move {
         tokio::pin!(shutdown);
         loop {
@@ -142,36 +157,68 @@ where
                     let Ok((stream, _peer)) = accepted else {
                         break;
                     };
-                    let body = Arc::clone(&jwks_json);
-                    tokio::spawn(async move {
-                        handle_jwks_conn(stream, &body).await;
-                    });
+                    if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
+                        let st = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_jwks_conn(stream, &st).await;
+                        });
+                    } else {
+                        tracing::warn!("JWKS HTTP connection cap reached; shedding connection");
+                    }
                 }
             }
         }
     })
 }
 
-async fn handle_jwks_conn(mut stream: TcpStream, jwks_json: &str) {
-    let mut buf = [0u8; 4096];
-    let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await
-    else {
+async fn handle_jwks_conn(mut stream: TcpStream, state: &AronState) {
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    let read_res = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            let remaining = MAX_JWKS_REQUEST_BYTES.saturating_sub(buf.len());
+            let take = n.min(remaining);
+            if let Some(slice) = chunk.get(..take) {
+                buf.extend_from_slice(slice);
+            }
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_JWKS_REQUEST_BYTES {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    if !matches!(read_res, Ok(Ok(()))) || buf.is_empty() {
         return;
-    };
-    let req_text = String::from_utf8_lossy(&buf[..n]);
+    }
+
+    let req_text = String::from_utf8_lossy(&buf);
     let first_line = req_text.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next();
     let target = parts.next();
 
     let resp = match (method, target) {
-        (Some("GET"), Some("/.well-known/jwks.json")) => format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/jwk-set+json\r\nCache-Control: max-age=60\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
-            jwks_json.len(),
-            jwks_json
-        ),
+        (Some("GET"), Some("/.well-known/jwks.json")) => match state.signer.jwks_json() {
+            Ok(jwks_json) => format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/jwk-set+json\r\nCache-Control: max-age=60\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                jwks_json.len(),
+                jwks_json
+            ),
+            Err(err) => {
+                tracing::error!(error = %err, "failed serializing dynamic JWKS payload");
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            }
+        },
         (Some(m), _) if m != "GET" => {
-            "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+            "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned()
         }
         _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
     };
@@ -183,16 +230,36 @@ async fn handle_jwks_conn(mut stream: TcpStream, jwks_json: &str) {
 pub async fn run_cli(args: ArondArgs) -> Result<(), String> {
     let (sock_mode, parent_mode) =
         parse_socket_mode(&args.socket_mode).map_err(|e| e.to_string())?;
-    let policy = PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids);
+    let mut policy = PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids);
+    if !args.allowed_peer_cgroups.is_empty() {
+        policy = policy.with_cgroup_allowlist(args.allowed_peer_cgroups.clone());
+    }
     let listener = bind_secure_uds(&args.uds, sock_mode, parent_mode).map_err(|e| e.to_string())?;
+
+    if args.allow_unsynced_rtc {
+        tracing::warn!("--allow-unsynced-rtc enabled: bypassing kernel adjtimex STA_UNSYNC gate");
+    }
+    let custody_policy = if args.allow_software_key_custody {
+        tracing::warn!(
+            "--allow-software-key-custody enabled: permitting unencrypted 0600 PKCS#8 Factotum key fallback"
+        );
+        KeyCustodyPolicy::AllowSoftwareFallback
+    } else {
+        KeyCustodyPolicy::RequireTpm
+    };
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    let simulated_offset_micros = args.simulated_skew_micros;
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let simulated_offset_micros = 0;
 
     let tpm = Arc::new(LinuxTpmrmDevice::new(&args.tpmrm));
     let clock = Arc::new(SystemClockProbe {
-        simulated_offset_micros: args.simulated_skew_micros,
+        simulated_offset_micros,
         require_kernel_sync: !args.allow_unsynced_rtc,
         ..SystemClockProbe::default()
     });
-    let mut state = AronState::new(
+    let mut state = AronState::new_with_custody(
         &args.node_id,
         &args.trust_domain,
         &args.ca_cert,
@@ -200,6 +267,7 @@ pub async fn run_cli(args: ArondArgs) -> Result<(), String> {
         args.spire_endpoint,
         tpm,
         clock,
+        custody_policy,
     )?
     .with_attested_gateway_uids(args.gateway_peer_uids);
     if let Some(svid_cert) = args.svid_cert {
@@ -209,15 +277,11 @@ pub async fn run_cli(args: ArondArgs) -> Result<(), String> {
 
     let mut jwks_guard: Option<(oneshot::Sender<()>, JoinHandle<()>)> = None;
     if let Some(jwks_addr) = args.jwks_listen {
-        let jwks_body = Arc::new(
-            fs::read_to_string(&state.jwks_path)
-                .map_err(|e| format!("read JWKS '{}': {e}", state.jwks_path.display()))?,
-        );
         let tcp_listener = TcpListener::bind(jwks_addr)
             .await
             .map_err(|e| format!("bind JWKS {jwks_addr}: {e}"))?;
         let (tx, rx) = oneshot::channel::<()>();
-        let task = serve_jwks_http(tcp_listener, jwks_body, async move {
+        let task = serve_jwks_http(tcp_listener, Arc::clone(&state), async move {
             let _ = rx.await;
         });
         jwks_guard = Some((tx, task));
@@ -259,14 +323,23 @@ mod tests {
 
     #[tokio::test]
     async fn parses_default_args_rejects_empty_uds_and_unauthorized_peercred() {
-        let parsed = ArondArgs::try_parse_from(["arond"]).unwrap();
+        let parsed =
+            ArondArgs::try_parse_from(["arond", "--allowed-peer-cgroup", "/system/oquenad"])
+                .unwrap();
         assert_eq!(parsed.uds, PathBuf::from("/run/ibitus/arond.sock"));
         assert_eq!(parsed.socket_mode, "0600");
         assert!(!parsed.allow_unsynced_rtc);
+        assert!(!parsed.allow_software_key_custody);
+        assert_eq!(parsed.allowed_peer_cgroups, vec!["/system/oquenad"]);
         assert!(
             ArondArgs::try_parse_from(["arond", "--allow-unsynced-rtc"])
                 .unwrap()
                 .allow_unsynced_rtc
+        );
+        assert!(
+            ArondArgs::try_parse_from(["arond", "--allow-software-key-custody"])
+                .unwrap()
+                .allow_software_key_custody
         );
 
         let dir = tempdir().unwrap();
@@ -281,7 +354,9 @@ mod tests {
             spire_endpoint: vec![],
             simulated_skew_micros: 0,
             allow_unsynced_rtc: false,
+            allow_software_key_custody: false,
             allowed_peer_uids: vec![],
+            allowed_peer_cgroups: vec![],
             gateway_peer_uids: vec![],
             socket_mode: "0600".to_owned(),
             jwks_listen: None,

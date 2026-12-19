@@ -10,7 +10,7 @@ use clap::Parser;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt::init();
+    ibitus_cotis_rt::init_json_tracing("arond");
     let args = ArondArgs::parse();
     if let Err(err) = run_cli(args).await {
         eprintln!("arond fatal error: {err}");
