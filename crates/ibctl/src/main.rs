@@ -14,7 +14,10 @@ async fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Err(err) => {
-            eprintln!("ibctl error: {err}");
+            eprintln!(
+                "ibctl error: {}",
+                ibctl::format::sanitize_cell(&err.to_string())
+            );
             ExitCode::FAILURE
         }
     }

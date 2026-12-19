@@ -20,6 +20,11 @@ use crate::client::{
 use crate::error::IbctlError;
 pub use crate::format::OutputFormat;
 
+/// Default per-RPC timeout in seconds for unary and snapshot operations.
+pub const DEFAULT_UNARY_TIMEOUT_SECS: u64 = 30;
+/// Default timeout in seconds for long-lived streaming RPCs (`kmsg --follow`, `capture`).
+pub const DEFAULT_LONG_STREAM_TIMEOUT_SECS: u64 = 3600;
+
 /// Execution tier flag values accepted by `ibctl cotis allocate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CotisTierArg {
@@ -114,9 +119,9 @@ pub struct IbctlCli {
     #[arg(long, short = 'o', global = true, value_enum, default_value_t = OutputFormat::Table)]
     pub output: OutputFormat,
 
-    /// Per-RPC deadline in seconds.
-    #[arg(long, global = true, default_value_t = 30)]
-    pub timeout_secs: u64,
+    /// Per-RPC deadline in seconds (defaults to 30s, or 3600s for `kmsg --follow` / `capture`).
+    #[arg(long, global = true)]
+    pub timeout_secs: Option<u64>,
 
     /// Target resource group.
     #[command(subcommand)]
@@ -646,10 +651,13 @@ pub async fn execute_cli_to_writer(
     let ca_cert = require_path(&cli.ca_cert, "--ca-cert", "IBITUS_CA_CERT")?;
     let client_cert = require_path(&cli.client_cert, "--client-cert", "IBITUS_CLIENT_CERT")?;
     let client_key = require_path(&cli.client_key, "--client-key", "IBITUS_CLIENT_KEY")?;
-    let materials = MtlsClientMaterials::from_pem_files(ca_cert, client_cert, client_key)
-        .map_err(crate::client::ClientError::from)?;
     let target = EndpointTarget::parse(&cli.endpoint).map_err(crate::client::ClientError::from)?;
-    let tls = build_mtls_client_config(&materials, &cli.trust_domain)?;
+    // Drop and zeroize client private key PEM immediately after building TLS config.
+    let tls = {
+        let materials = MtlsClientMaterials::from_pem_files(ca_cert, client_cert, client_key)
+            .map_err(crate::client::ClientError::from)?;
+        build_mtls_client_config(&materials, &cli.trust_domain)?
+    };
     let is_long_stream = matches!(
         cli.command,
         TopCommand::Inspect(InspectArgs {
@@ -657,10 +665,10 @@ pub async fn execute_cli_to_writer(
                 | InspectSubcommand::Capture { .. },
         })
     );
-    let rpc_secs = if is_long_stream {
-        cli.timeout_secs.max(3600)
-    } else {
-        cli.timeout_secs.max(1)
+    let rpc_secs = match cli.timeout_secs {
+        Some(secs) => secs.max(1),
+        None if is_long_stream => DEFAULT_LONG_STREAM_TIMEOUT_SECS,
+        None => DEFAULT_UNARY_TIMEOUT_SECS,
     };
     let timeouts = TransportTimeouts {
         rpc: Duration::from_secs(rpc_secs),
@@ -694,7 +702,8 @@ pub async fn execute_cli_to_writer(
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Inspect(i) => {
-            inspect::exec_inspect_to_writer(&client, cli.output, i.command, writer).await?;
+            inspect::exec_inspect_to_writer(&client, cli.output, i.command, writer, rpc_secs)
+                .await?;
         }
     }
     writer.flush()?;

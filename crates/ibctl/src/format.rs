@@ -56,7 +56,15 @@ pub fn sanitize_cell(raw: &str) -> String {
             continue;
         }
         let code = ch as u32;
-        if code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code) {
+        if code < 0x20
+            || code == 0x7f
+            || (0x80..=0x9f).contains(&code)
+            || code == 0x061c
+            || code == 0x200e
+            || code == 0x200f
+            || (0x202a..=0x202e).contains(&code)
+            || (0x2066..=0x2069).contains(&code)
+        {
             continue;
         }
         out.push(ch);
@@ -94,7 +102,7 @@ pub fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
         line.trim_end().to_owned()
     };
 
-    let mut lines = Vec::with_capacity(1 + clean_rows.len());
+    let mut lines = Vec::with_capacity(clean_rows.len().saturating_add(1));
     lines.push(format_row(&clean_headers));
     for row in &clean_rows {
         lines.push(format_row(row));
@@ -183,6 +191,10 @@ mod tests {
         assert_eq!(sanitize_cell("bare\x1besc"), "bareesc");
         assert_eq!(sanitize_cell("hello world"), "hello world");
         assert_eq!(sanitize_cell("\x1b]1;a\\b\x07done"), "done");
+        assert_eq!(
+            sanitize_cell("a\u{202E}b\u{2066}c\u{2069}d\u{200E}e\u{200F}f\u{061C}g"),
+            "abcdefg"
+        );
 
         let rendered = render_table(
             &["ID", "DETAIL"],

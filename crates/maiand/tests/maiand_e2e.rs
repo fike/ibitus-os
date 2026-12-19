@@ -79,6 +79,7 @@ async fn maiand_streams_kmsg_lsm_events_and_sanitized_tar_bundle() {
         cgroup_root: cg_root,
         kmsg_path: kmsg_path.clone(),
         audit_log_path: audit_log,
+        ..MaiandConfig::default()
     });
 
     let uds = dir.path().join("maiand.sock");
@@ -253,6 +254,111 @@ async fn maiand_streams_kmsg_lsm_events_and_sanitized_tar_bundle() {
         .unwrap();
     assert_eq!(second.message, "live-follow-event");
     drop(follow_stream);
+
+    // tail_lines=u32::MAX is clamped cleanly without OOM.
+    let mut max_tail_stream = client
+        .stream_kernel_logs(StreamKernelLogsRequest {
+            follow: false,
+            tail_lines: u32::MAX,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut max_tail_count = 0usize;
+    while let Some(_item) = max_tail_stream.message().await.unwrap() {
+        max_tail_count += 1;
+    }
+    assert!(max_tail_count >= 1);
+
+    // Concurrent follow=true stream cap returns ResourceExhausted and releases slots on drop.
+    let mut held_streams = Vec::with_capacity(maiand::service::MAX_CONCURRENT_FOLLOW_STREAMS);
+    for _ in 0..maiand::service::MAX_CONCURRENT_FOLLOW_STREAMS {
+        let s = client
+            .stream_kernel_logs(StreamKernelLogsRequest {
+                follow: true,
+                tail_lines: 1,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        held_streams.push(s);
+    }
+    assert_eq!(
+        client
+            .stream_kernel_logs(StreamKernelLogsRequest {
+                follow: true,
+                tail_lines: 1,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+    drop(held_streams.pop());
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let recovered_follow = client
+        .stream_kernel_logs(StreamKernelLogsRequest {
+            follow: true,
+            tail_lines: 1,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    drop(recovered_follow);
+    drop(held_streams);
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn maiand_ignores_allow_unsanitized_header_from_untrusted_peer_uid() {
+    let dir = tempdir().unwrap();
+    let proc_root = dir.path().join("proc");
+    let cg_root = dir.path().join("cgroup");
+    let kmsg_path = dir.path().join("kmsg");
+    let audit_log = dir.path().join("audit.jsonl");
+    fs::create_dir_all(&proc_root).unwrap();
+    fs::create_dir_all(&cg_root).unwrap();
+    fs::write(
+        &kmsg_path,
+        "6,1,1000,-;Authorization: Bearer top-secret-tok\n",
+    )
+    .unwrap();
+    fs::write(&audit_log, "").unwrap();
+
+    let cfg = Arc::new(MaiandConfig {
+        proc_root,
+        cgroup_root: cg_root,
+        kmsg_path,
+        audit_log_path: audit_log,
+        trusted_gateway_uids: vec![u32::MAX - 1],
+        trusted_gateway_cgroups: Vec::new(),
+    });
+    let uds = dir.path().join("maiand-untrusted.sock");
+    let listener = UnixListener::bind(&uds).unwrap();
+    let handle = serve_uds_with_shutdown(listener, cfg, std::future::pending());
+    let mut client = InspectServiceClient::new(connect_uds(uds).await);
+
+    let mut req = tonic::Request::new(GenerateSupportBundleRequest {
+        cotis_id: String::new(),
+        sanitize_secrets: false,
+    });
+    req.metadata_mut().insert(
+        "x-ibitus-allow-unsanitized",
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    let mut stream = client
+        .generate_support_bundle(req)
+        .await
+        .unwrap()
+        .into_inner();
+    let mut tar = Vec::new();
+    while let Some(chunk) = stream.message().await.unwrap() {
+        tar.extend_from_slice(&chunk.data);
+    }
+    let text = String::from_utf8_lossy(&tar);
+    assert!(!text.contains("top-secret-tok"));
+    assert!(text.contains("[REDACTED]"));
 
     handle.shutdown().await.unwrap();
 }

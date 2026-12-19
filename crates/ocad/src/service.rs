@@ -9,9 +9,10 @@ use quatiara::v0::{
     AllocateCotisRequest, AllocateCotisResponse, AttachDebugCotisRequest, AttachDebugCotisResponse,
     CotisState, CotisTier, FreeCotisRequest, FreeCotisResponse, FreezeCotisRequest,
     FreezeCotisResponse, GetCotisRequest, GetCotisResponse, HotplugResourcesRequest,
-    HotplugResourcesResponse, ListCotesRequest, ListCotesResponse, RestoreCotisRequest,
-    RestoreCotisResponse, SnapshotCotisRequest, SnapshotCotisResponse, StartCotisRequest,
-    StartCotisResponse, StopCotisRequest, StopCotisResponse, ThawCotisRequest, ThawCotisResponse,
+    HotplugResourcesResponse, ListCotesRequest, ListCotesResponse, ResourceLimits,
+    RestoreCotisRequest, RestoreCotisResponse, SnapshotCotisRequest, SnapshotCotisResponse,
+    StartCotisRequest, StartCotisResponse, StopCotisRequest, StopCotisResponse, ThawCotisRequest,
+    ThawCotisResponse,
 };
 use tecus::SagaStep;
 use tonic::{Request, Response, Status};
@@ -506,10 +507,19 @@ impl CotisService for OcadServiceImpl {
         request: Request<HotplugResourcesRequest>,
     ) -> Result<Response<HotplugResourcesResponse>, Status> {
         let req = request.into_inner();
-        let Some(limits) = req.updated_limits else {
+        let Some(patch) = req.updated_limits else {
             return Err(Status::invalid_argument("missing updated_limits"));
         };
-        validate_resource_limits(&limits).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if patch.memory_max_bytes == 0
+            && patch.cpu_quota_micros == 0
+            && patch.cpu_period_micros == 0
+            && patch.pids_max == 0
+            && patch.io_weight == 0
+        {
+            return Err(Status::invalid_argument(
+                "updated_limits must specify at least one positive field",
+            ));
+        }
 
         let mut map = self
             .runtime
@@ -521,11 +531,40 @@ impl CotisService for OcadServiceImpl {
             .ok_or_else(|| Status::not_found(format!("unknown Cotis '{}'", req.cotis_id)))?;
         OcadRuntime::refresh_liveness(entry);
         ensure_not_transitioning(entry, &req.cotis_id)?;
+        let base = entry.spec.limits.unwrap_or_default();
+        let merged = ResourceLimits {
+            memory_max_bytes: if patch.memory_max_bytes > 0 {
+                patch.memory_max_bytes
+            } else {
+                base.memory_max_bytes
+            },
+            cpu_quota_micros: if patch.cpu_quota_micros > 0 {
+                patch.cpu_quota_micros
+            } else {
+                base.cpu_quota_micros
+            },
+            cpu_period_micros: if patch.cpu_period_micros > 0 {
+                patch.cpu_period_micros
+            } else {
+                base.cpu_period_micros
+            },
+            pids_max: if patch.pids_max > 0 {
+                patch.pids_max
+            } else {
+                base.pids_max
+            },
+            io_weight: if patch.io_weight > 0 {
+                patch.io_weight
+            } else {
+                base.io_weight
+            },
+        };
+        validate_resource_limits(&merged).map_err(|e| Status::invalid_argument(e.to_string()))?;
         self.runtime
-            .apply_cgroup_limits(&req.cotis_id, &limits)
+            .apply_cgroup_limits(&req.cotis_id, &merged)
             .map_err(Status::internal)?;
         let mut updated_spec = entry.spec.clone();
-        updated_spec.limits = Some(limits);
+        updated_spec.limits = Some(merged);
         self.runtime
             .persist_meta(&updated_spec, entry.created_unix_ms)
             .map_err(Status::internal)?;

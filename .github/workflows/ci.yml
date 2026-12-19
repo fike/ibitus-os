@@ -17,7 +17,7 @@ env:
 
 jobs:
   verify:
-    name: Verify Workspace (`tecus`, `ipisd`, `oquenad`, `ibctl`)
+    name: Verify Workspace (10 crates)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -32,6 +32,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: fike/quatiara
+          ref: d91bbc1e022613a02d6f7fcaad96f43f67dcd6cd # main
           path: quatiara
           persist-credentials: false
 
@@ -53,11 +54,11 @@ jobs:
       - name: Install cargo-llvm-cov and cargo-deny
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: cargo-llvm-cov,cargo-deny
+          tool: cargo-llvm-cov@0.9.4,cargo-deny@0.22.3
 
       - name: Run unified verification gates
         working-directory: ibitus-os
-        run: ./scripts/verify.sh
+        run: ./scripts/verify.sh --strict --skip-uirapia
 
       - name: Enforce >= 80% statement coverage
         working-directory: ibitus-os

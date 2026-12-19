@@ -143,7 +143,7 @@ meta = {
         "description": "Immutable, API-first, zero-root distributed server OS synthesizing Aurae and Plan 9 in Rust",
         "homepage": f"https://{owner}.github.io/ibitus-os/",
         "topics": ["ibitus-os", "operating-system", "rust", "aurae", "plan9", "ebpf", "spiffe", "cgroup-v2"],
-        "ci_context": "Verify Workspace (`tecus`, `ipisd`, `oquenad`, `ibctl`)",
+        "ci_context": "Verify Workspace (10 crates)",
     },
     "monangar": {
         "description": "Reproducible KSPP Linux 6.12 kernel, signed UKI, deterministic EROFS + dm-verity builder, and PoC harness for IbitusOS",
@@ -201,7 +201,7 @@ elif op == "secret_scanning":
     }))
 elif op == "pages":
     print(json.dumps({
-        "source": {"branch": "gh-pages", "path": "/"}
+        "build_type": "workflow"
     }))
 else:
     raise SystemExit(f"unknown op: {op}")
@@ -301,7 +301,7 @@ for idx in "${!REPOS[@]}"; do
     echo "[dry-run] Would enable vulnerability-alerts, automated-security-fixes, private-vulnerability-reporting, and secret scanning push protection"
     echo "[dry-run] Would apply main branch protection: $(repo_metadata_json "$repo" protection)"
     if [[ "$repo" == "ibitus-os" ]]; then
-      echo "[dry-run] Would trigger workflow docs.yml and enable GitHub Pages (branch=gh-pages, path=/)"
+      echo "[dry-run] Would trigger workflow docs.yml and enable GitHub Pages (build_type=workflow)"
     fi
     continue
   fi
@@ -337,7 +337,7 @@ for idx in "${!REPOS[@]}"; do
       gh api -X POST "/repos/${OWNER}/${repo}/pages" --input - >/dev/null || \
       repo_metadata_json "$repo" pages | \
       gh api -X PUT "/repos/${OWNER}/${repo}/pages" --input - >/dev/null || \
-      echo "[warn] Verify GitHub Pages activation once gh-pages branch is created by docs.yml" >&2
+      echo "[warn] Verify GitHub Pages workflow deployment activation for docs.yml" >&2
   fi
 done
 
