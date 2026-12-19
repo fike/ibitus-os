@@ -13,21 +13,21 @@ use ocad::trampoline::{run_trampoline_main, run_trampoline_stage2_main};
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
     if raw_args.get(1).map(String::as_str) == Some("--cotis-trampoline") {
-        if let Err(err) = run_trampoline_main(&raw_args[2..]) {
+        if let Err(err) = run_trampoline_main(raw_args.get(2..).unwrap_or(&[])) {
             eprintln!("ocad trampoline error: {err}");
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
     }
     if raw_args.get(1).map(String::as_str) == Some("--cotis-trampoline-stage2") {
-        if let Err(err) = run_trampoline_stage2_main(&raw_args[2..]) {
+        if let Err(err) = run_trampoline_stage2_main(raw_args.get(2..).unwrap_or(&[])) {
             eprintln!("ocad trampoline stage2 error: {err}");
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
     }
 
-    tracing_subscriber::fmt::init();
+    ibitus_cotis_rt::init_json_tracing("ocad");
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

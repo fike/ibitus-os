@@ -18,8 +18,16 @@ use tonic::{Request, Response, Status};
 
 use ibitus_cotis_rt::now_unix_ms as current_unix_ms;
 
-use crate::policy::{append_audit_event, validate_cotis_spec, validate_debug_request};
-use crate::runtime::{DebugSession, ManagedWorkload, OcadRuntime};
+use crate::policy::{
+    append_audit_event, validate_cotis_spec, validate_debug_request, validate_resource_limits,
+};
+use crate::runtime::{DebugSession, ManagedWorkload, OcadRuntime, open_pidfd};
+
+/// Hard global cap on concurrent ephemeral `AttachDebugCotis` sessions and timers.
+pub const MAX_ACTIVE_DEBUG_SESSIONS: usize = 32;
+
+/// Hard per-Cotis cap on concurrent ephemeral `AttachDebugCotis` sessions.
+pub const MAX_DEBUG_SESSIONS_PER_COTIS: usize = 4;
 
 /// `CotisService` gRPC server handler backed by `OcadRuntime` and `tecus`.
 #[derive(Clone)]
@@ -32,35 +40,6 @@ impl OcadServiceImpl {
     #[must_use]
     pub fn new(runtime: Arc<OcadRuntime>) -> Self {
         Self { runtime }
-    }
-
-    async fn record_lifecycle_saga(
-        &self,
-        saga_name: &'static str,
-        step_name: &'static str,
-    ) -> Result<(), Status> {
-        struct RecordLifecycleStep(&'static str);
-        impl SagaStep<()> for RecordLifecycleStep {
-            fn name(&self) -> &'static str {
-                self.0
-            }
-            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
-                Ok(())
-            }
-            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
-                Ok(())
-            }
-        }
-        self.runtime
-            .saga_runner
-            .execute_blocking(move |runner| {
-                let step = RecordLifecycleStep(step_name);
-                let mut ctx = ();
-                runner.execute(saga_name, &[&step], &mut ctx)
-            })
-            .await
-            .map(|_| ())
-            .map_err(|e| Status::internal(e.to_string()))
     }
 
     fn clear_starting(&self, cotis_id: &str) {
@@ -130,6 +109,7 @@ impl CotisService for OcadServiceImpl {
                     spec: spec.clone(),
                     state: CotisState::Allocated,
                     pid: None,
+                    pidfd: None,
                     child: None,
                     starting: true,
                     created_unix_ms: created,
@@ -137,16 +117,42 @@ impl CotisService for OcadServiceImpl {
             );
         }
 
-        if let Err(err) = self.runtime.persist_meta(&spec, created) {
-            self.rollback_failed_allocation(&cotis_id);
-            return Err(Status::internal(err));
+        struct PersistMetaStep {
+            runtime: Arc<OcadRuntime>,
+            spec: quatiara::v0::CotisSpec,
+            created_unix_ms: u64,
         }
-        if let Err(status) = self
-            .record_lifecycle_saga("allocate_cotis", "validate_and_persist_spec")
-            .await
-        {
+        impl SagaStep<()> for PersistMetaStep {
+            fn name(&self) -> &'static str {
+                "persist_cotis_meta"
+            }
+            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+                self.runtime.persist_meta(&self.spec, self.created_unix_ms)
+            }
+            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+                self.runtime.cleanup_disk_artifacts(&self.spec.cotis_id);
+                Ok(())
+            }
+        }
+
+        let rt_step = Arc::clone(&self.runtime);
+        let spec_step = spec.clone();
+        let saga_res = self
+            .runtime
+            .saga_runner
+            .execute_blocking(move |runner| {
+                let step = PersistMetaStep {
+                    runtime: rt_step,
+                    spec: spec_step,
+                    created_unix_ms: created,
+                };
+                let mut ctx = ();
+                runner.execute("allocate_cotis", &[&step], &mut ctx)
+            })
+            .await;
+        if let Err(err) = saga_res {
             self.rollback_failed_allocation(&cotis_id);
-            return Err(status);
+            return Err(Status::internal(err.to_string()));
         }
 
         let mut map = self
@@ -196,23 +202,61 @@ impl CotisService for OcadServiceImpl {
             entry.spec.clone()
         };
 
-        let mut child = match self.runtime.spawn_tier1_workload(&spec) {
-            Ok(ch) => ch,
+        struct StartTier1Step {
+            runtime: Arc<OcadRuntime>,
+            spec: quatiara::v0::CotisSpec,
+        }
+        impl SagaStep<Option<std::process::Child>> for StartTier1Step {
+            fn name(&self) -> &'static str {
+                "spawn_tier1_trampoline"
+            }
+            fn execute(&self, ctx: &mut Option<std::process::Child>) -> Result<(), String> {
+                let child = self.runtime.spawn_tier1_workload(&self.spec)?;
+                *ctx = Some(child);
+                Ok(())
+            }
+            fn compensate(&self, ctx: &mut Option<std::process::Child>) -> Result<(), String> {
+                self.runtime.kill_workload_cgroup(&self.spec.cotis_id);
+                if let Some(mut ch) = ctx.take() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+                let _ = std::fs::remove_dir(self.runtime.workload_cgroup_dir(&self.spec.cotis_id));
+                Ok(())
+            }
+        }
+
+        let rt_step = Arc::clone(&self.runtime);
+        let spec_step = spec.clone();
+        let spawn_res = self
+            .runtime
+            .saga_runner
+            .execute_blocking(move |runner| {
+                let step = StartTier1Step {
+                    runtime: rt_step,
+                    spec: spec_step,
+                };
+                let mut spawned: Option<std::process::Child> = None;
+                runner
+                    .execute("start_cotis", &[&step], &mut spawned)
+                    .map(|_| spawned)
+            })
+            .await;
+        let child = match spawn_res {
+            Ok(Some(ch)) => ch,
+            Ok(None) => {
+                self.clear_starting(&cotis_id);
+                return Err(Status::internal(
+                    "start_cotis saga produced no child handle",
+                ));
+            }
             Err(err) => {
                 self.clear_starting(&cotis_id);
-                return Err(Status::internal(err));
+                return Err(Status::internal(err.to_string()));
             }
         };
         let pid = child.id();
-        if let Err(status) = self
-            .record_lifecycle_saga("start_cotis", "spawn_tier1_trampoline")
-            .await
-        {
-            let _ = child.kill();
-            let _ = tokio::task::spawn_blocking(move || child.wait()).await;
-            self.clear_starting(&cotis_id);
-            return Err(status);
-        }
+        let pidfd = open_pidfd(pid);
 
         let res = {
             let mut map = self
@@ -222,6 +266,7 @@ impl CotisService for OcadServiceImpl {
                 .map_err(|e| Status::internal(e.to_string()))?;
             if let Some(entry) = map.get_mut(&cotis_id) {
                 entry.pid = Some(pid);
+                entry.pidfd = pidfd;
                 entry.child = Some(child);
                 entry.state = CotisState::Running;
                 entry.starting = false;
@@ -233,6 +278,7 @@ impl CotisService for OcadServiceImpl {
         match res {
             Ok(proto) => Ok(Response::new(StartCotisResponse { cotis: Some(proto) })),
             Err(mut orphan) => {
+                self.runtime.kill_workload_cgroup(&cotis_id);
                 let _ = orphan.kill();
                 let _ = tokio::task::spawn_blocking(move || orphan.wait()).await;
                 Err(Status::not_found(format!("unknown Cotis '{cotis_id}'")))
@@ -247,7 +293,7 @@ impl CotisService for OcadServiceImpl {
         let req = request.into_inner();
         let cotis_id = req.cotis_id;
         let grace_seconds = req.grace_seconds;
-        let (pid, child) = {
+        let (pid, pidfd, child) = {
             let mut map = self
                 .runtime
                 .workloads
@@ -259,12 +305,12 @@ impl CotisService for OcadServiceImpl {
             OcadRuntime::refresh_liveness(entry);
             ensure_not_transitioning(entry, &cotis_id)?;
             entry.starting = true;
-            (entry.pid.take(), entry.child.take())
+            (entry.pid.take(), entry.pidfd.take(), entry.child.take())
         };
 
         let stop_res = self
             .runtime
-            .stop_workload_async(&cotis_id, pid, child, grace_seconds)
+            .stop_workload_async(&cotis_id, pid, pidfd, child, grace_seconds)
             .await;
 
         let mut map = self
@@ -280,6 +326,7 @@ impl CotisService for OcadServiceImpl {
             return Err(Status::internal(err));
         }
         entry.pid = None;
+        entry.pidfd = None;
         entry.child = None;
         entry.state = CotisState::Stopped;
         Ok(Response::new(StopCotisResponse {
@@ -308,7 +355,7 @@ impl CotisService for OcadServiceImpl {
             )));
         }
         self.runtime
-            .set_frozen(&cotis_id, entry.pid, true)
+            .set_frozen(&cotis_id, entry.pid, entry.pidfd.as_ref(), true)
             .map_err(Status::internal)?;
         entry.state = CotisState::Frozen;
         Ok(Response::new(FreezeCotisResponse {
@@ -337,7 +384,7 @@ impl CotisService for OcadServiceImpl {
             )));
         }
         self.runtime
-            .set_frozen(&cotis_id, entry.pid, false)
+            .set_frozen(&cotis_id, entry.pid, entry.pidfd.as_ref(), false)
             .map_err(Status::internal)?;
         entry.state = CotisState::Running;
         Ok(Response::new(ThawCotisResponse {
@@ -366,6 +413,8 @@ impl CotisService for OcadServiceImpl {
             )));
         }
         map.remove(&cotis_id);
+        drop(map);
+        self.runtime.revoke_debug_sessions_for(&cotis_id);
         self.runtime.cleanup_disk_artifacts(&cotis_id);
         Ok(Response::new(FreeCotisResponse { removed: true }))
     }
@@ -451,11 +500,7 @@ impl CotisService for OcadServiceImpl {
         let Some(limits) = req.updated_limits else {
             return Err(Status::invalid_argument("missing updated_limits"));
         };
-        if limits.memory_max_bytes == 0 || limits.pids_max == 0 {
-            return Err(Status::invalid_argument(
-                "updated memory_max_bytes and pids_max must be positive",
-            ));
-        }
+        validate_resource_limits(&limits).map_err(|e| Status::invalid_argument(e.to_string()))?;
 
         let mut map = self
             .runtime
@@ -519,7 +564,7 @@ impl CotisService for OcadServiceImpl {
         let expires_unix_ms = now.saturating_add(u64::from(req.ttl_seconds).saturating_mul(1000));
         let session = DebugSession {
             debug_cotis_id: debug_id.clone(),
-            target_cotis_id: req.target_cotis_id,
+            target_cotis_id: req.target_cotis_id.clone(),
             debug_image_ref: req.debug_image_ref,
             expires_unix_ms,
         };
@@ -530,23 +575,63 @@ impl CotisService for OcadServiceImpl {
                 .debug_sessions
                 .lock()
                 .map_err(|e| Status::internal(e.to_string()))?;
-            sessions.insert(debug_id.clone(), session);
-        }
+            let mut reapers = self
+                .runtime
+                .debug_reapers
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
 
-        // Enforce strict automatic TTL revocation scoped to this exact session expiration.
-        let sessions_ref = Arc::clone(&self.runtime.debug_sessions);
-        let expired_id = debug_id.clone();
-        let ttl = Duration::from_secs(u64::from(req.ttl_seconds));
-        tokio::spawn(async move {
-            tokio::time::sleep(ttl).await;
-            if let Ok(mut guard) = sessions_ref.lock()
-                && guard
-                    .get(&expired_id)
-                    .is_some_and(|s| s.expires_unix_ms == expires_unix_ms)
-            {
-                guard.remove(&expired_id);
+            // Purge any already-expired debug sessions before enforcing caps.
+            let expired: Vec<String> = sessions
+                .iter()
+                .filter(|(_, s)| s.expires_unix_ms <= now)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for id in expired {
+                sessions.remove(&id);
+                if let Some(handle) = reapers.remove(&id) {
+                    handle.abort();
+                }
             }
-        });
+
+            if sessions.len() >= MAX_ACTIVE_DEBUG_SESSIONS {
+                return Err(Status::resource_exhausted(
+                    "maximum active debug sessions reached",
+                ));
+            }
+            let per_cotis = sessions
+                .values()
+                .filter(|s| s.target_cotis_id == req.target_cotis_id)
+                .count();
+            if per_cotis >= MAX_DEBUG_SESSIONS_PER_COTIS {
+                return Err(Status::resource_exhausted(format!(
+                    "maximum debug sessions reached for Cotis '{}'",
+                    req.target_cotis_id
+                )));
+            }
+
+            sessions.insert(debug_id.clone(), session);
+
+            // Enforce strict automatic TTL revocation scoped to this exact session expiration.
+            let sessions_ref = Arc::clone(&self.runtime.debug_sessions);
+            let reapers_ref = Arc::clone(&self.runtime.debug_reapers);
+            let expired_id = debug_id.clone();
+            let ttl = Duration::from_secs(u64::from(req.ttl_seconds));
+            let handle = tokio::spawn(async move {
+                tokio::time::sleep(ttl).await;
+                if let Ok(mut guard) = sessions_ref.lock()
+                    && guard
+                        .get(&expired_id)
+                        .is_some_and(|s| s.expires_unix_ms == expires_unix_ms)
+                {
+                    guard.remove(&expired_id);
+                    if let Ok(mut rguard) = reapers_ref.lock() {
+                        rguard.remove(&expired_id);
+                    }
+                }
+            });
+            reapers.insert(debug_id.clone(), handle);
+        }
 
         Ok(Response::new(AttachDebugCotisResponse {
             debug_cotis_id: debug_id,

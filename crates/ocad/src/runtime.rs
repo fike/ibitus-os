@@ -3,19 +3,28 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use quatiara::v0::{CotisRecord, CotisSpec, CotisState, PrivateMount, ResourceLimits, SpiffeId};
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use tecus::SagaRunner;
 use tracing::warn;
 
+use crate::policy::{validate_cotis_spec, validate_resource_limits};
 use crate::trampoline::{TrampolineBindMount, TrampolineConfig};
+
+/// Maximum size of a workload `output.log` before single-generation rotation to `output.log.1`.
+pub const MAX_WORKLOAD_LOG_BYTES: u64 = 1024 * 1024;
+
+static META_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Runtime bookkeeping for a single allocated Workload Cotis.
 pub struct ManagedWorkload {
@@ -25,6 +34,8 @@ pub struct ManagedWorkload {
     pub state: CotisState,
     /// Host PID when `Running` or `Frozen`.
     pub pid: Option<u32>,
+    /// Race-free `pidfd` referencing the running workload process (avoids PID-reuse signaling).
+    pub pidfd: Option<OwnedFd>,
     /// Handle to direct child process spawned by `ocad`.
     pub child: Option<Child>,
     /// True while an async allocate/start/stop lifecycle transition is in progress.
@@ -192,6 +203,7 @@ impl PersistedCotisMeta {
             spec,
             state: CotisState::Stopped,
             pid: None,
+            pidfd: None,
             child: None,
             starting: false,
             created_unix_ms: self.created_unix_ms,
@@ -199,7 +211,34 @@ impl PersistedCotisMeta {
     }
 }
 
-fn load_persisted_workloads(cotes_dir: &Path) -> HashMap<String, ManagedWorkload> {
+fn reconcile_orphan_workloads(cgroup_root: &Path) {
+    let workloads_dir = cgroup_root.join("workloads");
+    let Ok(entries) = fs::read_dir(&workloads_dir) else {
+        return;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let kill_file = entry.path().join("cgroup.kill");
+        if kill_file.exists() {
+            let _ = fs::write(&kill_file, "1\n");
+        }
+    }
+}
+
+fn load_persisted_workloads(
+    cotes_dir: &Path,
+    cgroup_root: &Path,
+) -> HashMap<String, ManagedWorkload> {
+    reconcile_orphan_workloads(cgroup_root);
+
     let mut restored = HashMap::new();
     let Ok(entries) = fs::read_dir(cotes_dir) else {
         return restored;
@@ -242,7 +281,16 @@ fn load_persisted_workloads(cotes_dir: &Path) -> HashMap<String, ManagedWorkload
             );
             continue;
         }
-        restored.insert(dir_name, meta.into_workload());
+        let workload = meta.into_workload();
+        if let Err(err) = validate_cotis_spec(&workload.spec) {
+            warn!(
+                cotis_id = %dir_name,
+                error = %err,
+                "ignoring persisted Cotis meta.json failing policy validation"
+            );
+            continue;
+        }
+        restored.insert(dir_name, workload);
     }
     restored
 }
@@ -265,6 +313,8 @@ pub struct OcadRuntime {
     pub workloads: Arc<Mutex<HashMap<String, ManagedWorkload>>>,
     /// Ephemeral debug sessions indexed by `debug_cotis_id`.
     pub debug_sessions: Arc<Mutex<HashMap<String, DebugSession>>>,
+    /// Tokio reaper task handles for active debug sessions (aborted on early revocation).
+    pub debug_reapers: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
 }
 
 impl OcadRuntime {
@@ -278,28 +328,31 @@ impl OcadRuntime {
         saga_runner: SagaRunner,
     ) -> Result<Self, String> {
         let state_dir = state_dir.into();
+        let cgroup_root = cgroup_root.into();
         let cotes_dir = state_dir.join("cotes");
         fs::create_dir_all(&cotes_dir).map_err(|e| e.to_string())?;
-        let restored = load_persisted_workloads(&cotes_dir);
+        let restored = load_persisted_workloads(&cotes_dir, &cgroup_root);
         Ok(Self {
             state_dir,
-            cgroup_root: cgroup_root.into(),
+            cgroup_root,
             trampoline_bin,
             isolate_namespaces,
             audit_log_path,
             saga_runner,
             workloads: Arc::new(Mutex::new(restored)),
             debug_sessions: Arc::new(Mutex::new(HashMap::new())),
+            debug_reapers: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    /// Reconciles child liveness in `ManagedWorkload` via `try_wait` and `/proc/<pid>`.
+    /// Reconciles child liveness in `ManagedWorkload` via `try_wait`.
     pub fn refresh_liveness(entry: &mut ManagedWorkload) {
         if let Some(child) = entry.child.as_mut()
             && let Ok(Some(status)) = child.try_wait()
         {
             entry.child = None;
             entry.pid = None;
+            entry.pidfd = None;
             entry.state = if status.success() {
                 CotisState::Stopped
             } else {
@@ -314,12 +367,22 @@ impl OcadRuntime {
         self.cgroup_root.join("workloads").join(cotis_id)
     }
 
-    /// Provisions or updates `memory.max`, `pids.max`, and `cpu.max` on the workload cgroup fail-closed.
+    /// Atomically kills all processes inside `<cgroup_root>/workloads/<cotis_id>` via `cgroup.kill`
+    /// when the control file exists.
+    pub fn kill_workload_cgroup(&self, cotis_id: &str) {
+        let kill_file = self.workload_cgroup_dir(cotis_id).join("cgroup.kill");
+        if kill_file.exists() {
+            let _ = fs::write(&kill_file, "1\n");
+        }
+    }
+
+    /// Provisions or updates `memory.max`, `pids.max`, `cpu.max`, and `io.weight` fail-closed.
     pub fn apply_cgroup_limits(
         &self,
         cotis_id: &str,
         limits: &ResourceLimits,
     ) -> Result<PathBuf, String> {
+        validate_resource_limits(limits).map_err(|e| e.to_string())?;
         let workloads_parent = self.cgroup_root.join("workloads");
         if !workloads_parent.exists() {
             return Err(format!(
@@ -344,6 +407,16 @@ impl OcadRuntime {
             )
             .map_err(|e| format!("write cpu.max '{}': {e}", dir.display()))?;
         }
+        if limits.io_weight > 0 {
+            match fs::write(
+                dir.join("io.weight"),
+                format!("default {}\n", limits.io_weight),
+            ) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::Unsupported => {}
+                Err(err) => return Err(format!("write io.weight '{}': {err}", dir.display())),
+            }
+        }
         Ok(dir)
     }
 
@@ -354,21 +427,33 @@ impl OcadRuntime {
         let meta = PersistedCotisMeta::from_spec(spec, created_unix_ms);
         let bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
         let final_path = dir.join("meta.json");
-        let tmp_path = dir.join("meta.json.tmp");
-        {
+        let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!("meta.json.tmp.{}.{seq}", std::process::id()));
+        let write_res = (|| -> Result<(), String> {
             let mut file = OpenOptions::new()
-                .create(true)
+                .create_new(true)
                 .write(true)
-                .truncate(true)
+                .mode(0o640)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&tmp_path)
                 .map_err(|e| e.to_string())?;
             file.write_all(&bytes).map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
-        fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())
+        if let Err(err) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.to_string());
+        }
+        Ok(())
     }
 
-    /// Spawns a Tier 1 isolated workload via `--cotis-trampoline --config-stdin` with an empty pre-isolation env.
+    /// Spawns a Tier 1 isolated workload via `--cotis-trampoline --config-stdin` with an empty
+    /// pre-isolation env and bounded rotated pipe logging for `stdout`/`stderr`.
     pub fn spawn_tier1_workload(&self, spec: &CotisSpec) -> Result<Child, String> {
         let limits = spec
             .limits
@@ -376,17 +461,38 @@ impl OcadRuntime {
             .ok_or_else(|| "missing ResourceLimits for Tier 1 workload".to_owned())?;
         let cg_dir = self.apply_cgroup_limits(&spec.cotis_id, limits)?;
 
+        let cleanup_cg = |rt: &Self, id: &str, dir: &Path| {
+            rt.kill_workload_cgroup(id);
+            if rt.cgroup_root != Path::new("/sys/fs/cgroup") {
+                let _ = fs::remove_dir_all(dir);
+            } else {
+                let _ = fs::remove_dir(dir);
+            }
+        };
+
         let cotis_dir = self.state_dir.join("cotes").join(&spec.cotis_id);
-        fs::create_dir_all(&cotis_dir).map_err(|e| e.to_string())?;
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(cotis_dir.join("output.log"))
-            .map_err(|e| format!("open workload log: {e}"))?;
-        let stderr_file = log_file.try_clone().map_err(|e| e.to_string())?;
+        if let Err(err) = fs::create_dir_all(&cotis_dir) {
+            cleanup_cg(self, &spec.cotis_id, &cg_dir);
+            return Err(err.to_string());
+        }
+
+        let (log_reader, log_writer) = match std::io::pipe() {
+            Ok(pair) => pair,
+            Err(err) => {
+                cleanup_cg(self, &spec.cotis_id, &cg_dir);
+                return Err(format!("create workload log pipe: {err}"));
+            }
+        };
+        let log_writer_err = match log_writer.try_clone() {
+            Ok(cloned) => cloned,
+            Err(err) => {
+                cleanup_cg(self, &spec.cotis_id, &cg_dir);
+                return Err(format!("clone workload log pipe: {err}"));
+            }
+        };
 
         let cfg = TrampolineConfig {
-            cgroup_dir: Some(cg_dir),
+            cgroup_dir: Some(cg_dir.clone()),
             rootfs_dir: Some(cotis_dir.join("rootfs")),
             isolate_namespaces: self.isolate_namespaces,
             use_user_namespace: false,
@@ -408,36 +514,63 @@ impl OcadRuntime {
                 .collect::<BTreeMap<_, _>>(),
             command: spec.command.clone(),
         };
-        let cfg_bytes =
-            serde_json::to_vec(&cfg).map_err(|e| format!("serialize trampoline config: {e}"))?;
+        let cfg_bytes = match serde_json::to_vec(&cfg) {
+            Ok(b) => b,
+            Err(err) => {
+                cleanup_cg(self, &spec.cotis_id, &cg_dir);
+                return Err(format!("serialize trampoline config: {err}"));
+            }
+        };
 
         let mut cmd = Command::new(&self.trampoline_bin);
         cmd.arg("--cotis-trampoline")
             .arg("--config-stdin")
             .env_clear()
             .stdin(Stdio::piped())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(stderr_file));
+            .stdout(Stdio::from(log_writer))
+            .stderr(Stdio::from(log_writer_err));
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("spawn tier1 workload: {e}"))?;
+        let mut child = match cmd.spawn() {
+            Ok(ch) => ch,
+            Err(err) => {
+                cleanup_cg(self, &spec.cotis_id, &cg_dir);
+                return Err(format!("spawn tier1 workload: {err}"));
+            }
+        };
+        // Drop parent copies of the pipe write ends immediately so EOF arrives when the child exits.
+        drop(cmd);
+
+        let log_path = cotis_dir.join("output.log");
+        std::thread::spawn(move || {
+            drain_bounded_log(log_reader, &log_path, MAX_WORKLOAD_LOG_BYTES);
+        });
+
         if let Some(mut stdin_pipe) = child.stdin.take() {
             if let Err(err) = stdin_pipe.write_all(&cfg_bytes) {
+                self.kill_workload_cgroup(&spec.cotis_id);
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = fs::remove_dir(&cg_dir);
                 return Err(format!("write trampoline config to stdin: {err}"));
             }
         } else {
+            self.kill_workload_cgroup(&spec.cotis_id);
             let _ = child.kill();
             let _ = child.wait();
+            let _ = fs::remove_dir(&cg_dir);
             return Err("missing piped stdin on tier1 trampoline child".to_owned());
         }
         Ok(child)
     }
 
-    /// Freezes or thaws a running Tier 1 workload using cgroup v2 `cgroup.freeze` (or signal fallback).
-    pub fn set_frozen(&self, cotis_id: &str, pid: Option<u32>, frozen: bool) -> Result<(), String> {
+    /// Freezes or thaws a running Tier 1 workload using cgroup v2 `cgroup.freeze` (or `pidfd`/signal fallback).
+    pub fn set_frozen(
+        &self,
+        cotis_id: &str,
+        pid: Option<u32>,
+        pidfd: Option<&OwnedFd>,
+        frozen: bool,
+    ) -> Result<(), String> {
         let freeze_path = self.workload_cgroup_dir(cotis_id).join("cgroup.freeze");
         if freeze_path.exists() {
             let val = if frozen { "1\n" } else { "0\n" };
@@ -445,29 +578,36 @@ impl OcadRuntime {
                 return Ok(());
             }
         }
+        let sig = if frozen { Signal::STOP } else { Signal::CONT };
+        if let Some(fd) = pidfd {
+            return pidfd_send_signal(fd, sig).map_err(|e| e.to_string());
+        }
         if let Some(raw_pid) = pid {
-            let sig = if frozen { Signal::STOP } else { Signal::CONT };
             send_signal(raw_pid, sig)?;
         }
         Ok(())
     }
 
-    /// Terminates a running/frozen workload gracefully via `SIGTERM`, waiting asynchronously up to
-    /// `grace_seconds` (capped at 60s) without holding shared locks, then enforcing `cgroup.kill`
-    /// and `SIGKILL` + non-blocking child reaping.
+    /// Terminates a running/frozen workload gracefully via `SIGTERM` (preferring `pidfd`), waiting
+    /// asynchronously up to `grace_seconds` (capped at 60s), then enforcing `cgroup.kill`,
+    /// `SIGKILL`, and non-blocking child reaping.
     pub async fn stop_workload_async(
         &self,
         cotis_id: &str,
         pid: Option<u32>,
+        pidfd: Option<OwnedFd>,
         mut child: Option<Child>,
         grace_seconds: u32,
     ) -> Result<(), String> {
-        if let Some(raw_pid) = pid {
+        if let Some(ref fd) = pidfd {
+            let _ = pidfd_send_signal(fd, Signal::TERM);
+        } else if let Some(raw_pid) = pid {
             let _ = send_signal(raw_pid, Signal::TERM);
         }
         if grace_seconds > 0 && (child.is_some() || pid.is_some()) {
-            let deadline =
-                tokio::time::Instant::now() + Duration::from_secs(u64::from(grace_seconds.min(60)));
+            let now = tokio::time::Instant::now();
+            let grace = Duration::from_secs(u64::from(grace_seconds.min(60)));
+            let deadline = now.checked_add(grace).unwrap_or(now);
             loop {
                 if let Some(ch) = child.as_mut() {
                     match ch.try_wait() {
@@ -488,15 +628,34 @@ impl OcadRuntime {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
-        let kill_file = self.workload_cgroup_dir(cotis_id).join("cgroup.kill");
-        if kill_file.exists() {
-            let _ = fs::write(&kill_file, "1\n");
-        }
+        self.kill_workload_cgroup(cotis_id);
         if let Some(mut ch) = child.take() {
             let _ = ch.kill();
             let _ = tokio::task::spawn_blocking(move || ch.wait()).await;
         }
         Ok(())
+    }
+
+    /// Immediately revokes all ephemeral debug sessions attached to `cotis_id` and aborts their timers.
+    pub fn revoke_debug_sessions_for(&self, cotis_id: &str) {
+        let Ok(mut sessions) = self.debug_sessions.lock() else {
+            return;
+        };
+        let to_remove: Vec<String> = sessions
+            .iter()
+            .filter(|(_, s)| s.target_cotis_id == cotis_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in &to_remove {
+            sessions.remove(id);
+        }
+        if let Ok(mut reapers) = self.debug_reapers.lock() {
+            for id in &to_remove {
+                if let Some(handle) = reapers.remove(id) {
+                    handle.abort();
+                }
+            }
+        }
     }
 
     /// Cleans up on-disk metadata and workload cgroup directory after freeing a stopped Cotis.
@@ -506,6 +665,72 @@ impl OcadRuntime {
         let cg = self.workload_cgroup_dir(cotis_id);
         let _ = fs::remove_dir(cg);
     }
+}
+
+/// Opens a non-blocking `pidfd` for `pid` when supported by the host kernel.
+#[must_use]
+pub fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+    let raw = i32::try_from(pid).ok()?;
+    let p = Pid::from_raw(raw)?;
+    pidfd_open(p, PidfdFlags::NONBLOCK).ok()
+}
+
+/// Copies bytes from `reader` into `log_path`, rotating once to `<log_path>.1` so each file stays
+/// `<= max_bytes` (total disk usage `<= 2 * max_bytes`).
+pub fn drain_bounded_log(mut reader: impl Read, log_path: &Path, max_bytes: u64) {
+    if max_bytes == 0 {
+        return;
+    }
+    let backup_path = log_path.with_extension("log.1");
+    let open_log = |truncate: bool| {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(!truncate)
+            .truncate(truncate)
+            .mode(0o640)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(log_path)
+            .ok()
+    };
+
+    let mut cur_len = fs::metadata(log_path).map(|m| m.len()).unwrap_or(0);
+    let mut file = match open_log(false) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let mut remaining = buf.get(..n).unwrap_or(&[]);
+        while !remaining.is_empty() {
+            if cur_len >= max_bytes {
+                drop(file);
+                let _ = fs::rename(log_path, &backup_path);
+                file = match open_log(true) {
+                    Some(f) => f,
+                    None => return,
+                };
+                cur_len = 0;
+            }
+            let avail_u64 = max_bytes.saturating_sub(cur_len);
+            let avail = usize::try_from(avail_u64).unwrap_or(remaining.len()).max(1);
+            let take = remaining.len().min(avail);
+            let chunk = remaining.get(..take).unwrap_or(&[]);
+            if file.write_all(chunk).is_err() {
+                return;
+            }
+            cur_len = cur_len.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
+            remaining = remaining.get(take..).unwrap_or(&[]);
+        }
+    }
+    let _ = file.sync_data();
 }
 
 fn send_signal(pid: u32, sig: Signal) -> Result<(), String> {
@@ -561,14 +786,18 @@ mod tests {
             fs::read_to_string(wl_cg.join("cpu.max")).unwrap(),
             "50000 100000\n"
         );
+        assert_eq!(
+            fs::read_to_string(wl_cg.join("io.weight")).unwrap(),
+            "default 100\n"
+        );
 
         fs::write(wl_cg.join("cgroup.freeze"), "0\n").unwrap();
-        rt.set_frozen("app-cg", None, true).unwrap();
+        rt.set_frozen("app-cg", None, None, true).unwrap();
         assert_eq!(
             fs::read_to_string(wl_cg.join("cgroup.freeze")).unwrap(),
             "1\n"
         );
-        rt.set_frozen("app-cg", None, false).unwrap();
+        rt.set_frozen("app-cg", None, None, false).unwrap();
         assert_eq!(
             fs::read_to_string(wl_cg.join("cgroup.freeze")).unwrap(),
             "0\n"
@@ -579,5 +808,35 @@ mod tests {
         fs::write(&log_dir, "line\n").unwrap();
         rt.cleanup_disk_artifacts("app-cg");
         assert!(!log_dir.exists());
+
+        // Bounded log drainer rotates once and keeps total <= 2 * max_bytes.
+        let rotate_log = dir.path().join("rotate/output.log");
+        fs::create_dir_all(rotate_log.parent().unwrap()).unwrap();
+        let data = vec![b'A'; 250];
+        drain_bounded_log(std::io::Cursor::new(&data), &rotate_log, 100);
+        let cur_len = fs::metadata(&rotate_log).unwrap().len();
+        let bak_len = fs::metadata(rotate_log.with_extension("log.1"))
+            .unwrap()
+            .len();
+        assert!(cur_len <= 100 && bak_len <= 100);
+        assert_eq!(cur_len + bak_len, 150);
+
+        // Failed spawn cleans up leaked workload cgroup directory.
+        let bad_rt = OcadRuntime::new(
+            dir.path(),
+            &cg_root,
+            PathBuf::from("/nonexistent/ocad-trampoline"),
+            false,
+            None,
+            SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+        )
+        .unwrap();
+        let bad_spec = CotisSpec {
+            cotis_id: "leak-check".to_owned(),
+            limits: Some(limits),
+            ..Default::default()
+        };
+        assert!(bad_rt.spawn_tier1_workload(&bad_spec).is_err());
+        assert!(!bad_rt.workload_cgroup_dir("leak-check").exists());
     }
 }
