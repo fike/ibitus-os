@@ -14,13 +14,14 @@ PROTOCOL="ssh"
 MODE="dry-run"
 ALLOW_DIRTY=0
 ENFORCE_ADMINS=0
+CI_PLANE="gha"
 
-# Ordered strictly so downstream CI checkouts (fike/quatiara in ibitus-os & boasaba) succeed immediately.
+# Ordered strictly so downstream repositories exist before dependent builds/mirrors.
 REPOS=("quatiara" "ibitus-os" "monangar" "boasaba")
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [--dry-run] [--execute] [--owner OWNER] [--workspace-root DIR] [--protocol ssh|https] [--allow-dirty] [--enforce-admins]
+Usage: $(basename "$0") [--dry-run] [--execute] [--owner OWNER] [--workspace-root DIR] [--protocol ssh|https] [--ci-plane gha|sumex] [--allow-dirty] [--enforce-admins]
 
 Options:
   --dry-run             Print pre-flight results and exact GitHub API/git commands (default).
@@ -28,6 +29,7 @@ Options:
   --owner OWNER         GitHub user or organization owner (default: ${OWNER}).
   --workspace-root DIR  Directory containing quatiara, ibitus-os, monangar, boasaba (default: ${WORKSPACE_ROOT}).
   --protocol PROTO      Git remote protocol: ssh or https (default: ${PROTOCOL}).
+  --ci-plane PLANE      Required CI check plane: gha (default) or sumex (Sumex CI + gh-pages branch).
   --allow-dirty         Allow dirty working trees during --dry-run inspection (rejected with --execute).
   --enforce-admins      Also enforce branch protection rules on repository administrators.
   -h, --help            Show this help message.
@@ -66,6 +68,14 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       PROTOCOL="$2"
+      shift 2
+      ;;
+    --ci-plane)
+      if [[ $# -lt 2 || ( "$2" != "gha" && "$2" != "sumex" ) ]]; then
+        echo "ERROR: --ci-plane must be 'gha' or 'sumex'" >&2
+        exit 2
+      fi
+      CI_PLANE="$2"
       shift 2
       ;;
     --allow-dirty)
@@ -125,11 +135,11 @@ repo_remote_url() {
 repo_metadata_json() {
   local repo="$1"
   local op="$2"
-  python3 - "$repo" "$OWNER" "$ENFORCE_ADMINS" "$op" <<'PY'
+  python3 - "$repo" "$OWNER" "$ENFORCE_ADMINS" "$CI_PLANE" "$op" <<'PY'
 import json
 import sys
 
-repo, owner, enforce_admins_raw, op = sys.argv[1:5]
+repo, owner, enforce_admins_raw, ci_plane, op = sys.argv[1:6]
 enforce_admins = enforce_admins_raw == "1"
 
 meta = {
@@ -175,10 +185,11 @@ elif op == "settings":
 elif op == "topics":
     print(json.dumps({"names": meta["topics"]}))
 elif op == "protection":
+    ci_check = "Sumex CI" if ci_plane == "sumex" else meta["ci_context"]
     print(json.dumps({
         "required_status_checks": {
             "strict": True,
-            "contexts": [meta["ci_context"], "Verify DCO Signed-off-by"],
+            "contexts": [ci_check, "Verify DCO Signed-off-by"],
         },
         "enforce_admins": enforce_admins,
         "required_pull_request_reviews": {
@@ -200,9 +211,15 @@ elif op == "secret_scanning":
         }
     }))
 elif op == "pages":
-    print(json.dumps({
-        "build_type": "workflow"
-    }))
+    if ci_plane == "sumex":
+        print(json.dumps({
+            "build_type": "legacy",
+            "source": {"branch": "gh-pages", "path": "/"},
+        }))
+    else:
+        print(json.dumps({
+            "build_type": "workflow"
+        }))
 else:
     raise SystemExit(f"unknown op: {op}")
 PY
@@ -253,16 +270,14 @@ verify_repo_preflight() {
     "GOVERNANCE.md"
     "CODE_OF_CONDUCT.md"
     "CONTRIBUTING.md"
+    ".sumex/pipeline.ts"
     ".github/CODEOWNERS"
     ".github/dependabot.yml"
-    ".github/workflows/ci.yml"
-    ".github/workflows/codeql.yml"
     ".github/workflows/dco.yml"
     ".github/workflows/scorecard.yml"
-    ".github/workflows/release.yml"
   )
   if [[ "$repo" == "ibitus-os" ]]; then
-    required_files+=(".github/workflows/docs.yml" "PRODUCT.md" "DESIGN.md")
+    required_files+=("PRODUCT.md" "DESIGN.md")
   fi
   if [[ "$repo" != "monangar" ]]; then
     required_files+=("deny.toml")
@@ -301,7 +316,11 @@ for idx in "${!REPOS[@]}"; do
     echo "[dry-run] Would enable vulnerability-alerts, automated-security-fixes, private-vulnerability-reporting, and secret scanning push protection"
     echo "[dry-run] Would apply main branch protection: $(repo_metadata_json "$repo" protection)"
     if [[ "$repo" == "ibitus-os" ]]; then
-      echo "[dry-run] Would trigger workflow docs.yml and enable GitHub Pages (build_type=workflow)"
+      if [[ "$CI_PLANE" == "sumex" ]]; then
+        echo "[dry-run] Would configure GitHub Pages from branch gh-pages (published by Sumex post_merge)"
+      else
+        echo "[dry-run] Would trigger workflow docs.yml and enable GitHub Pages (build_type=workflow)"
+      fi
     fi
     continue
   fi
@@ -332,12 +351,14 @@ for idx in "${!REPOS[@]}"; do
     gh api -X PUT "/repos/${OWNER}/${repo}/branches/main/protection" --input - >/dev/null
 
   if [[ "$repo" == "ibitus-os" ]]; then
-    gh workflow run docs.yml --repo "${OWNER}/${repo}" || true
+    if [[ "$CI_PLANE" != "sumex" ]]; then
+      gh workflow run docs.yml --repo "${OWNER}/${repo}" || true
+    fi
     repo_metadata_json "$repo" pages | \
       gh api -X POST "/repos/${OWNER}/${repo}/pages" --input - >/dev/null || \
       repo_metadata_json "$repo" pages | \
       gh api -X PUT "/repos/${OWNER}/${repo}/pages" --input - >/dev/null || \
-      echo "[warn] Verify GitHub Pages workflow deployment activation for docs.yml" >&2
+      echo "[warn] Verify GitHub Pages deployment activation (${CI_PLANE})" >&2
   fi
 done
 
