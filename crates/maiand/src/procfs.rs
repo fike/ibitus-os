@@ -235,13 +235,30 @@ fn resolve_confined_cgroup_dir(
                 if !meta.file_type().is_dir() {
                     return Ok(None);
                 }
-                let canon =
-                    fs::canonicalize(&cur).map_err(|e| InspectIoError::Io(e.to_string()))?;
+                let canon = match fs::canonicalize(&cur) {
+                    Ok(c) => c,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(err) => return Err(InspectIoError::Io(err.to_string())),
+                };
                 if !canon.starts_with(&canon_root) {
                     return Err(InspectIoError::UnsafePath((*seg).to_owned()));
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(None);
+            }
             Err(err) => return Err(InspectIoError::Io(err.to_string())),
         }
     }
@@ -344,5 +361,28 @@ mod tests {
         std::os::unix::fs::symlink(&outside_secret, sym_stat_cg.join("memory.current")).unwrap();
         let sym_stats = read_cgroup_stats(&cg_root, "symstat").unwrap();
         assert_eq!(sym_stats.memory_current_bytes, 0);
+    }
+
+    #[test]
+    fn skips_inaccessible_sibling_cgroup_subtree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let cg_root = dir.path().join("cgroup");
+        let workloads_dir = cg_root.join("workloads");
+        let oq_cg = cg_root.join("system/oquenad");
+        fs::create_dir_all(&workloads_dir).unwrap();
+        fs::create_dir_all(&oq_cg).unwrap();
+        fs::write(oq_cg.join("memory.current"), "2048\n").unwrap();
+
+        if rustix::process::geteuid().as_raw() != 0 {
+            fs::set_permissions(&workloads_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let res = read_cgroup_stats(&cg_root, "oquenad");
+        if rustix::process::geteuid().as_raw() != 0 {
+            fs::set_permissions(&workloads_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let stats = res.unwrap();
+        assert_eq!(stats.memory_current_bytes, 2048);
     }
 }
