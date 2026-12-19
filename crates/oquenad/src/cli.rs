@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! CLI configuration parsing, `SIGHUP` certificate reload, and startup orchestration for `oquenad`.
+//! CLI configuration parsing, `SIGHUP` certificate/CA reload, and startup orchestration for `oquenad`.
 
 use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
@@ -11,11 +11,12 @@ use ibitus_cotis_rt::{bind_secure_uds, parse_socket_mode, shutdown_signal};
 use tecus::{JsonlSagaStore, SagaRunner};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
+use zeroize::Zeroizing;
 
 use crate::backend::BackendEndpoints;
-use crate::server::{serve_tcp, serve_uds};
+use crate::server::{OquenadHandle, serve_tcp, serve_uds};
 use crate::service::{NodeState, TelemetryMode};
-use crate::tls::build_mtls_server_config_with_options;
+use crate::tls::{ReloadableTlsHandles, build_mtls_server_config_reloadable, load_certified_key};
 
 /// Command-line flags for the `oquenad` API gateway System Cotis.
 #[derive(Debug, Parser)]
@@ -86,7 +87,13 @@ pub struct OquenadArgs {
     pub allow_host_reboot: bool,
 
     /// Restrict TLS 1.3 key exchange strictly to hybrid Post-Quantum ML-KEM groups (`X25519MLKEM768`, `SECP256R1MLKEM768`).
-    #[arg(long, default_value_t = false)]
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
     pub require_pq: bool,
 
     /// Hardened UDS permissions (`0600` or `0660`).
@@ -94,29 +101,85 @@ pub struct OquenadArgs {
     pub socket_mode: String,
 }
 
-/// Validates and starts `oquenad` listeners until `SIGTERM` or `SIGINT`, hot-reloading TLS on `SIGHUP`.
-pub async fn run_cli(args: OquenadArgs) -> Result<(), String> {
+async fn read_tls_materials(
+    ca_path: PathBuf,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+) -> Result<(Vec<u8>, Vec<u8>, Zeroizing<Vec<u8>>), String> {
+    tokio::task::spawn_blocking(move || {
+        let ca_pem = fs::read(&ca_path).map_err(|e| format!("read ca_cert: {e}"))?;
+        let cert_pem = fs::read(&cert_path).map_err(|e| format!("read server_cert: {e}"))?;
+        let key_pem =
+            Zeroizing::new(fs::read(&key_path).map_err(|e| format!("read server_key: {e}"))?);
+        Ok((ca_pem, cert_pem, key_pem))
+    })
+    .await
+    .map_err(|e| format!("TLS file read task failed: {e}"))?
+}
+
+pub(crate) async fn reload_tls_from_paths(
+    ca_path: &Path,
+    cert_path: &Path,
+    key_path: &Path,
+    handles: &ReloadableTlsHandles,
+) -> Result<(), String> {
+    let (ca_pem, cert_pem, key_pem) = read_tls_materials(
+        ca_path.to_path_buf(),
+        cert_path.to_path_buf(),
+        key_path.to_path_buf(),
+    )
+    .await?;
+
+    // Validate BOTH candidate server certificate/key and CA bundle before swapping either.
+    let next_key = Arc::new(
+        load_certified_key(&cert_pem, &key_pem)
+            .map_err(|e| format!("invalid server cert/key: {e}"))?,
+    );
+    let next_verifier = handles
+        .ca_verifier
+        .build_candidate(&ca_pem)
+        .map_err(|e| format!("invalid CA bundle: {e}"))?;
+
+    handles
+        .cert_resolver
+        .swap_certified_key(next_key)
+        .map_err(|e| e.to_string())?;
+    handles
+        .ca_verifier
+        .swap_verifier(next_verifier)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn start_listeners(
+    args: &OquenadArgs,
+) -> Result<(Vec<OquenadHandle>, ReloadableTlsHandles), String> {
     if args.uds.is_none() && args.listen.is_none() {
         return Err("at least one of --uds or --listen must be provided".to_owned());
     }
 
-    let ca_pem = fs::read(&args.ca_cert).map_err(|e| format!("read ca_cert: {e}"))?;
-    let cert_pem = fs::read(&args.server_cert).map_err(|e| format!("read server_cert: {e}"))?;
-    let key_pem = fs::read(&args.server_key).map_err(|e| format!("read server_key: {e}"))?;
+    let (ca_pem, cert_pem, key_pem) = read_tls_materials(
+        args.ca_cert.clone(),
+        args.server_cert.clone(),
+        args.server_key.clone(),
+    )
+    .await?;
 
-    let (tls_config, cert_resolver) =
-        build_mtls_server_config_with_options(&ca_pem, &cert_pem, &key_pem, args.require_pq)
+    let (tls_config, tls_handles) =
+        build_mtls_server_config_reloadable(&ca_pem, &cert_pem, &key_pem, args.require_pq)
             .map_err(|e| e.to_string())?;
+    drop(key_pem);
+
     let store = Arc::new(JsonlSagaStore::open(&args.wal_path).map_err(|e| e.to_string())?);
     let runner = SagaRunner::new(store);
     let backends = BackendEndpoints {
-        pisasud: args.pisasud_uds,
-        pisand: args.pisand_uds,
-        arond: args.arond_uds,
-        ocad: args.ocad_uds,
-        maiand: args.maiand_uds,
-        audit_log: args.audit_log,
-        power_request_path: args.power_request_path,
+        pisasud: args.pisasud_uds.clone(),
+        pisand: args.pisand_uds.clone(),
+        arond: args.arond_uds.clone(),
+        ocad: args.ocad_uds.clone(),
+        maiand: args.maiand_uds.clone(),
+        audit_log: args.audit_log.clone(),
+        power_request_path: args.power_request_path.clone(),
         allow_host_reboot: args.allow_host_reboot,
     };
     let state = Arc::new(
@@ -136,7 +199,11 @@ pub async fn run_cli(args: OquenadArgs) -> Result<(), String> {
             parse_socket_mode(&args.socket_mode).map_err(|e| e.to_string())?;
         let listener =
             bind_secure_uds(uds_path, sock_mode, parent_mode).map_err(|e| e.to_string())?;
-        handles.push(serve_uds(listener, tls_config.clone(), state.clone()));
+        handles.push(serve_uds(
+            listener,
+            Arc::clone(&tls_config),
+            Arc::clone(&state),
+        ));
     }
 
     if let Some(addr) = args.listen {
@@ -144,6 +211,22 @@ pub async fn run_cli(args: OquenadArgs) -> Result<(), String> {
         handles.push(serve_tcp(listener, tls_config, state).map_err(|e| e.to_string())?);
     }
 
+    Ok((handles, tls_handles))
+}
+
+/// Validates and starts `oquenad` listeners until `SIGTERM` or `SIGINT`, hot-reloading TLS
+/// certificates and the CA trust bundle on `SIGHUP`.
+pub async fn run_cli(args: OquenadArgs) -> Result<(), String> {
+    run_cli_with_shutdown(args, shutdown_signal()).await
+}
+
+pub(crate) async fn run_cli_with_shutdown<F>(args: OquenadArgs, shutdown: F) -> Result<(), String>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let (handles, tls_handles) = start_listeners(&args).await?;
+
+    let ca_path = args.ca_cert;
     let cert_path = args.server_cert;
     let key_path = args.server_key;
     let sighup_task = tokio::spawn(async move {
@@ -151,20 +234,13 @@ pub async fn run_cli(args: OquenadArgs) -> Result<(), String> {
             return;
         };
         while sig.recv().await.is_some() {
-            match (fs::read(&cert_path), fs::read(&key_path)) {
-                (Ok(next_cert), Ok(next_key)) => {
-                    match cert_resolver.reload_pem(&next_cert, &next_key) {
-                        Ok(()) => tracing::info!("reloaded oquenad TLS certificate on SIGHUP"),
-                        Err(err) => {
-                            tracing::warn!(error = %err, "rejected invalid SIGHUP TLS reload");
-                        }
-                    }
+            match reload_tls_from_paths(&ca_path, &cert_path, &key_path, &tls_handles).await {
+                Ok(()) => {
+                    tracing::info!("reloaded oquenad TLS certificate and CA bundle on SIGHUP")
                 }
-                (cert_res, key_res) => tracing::warn!(
-                    cert_ok = cert_res.is_ok(),
-                    key_ok = key_res.is_ok(),
-                    "failed reading TLS files during SIGHUP reload"
-                ),
+                Err(err) => {
+                    tracing::warn!(error = %err, "rejected invalid SIGHUP TLS reload");
+                }
             }
         }
     });
@@ -180,7 +256,7 @@ pub async fn run_cli(args: OquenadArgs) -> Result<(), String> {
         args.node_id, args.trust_domain
     );
 
-    shutdown_signal().await;
+    shutdown.await;
     sighup_task.abort();
     for handle in handles {
         handle.shutdown().await.map_err(|e| e.to_string())?;
@@ -190,11 +266,59 @@ pub async fn run_cli(args: OquenadArgs) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair};
+    use rustls::pki_types::{CertificateDer, UnixTime};
+    use rustls::server::danger::ClientCertVerifier;
+    use tempfile::tempdir;
+
     use super::*;
 
-    #[tokio::test]
-    async fn rejects_missing_listener_flags() {
-        let args = OquenadArgs::try_parse_from([
+    fn write_test_pki(dir: &Path, cn: &str) -> (PathBuf, PathBuf, PathBuf, rcgen::Certificate) {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.distinguished_name.push(DnType::CommonName, cn);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::from_params(&ca_params, &ca_key);
+
+        let srv_key = KeyPair::generate().unwrap();
+        let mut srv_params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        srv_params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
+
+        let mut cli_params = CertificateParams::new(vec!["client".to_owned()]).unwrap();
+        cli_params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ClientAuth);
+        let cli_key = KeyPair::generate().unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &issuer).unwrap();
+
+        let ca_path = dir.join(format!("{cn}-ca.pem"));
+        let cert_path = dir.join(format!("{cn}-srv.pem"));
+        let key_path = dir.join(format!("{cn}-srv.key"));
+        fs::write(&ca_path, ca_cert.pem()).unwrap();
+        fs::write(&cert_path, srv_cert.pem()).unwrap();
+        fs::write(&key_path, srv_key.serialize_pem()).unwrap();
+        (ca_path, cert_path, key_path, cli_cert)
+    }
+
+    #[test]
+    fn require_pq_defaults_true_and_accepts_explicit_values() {
+        let default_args = OquenadArgs::try_parse_from([
+            "oquenad",
+            "--ca-cert",
+            "/tmp/ca.pem",
+            "--server-cert",
+            "/tmp/srv.pem",
+            "--server-key",
+            "/tmp/srv.key",
+        ])
+        .unwrap();
+        assert!(default_args.require_pq);
+
+        let bare_flag = OquenadArgs::try_parse_from([
             "oquenad",
             "--ca-cert",
             "/tmp/ca.pem",
@@ -203,13 +327,195 @@ mod tests {
             "--server-key",
             "/tmp/srv.key",
             "--require-pq",
+        ])
+        .unwrap();
+        assert!(bare_flag.require_pq);
+
+        let disabled = OquenadArgs::try_parse_from([
+            "oquenad",
+            "--ca-cert",
+            "/tmp/ca.pem",
+            "--server-cert",
+            "/tmp/srv.pem",
+            "--server-key",
+            "/tmp/srv.key",
+            "--require-pq=false",
+        ])
+        .unwrap();
+        assert!(!disabled.require_pq);
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_listeners_missing_files_and_invalid_socket_mode() {
+        let args = OquenadArgs::try_parse_from([
+            "oquenad",
+            "--ca-cert",
+            "/tmp/ca.pem",
+            "--server-cert",
+            "/tmp/srv.pem",
+            "--server-key",
+            "/tmp/srv.key",
             "--socket-mode",
             "0660",
         ])
         .unwrap();
-        assert!(args.require_pq);
-        assert_eq!(args.socket_mode, "0660");
         let err = run_cli(args).await.unwrap_err();
         assert!(err.contains("at least one of --uds or --listen"));
+
+        let dir = tempdir().unwrap();
+        let missing = OquenadArgs::try_parse_from([
+            "oquenad",
+            "--listen",
+            "127.0.0.1:0",
+            "--ca-cert",
+            dir.path().join("nope-ca.pem").to_str().unwrap(),
+            "--server-cert",
+            dir.path().join("nope-srv.pem").to_str().unwrap(),
+            "--server-key",
+            dir.path().join("nope-srv.key").to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(
+            start_listeners(&missing)
+                .await
+                .unwrap_err()
+                .contains("read ca_cert")
+        );
+
+        let (ca, cert, key, _) = write_test_pki(dir.path(), "badmode");
+        let bad_mode = OquenadArgs::try_parse_from([
+            "oquenad",
+            "--uds",
+            dir.path().join("oquenad.sock").to_str().unwrap(),
+            "--ca-cert",
+            ca.to_str().unwrap(),
+            "--server-cert",
+            cert.to_str().unwrap(),
+            "--server-key",
+            key.to_str().unwrap(),
+            "--wal-path",
+            dir.path().join("wal.jsonl").to_str().unwrap(),
+            "--socket-mode",
+            "0777",
+        ])
+        .unwrap();
+        assert!(start_listeners(&bad_mode).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn starts_dual_listeners_and_atomically_reloads_cert_and_ca() {
+        let dir = tempdir().unwrap();
+        let (ca1, cert1, key1, cli1) = write_test_pki(dir.path(), "ca1");
+        let (ca2, cert2, key2, cli2) = write_test_pki(dir.path(), "ca2");
+        let uds = dir.path().join("run/oquenad.sock");
+        let wal = dir.path().join("tecus/oquenad.jsonl");
+
+        let args = OquenadArgs::try_parse_from([
+            "oquenad",
+            "--uds",
+            uds.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--ca-cert",
+            ca1.to_str().unwrap(),
+            "--server-cert",
+            cert1.to_str().unwrap(),
+            "--server-key",
+            key1.to_str().unwrap(),
+            "--wal-path",
+            wal.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        let (handles, tls_handles) = start_listeners(&args).await.unwrap();
+        assert_eq!(handles.len(), 2);
+
+        let cli1_der = CertificateDer::from(cli1.der().to_vec());
+        let cli2_der = CertificateDer::from(cli2.der().to_vec());
+        let now = UnixTime::now();
+        assert!(
+            tls_handles
+                .ca_verifier
+                .verify_client_cert(&cli1_der, &[], now)
+                .is_ok()
+        );
+
+        // Mismatched cert/key fails reload without changing active CA verifier.
+        assert!(
+            reload_tls_from_paths(&ca2, &cert2, &key1, &tls_handles)
+                .await
+                .unwrap_err()
+                .contains("invalid server cert/key")
+        );
+        assert!(
+            tls_handles
+                .ca_verifier
+                .verify_client_cert(&cli1_der, &[], now)
+                .is_ok()
+        );
+
+        // Invalid CA bundle fails reload without swapping server certificate or CA verifier.
+        let bad_ca = dir.path().join("empty-ca.pem");
+        fs::write(&bad_ca, b"").unwrap();
+        assert!(
+            reload_tls_from_paths(&bad_ca, &cert2, &key2, &tls_handles)
+                .await
+                .unwrap_err()
+                .contains("invalid CA bundle")
+        );
+        assert!(
+            tls_handles
+                .ca_verifier
+                .verify_client_cert(&cli1_der, &[], now)
+                .is_ok()
+        );
+
+        // Valid reload rotates both server certificate and CA bundle atomically.
+        reload_tls_from_paths(&ca2, &cert2, &key2, &tls_handles)
+            .await
+            .unwrap();
+        assert!(
+            tls_handles
+                .ca_verifier
+                .verify_client_cert(&cli1_der, &[], now)
+                .is_err()
+        );
+        assert!(
+            tls_handles
+                .ca_verifier
+                .verify_client_cert(&cli2_der, &[], now)
+                .is_ok()
+        );
+
+        for handle in handles {
+            handle.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn run_cli_with_shutdown_starts_and_exits_cleanly() {
+        let dir = tempdir().unwrap();
+        let (ca, cert, key, _) = write_test_pki(dir.path(), "runcli");
+        let wal = dir.path().join("tecus/runcli.jsonl");
+        let args = OquenadArgs::try_parse_from([
+            "oquenad",
+            "--listen",
+            "127.0.0.1:0",
+            "--ca-cert",
+            ca.to_str().unwrap(),
+            "--server-cert",
+            cert.to_str().unwrap(),
+            "--server-key",
+            key.to_str().unwrap(),
+            "--wal-path",
+            wal.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        run_cli_with_shutdown(args, async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        })
+        .await
+        .unwrap();
     }
 }

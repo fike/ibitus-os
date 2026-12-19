@@ -39,7 +39,8 @@ pub fn authorize_request(
 }
 
 /// Extracts the verified mTLS `PeerIdentity` and enforces exact trust-domain equality + `action`
-/// on `target` with explicit `RequestContext`, logging denials to `audit_log` under `flock(2)`.
+/// on `target` with explicit `RequestContext`, deriving roles strictly from the verified SPIFFE
+/// identity and logging denials to `audit_log` under `flock(2)`.
 pub fn authorize_request_with_context(
     evaluator: &PolicyEvaluator,
     extensions: &Extensions,
@@ -52,11 +53,7 @@ pub fn authorize_request_with_context(
         .get::<PeerIdentity>()
         .ok_or_else(|| Status::unauthenticated("missing verified SPIFFE mTLS peer identity"))?;
 
-    let target_td = match target {
-        TargetResource::Node { trust_domain, .. } | TargetResource::Cotis { trust_domain, .. } => {
-            trust_domain.as_str()
-        }
-    };
+    let target_td = target.trust_domain();
     if peer.spiffe_id.trust_domain() != target_td {
         let detail = format!(
             "cross-trust-domain SPIFFE principal '{}' denied for node trust domain '{target_td}'",
@@ -67,8 +64,11 @@ pub fn authorize_request_with_context(
     }
 
     let decision = evaluator
-        .authorize(&peer.spiffe_id, &peer.roles, action, target, ctx)
-        .map_err(|e| Status::internal(format!("authorization policy evaluation failed: {e}")))?;
+        .authorize_spiffe_principal(&peer.spiffe_id, action, target, ctx)
+        .map_err(|err| {
+            tracing::error!(error = %err, action = ?action, "Cedar authorization policy evaluation failed");
+            Status::internal("authorization policy evaluation failed")
+        })?;
 
     if !decision.allowed {
         let detail = format!(
@@ -82,7 +82,7 @@ pub fn authorize_request_with_context(
     Ok(peer.clone())
 }
 
-fn record_cedar_denial(
+pub(crate) fn record_cedar_denial(
     audit_log: Option<&Path>,
     target: &TargetResource,
     action: Action,
@@ -102,7 +102,18 @@ fn record_cedar_denial(
         allowed: false,
         detail,
     };
-    if let Ok(line) = serde_json::to_string(&rec) {
-        let _ = append_bounded_jsonl(path, &line, DEFAULT_AUDIT_LOG_MAX_BYTES);
+    match serde_json::to_string(&rec) {
+        Ok(line) => {
+            if let Err(err) = append_bounded_jsonl(path, &line, DEFAULT_AUDIT_LOG_MAX_BYTES) {
+                tracing::error!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed writing Cedar denial audit log entry"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed serializing Cedar denial audit log entry");
+        }
     }
 }

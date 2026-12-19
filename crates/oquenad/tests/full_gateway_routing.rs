@@ -26,10 +26,12 @@ use quatiara::v0::pisan_service_client::PisanServiceClient;
 use quatiara::v0::pisasu_service_client::PisasuServiceClient;
 use quatiara::v0::storage_service_client::StorageServiceClient;
 use quatiara::v0::{
-    AllocateCotisRequest, AttachDebugCotisRequest, CotisSpec, CotisTier, CreateVolumeRequest,
-    GenerateSupportBundleRequest, GetHealthRequest, GetSagaStatusRequest, GetSlotStatusRequest,
-    ListCotesRequest, ListInterfacesRequest, MintJwtSvidRequest, RebootRequest, ResourceLimits,
-    StreamLsmEventsRequest,
+    AllocateCotisRequest, AttachDebugCotisRequest, CommitUpdateRequest, CotisSpec, CotisTier,
+    CreateVolumeRequest, GenerateSupportBundleRequest, GetCotisRequest, GetDatapathStatsRequest,
+    GetHealthRequest, GetMeshStatusRequest, GetSagaStatusRequest, GetSlotStatusRequest,
+    GetStatePartitionStatusRequest, ListCotesRequest, ListImagesRequest, ListInterfacesRequest,
+    ListVolumesRequest, MintJwtSvidRequest, RebootRequest, ResourceLimits,
+    SpiffeId as ProtoSpiffeId, StartPacketCaptureRequest, StreamLsmEventsRequest,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -125,6 +127,30 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     ));
     let op_key = KeyPair::generate().unwrap();
     let op_cert = op_params.signed_by(&op_key, &issuer).unwrap();
+
+    let mut aud_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    aud_params
+        .extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ClientAuth);
+    aud_params.subject_alt_names.push(SanType::URI(
+        "spiffe://ibitus.internal/role/auditor/bob"
+            .try_into()
+            .unwrap(),
+    ));
+    let aud_key = KeyPair::generate().unwrap();
+    let aud_cert = aud_params.signed_by(&aud_key, &issuer).unwrap();
+
+    let mut upd_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    upd_params
+        .extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ClientAuth);
+    upd_params.subject_alt_names.push(SanType::URI(
+        "spiffe://ibitus.internal/role/updater/ci"
+            .try_into()
+            .unwrap(),
+    ));
+    let upd_key = KeyPair::generate().unwrap();
+    let upd_cert = upd_params.signed_by(&upd_key, &issuer).unwrap();
 
     let ca_path = pki.join("ca.pem");
     fs::write(&ca_path, ca_cert.pem()).unwrap();
@@ -249,7 +275,7 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
             SagaRunner::new(Arc::new(
                 JsonlSagaStore::open(state_dir.join("tecus/oquenad.jsonl")).unwrap(),
             )),
-            TelemetryMode::Synthetic,
+            TelemetryMode::Live,
             BackendEndpoints {
                 pisasud: Some(pisasu_uds),
                 pisand: Some(pisan_uds),
@@ -269,10 +295,24 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     let addr = h_gw.local_addr().unwrap().to_string();
 
     let ch = connect_mtls(
-        addr,
+        addr.clone(),
         ca_cert.pem().as_bytes(),
         op_cert.pem().as_bytes(),
         op_key.serialize_pem().as_bytes(),
+    )
+    .await;
+    let aud_ch = connect_mtls(
+        addr.clone(),
+        ca_cert.pem().as_bytes(),
+        aud_cert.pem().as_bytes(),
+        aud_key.serialize_pem().as_bytes(),
+    )
+    .await;
+    let upd_ch = connect_mtls(
+        addr,
+        ca_cert.pem().as_bytes(),
+        upd_cert.pem().as_bytes(),
+        upd_key.serialize_pem().as_bytes(),
     )
     .await;
 
@@ -380,6 +420,202 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
         1
     );
 
+    // AllocateCotis spec: None returns InvalidArgument (not PermissionDenied).
+    assert_eq!(
+        cotis
+            .allocate_cotis(AllocateCotisRequest { spec: None })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    // Forged workload_spiffe_id targeting a System Cotis or mismatched workload ID is rejected.
+    for forged_path in ["/system/oquenad", "/workload/other-app"] {
+        assert_eq!(
+            cotis
+                .allocate_cotis(AllocateCotisRequest {
+                    spec: Some(CotisSpec {
+                        cotis_id: "forged-app".to_owned(),
+                        tier: CotisTier::Oci as i32,
+                        image_ref: "oci://local/ok".to_owned(),
+                        command: vec!["/usr/libexec/ibitus/ibitus-cotis-probe".to_owned()],
+                        trusted_workload: true,
+                        workload_spiffe_id: Some(ProtoSpiffeId {
+                            trust_domain: "ibitus.internal".to_owned(),
+                            path: forged_path.to_owned(),
+                        }),
+                        ..Default::default()
+                    })
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied,
+            "forged path {forged_path} must be denied"
+        );
+    }
+
+    // StartPacketCapture and unsanitized GenerateSupportBundle on System/reserved/empty targets are denied.
+    for bad_target in ["oquenad", "", "init.scope"] {
+        assert_eq!(
+            inspect
+                .start_packet_capture(StartPacketCaptureRequest {
+                    target_cotis_id: bad_target.to_owned(),
+                    max_packets: 1,
+                    snaplen_bytes: 64,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied,
+            "capture target {bad_target:?} must be denied"
+        );
+    }
+    assert_eq!(
+        inspect
+            .generate_support_bundle(GenerateSupportBundleRequest {
+                cotis_id: "arond".to_owned(),
+                sanitize_secrets: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    // Auditor role succeeds on least-privilege Read RPCs and is denied mutating/privileged RPCs.
+    let mut aud_pisan = PisanServiceClient::new(aud_ch.clone());
+    let mut aud_storage = StorageServiceClient::new(aud_ch.clone());
+    let mut aud_cotis = CotisServiceClient::new(aud_ch.clone());
+    let mut aud_aron = AronServiceClient::new(aud_ch.clone());
+    let mut aud_inspect = InspectServiceClient::new(aud_ch);
+
+    assert!(
+        aud_pisan
+            .list_interfaces(ListInterfacesRequest {})
+            .await
+            .is_ok()
+    );
+    assert!(
+        aud_pisan
+            .get_mesh_status(GetMeshStatusRequest {})
+            .await
+            .is_ok()
+    );
+    assert!(
+        aud_pisan
+            .get_datapath_stats(GetDatapathStatsRequest {})
+            .await
+            .is_ok()
+    );
+    assert!(
+        aud_storage
+            .get_state_partition_status(GetStatePartitionStatusRequest {})
+            .await
+            .is_ok()
+    );
+    assert!(aud_storage.list_images(ListImagesRequest {}).await.is_ok());
+    assert!(
+        aud_storage
+            .list_volumes(ListVolumesRequest {})
+            .await
+            .is_ok()
+    );
+    assert!(aud_cotis.list_cotes(ListCotesRequest {}).await.is_ok());
+    assert!(
+        aud_cotis
+            .get_cotis(GetCotisRequest {
+                cotis_id: "gw-app".to_owned()
+            })
+            .await
+            .is_ok()
+    );
+
+    assert_eq!(
+        aud_storage
+            .create_volume(CreateVolumeRequest {
+                volume_id: "aud-vol".to_owned(),
+                size_bytes: 4096,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        aud_cotis
+            .allocate_cotis(AllocateCotisRequest {
+                spec: Some(CotisSpec {
+                    cotis_id: "aud-app".to_owned(),
+                    ..Default::default()
+                })
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        aud_aron
+            .mint_jwt_svid(MintJwtSvidRequest {
+                audience: vec!["svc".to_owned()],
+                subject_cotis_id: "api".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        aud_inspect
+            .start_packet_capture(StartPacketCaptureRequest {
+                target_cotis_id: "gw-app".to_owned(),
+                max_packets: 1,
+                snaplen_bytes: 64,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        aud_inspect
+            .generate_support_bundle(GenerateSupportBundleRequest {
+                cotis_id: String::new(),
+                sanitize_secrets: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    // Confused deputy check: updater cannot trigger CommitUpdate { reboot_immediately: true }
+    // even when pisasud is wired and allow_host_reboot is enabled; operator passes Cedar PEP.
+    let mut upd_pisasu = PisasuServiceClient::new(upd_ch);
+    assert_eq!(
+        upd_pisasu
+            .commit_update(CommitUpdateRequest {
+                saga_id: "missing-saga".to_owned(),
+                reboot_immediately: true,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let op_commit_res = pisasu
+        .commit_update(CommitUpdateRequest {
+            saga_id: "missing-saga".to_owned(),
+            reboot_immediately: true,
+        })
+        .await;
+    assert_ne!(
+        op_commit_res.err().map(|s| s.code()),
+        Some(Code::PermissionDenied)
+    );
+
     // Non-negotiable invariant: Cedar MUST block AttachDebugCotis against System Cotis and emit audit log.
     assert_eq!(
         cotis
@@ -403,9 +639,27 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
         .await
         .unwrap()
         .into_inner();
-    let ev = lsm.message().await.unwrap().unwrap();
-    assert_eq!(ev.cotis_id, "oquenad");
-    assert_eq!(ev.hook, "oquenad.cedar");
+    let mut saw_mint_denial = false;
+    let mut saw_debug_denial = false;
+    let mut saw_forged_spiffe_denial = false;
+    while let Some(ev) = lsm.message().await.unwrap() {
+        assert_eq!(ev.hook, "oquenad.cedar");
+        if ev.cotis_id == "oquenad" && ev.action == "AronMintJwt" {
+            saw_mint_denial = true;
+        }
+        if ev.cotis_id == "oquenad" && ev.action == "CotisDebug" {
+            saw_debug_denial = true;
+        }
+        if ev.cotis_id == "forged-app" && ev.action == "CotisManage" {
+            saw_forged_spiffe_denial = true;
+        }
+    }
+    assert!(saw_mint_denial, "expected AronMintJwt denial in audit log");
+    assert!(saw_debug_denial, "expected CotisDebug denial in audit log");
+    assert!(
+        saw_forged_spiffe_denial,
+        "expected forged workload_spiffe_id denial in audit log"
+    );
 
     let mut bundle = inspect
         .generate_support_bundle(GenerateSupportBundleRequest {

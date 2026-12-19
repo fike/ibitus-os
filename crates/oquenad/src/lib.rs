@@ -16,9 +16,10 @@ pub mod tls;
 
 pub use auth::{authorize_request, authorize_request_with_context};
 pub use backend::BackendEndpoints;
-pub use server::{OquenadHandle, serve_tcp, serve_uds};
+pub use server::{OquenadHandle, ServerShutdownError, serve_tcp, serve_uds};
 pub use service::{NodeState, OquenadNodeService, OquenadPisasuService, TelemetryMode};
 pub use tls::{
-    PeerIdentity, ReloadableCertResolver, TlsError, build_mtls_server_config, extract_spiffe_id,
-    install_crypto_provider,
+    PeerIdentity, ReloadableCertResolver, ReloadableClientCertVerifier, ReloadableTlsHandles,
+    TlsError, build_mtls_server_config, build_mtls_server_config_reloadable,
+    build_mtls_server_config_with_options, extract_spiffe_id, install_crypto_provider,
 };
