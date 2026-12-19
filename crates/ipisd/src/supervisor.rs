@@ -2,7 +2,7 @@
 //! Bounded synchronous supervision loop for System Cotes (`ipisd`, ADR-0003).
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,11 @@ pub enum EventKind {
         /// Process exit code (if available).
         code: i32,
         /// Scheduled restart backoff in milliseconds.
+        backoff_ms: u64,
+    },
+    /// System Cotis failed to provision, spawn, or attach to its cgroup.
+    SpawnFailed {
+        /// Scheduled retry backoff in milliseconds.
         backoff_ms: u64,
     },
     /// Restart rate exceeded circuit-breaker threshold; compartment paused.
@@ -116,35 +121,33 @@ pub trait ProcessDriver {
     fn now_ms(&self) -> u64;
 }
 
-/// Builds the OS `Command` for spawning `spec`, routing through `--cotis-exec` when non-root UID,
-/// GID, supplementary GIDs, or Linux capability confinement is configured.
+/// Builds the OS `Command` for spawning `spec`, always routing through `self_exe --cotis-exec`
+/// so session isolation, cgroup attachment, FD validation, and privilege/capability dropping run
+/// before `exec`.
 #[must_use]
-pub fn build_spawn_command(spec: &SystemCotisSpec, self_exe: &Path) -> Command {
-    if spec.uid.is_some()
-        || spec.gid.is_some()
-        || !spec.supplementary_gids.is_empty()
-        || !spec.capabilities.is_empty()
-    {
-        let mut cmd = Command::new(self_exe);
-        cmd.arg("--cotis-exec");
-        if let Some(uid) = spec.uid {
-            cmd.arg("--uid").arg(uid.to_string());
-        }
-        if let Some(gid) = spec.gid {
-            cmd.arg("--gid").arg(gid.to_string());
-        }
-        for sup in &spec.supplementary_gids {
-            cmd.arg("--sup-gid").arg(sup.to_string());
-        }
-        for cap in &spec.capabilities {
-            cmd.arg("--cap").arg(cap);
-        }
-        cmd.arg("--").arg(&spec.exec_path).args(&spec.args);
-        return cmd;
+pub fn build_spawn_command(
+    spec: &SystemCotisSpec,
+    self_exe: &Path,
+    cgroup_procs: Option<&Path>,
+) -> Command {
+    let mut cmd = Command::new(self_exe);
+    cmd.arg("--cotis-exec");
+    if let Some(procs) = cgroup_procs {
+        cmd.arg("--cgroup-procs").arg(procs);
     }
-
-    let mut cmd = Command::new(&spec.exec_path);
-    cmd.args(&spec.args);
+    if let Some(uid) = spec.uid {
+        cmd.arg("--uid").arg(uid.to_string());
+    }
+    if let Some(gid) = spec.gid {
+        cmd.arg("--gid").arg(gid.to_string());
+    }
+    for sup in &spec.supplementary_gids {
+        cmd.arg("--sup-gid").arg(sup.to_string());
+    }
+    for cap in &spec.capabilities {
+        cmd.arg("--cap").arg(cap);
+    }
+    cmd.arg("--").arg(&spec.exec_path).args(&spec.args);
     cmd
 }
 
@@ -153,6 +156,10 @@ pub struct RustixProcessDriver {
     children: HashMap<u32, Child>,
     reaped_exits: HashMap<u32, i32>,
     epoch: Instant,
+    cotis_exec_bin: Option<PathBuf>,
+    cgroup_root: Option<PathBuf>,
+    #[cfg(test)]
+    direct_for_test: bool,
 }
 
 impl Default for RustixProcessDriver {
@@ -161,21 +168,68 @@ impl Default for RustixProcessDriver {
             children: HashMap::new(),
             reaped_exits: HashMap::new(),
             epoch: Instant::now(),
+            cotis_exec_bin: None,
+            cgroup_root: None,
+            #[cfg(test)]
+            direct_for_test: false,
+        }
+    }
+}
+
+impl RustixProcessDriver {
+    /// Creates a driver that passes `<cgroup_root>/system/<name>/cgroup.procs` to `--cotis-exec`
+    /// so every spawned System Cotis moves into its leaf cgroup before `exec`.
+    #[must_use]
+    pub fn new_with_cgroup_root(cgroup_root: impl Into<PathBuf>) -> Self {
+        Self {
+            children: HashMap::new(),
+            reaped_exits: HashMap::new(),
+            epoch: Instant::now(),
+            cotis_exec_bin: std::env::current_exe().ok(),
+            cgroup_root: Some(cgroup_root.into()),
+            #[cfg(test)]
+            direct_for_test: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_direct_for_test() -> Self {
+        Self {
+            direct_for_test: true,
+            ..Self::default()
         }
     }
 }
 
 impl ProcessDriver for RustixProcessDriver {
     fn spawn(&mut self, spec: &SystemCotisSpec) -> Result<u32, String> {
-        let mut cmd = if spec.uid.is_some()
-            || spec.gid.is_some()
-            || !spec.supplementary_gids.is_empty()
-            || !spec.capabilities.is_empty()
-        {
-            let self_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            build_spawn_command(spec, &self_exe)
+        #[cfg(test)]
+        let mut cmd = if self.direct_for_test {
+            let mut direct = Command::new(&spec.exec_path);
+            direct.args(&spec.args);
+            direct
         } else {
-            build_spawn_command(spec, Path::new(&spec.exec_path))
+            let self_exe = match self.cotis_exec_bin.clone() {
+                Some(path) => path,
+                None => std::env::current_exe().map_err(|e| e.to_string())?,
+            };
+            let cgroup_procs = self
+                .cgroup_root
+                .as_ref()
+                .map(|root| root.join("system").join(&spec.name).join("cgroup.procs"));
+            build_spawn_command(spec, &self_exe, cgroup_procs.as_deref())
+        };
+        #[cfg(not(test))]
+        let mut cmd = {
+            let self_exe = match self.cotis_exec_bin.clone() {
+                Some(path) => path,
+                None => std::env::current_exe().map_err(|e| e.to_string())?,
+            };
+            let cgroup_procs = self
+                .cgroup_root
+                .as_ref()
+                .map(|root| root.join("system").join(&spec.name).join("cgroup.procs"));
+            build_spawn_command(spec, &self_exe, cgroup_procs.as_deref())
         };
 
         let child = cmd
@@ -208,17 +262,28 @@ impl ProcessDriver for RustixProcessDriver {
 
     fn reap_orphans(&mut self) -> u32 {
         let mut reaped = 0u32;
-        while let Ok(Some((pid, status))) = wait(rustix::process::WaitOptions::NOHANG) {
-            reaped = reaped.saturating_add(1);
-            let raw_pid = pid.as_raw_nonzero().get();
-            if let Ok(u32_pid) = u32::try_from(raw_pid)
-                && self.children.remove(&u32_pid).is_some()
-            {
-                let code = status
-                    .exit_status()
-                    .or_else(|| status.terminating_signal().map(|sig| 128 + sig))
-                    .unwrap_or(-1);
-                self.reaped_exits.insert(u32_pid, code);
+        loop {
+            match wait(rustix::process::WaitOptions::NOHANG) {
+                Ok(Some((pid, status))) => {
+                    reaped = reaped.saturating_add(1);
+                    let raw_pid = pid.as_raw_nonzero().get();
+                    if let Ok(u32_pid) = u32::try_from(raw_pid)
+                        && self.children.remove(&u32_pid).is_some()
+                    {
+                        let code = status
+                            .exit_status()
+                            .or_else(|| {
+                                status
+                                    .terminating_signal()
+                                    .map(|sig| 128i32.saturating_add(sig))
+                            })
+                            .unwrap_or(-1);
+                        self.reaped_exits.insert(u32_pid, code);
+                    }
+                }
+                Ok(None) => break,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
             }
         }
         reaped
@@ -292,102 +357,148 @@ impl<D: ProcessDriver> Supervisor<D> {
         }
     }
 
-    /// Provisions cgroup v2 directories and spawns every System Cotis once.
+    /// Provisions cgroup v2 directories and attempts to spawn every System Cotis once,
+    /// isolating per-Cotis failures with backoff rather than aborting sibling Cotes.
     pub fn start_all(&mut self) -> Result<(), SupervisorError> {
         let now = self.driver.now_ms();
         for idx in 0..self.cotes.len() {
-            let spec = self.cotes[idx].spec.clone();
-            self.cgroup
-                .provision_cotis(&spec.name, spec.memory_max_bytes, spec.pids_max)?;
-            let pid = self
-                .driver
-                .spawn(&spec)
-                .map_err(|message| SupervisorError::Process {
-                    cotis: spec.name.clone(),
-                    message,
-                })?;
-            self.cgroup.attach_pid(&spec.name, pid)?;
-            self.cotes[idx].pid = Some(pid);
-            self.cotes[idx].started_at_ms = Some(now);
-            self.cotes[idx].next_restart_at_ms = None;
-            self.push_event(&spec.name, EventKind::Started { pid });
+            if let Err(err) = self.try_spawn_cotis(idx, now, false) {
+                eprintln!("ipisd supervisor start warning: {err}");
+            }
         }
         Ok(())
     }
 
     /// Executes one non-blocking synchronous reaping, deadline-restart, and uptime-reset tick
-    /// across all System Cotes.
+    /// across all System Cotes, isolating per-Cotis failures so siblings remain supervised.
     pub fn tick(&mut self) -> Result<(), SupervisorError> {
         let _ = self.driver.reap_orphans();
         let now = self.driver.now_ms();
 
         for idx in 0..self.cotes.len() {
-            if self.cotes[idx].circuit_open {
+            let Some(cotis) = self.cotes.get(idx) else {
+                continue;
+            };
+            if cotis.circuit_open {
                 continue;
             }
-            let name = self.cotes[idx].spec.name.clone();
+            let name = cotis.spec.name.clone();
+            let active_pid = cotis.pid;
+            let restart_due = cotis.next_restart_at_ms;
+            let failures_before = cotis.consecutive_failures;
+            let started_at = cotis.started_at_ms;
 
-            if let Some(pid) = self.cotes[idx].pid {
-                let exit_opt =
-                    self.driver
-                        .poll_exit(pid)
-                        .map_err(|message| SupervisorError::Process {
-                            cotis: name.clone(),
-                            message,
-                        })?;
+            if let Some(pid) = active_pid {
+                let exit_opt = match self.driver.poll_exit(pid) {
+                    Ok(exit) => exit,
+                    Err(message) => {
+                        eprintln!("ipisd supervisor poll warning for '{name}': {message}");
+                        continue;
+                    }
+                };
 
                 if let Some(code) = exit_opt {
-                    self.cotes[idx].pid = None;
-                    self.cotes[idx].started_at_ms = None;
-                    self.cotes[idx].consecutive_failures =
-                        self.cotes[idx].consecutive_failures.saturating_add(1);
-                    let failures = self.cotes[idx].consecutive_failures;
-                    let backoff_ms = exponential_backoff_ms(failures);
-                    self.push_event(&name, EventKind::Exited { code, backoff_ms });
-
-                    if self.config.max_consecutive_failures > 0
-                        && failures >= self.config.max_consecutive_failures
-                    {
-                        self.cotes[idx].circuit_open = true;
-                        self.cotes[idx].next_restart_at_ms = None;
-                        self.push_event(&name, EventKind::CircuitOpened { failures });
-                    } else if self.cotes[idx].spec.restart_on_failure {
-                        self.cotes[idx].next_restart_at_ms = Some(now.saturating_add(backoff_ms));
-                    }
-                } else if self.cotes[idx].consecutive_failures > 0
-                    && let Some(started) = self.cotes[idx].started_at_ms
+                    self.record_failure(idx, now, Some(code));
+                } else if failures_before > 0
+                    && let Some(started) = started_at
                     && now.saturating_sub(started) >= self.config.healthy_reset_ms
+                    && let Some(cotis_mut) = self.cotes.get_mut(idx)
                 {
-                    self.cotes[idx].consecutive_failures = 0;
+                    cotis_mut.consecutive_failures = 0;
                 }
-            } else if let Some(due) = self.cotes[idx].next_restart_at_ms
+            } else if let Some(due) = restart_due
                 && now >= due
+                && let Err(err) = self.try_spawn_cotis(idx, now, true)
             {
-                let spec = self.cotes[idx].spec.clone();
-                let new_pid =
-                    self.driver
-                        .spawn(&spec)
-                        .map_err(|message| SupervisorError::Process {
-                            cotis: name.clone(),
-                            message,
-                        })?;
-                self.cgroup.attach_pid(&name, new_pid)?;
-                self.cotes[idx].pid = Some(new_pid);
-                self.cotes[idx].started_at_ms = Some(now);
-                self.cotes[idx].next_restart_at_ms = None;
-                self.cotes[idx].restart_count += 1;
-                self.push_event(&name, EventKind::Started { pid: new_pid });
+                eprintln!("ipisd supervisor restart warning: {err}");
             }
         }
 
         Ok(())
     }
 
+    fn try_spawn_cotis(
+        &mut self,
+        idx: usize,
+        now: u64,
+        is_restart: bool,
+    ) -> Result<(), SupervisorError> {
+        let Some(spec) = self.cotes.get(idx).map(|c| c.spec.clone()) else {
+            return Ok(());
+        };
+        if let Err(err) =
+            self.cgroup
+                .provision_cotis(&spec.name, spec.memory_max_bytes, spec.pids_max)
+        {
+            self.record_failure(idx, now, None);
+            return Err(SupervisorError::Cgroup(err));
+        }
+        let pid = match self.driver.spawn(&spec) {
+            Ok(pid) => pid,
+            Err(message) => {
+                self.record_failure(idx, now, None);
+                return Err(SupervisorError::Process {
+                    cotis: spec.name,
+                    message,
+                });
+            }
+        };
+        if let Err(err) = self.cgroup.attach_pid(&spec.name, pid) {
+            let _ = self.driver.terminate(pid);
+            let _ = self.driver.reap_orphans();
+            let _ = self.driver.poll_exit(pid);
+            self.record_failure(idx, now, None);
+            return Err(SupervisorError::Cgroup(err));
+        }
+        if let Some(cotis) = self.cotes.get_mut(idx) {
+            cotis.pid = Some(pid);
+            cotis.started_at_ms = Some(now);
+            cotis.next_restart_at_ms = None;
+            if is_restart {
+                cotis.restart_count = cotis.restart_count.saturating_add(1);
+            }
+        }
+        self.push_event(&spec.name, EventKind::Started { pid });
+        Ok(())
+    }
+
+    fn record_failure(&mut self, idx: usize, now: u64, exit_code: Option<i32>) {
+        let Some(cotis) = self.cotes.get_mut(idx) else {
+            return;
+        };
+        let name = cotis.spec.name.clone();
+        let restart_on_failure = cotis.spec.restart_on_failure;
+        cotis.pid = None;
+        cotis.started_at_ms = None;
+        cotis.consecutive_failures = cotis.consecutive_failures.saturating_add(1);
+        let failures = cotis.consecutive_failures;
+        let backoff_ms = exponential_backoff_ms(failures);
+
+        let kind = match exit_code {
+            Some(code) => EventKind::Exited { code, backoff_ms },
+            None => EventKind::SpawnFailed { backoff_ms },
+        };
+
+        let open_circuit = self.config.max_consecutive_failures > 0
+            && failures >= self.config.max_consecutive_failures;
+        if open_circuit {
+            cotis.circuit_open = true;
+            cotis.next_restart_at_ms = None;
+        } else if restart_on_failure {
+            cotis.next_restart_at_ms = Some(now.saturating_add(backoff_ms));
+        }
+
+        self.push_event(&name, kind);
+        if open_circuit {
+            self.push_event(&name, EventKind::CircuitOpened { failures });
+        }
+    }
+
     /// Gracefully stops all supervised System Cotes with a bounded `SIGTERM` drain window
-    /// before enforcing `cgroup.kill`.
+    /// before enforcing `cgroup.kill` on every Cotis and waiting up to `500ms` for cgroups to drain.
     pub fn shutdown_all(&mut self) -> Result<(), SupervisorError> {
-        for idx in 0..self.cotes.len() {
-            if let Some(pid) = self.cotes[idx].pid {
+        for cotis in &self.cotes {
+            if let Some(pid) = cotis.pid {
                 let _ = self.driver.terminate(pid);
             }
         }
@@ -399,11 +510,11 @@ impl<D: ProcessDriver> Supervisor<D> {
         loop {
             let _ = self.driver.reap_orphans();
             let mut any_alive = false;
-            for idx in 0..self.cotes.len() {
-                if let Some(pid) = self.cotes[idx].pid {
+            for cotis in &mut self.cotes {
+                if let Some(pid) = cotis.pid {
                     if matches!(self.driver.poll_exit(pid), Ok(Some(_)) | Err(_)) {
-                        self.cotes[idx].pid = None;
-                        self.cotes[idx].started_at_ms = None;
+                        cotis.pid = None;
+                        cotis.started_at_ms = None;
                     } else {
                         any_alive = true;
                     }
@@ -415,14 +526,36 @@ impl<D: ProcessDriver> Supervisor<D> {
             self.driver.sleep_ms(25);
         }
 
-        for idx in 0..self.cotes.len() {
-            self.cotes[idx].pid = None;
-            self.cotes[idx].started_at_ms = None;
-            self.cotes[idx].next_restart_at_ms = None;
-            self.cgroup.kill_cotis(&self.cotes[idx].spec.name)?;
+        let mut first_err: Option<SupervisorError> = None;
+        for cotis in &mut self.cotes {
+            cotis.pid = None;
+            cotis.started_at_ms = None;
+            cotis.next_restart_at_ms = None;
+            if let Err(err) = self.cgroup.kill_cotis(&cotis.spec.name)
+                && first_err.is_none()
+            {
+                first_err = Some(SupervisorError::Cgroup(err));
+            }
         }
-        let _ = self.driver.reap_orphans();
-        Ok(())
+
+        let drain_deadline = self.driver.now_ms().saturating_add(500);
+        loop {
+            let _ = self.driver.reap_orphans();
+            let any_populated = self.cotes.iter().any(|c| {
+                self.cgroup
+                    .is_cotis_populated(&c.spec.name)
+                    .unwrap_or(false)
+            });
+            if !any_populated || self.driver.now_ms() >= drain_deadline {
+                break;
+            }
+            self.driver.sleep_ms(25);
+        }
+
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Returns restart count observed for `cotis_name`.
@@ -482,7 +615,7 @@ impl<D: ProcessDriver> Supervisor<D> {
         if self.events.len() == MAX_EVENTS {
             self.events.pop_front();
         }
-        self.next_seq += 1;
+        self.next_seq = self.next_seq.saturating_add(1);
         self.events.push_back(CotisEvent {
             seq: self.next_seq,
             cotis_name: cotis_name.to_owned(),
@@ -495,7 +628,7 @@ impl<D: ProcessDriver> Supervisor<D> {
 #[must_use]
 pub fn exponential_backoff_ms(consecutive_failures: u32) -> u64 {
     let shift = consecutive_failures.saturating_sub(1).min(7);
-    (50u64 << shift).min(5_000)
+    50u64.checked_shl(shift).unwrap_or(5_000).min(5_000)
 }
 
 #[cfg(test)]
@@ -508,6 +641,8 @@ mod tests {
     struct MockDriver {
         next_pid: u32,
         crashed_names: HashSet<String>,
+        fail_spawn_names: HashSet<String>,
+        terminated_pids: Vec<u32>,
         pid_to_name: HashMap<u32, String>,
         sleep_calls: u64,
         clock_ms: u64,
@@ -518,6 +653,8 @@ mod tests {
             Self {
                 next_pid: 100,
                 crashed_names: HashSet::new(),
+                fail_spawn_names: HashSet::new(),
+                terminated_pids: Vec::new(),
                 pid_to_name: HashMap::new(),
                 sleep_calls: 0,
                 clock_ms: 0,
@@ -533,6 +670,9 @@ mod tests {
 
     impl ProcessDriver for MockDriver {
         fn spawn(&mut self, spec: &SystemCotisSpec) -> Result<u32, String> {
+            if self.fail_spawn_names.contains(&spec.name) {
+                return Err("injected spawn failure".to_owned());
+            }
             self.next_pid += 1;
             let pid = self.next_pid;
             self.pid_to_name.insert(pid, spec.name.clone());
@@ -554,6 +694,7 @@ mod tests {
         }
 
         fn terminate(&mut self, pid: u32) -> Result<(), String> {
+            self.terminated_pids.push(pid);
             self.pid_to_name.remove(&pid);
             Ok(())
         }
@@ -685,13 +826,17 @@ mod tests {
         assert!(!sup.is_circuit_open("arond"));
         assert_eq!(sup.restart_count("oquenad"), Some(2));
 
-        // Verify confined command builds `--cotis-exec` wrapper cleanly.
+        // Verify confined command ALWAYS builds `--cotis-exec` wrapper cleanly, with optional `--cgroup-procs`.
         let mut confined = sample_specs()[0].clone();
         confined.uid = Some(1001);
         confined.gid = Some(1001);
         confined.supplementary_gids = vec![1000];
         confined.capabilities = vec!["CAP_NET_ADMIN".to_owned()];
-        let cmd = build_spawn_command(&confined, Path::new("/usr/libexec/ibitus/ipisd"));
+        let cmd = build_spawn_command(
+            &confined,
+            Path::new("/usr/libexec/ibitus/ipisd"),
+            Some(Path::new("/sys/fs/cgroup/system/arond/cgroup.procs")),
+        );
         let args: Vec<_> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -700,6 +845,8 @@ mod tests {
             args,
             vec![
                 "--cotis-exec",
+                "--cgroup-procs",
+                "/sys/fs/cgroup/system/arond/cgroup.procs",
                 "--uid",
                 "1001",
                 "--gid",
@@ -711,6 +858,17 @@ mod tests {
                 "--",
                 "/usr/libexec/ibitus/arond",
             ]
+        );
+
+        let unconfined = sample_specs()[1].clone();
+        let ucmd = build_spawn_command(&unconfined, Path::new("/usr/libexec/ibitus/ipisd"), None);
+        let uargs: Vec<_> = ucmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            uargs,
+            vec!["--cotis-exec", "--", "/usr/libexec/ibitus/oquenad"]
         );
     }
 
@@ -741,7 +899,7 @@ mod tests {
         }];
 
         let mut sup = Supervisor::new(
-            RustixProcessDriver::default(),
+            RustixProcessDriver::new_direct_for_test(),
             cg,
             specs,
             SupervisorConfig {
@@ -772,5 +930,95 @@ mod tests {
         assert_eq!(sup.restart_count("probe"), Some(1));
 
         sup.shutdown_all().unwrap();
+    }
+
+    #[test]
+    fn isolates_spawn_failures_opens_circuit_breaker_and_cleans_leaked_pid_on_attach_error() {
+        let dir = tempdir().unwrap();
+        let cg = CgroupV2Manager::new(dir.path());
+        cg.init_root_leaf("init.scope", 1).unwrap();
+
+        let mut driver = MockDriver::default();
+        driver.fail_spawn_names.insert("arond".to_owned());
+
+        let mut sup = Supervisor::new(
+            driver,
+            cg,
+            sample_specs(),
+            SupervisorConfig {
+                max_consecutive_failures: 2,
+                tick_ms: 10,
+                healthy_reset_ms: 1_000,
+                shutdown_grace_ms: 50,
+            },
+        );
+        sup.start_all().unwrap();
+
+        // Failing arond must not prevent sibling oquenad from starting.
+        assert_eq!(sup.active_pid("arond"), None);
+        assert!(sup.active_pid("oquenad").is_some());
+        assert_eq!(sup.consecutive_failures("arond"), Some(1));
+        assert!(sup.events().iter().any(|e| {
+            e.cotis_name == "arond" && matches!(e.kind, EventKind::SpawnFailed { backoff_ms: 50 })
+        }));
+
+        sup.driver_mut().advance_ms(50);
+        sup.tick().unwrap();
+        assert!(sup.is_circuit_open("arond"));
+        assert!(sup.active_pid("oquenad").is_some());
+
+        // Turn cgroup.procs into a directory so attach_pid fails after spawn; driver must terminate leaked PID.
+        let leaked_dir = tempdir().unwrap();
+        let leaked_cg = CgroupV2Manager::new(leaked_dir.path());
+        leaked_cg.init_root_leaf("init.scope", 1).unwrap();
+        let arond_procs = leaked_dir.path().join("system/arond/cgroup.procs");
+        std::fs::create_dir_all(&arond_procs).unwrap();
+        let mut sup2 = Supervisor::new(
+            MockDriver::default(),
+            leaked_cg,
+            sample_specs(),
+            SupervisorConfig::default(),
+        );
+        sup2.start_all().unwrap();
+        assert_eq!(sup2.active_pid("arond"), None);
+        assert!(sup2.active_pid("oquenad").is_some());
+        assert_eq!(sup2.driver().terminated_pids, vec![101]);
+    }
+
+    #[test]
+    fn shutdown_attempts_every_cotis_kill_and_polls_cgroup_events_drain() {
+        let dir = tempdir().unwrap();
+        let cg = CgroupV2Manager::new(dir.path());
+        cg.init_root_leaf("init.scope", 1).unwrap();
+
+        let mut sup = Supervisor::new(
+            MockDriver::default(),
+            cg,
+            sample_specs(),
+            SupervisorConfig {
+                max_consecutive_failures: 0,
+                tick_ms: 10,
+                healthy_reset_ms: 1_000,
+                shutdown_grace_ms: 0,
+            },
+        );
+        sup.start_all().unwrap();
+
+        // Make arond's cgroup.kill fail by replacing it with a directory; oquenad must still be killed.
+        std::fs::create_dir_all(dir.path().join("system/arond/cgroup.kill")).unwrap();
+        // Keep oquenad populated so shutdown polls up to 500ms drain window.
+        std::fs::write(
+            dir.path().join("system/oquenad/cgroup.events"),
+            "populated 1\n",
+        )
+        .unwrap();
+
+        let err = sup.shutdown_all().unwrap_err();
+        assert!(matches!(err, SupervisorError::Cgroup(_)));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("system/oquenad/cgroup.kill")).unwrap(),
+            "1\n"
+        );
+        assert!(sup.driver().now_ms() >= 500);
     }
 }

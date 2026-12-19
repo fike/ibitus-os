@@ -8,6 +8,9 @@ use rtime_clock::adjtime::{Timex, adjtimex};
 /// Minimum valid wall-clock timestamp (2024-01-01T00:00:00Z).
 pub const MIN_VALID_UNIX_SECS: u64 = 1_704_067_200;
 
+/// Default upper bound on kernel `adjtimex(2)` `maxerror` in microseconds (2 seconds).
+pub const DEFAULT_MAX_ERROR_MICROS: i64 = 2_000_000;
+
 /// Clock health report evaluated before signing or accepting SPIFFE identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockReport {
@@ -82,12 +85,13 @@ impl Default for SystemClockProbe {
 /// Pure kernel `adjtimex(2)` + wall-clock policy evaluator.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
-pub fn evaluate_kernel_clock(
+pub fn evaluate_kernel_clock_with_maxerror(
     now_unix_secs: u64,
     kernel_state: i32,
     kernel_status: i32,
     kernel_offset: i64,
     kernel_esterror: i64,
+    kernel_maxerror: i64,
     simulated_offset_micros: i64,
     max_skew_micros: i64,
     source_daemon: &str,
@@ -99,10 +103,15 @@ pub fn evaluate_kernel_clock(
     };
     let effective_offset = kernel_offset_us.saturating_add(simulated_offset_micros);
 
+    let max_error_limit = max_skew_micros
+        .saturating_mul(4)
+        .max(DEFAULT_MAX_ERROR_MICROS);
     let below_floor = now_unix_secs < MIN_VALID_UNIX_SECS;
     let kernel_unsync = kernel_state == libc::TIME_ERROR || (kernel_status & libc::STA_UNSYNC) != 0;
     let skew_exceeded = effective_offset.saturating_abs() > max_skew_micros
-        || kernel_esterror.saturating_abs() > max_skew_micros;
+        || kernel_esterror.saturating_abs() > max_skew_micros
+        || kernel_maxerror < 0
+        || kernel_maxerror > max_error_limit;
     let blocked = below_floor || kernel_unsync || skew_exceeded;
 
     ClockReport {
@@ -116,6 +125,32 @@ pub fn evaluate_kernel_clock(
         },
         clock_skew_blocked: blocked,
     }
+}
+
+/// Pure kernel `adjtimex(2)` + wall-clock policy evaluator.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn evaluate_kernel_clock(
+    now_unix_secs: u64,
+    kernel_state: i32,
+    kernel_status: i32,
+    kernel_offset: i64,
+    kernel_esterror: i64,
+    simulated_offset_micros: i64,
+    max_skew_micros: i64,
+    source_daemon: &str,
+) -> ClockReport {
+    evaluate_kernel_clock_with_maxerror(
+        now_unix_secs,
+        kernel_state,
+        kernel_status,
+        kernel_offset,
+        kernel_esterror,
+        0,
+        simulated_offset_micros,
+        max_skew_micros,
+        source_daemon,
+    )
 }
 
 /// Pure clock/skew policy evaluator assuming healthy kernel `adjtimex` state.
@@ -151,12 +186,13 @@ impl ClockProbe for SystemClockProbe {
         }
         let mut tx = Timex::new();
         match adjtimex(&mut tx) {
-            Ok(state) => evaluate_kernel_clock(
+            Ok(state) => evaluate_kernel_clock_with_maxerror(
                 now_secs,
                 state,
                 tx.0.status,
                 tx.0.offset,
                 tx.0.esterror,
+                tx.0.maxerror,
                 self.simulated_offset_micros,
                 self.max_skew_micros,
                 &self.source_daemon,
@@ -325,6 +361,33 @@ mod tests {
             "adjtimex",
         );
         assert!(k_esterror_over.clock_skew_blocked);
+
+        let k_maxerr_ok = evaluate_kernel_clock_with_maxerror(
+            MIN_VALID_UNIX_SECS + 10,
+            libc::TIME_OK,
+            0,
+            0,
+            1_000,
+            150_000,
+            0,
+            500_000,
+            "adjtimex",
+        );
+        assert!(k_maxerr_ok.synchronized);
+
+        let k_maxerr_over = evaluate_kernel_clock_with_maxerror(
+            MIN_VALID_UNIX_SECS + 10,
+            libc::TIME_OK,
+            0,
+            0,
+            1_000,
+            DEFAULT_MAX_ERROR_MICROS + 1,
+            0,
+            500_000,
+            "adjtimex",
+        );
+        assert!(k_maxerr_over.clock_skew_blocked);
+        assert!(!k_maxerr_over.synchronized);
     }
 
     trait ClockReportExt {

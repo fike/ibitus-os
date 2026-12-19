@@ -37,7 +37,7 @@ x509-parser.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-arond = { path = "../arond" }
+arond = { path = "../arond", features = ["test-mocks"] }
 base64.workspace = true
 maiand = { path = "../maiand" }
 ocad = { path = "../ocad" }

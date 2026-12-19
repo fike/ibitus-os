@@ -5,12 +5,13 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arond::clock::{ClockProbe, FixedClockProbe, SystemClockProbe};
-use arond::jwt::{JwtValidationParams, verify_es256_jwt};
+use arond::jwt::{JwtValidationParams, KeyCustodyPolicy, verify_es256_jwt};
 use arond::server::{serve_jwks_http, serve_uds_with_shutdown};
 use arond::service::{ATTESTED_CALLER_HEADER, AronState, current_euid};
-use arond::tpm::MockTpmDevice;
+use arond::tpm::{TpmBackend, TpmError};
 use hyper_util::rt::TokioIo;
 use quatiara::v0::aron_service_client::AronServiceClient;
 use quatiara::v0::{
@@ -28,6 +29,46 @@ use tonic::transport::Endpoint;
 use tonic::{Code, Request};
 use tower::service_fn;
 use x509_parser::parse_x509_certificate;
+use zeroize::Zeroizing;
+
+/// Local test TPM backend so `arond` integration tests run standalone without `test-mocks`.
+struct TestTpm {
+    healthy: bool,
+}
+
+impl TpmBackend for TestTpm {
+    fn probe_manufacturer(&self) -> Result<String, TpmError> {
+        if self.healthy {
+            Ok("SWTP".to_owned())
+        } else {
+            Err(TpmError::Io("no tpm".to_owned()))
+        }
+    }
+
+    fn get_random(&self, num_bytes: u16) -> Result<Vec<u8>, TpmError> {
+        if self.healthy {
+            Ok(vec![0x5a; usize::from(num_bytes)])
+        } else {
+            Err(TpmError::Io("no tpm".to_owned()))
+        }
+    }
+
+    fn seal_secret(&self, plaintext: &[u8]) -> Result<Vec<u8>, TpmError> {
+        if self.healthy {
+            Ok(plaintext.iter().map(|b| b ^ 0x5a).collect())
+        } else {
+            Err(TpmError::Io("no tpm".to_owned()))
+        }
+    }
+
+    fn unseal_secret(&self, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmError> {
+        if self.healthy {
+            Ok(Zeroizing::new(sealed.iter().map(|b| b ^ 0x5a).collect()))
+        } else {
+            Err(TpmError::Io("no tpm".to_owned()))
+        }
+    }
+}
 
 async fn connect_uds(path: std::path::PathBuf) -> tonic::transport::Channel {
     Endpoint::from_shared("http://localhost")
@@ -43,10 +84,18 @@ async fn connect_uds(path: std::path::PathBuf) -> tonic::transport::Channel {
         .unwrap()
 }
 
+fn with_caller(req: MintJwtSvidRequest, caller: &str) -> Request<MintJwtSvidRequest> {
+    let mut r = Request::new(req);
+    r.metadata_mut()
+        .insert(ATTESTED_CALLER_HEADER, caller.parse().unwrap());
+    r
+}
+
 #[tokio::test]
 async fn arond_serves_bundle_tpm_status_jwks_spire_and_attested_jwt_svid() {
     let dir = tempdir().unwrap();
     let ca = generate_simple_self_signed(["ca.ibitus.internal".to_owned()]).unwrap();
+    let ca2 = generate_simple_self_signed(["ca2.ibitus.internal".to_owned()]).unwrap();
     let ca_path = dir.path().join("ca.pem");
     fs::write(&ca_path, ca.cert.pem()).unwrap();
 
@@ -79,7 +128,7 @@ async fn arond_serves_bundle_tpm_status_jwks_spire_and_attested_jwt_svid() {
             &ca_path,
             dir.path(),
             vec![live_spire_addr.clone(), dead_spire_addr.clone()],
-            Arc::new(MockTpmDevice::healthy()),
+            Arc::new(TestTpm { healthy: true }),
             Arc::new(clock),
         )
         .unwrap()
@@ -90,31 +139,36 @@ async fn arond_serves_bundle_tpm_status_jwks_spire_and_attested_jwt_svid() {
     let expected_kid = state.signer.kid().unwrap();
 
     // Key custody invariants: 0700 aron/ dir, 0600 sealed envelope, no plaintext PKCS#8 on disk.
-    let aron_mode = fs::metadata(dir.path().join("aron"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(aron_mode, 0o700);
-    let sealed_mode = fs::metadata(dir.path().join("aron/jwt-signer.sealed"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(sealed_mode, 0o600);
+    assert_eq!(
+        fs::metadata(dir.path().join("aron"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(dir.path().join("aron/jwt-signer.sealed"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
     assert!(!dir.path().join("aron/jwt-signer.pkcs8").exists());
 
-    // Verify optional read-only JWKS HTTP server responds with RFC 7517 public JWK set.
-    let jwks_body = Arc::new(fs::read_to_string(&state.jwks_path).unwrap());
+    // Dynamic JWKS HTTP server handles split TCP writes, 405 on POST, and 404 on unknown paths.
     let jwks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let jwks_addr = jwks_listener.local_addr().unwrap();
     let (jwks_tx, jwks_rx) = oneshot::channel::<()>();
-    let jwks_task = serve_jwks_http(jwks_listener, jwks_body, async move {
+    let jwks_task = serve_jwks_http(jwks_listener, Arc::clone(&state), async move {
         let _ = jwks_rx.await;
     });
     let mut http_conn = TcpStream::connect(jwks_addr).await.unwrap();
+    http_conn.write_all(b"GET ").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
     http_conn
-        .write_all(b"GET /.well-known/jwks.json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .write_all(b"/.well-known/jwks.json HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
         .unwrap();
     let mut http_resp = String::new();
@@ -122,6 +176,25 @@ async fn arond_serves_bundle_tpm_status_jwks_spire_and_attested_jwt_svid() {
     assert!(http_resp.contains("HTTP/1.1 200 OK"));
     assert!(http_resp.contains("application/jwk-set+json"));
     assert!(http_resp.contains(&expected_kid));
+
+    let mut post_conn = TcpStream::connect(jwks_addr).await.unwrap();
+    post_conn
+        .write_all(b"POST /.well-known/jwks.json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut post_resp = String::new();
+    post_conn.read_to_string(&mut post_resp).await.unwrap();
+    assert!(post_resp.contains("405 Method Not Allowed"));
+
+    let mut nf_conn = TcpStream::connect(jwks_addr).await.unwrap();
+    nf_conn
+        .write_all(b"GET /other HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut nf_resp = String::new();
+    nf_conn.read_to_string(&mut nf_resp).await.unwrap();
+    assert!(nf_resp.contains("404 Not Found"));
+
     let _ = jwks_tx.send(());
     jwks_task.await.unwrap();
 
@@ -130,16 +203,36 @@ async fn arond_serves_bundle_tpm_status_jwks_spire_and_attested_jwt_svid() {
     let handle = serve_uds_with_shutdown(listener, state, std::future::pending());
     let mut client = AronServiceClient::new(connect_uds(uds).await);
 
-    let bundle = client
+    // Trust bundle sequence number is strictly monotonic across CA rotations.
+    let bundle1 = client
         .get_trust_bundle(GetTrustBundleRequest {
             trust_domain: String::new(),
         })
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(bundle.x509_authorities_der.len(), 1);
-    assert_ne!(bundle.sequence_number, 0);
-    assert_eq!(bundle.trust_domain, "ibitus.internal");
+    assert_eq!(bundle1.x509_authorities_der.len(), 1);
+    assert_eq!(bundle1.sequence_number, 1);
+    assert_eq!(bundle1.trust_domain, "ibitus.internal");
+
+    let bundle1_again = client
+        .get_trust_bundle(GetTrustBundleRequest {
+            trust_domain: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(bundle1_again.sequence_number, 1);
+
+    fs::write(&ca_path, ca2.cert.pem()).unwrap();
+    let bundle2 = client
+        .get_trust_bundle(GetTrustBundleRequest {
+            trust_domain: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(bundle2.sequence_number, 2);
 
     assert_eq!(
         client
@@ -176,15 +269,12 @@ async fn arond_serves_bundle_tpm_status_jwks_spire_and_attested_jwt_svid() {
     assert!(clock_res.synchronized);
 
     // Valid attested mint succeeds and passes strict header/claims/audience/subject verification.
-    let mut req = Request::new(MintJwtSvidRequest {
-        audience: vec!["https://vault.internal".to_owned()],
-        subject_cotis_id: "cotis-api-01".to_owned(),
-    });
-    req.metadata_mut().insert(
-        ATTESTED_CALLER_HEADER,
-        "spiffe://ibitus.internal/workload/cotis-api-01"
-            .parse()
-            .unwrap(),
+    let req = with_caller(
+        MintJwtSvidRequest {
+            audience: vec!["https://vault.internal".to_owned()],
+            subject_cotis_id: "cotis-api-01".to_owned(),
+        },
+        "spiffe://ibitus.internal/workload/cotis-api-01",
     );
     let jwt = client.mint_jwt_svid(req).await.unwrap().into_inner();
     let claims = verify_es256_jwt(
@@ -202,42 +292,83 @@ async fn arond_serves_bundle_tpm_status_jwks_spire_and_attested_jwt_svid() {
     assert_eq!(claims.kid.as_deref(), Some(expected_kid.as_str()));
     assert_eq!(jwt.spiffe_id.unwrap().path, "/workload/cotis-api-01");
 
-    // Forgery defenses: reserved System Cotis names and mismatched workload caller header rejected.
-    for sys_sub in ["oquenad", "arond", "ocad", "root"] {
+    // Missing, duplicate, non-operator role, reserved System Cotis, and mismatched workload headers fail closed.
+    assert_eq!(
+        client
+            .mint_jwt_svid(MintJwtSvidRequest {
+                audience: vec!["https://vault.internal".to_owned()],
+                subject_cotis_id: "cotis-api-01".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let mut dup_req = with_caller(
+        MintJwtSvidRequest {
+            audience: vec!["https://vault.internal".to_owned()],
+            subject_cotis_id: "cotis-api-01".to_owned(),
+        },
+        "spiffe://ibitus.internal/role/operator/alice",
+    );
+    dup_req.metadata_mut().append(
+        ATTESTED_CALLER_HEADER,
+        "spiffe://ibitus.internal/role/operator/bob"
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(
+        client.mint_jwt_svid(dup_req).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    for bad_caller in [
+        "spiffe://ibitus.internal/role/auditor/bob",
+        "spiffe://ibitus.internal/system/oquenad",
+        "spiffe://ibitus.internal/workload/attacker",
+    ] {
         assert_eq!(
             client
-                .mint_jwt_svid(MintJwtSvidRequest {
-                    audience: vec!["https://vault.internal".to_owned()],
-                    subject_cotis_id: sys_sub.to_owned(),
-                })
+                .mint_jwt_svid(with_caller(
+                    MintJwtSvidRequest {
+                        audience: vec!["https://vault.internal".to_owned()],
+                        subject_cotis_id: "victim-workload".to_owned(),
+                    },
+                    bad_caller,
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied,
+            "caller {bad_caller} must be denied"
+        );
+    }
+    for sys_sub in ["oquenad", "arond", "ocad", "root", "init.scope", "ntpd-rs"] {
+        assert_eq!(
+            client
+                .mint_jwt_svid(with_caller(
+                    MintJwtSvidRequest {
+                        audience: vec!["https://vault.internal".to_owned()],
+                        subject_cotis_id: sys_sub.to_owned(),
+                    },
+                    "spiffe://ibitus.internal/role/operator/alice",
+                ))
                 .await
                 .unwrap_err()
                 .code(),
             Code::PermissionDenied
         );
     }
-    let mut forged_wl = Request::new(MintJwtSvidRequest {
-        audience: vec!["https://vault.internal".to_owned()],
-        subject_cotis_id: "victim-workload".to_owned(),
-    });
-    forged_wl.metadata_mut().insert(
-        ATTESTED_CALLER_HEADER,
-        "spiffe://ibitus.internal/workload/attacker"
-            .parse()
-            .unwrap(),
-    );
-    assert_eq!(
-        client.mint_jwt_svid(forged_wl).await.unwrap_err().code(),
-        Code::PermissionDenied
-    );
 
     // Control characters in audience and path traversal in subject_cotis_id rejected.
     assert_eq!(
         client
-            .mint_jwt_svid(MintJwtSvidRequest {
-                audience: vec!["aud\x07".to_owned()],
-                subject_cotis_id: "cotis-api-01".to_owned(),
-            })
+            .mint_jwt_svid(with_caller(
+                MintJwtSvidRequest {
+                    audience: vec!["aud\x07".to_owned()],
+                    subject_cotis_id: "cotis-api-01".to_owned(),
+                },
+                "spiffe://ibitus.internal/role/operator/alice",
+            ))
             .await
             .unwrap_err()
             .code(),
@@ -245,10 +376,13 @@ async fn arond_serves_bundle_tpm_status_jwks_spire_and_attested_jwt_svid() {
     );
     assert_eq!(
         client
-            .mint_jwt_svid(MintJwtSvidRequest {
-                audience: vec![],
-                subject_cotis_id: "../escape".to_owned(),
-            })
+            .mint_jwt_svid(with_caller(
+                MintJwtSvidRequest {
+                    audience: vec![],
+                    subject_cotis_id: "../escape".to_owned(),
+                },
+                "spiffe://ibitus.internal/role/operator/alice",
+            ))
             .await
             .unwrap_err()
             .code(),
@@ -265,6 +399,22 @@ async fn unattested_peer_tpm_failure_and_clock_skew_block_jwt_minting_fail_close
     let ca_path = dir.path().join("ca.pem");
     fs::write(&ca_path, ca.cert.pem()).unwrap();
 
+    // Default RequireTpm fails closed on failing TPM and writes zero plaintext PKCS#8.
+    let strict_bad_dir = dir.path().join("strict-bad-tpm");
+    assert!(
+        AronState::new(
+            "dogfood-node",
+            "ibitus.internal",
+            &ca_path,
+            &strict_bad_dir,
+            vec![],
+            Arc::new(TestTpm { healthy: false }),
+            Arc::new(SystemClockProbe::default()),
+        )
+        .is_err()
+    );
+    assert!(!strict_bad_dir.join("aron/jwt-signer.pkcs8").exists());
+
     // 1. Healthy TPM + healthy clock, but NO attested gateway UID and no workload cgroup -> PermissionDenied.
     let unattested_state = Arc::new(
         AronState::new(
@@ -273,7 +423,7 @@ async fn unattested_peer_tpm_failure_and_clock_skew_block_jwt_minting_fail_close
             &ca_path,
             &dir.path().join("unattested"),
             vec![],
-            Arc::new(MockTpmDevice::healthy()),
+            Arc::new(TestTpm { healthy: true }),
             Arc::new(SystemClockProbe::default()),
         )
         .unwrap(),
@@ -286,10 +436,13 @@ async fn unattested_peer_tpm_failure_and_clock_skew_block_jwt_minting_fail_close
     );
     let mut c1 = AronServiceClient::new(connect_uds(uds1).await);
     assert_eq!(
-        c1.mint_jwt_svid(MintJwtSvidRequest {
-            audience: vec!["https://svc.internal".to_owned()],
-            subject_cotis_id: "app-01".to_owned(),
-        })
+        c1.mint_jwt_svid(with_caller(
+            MintJwtSvidRequest {
+                audience: vec!["https://svc.internal".to_owned()],
+                subject_cotis_id: "app-01".to_owned(),
+            },
+            "spiffe://ibitus.internal/role/operator/alice",
+        ))
         .await
         .unwrap_err()
         .code(),
@@ -297,16 +450,17 @@ async fn unattested_peer_tpm_failure_and_clock_skew_block_jwt_minting_fail_close
     );
     h1.shutdown().await.unwrap();
 
-    // 2. Failing TPM even with healthy clock + attested UID -> FailedPrecondition; svid_expires_unix_ms == 0.
+    // 2. Failing TPM under explicit software custody -> GetAttestationStatus reports false, MintJwtSvid FailedPrecondition.
     let bad_tpm_state = Arc::new(
-        AronState::new(
+        AronState::new_with_custody(
             "dogfood-node",
             "ibitus.internal",
             &ca_path,
             &dir.path().join("bad-tpm"),
             vec![],
-            Arc::new(MockTpmDevice::failing("no tpm")),
+            Arc::new(TestTpm { healthy: false }),
             Arc::new(SystemClockProbe::default()),
+            KeyCustodyPolicy::AllowSoftwareFallback,
         )
         .unwrap()
         .with_attested_gateway_uids(vec![current_euid()]),
@@ -326,10 +480,13 @@ async fn unattested_peer_tpm_failure_and_clock_skew_block_jwt_minting_fail_close
     assert!(!att.tpm_resource_manager_ok);
     assert_eq!(att.svid_expires_unix_ms, 0);
     assert_eq!(
-        c2.mint_jwt_svid(MintJwtSvidRequest {
-            audience: vec!["https://svc.internal".to_owned()],
-            subject_cotis_id: "default".to_owned(),
-        })
+        c2.mint_jwt_svid(with_caller(
+            MintJwtSvidRequest {
+                audience: vec!["https://svc.internal".to_owned()],
+                subject_cotis_id: "default".to_owned(),
+            },
+            "spiffe://ibitus.internal/role/operator/alice",
+        ))
         .await
         .unwrap_err()
         .code(),
@@ -345,7 +502,7 @@ async fn unattested_peer_tpm_failure_and_clock_skew_block_jwt_minting_fail_close
             &ca_path,
             &dir.path().join("skew"),
             vec![],
-            Arc::new(MockTpmDevice::healthy()),
+            Arc::new(TestTpm { healthy: true }),
             Arc::new(SystemClockProbe {
                 max_skew_micros: 500_000,
                 simulated_offset_micros: 900_000_000,
@@ -364,10 +521,13 @@ async fn unattested_peer_tpm_failure_and_clock_skew_block_jwt_minting_fail_close
     );
     let mut c3 = AronServiceClient::new(connect_uds(uds3).await);
     assert_eq!(
-        c3.mint_jwt_svid(MintJwtSvidRequest {
-            audience: vec!["https://svc.internal".to_owned()],
-            subject_cotis_id: "default".to_owned(),
-        })
+        c3.mint_jwt_svid(with_caller(
+            MintJwtSvidRequest {
+                audience: vec!["https://svc.internal".to_owned()],
+                subject_cotis_id: "default".to_owned(),
+            },
+            "spiffe://ibitus.internal/role/operator/alice",
+        ))
         .await
         .unwrap_err()
         .code(),
@@ -383,7 +543,7 @@ async fn unattested_peer_tpm_failure_and_clock_skew_block_jwt_minting_fail_close
             &ca_path,
             &dir.path().join("stale"),
             vec![],
-            Arc::new(MockTpmDevice::healthy()),
+            Arc::new(TestTpm { healthy: true }),
             Arc::new(FixedClockProbe {
                 now: 1_000,
                 offset_micros: 0,
@@ -401,10 +561,13 @@ async fn unattested_peer_tpm_failure_and_clock_skew_block_jwt_minting_fail_close
     );
     let mut c4 = AronServiceClient::new(connect_uds(uds4).await);
     assert_eq!(
-        c4.mint_jwt_svid(MintJwtSvidRequest {
-            audience: vec!["https://svc.internal".to_owned()],
-            subject_cotis_id: "default".to_owned(),
-        })
+        c4.mint_jwt_svid(with_caller(
+            MintJwtSvidRequest {
+                audience: vec!["https://svc.internal".to_owned()],
+                subject_cotis_id: "default".to_owned(),
+            },
+            "spiffe://ibitus.internal/role/operator/alice",
+        ))
         .await
         .unwrap_err()
         .code(),

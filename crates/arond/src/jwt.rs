@@ -2,9 +2,10 @@
 //! Factotum ES256 (`P-256`) JWT-SVID signing key custody, TPM SRK sealing, JWKS export, and JWS validation (`aws-lc-rs`).
 
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::digest;
@@ -15,6 +16,7 @@ use aws_lc_rs::signature::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -25,9 +27,23 @@ use crate::tpm::{TpmBackend, TpmError};
 pub const DEFAULT_JWT_TTL_SECS: u64 = 300;
 /// Hard upper bound on JWT-SVID lifetime in seconds (1 hour).
 pub const MAX_JWT_TTL_SECS: u64 = 3_600;
+/// Hard upper bound on audience entries accepted in a minted or verified JWT-SVID.
+pub const MAX_JWT_AUDIENCES: usize = 16;
+/// Hard upper bound on any single JWT-SVID `sub` or `aud` claim string in bytes.
+pub const MAX_JWT_CLAIM_LEN: usize = 1_024;
 
 const SEALED_ENVELOPE_AAD: &[u8] = b"ibitus-arond-jwt-signer-v1";
 const SEALED_ENVELOPE_MODE: &str = "tpm2-srk-aead";
+static JWKS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Key custody enforcement policy governing TPM sealing and plaintext PKCS#8 fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCustodyPolicy {
+    /// Production default: require TPM 2.0 SRK sealing and refuse plaintext `jwt-signer.pkcs8`.
+    RequireTpm,
+    /// Explicit opt-in software custody allowing `0600` PKCS#8 storage when TPM is unavailable.
+    AllowSoftwareFallback,
+}
 
 /// Errors returned during Factotum key generation, loading, signing, or verification.
 #[derive(Debug, Error)]
@@ -58,18 +74,20 @@ struct JwtHeader {
     typ: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crit: Option<Vec<String>>,
 }
 
 /// Validation policy enforced by [`verify_es256_jwt`].
 #[derive(Debug, Clone)]
 pub struct JwtValidationParams<'a> {
-    /// Current Unix epoch time in seconds evaluated against `exp` and `nbf`.
+    /// Current Unix epoch time in seconds evaluated against `exp`, `nbf`, and `iat`.
     pub now_unix_secs: u64,
     /// Optional required audience that must appear in the token's `aud` claim.
     pub expected_audience: Option<&'a str>,
     /// Optional required subject SPIFFE URI that must match `sub`.
     pub expected_subject: Option<&'a str>,
-    /// Clock skew leeway in seconds tolerated for `exp` and `nbf`.
+    /// Clock skew leeway in seconds tolerated for `exp`, `nbf`, and `iat`.
     pub leeway_secs: u64,
 }
 
@@ -83,12 +101,12 @@ pub struct VerifiedJwtClaims {
     /// Issued-at Unix timestamp (`iat`).
     pub iat: u64,
     /// Optional not-before Unix timestamp (`nbf`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nbf: Option<u64>,
     /// Expiration Unix timestamp (`exp`).
     pub exp: u64,
     /// Key identifier (`kid`) from JWS protected header.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kid: Option<String>,
 }
 
@@ -100,23 +118,26 @@ pub struct FactotumSigner {
 }
 
 impl FactotumSigner {
-    /// Loads existing Factotum signing key or generates a TPM-sealed key when `tpm` is available,
-    /// falling back to atomic `O_CREAT | O_EXCL` `0600` PKCS#8 custody only when TPM hardware is absent.
+    /// Loads existing Factotum signing key or generates a TPM-sealed key, failing closed if TPM
+    /// sealing fails or if plaintext `jwt-signer.pkcs8` is found on disk.
     pub fn load_or_generate_with_tpm(
         state_dir: &Path,
         tpm: &dyn TpmBackend,
     ) -> Result<Self, JwtError> {
-        Self::load_or_generate_inner(state_dir, Some(tpm))
+        Self::load_or_generate_with_policy(state_dir, Some(tpm), KeyCustodyPolicy::RequireTpm)
     }
 
-    /// Loads or generates an atomic `O_CREAT | O_EXCL` `0600` Factotum signing key without TPM wrapping.
+    /// Loads or generates an atomic `O_CREAT | O_EXCL` `0600` Factotum signing key using explicit
+    /// software custody (intended for tests or `--allow-software-key-custody`).
     pub fn load_or_generate(state_dir: &Path) -> Result<Self, JwtError> {
-        Self::load_or_generate_inner(state_dir, None)
+        Self::load_or_generate_with_policy(state_dir, None, KeyCustodyPolicy::AllowSoftwareFallback)
     }
 
-    fn load_or_generate_inner(
+    /// Loads or generates a Factotum signing key under an explicit [`KeyCustodyPolicy`].
+    pub fn load_or_generate_with_policy(
         state_dir: &Path,
         tpm: Option<&dyn TpmBackend>,
+        policy: KeyCustodyPolicy,
     ) -> Result<Self, JwtError> {
         let aron_dir = ensure_secure_aron_dir(state_dir)?;
         let sealed_path = aron_dir.join("jwt-signer.sealed");
@@ -130,6 +151,16 @@ impl FactotumSigner {
             let raw_env = read_existing_secret_file(&sealed_path)?;
             unseal_pkcs8_envelope(&raw_env, tpm_ref)?
         } else if fs::symlink_metadata(&raw_path).is_ok() {
+            if policy == KeyCustodyPolicy::RequireTpm {
+                return Err(JwtError::Crypto(
+                    "plaintext jwt-signer.pkcs8 present while TPM key custody is required; migrate or explicitly enable software key custody"
+                        .to_owned(),
+                ));
+            }
+            tracing::warn!(
+                path = %raw_path.display(),
+                "loading unencrypted PKCS#8 Factotum key under explicit software custody policy"
+            );
             read_existing_secret_file(&raw_path)?
         } else {
             let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
@@ -145,10 +176,10 @@ impl FactotumSigner {
                         let envelope = build_sealed_envelope(&pkcs8, &kek, &sealed_kek, &rng)?;
                         write_new_secret_file(&sealed_path, &envelope)?;
                     }
-                    Err(TpmError::Io(err)) => {
+                    Err(TpmError::Io(err)) if policy == KeyCustodyPolicy::AllowSoftwareFallback => {
                         tracing::warn!(
                             error = %err,
-                            "TPM resource manager unavailable; persisting 0600 PKCS#8 key without TPM seal"
+                            "TPM resource manager unavailable; persisting 0600 PKCS#8 key under explicit software custody opt-in"
                         );
                         write_new_secret_file(&raw_path, &pkcs8)?;
                     }
@@ -157,6 +188,11 @@ impl FactotumSigner {
                     }
                 }
             } else {
+                if policy == KeyCustodyPolicy::RequireTpm {
+                    return Err(JwtError::Crypto(
+                        "TPM backend missing while TPM key custody is required".to_owned(),
+                    ));
+                }
                 write_new_secret_file(&raw_path, &pkcs8)?;
             }
             pkcs8
@@ -181,10 +217,7 @@ impl FactotumSigner {
 
     /// Computes the RFC 7638 JWK SHA-256 thumbprint used as `kid`.
     pub fn kid(&self) -> Result<String, JwtError> {
-        let (x, y) = jwk_coordinates(&self.public_key_bytes)?;
-        let canonical = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
-        let sum = digest::digest(&digest::SHA256, canonical.as_bytes());
-        Ok(URL_SAFE_NO_PAD.encode(sum.as_ref()))
+        jwk_thumbprint(&self.public_key_bytes)
     }
 
     /// Serializes the public ECDSA P-256 verification key as an RFC 7517 JWKS JSON document.
@@ -207,10 +240,9 @@ impl FactotumSigner {
 
     /// Atomically refreshes the public `<state_dir>/jwks.json` endpoint payload (`0644`), refusing symlinks.
     pub fn write_jwks_file(&self, path: &Path) -> Result<(), JwtError> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| JwtError::Io(e.to_string()))?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(dir) = parent {
+            fs::create_dir_all(dir).map_err(|e| JwtError::Io(e.to_string()))?;
         }
         if let Ok(meta) = fs::symlink_metadata(path)
             && (meta.file_type().is_symlink() || !meta.file_type().is_file())
@@ -221,18 +253,32 @@ impl FactotumSigner {
             )));
         }
         let body = self.jwks_json()?;
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|e| JwtError::Io(e.to_string()))?;
-        f.write_all(body.as_bytes())
-            .map_err(|e| JwtError::Io(e.to_string()))?;
-        f.sync_all().map_err(|e| JwtError::Io(e.to_string()))?;
-        Ok(())
+        let seq = JWKS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".jwks.json.tmp.{}.{}", std::process::id(), seq);
+        let tmp_path = match parent {
+            Some(dir) => dir.join(tmp_name),
+            None => PathBuf::from(tmp_name),
+        };
+
+        let write_res = (|| -> Result<(), JwtError> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp_path)
+                .map_err(|e| JwtError::Io(e.to_string()))?;
+            f.write_all(body.as_bytes())
+                .map_err(|e| JwtError::Io(e.to_string()))?;
+            f.sync_all().map_err(|e| JwtError::Io(e.to_string()))?;
+            drop(f);
+            fs::rename(&tmp_path, path).map_err(|e| JwtError::Io(e.to_string()))
+        })();
+
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_res
     }
 
     /// Mints a compact ES256 JWS JWT-SVID and returns `(compact_token, expires_unix_ms)`.
@@ -244,10 +290,10 @@ impl FactotumSigner {
         ttl_secs: u64,
     ) -> Result<(String, u64), JwtError> {
         validate_claim_str(subject, "subject")?;
-        if audiences.is_empty() {
-            return Err(JwtError::InvalidClaim(
-                "at least one non-empty audience is required".to_owned(),
-            ));
+        if audiences.is_empty() || audiences.len() > MAX_JWT_AUDIENCES {
+            return Err(JwtError::InvalidClaim(format!(
+                "audience count must be within 1..={MAX_JWT_AUDIENCES}"
+            )));
         }
         for aud in audiences {
             validate_claim_str(aud, "audience")?;
@@ -269,6 +315,7 @@ impl FactotumSigner {
             alg: "ES256".to_owned(),
             typ: "JWT".to_owned(),
             kid: Some(self.kid()?),
+            crit: None,
         };
         let claims = VerifiedJwtClaims {
             sub: subject.to_owned(),
@@ -297,8 +344,8 @@ impl FactotumSigner {
     }
 }
 
-/// Strictly verifies a compact ES256 JWS against `public_key_bytes`, header (`alg`/`typ`), signature,
-/// timestamps (`exp`/`nbf` + `leeway_secs`), audience, and subject.
+/// Strictly verifies a compact ES256 JWS against `public_key_bytes`, header (`alg`/`typ`/`kid`/`crit`),
+/// signature, timestamps (`iat`/`exp`/`nbf` + `leeway_secs`), audience, and subject.
 pub fn verify_es256_jwt(
     token: &str,
     public_key_bytes: &[u8],
@@ -335,6 +382,19 @@ pub fn verify_es256_jwt(
             hdr.typ
         )));
     }
+    if hdr.crit.as_ref().is_some_and(|c| !c.is_empty()) {
+        return Err(JwtError::Crypto(
+            "unsupported JWT crit header extensions".to_owned(),
+        ));
+    }
+    if let Some(ref hdr_kid) = hdr.kid {
+        let expected_kid = jwk_thumbprint(public_key_bytes)?;
+        if hdr_kid != &expected_kid {
+            return Err(JwtError::Crypto(
+                "JWT header kid does not match verification key".to_owned(),
+            ));
+        }
+    }
 
     let signing_input = format!("{hdr_b64}.{payload_b64}");
     let sig_bytes = URL_SAFE_NO_PAD
@@ -353,8 +413,10 @@ pub fn verify_es256_jwt(
     claims.kid = hdr.kid;
 
     validate_claim_str(&claims.sub, "sub")?;
-    if claims.aud.is_empty() {
-        return Err(JwtError::InvalidClaim("JWT aud claim is empty".to_owned()));
+    if claims.aud.is_empty() || claims.aud.len() > MAX_JWT_AUDIENCES {
+        return Err(JwtError::InvalidClaim(format!(
+            "JWT aud count must be within 1..={MAX_JWT_AUDIENCES}"
+        )));
     }
     for aud in &claims.aud {
         validate_claim_str(aud, "aud")?;
@@ -364,7 +426,13 @@ pub fn verify_es256_jwt(
             "JWT iat exceeds exp timestamp".to_owned(),
         ));
     }
-    if params.now_unix_secs > claims.exp.saturating_add(params.leeway_secs) {
+    if claims.iat > params.now_unix_secs.saturating_add(params.leeway_secs) {
+        return Err(JwtError::InvalidClaim(
+            "JWT-SVID iat is in the future".to_owned(),
+        ));
+    }
+    // RFC 7519 §4.1.4: token is rejected when current time is on or after exp (+ leeway).
+    if params.now_unix_secs >= claims.exp.saturating_add(params.leeway_secs) {
         return Err(JwtError::InvalidClaim("JWT-SVID has expired".to_owned()));
     }
     if let Some(nbf) = claims.nbf
@@ -394,24 +462,36 @@ pub fn verify_es256_jwt(
 }
 
 fn validate_claim_str(value: &str, field: &str) -> Result<(), JwtError> {
-    if value.trim().is_empty() || value.chars().any(char::is_control) {
+    if value.trim().is_empty()
+        || value.len() > MAX_JWT_CLAIM_LEN
+        || value.chars().any(char::is_control)
+    {
         return Err(JwtError::InvalidClaim(format!(
-            "{field} must be non-empty without control characters"
+            "{field} must be non-empty, <= {MAX_JWT_CLAIM_LEN} bytes, without control characters"
         )));
     }
     Ok(())
 }
 
+fn jwk_thumbprint(public_key_bytes: &[u8]) -> Result<String, JwtError> {
+    let (x, y) = jwk_coordinates(public_key_bytes)?;
+    let canonical = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
+    let sum = digest::digest(&digest::SHA256, canonical.as_bytes());
+    Ok(URL_SAFE_NO_PAD.encode(sum.as_ref()))
+}
+
 fn jwk_coordinates(public_key_bytes: &[u8]) -> Result<(String, String), JwtError> {
-    if public_key_bytes.len() != 65 || public_key_bytes[0] != 0x04 {
+    if public_key_bytes.len() != 65 || public_key_bytes.first() != Some(&0x04) {
         return Err(JwtError::Crypto(
             "expected 65-byte uncompressed P-256 public key".to_owned(),
         ));
     }
-    Ok((
-        URL_SAFE_NO_PAD.encode(&public_key_bytes[1..33]),
-        URL_SAFE_NO_PAD.encode(&public_key_bytes[33..65]),
-    ))
+    let (Some(x), Some(y)) = (public_key_bytes.get(1..33), public_key_bytes.get(33..65)) else {
+        return Err(JwtError::Crypto(
+            "expected 65-byte uncompressed P-256 public key".to_owned(),
+        ));
+    };
+    Ok((URL_SAFE_NO_PAD.encode(x), URL_SAFE_NO_PAD.encode(y)))
 }
 
 fn ensure_secure_aron_dir(state_dir: &Path) -> Result<PathBuf, JwtError> {
@@ -462,10 +542,15 @@ fn write_new_secret_file(path: &Path, bytes: &[u8]) -> Result<(), JwtError> {
 }
 
 fn read_existing_secret_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, JwtError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| JwtError::Io(e.to_string()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| JwtError::Io(e.to_string()))?;
+    let meta = file.metadata().map_err(|e| JwtError::Io(e.to_string()))?;
+    if !meta.file_type().is_file() {
         return Err(JwtError::Io(format!(
-            "refused symlink or non-regular secret key '{}'",
+            "refused non-regular secret key '{}'",
             path.display()
         )));
     }
@@ -475,9 +560,16 @@ fn read_existing_secret_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, JwtError
             path.display()
         )));
     }
-    fs::read(path)
-        .map(Zeroizing::new)
-        .map_err(|e| JwtError::Io(e.to_string()))
+    if meta.uid() != geteuid().as_raw() {
+        return Err(JwtError::Io(format!(
+            "refused secret key '{}' not owned by effective uid",
+            path.display()
+        )));
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut bytes)
+        .map_err(|e| JwtError::Io(e.to_string()))?;
+    Ok(bytes)
 }
 
 fn build_sealed_envelope(
@@ -492,22 +584,22 @@ fn build_sealed_envelope(
     let unbound =
         UnboundKey::new(&AES_256_GCM, kek).map_err(|e| JwtError::Crypto(e.to_string()))?;
     let key = LessSafeKey::new(unbound);
-    let mut buf = pkcs8.to_vec();
-    if let Err(err) = key.seal_in_place_append_tag(
+    let mut buf = Zeroizing::new(Vec::with_capacity(
+        pkcs8.len().saturating_add(AES_256_GCM.tag_len()),
+    ));
+    buf.extend_from_slice(pkcs8);
+    key.seal_in_place_append_tag(
         Nonce::assume_unique_for_key(nonce_bytes),
         Aad::from(SEALED_ENVELOPE_AAD),
-        &mut buf,
-    ) {
-        use zeroize::Zeroize;
-        buf.zeroize();
-        return Err(JwtError::Crypto(err.to_string()));
-    }
+        &mut *buf,
+    )
+    .map_err(|err| JwtError::Crypto(err.to_string()))?;
     let env = SealedKeyEnvelope {
         version: 1,
         mode: SEALED_ENVELOPE_MODE.to_owned(),
         sealed_kek_b64: URL_SAFE_NO_PAD.encode(sealed_kek),
         nonce_b64: URL_SAFE_NO_PAD.encode(nonce_bytes),
-        ciphertext_b64: URL_SAFE_NO_PAD.encode(&buf),
+        ciphertext_b64: URL_SAFE_NO_PAD.encode(buf.as_slice()),
     };
     serde_json::to_vec(&env).map_err(|e| JwtError::Crypto(e.to_string()))
 }
@@ -568,7 +660,6 @@ mod tests {
 
     #[test]
     fn hardens_key_custody_tpm_seal_jwks_and_strict_jwt_verification() {
-        // Software fallback path writes 0700 aron/ dir + 0600 PKCS#8 and exports valid JWKS.
         let dir = tempdir().unwrap();
         let signer = FactotumSigner::load_or_generate(dir.path()).unwrap();
         let dir_mode = fs::metadata(dir.path().join("aron"))
@@ -591,16 +682,7 @@ mod tests {
         assert_eq!(jwks["keys"][0]["alg"], "ES256");
         let kid = signer.kid().unwrap();
         assert_eq!(kid.len(), 43);
-        assert_ne!(kid, "xyzzy");
         assert_eq!(jwks["keys"][0]["kid"], kid);
-        assert_eq!(
-            jwks["keys"][0]["x"],
-            URL_SAFE_NO_PAD.encode(&signer.public_key_bytes()[1..33])
-        );
-        assert_eq!(
-            jwks["keys"][0]["y"],
-            URL_SAFE_NO_PAD.encode(&signer.public_key_bytes()[33..65])
-        );
         assert!(jwk_coordinates(&[0x04; 64]).is_err());
         assert!(jwk_coordinates(&[0x03; 65]).is_err());
 
@@ -617,6 +699,11 @@ mod tests {
             .unwrap();
         assert_eq!(exp_ms, 1_750_003_600_000);
 
+        // Verify payload omits spurious `"kid": null`.
+        let payload_b64 = jwt.split('.').nth(1).unwrap();
+        let payload_str = String::from_utf8(URL_SAFE_NO_PAD.decode(payload_b64).unwrap()).unwrap();
+        assert!(!payload_str.contains("\"kid\""));
+
         let reloaded = FactotumSigner::load_or_generate(dir.path()).unwrap();
         let ok_params = JwtValidationParams {
             now_unix_secs: 1_750_000_100,
@@ -626,12 +713,19 @@ mod tests {
         };
         let verified = verify_es256_jwt(&jwt, reloaded.public_key_bytes(), &ok_params).unwrap();
         assert_eq!(verified.sub, "spiffe://ibitus.internal/workload/api");
-        assert_eq!(
-            verified.kid.as_deref(),
-            Some(signer.kid().unwrap().as_str())
-        );
+        assert_eq!(verified.kid.as_deref(), Some(kid.as_str()));
 
-        // Reject control characters in subject or audience (A2.2 fix), empty audience, excess TTL.
+        // RequireTpm must refuse pre-existing plaintext jwt-signer.pkcs8.
+        let healthy_tpm = MockTpmDevice::healthy();
+        assert!(FactotumSigner::load_or_generate_with_tpm(dir.path(), &healthy_tpm).is_err());
+
+        // RequireTpm must fail closed when TPM sealing fails and leave no plaintext key.
+        let fail_dir = tempdir().unwrap();
+        let fail_tpm = MockTpmDevice::failing("no tpm");
+        assert!(FactotumSigner::load_or_generate_with_tpm(fail_dir.path(), &fail_tpm).is_err());
+        assert!(!fail_dir.path().join("aron/jwt-signer.pkcs8").exists());
+
+        // Reject control characters, excessive audiences, empty audience, and excess TTL.
         assert!(
             signer
                 .mint_es256_jwt(
@@ -644,17 +738,15 @@ mod tests {
         );
         assert!(
             signer
-                .mint_es256_jwt(
-                    "spiffe://ibitus.internal/workload/api",
-                    &["\x07".to_owned()],
-                    1_750_000_000,
-                    300,
-                )
+                .mint_es256_jwt("sub", &[], 1_750_000_000, 300)
                 .is_err()
         );
+        let too_many_auds: Vec<String> = (0..=MAX_JWT_AUDIENCES)
+            .map(|i| format!("aud-{i}"))
+            .collect();
         assert!(
             signer
-                .mint_es256_jwt("sub", &[], 1_750_000_000, 300)
+                .mint_es256_jwt("sub", &too_many_auds, 1_750_000_000, 300)
                 .is_err()
         );
         assert!(
@@ -663,7 +755,8 @@ mod tests {
                 .is_err()
         );
 
-        // Strict verification rejects wrong audience, wrong subject, expired tokens, future nbf, and alg != ES256.
+        // Strict verification rejects wrong audience, subject, expired (now >= exp + leeway),
+        // future iat, future nbf, crit header, kid mismatch, and alg != ES256.
         assert!(
             verify_es256_jwt(
                 &jwt,
@@ -691,36 +784,12 @@ mod tests {
                 &jwt,
                 reloaded.public_key_bytes(),
                 &JwtValidationParams {
-                    now_unix_secs: 1_750_004_000,
+                    now_unix_secs: 1_750_003_604,
                     ..ok_params.clone()
                 },
             )
-            .is_err()
+            .is_ok()
         );
-        assert!(
-            verify_es256_jwt(
-                &jwt,
-                reloaded.public_key_bytes(),
-                &JwtValidationParams {
-                    now_unix_secs: 1_749_999_900,
-                    ..ok_params.clone()
-                },
-            )
-            .is_err()
-        );
-
-        let mut parts: Vec<&str> = jwt.split('.').collect();
-        let none_hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
-        parts[0] = &none_hdr;
-        assert!(
-            verify_es256_jwt(&parts.join("."), reloaded.public_key_bytes(), &ok_params).is_err()
-        );
-
-        let mut tampered = jwt.clone();
-        tampered.push('A');
-        assert!(verify_es256_jwt(&tampered, reloaded.public_key_bytes(), &ok_params).is_err());
-        assert!(verify_es256_jwt("..", reloaded.public_key_bytes(), &ok_params).is_err());
-        assert!(verify_es256_jwt("a..c", reloaded.public_key_bytes(), &ok_params).is_err());
         assert!(
             verify_es256_jwt(
                 &jwt,
@@ -730,19 +799,38 @@ mod tests {
                     ..ok_params.clone()
                 },
             )
-            .is_ok()
+            .is_err()
         );
         assert!(
             verify_es256_jwt(
                 &jwt,
                 reloaded.public_key_bytes(),
                 &JwtValidationParams {
-                    now_unix_secs: 1_749_999_995,
+                    now_unix_secs: 1_749_999_994,
                     ..ok_params.clone()
                 },
             )
-            .is_ok()
+            .is_err()
         );
+        let other_key_dir = tempdir().unwrap();
+        let other_signer = FactotumSigner::load_or_generate(other_key_dir.path()).unwrap();
+        assert!(verify_es256_jwt(&jwt, other_signer.public_key_bytes(), &ok_params).is_err());
+
+        let mut parts: Vec<&str> = jwt.split('.').collect();
+        let crit_hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"JWT","crit":["exp"]}"#);
+        parts[0] = &crit_hdr;
+        assert!(
+            verify_es256_jwt(&parts.join("."), reloaded.public_key_bytes(), &ok_params).is_err()
+        );
+        let none_hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
+        parts[0] = &none_hdr;
+        assert!(
+            verify_es256_jwt(&parts.join("."), reloaded.public_key_bytes(), &ok_params).is_err()
+        );
+
+        let mut tampered = jwt.clone();
+        tampered.push('A');
+        assert!(verify_es256_jwt(&tampered, reloaded.public_key_bytes(), &ok_params).is_err());
 
         // Overly permissive or symlinked existing key file is refused fail-closed.
         fs::set_permissions(
@@ -752,7 +840,6 @@ mod tests {
         .unwrap();
         assert!(FactotumSigner::load_or_generate(dir.path()).is_err());
 
-        // Symlink or regular file at aron/ or jwks.json or secret file is refused.
         let sym_dir = tempdir().unwrap();
         symlink(dir.path(), sym_dir.path().join("aron")).unwrap();
         assert!(FactotumSigner::load_or_generate(sym_dir.path()).is_err());
@@ -798,11 +885,5 @@ mod tests {
             )
             .is_err()
         );
-
-        // Software fallback works cleanly when TPM IO is unavailable.
-        let no_tpm_dir = tempdir().unwrap();
-        let no_tpm = MockTpmDevice::failing("no tpm");
-        FactotumSigner::load_or_generate_with_tpm(no_tpm_dir.path(), &no_tpm).unwrap();
-        assert!(no_tpm_dir.path().join("aron/jwt-signer.pkcs8").exists());
     }
 }

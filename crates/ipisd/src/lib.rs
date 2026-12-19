@@ -4,7 +4,7 @@
 //! By design (ADR-0003), `ipisd` embeds zero async runtimes, TLS stacks, or
 //! Protobuf parsers, preventing control-plane bugs from risking PID 1 panics.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod bootstrap;
 pub mod cgroup;

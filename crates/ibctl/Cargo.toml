@@ -21,7 +21,7 @@ tokio.workspace = true
 tonic.workspace = true
 
 [dev-dependencies]
-arond = { path = "../arond" }
+arond = { path = "../arond", features = ["test-mocks"] }
 maiand = { path = "../maiand" }
 ocad = { path = "../ocad" }
 oquenad = { workspace = true, features = ["synthetic-telemetry"] }

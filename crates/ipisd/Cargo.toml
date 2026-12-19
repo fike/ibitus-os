@@ -19,13 +19,5 @@ toml.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
-[lints.rust]
-unsafe_code = "deny"
-missing_docs = "warn"
-
-[lints.clippy]
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
-dbg_macro = "deny"
-todo = "warn"
+[lints]
+workspace = true
