@@ -2,31 +2,74 @@
 //! Safe self-re-exec Tier 1 workload isolation trampoline (`#![forbid(unsafe_code)]`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::{ErrorKind, Read};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 
+use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags, fstat, mkdirat, openat2};
+use rustix::io::Errno;
 use rustix::mount::{
     MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_bind, mount_bind_recursive,
     mount_change, mount_remount, unmount,
 };
-use rustix::process::{Gid, Uid, geteuid, getgid, getuid, pivot_root};
+use rustix::process::{
+    Gid, Pid, PidfdFlags, Signal, Uid, geteuid, getgid, getuid, kill_process, pidfd_open,
+    pidfd_send_signal, pivot_root, set_parent_process_death_signal,
+};
 use rustix::stdio::dup2_stdin;
 #[allow(deprecated)]
 use rustix::thread::{
-    CapabilitySet, CapabilitySets, UnshareFlags, capabilities, capability_is_in_bounding_set,
-    clear_ambient_capability_set, remove_capability_from_bounding_set, set_capabilities,
+    CapabilitiesSecureBits, CapabilitySet, CapabilitySets, UnshareFlags, capabilities,
+    capabilities_secure_bits, capability_is_in_bounding_set, clear_ambient_capability_set,
+    remove_capability_from_bounding_set, set_capabilities, set_capabilities_secure_bits,
     set_no_new_privs, set_thread_groups, set_thread_res_gid, set_thread_res_uid, unshare,
 };
-use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule, TargetArch};
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule, TargetArch, sock_filter,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::policy::{validate_executable_path, validate_private_mount};
+use crate::policy::{
+    ALLOWED_MOUNT_SOURCE_PREFIXES, validate_executable_path, validate_private_mount,
+};
 
 /// Maximum JSON config payload accepted over trampoline `stdin` (64 KiB).
 pub const MAX_TRAMPOLINE_CONFIG_BYTES: usize = 65_536;
+
+/// Linux x32 ABI syscall number bit (`>= 0x4000_0000`) rejected unconditionally in seccomp-BPF.
+pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+/// Linux `CLONE_NEWTIME` flag (`0x80`).
+pub const CLONE_NEWTIME_FLAG: u64 = 0x0000_0080;
+
+/// Maximum Linux seccomp-BPF instruction count.
+const MAX_BPF_INSNS: usize = 4_096;
+
+/// Kernel `cap_last_cap` sysctl path.
+const CAP_LAST_CAP_PATH: &str = "/proc/sys/kernel/cap_last_cap";
+const MAX_CAP_BIT: u32 = 63;
+
+/// Subpaths beneath `/proc` remounted read-only inside Tier 1 workloads.
+pub const READONLY_PROC_PATHS: &[&str] = &["/proc/sys", "/proc/bus", "/proc/fs", "/proc/irq"];
+
+/// Sensitive `/proc` files and directories masked with `/dev/null` or empty read-only `tmpfs`.
+pub const MASKED_PROC_PATHS: &[&str] = &[
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/sysrq-trigger",
+    "/proc/acpi",
+    "/proc/timer_list",
+    "/proc/sched_debug",
+    "/proc/scsi",
+    "/proc/asound",
+    "/proc/kmsg",
+];
 
 /// Validated private bind-mount entry forwarded to the Tier 1 trampoline over `stdin`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -120,7 +163,7 @@ pub fn parse_trampoline_config_json(bytes: &[u8]) -> Result<TrampolineConfig, St
 /// Returns the list of high-risk Linux syscall numbers blocked with `EPERM` in Tier 1 workloads.
 #[must_use]
 pub fn blocked_tier1_syscalls() -> Vec<i64> {
-    vec![
+    let mut syscalls = vec![
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
         libc::SYS_io_uring_register,
@@ -133,6 +176,7 @@ pub fn blocked_tier1_syscalls() -> Vec<i64> {
         libc::SYS_chroot,
         libc::SYS_unshare,
         libc::SYS_setns,
+        libc::SYS_clone3,
         libc::SYS_bpf,
         libc::SYS_init_module,
         libc::SYS_finit_module,
@@ -152,8 +196,10 @@ pub fn blocked_tier1_syscalls() -> Vec<i64> {
         libc::SYS_perf_event_open,
         libc::SYS_userfaultfd,
         libc::SYS_open_by_handle_at,
+        libc::SYS_name_to_handle_at,
         libc::SYS_process_vm_readv,
         libc::SYS_process_vm_writev,
+        libc::SYS_pidfd_getfd,
         libc::SYS_mount_setattr,
         libc::SYS_fsopen,
         libc::SYS_fsmount,
@@ -161,10 +207,59 @@ pub fn blocked_tier1_syscalls() -> Vec<i64> {
         libc::SYS_open_tree,
         libc::SYS_fspick,
         libc::SYS_fsconfig,
+        libc::SYS_personality,
+        libc::SYS_quotactl,
+        libc::SYS_kcmp,
+        libc::SYS_sethostname,
+        libc::SYS_setdomainname,
+    ];
+    #[cfg(target_arch = "x86_64")]
+    syscalls.extend_from_slice(&[libc::SYS_iopl, libc::SYS_ioperm, libc::SYS_modify_ldt]);
+    syscalls
+}
+
+fn blocked_clone_namespace_flags() -> [u64; 8] {
+    [
+        u64::from(libc::CLONE_NEWNS.cast_unsigned()),
+        u64::from(libc::CLONE_NEWCGROUP.cast_unsigned()),
+        u64::from(libc::CLONE_NEWUTS.cast_unsigned()),
+        u64::from(libc::CLONE_NEWIPC.cast_unsigned()),
+        u64::from(libc::CLONE_NEWUSER.cast_unsigned()),
+        u64::from(libc::CLONE_NEWPID.cast_unsigned()),
+        u64::from(libc::CLONE_NEWNET.cast_unsigned()),
+        CLONE_NEWTIME_FLAG,
     ]
 }
 
-/// Compiles the Tier 1 `seccomp-BPF` filter returning `EPERM` on blocked syscalls and `Allow` otherwise.
+fn build_x32_reject_prefix(eperm: u32) -> [sock_filter; 3] {
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JGE_K: u16 = 0x35;
+    const BPF_RET_K: u16 = 0x06;
+    let ret_errno = libc::SECCOMP_RET_ERRNO | (eperm & 0x0000_FFFF);
+    [
+        sock_filter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        sock_filter {
+            code: BPF_JMP_JGE_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        },
+        sock_filter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: ret_errno,
+        },
+    ]
+}
+
+/// Compiles the Tier 1 `seccomp-BPF` filter rejecting x32 ABI syscalls, `clone3`, `clone`
+/// namespace creation flags (`CLONE_NEW*`), and high-risk syscalls with `EPERM`.
 pub fn build_tier1_seccomp_filter() -> Result<BpfProgram, String> {
     let arch = TargetArch::try_from(std::env::consts::ARCH)
         .map_err(|e| format!("unsupported seccomp arch '{}': {e}", std::env::consts::ARCH))?;
@@ -173,6 +268,22 @@ pub fn build_tier1_seccomp_filter() -> Result<BpfProgram, String> {
     for nr in blocked_tier1_syscalls() {
         rules.insert(nr, Vec::new());
     }
+
+    let mut clone_rules = Vec::with_capacity(8);
+    for flag in blocked_clone_namespace_flags() {
+        let cond = SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Qword,
+            SeccompCmpOp::MaskedEq(flag),
+            flag,
+        )
+        .map_err(|e| format!("build clone seccomp condition: {e}"))?;
+        let rule =
+            SeccompRule::new(vec![cond]).map_err(|e| format!("build clone seccomp rule: {e}"))?;
+        clone_rules.push(rule);
+    }
+    rules.insert(libc::SYS_clone, clone_rules);
+
     let filter = SeccompFilter::new(
         rules,
         SeccompAction::Allow,
@@ -180,9 +291,19 @@ pub fn build_tier1_seccomp_filter() -> Result<BpfProgram, String> {
         arch,
     )
     .map_err(|e| format!("build seccomp filter: {e}"))?;
-    filter
+    let body: BpfProgram = filter
         .try_into()
-        .map_err(|e| format!("compile seccomp BPF program: {e}"))
+        .map_err(|e| format!("compile seccomp BPF program: {e}"))?;
+
+    let prefix = build_x32_reject_prefix(eperm);
+    let total_len = prefix.len().saturating_add(body.len());
+    if total_len >= MAX_BPF_INSNS {
+        return Err(format!("compiled seccomp BPF too large: {total_len} insns"));
+    }
+    let mut program = Vec::with_capacity(total_len);
+    program.extend_from_slice(&prefix);
+    program.extend(body);
+    Ok(program)
 }
 
 /// Extracts mount points at or nested beneath `target` from Linux `/proc/self/mountinfo` content.
@@ -218,6 +339,273 @@ fn unescape_mountinfo_field(raw: &str) -> String {
         .replace("\\134", "\\")
 }
 
+/// Computes single-ID rootless `uid_map`/`gid_map` lines for `CLONE_NEWUSER`.
+#[must_use]
+pub fn userns_id_maps(outer_uid: u32, outer_gid: u32, cfg: &TrampolineConfig) -> (String, String) {
+    let host_uid = if outer_uid == 0 { cfg.uid } else { outer_uid };
+    let host_gid = if outer_gid == 0 { cfg.gid } else { outer_gid };
+    (format!("0 {host_uid} 1\n"), format!("0 {host_gid} 1\n"))
+}
+
+/// Splits an absolute bind source path into `(allowlisted_base_dir, relative_subpath)`.
+pub fn split_allowed_bind_source<'a>(
+    source: &Path,
+    allowed_prefixes: &'a [&'a str],
+) -> Result<(&'a Path, PathBuf), String> {
+    let src_str = source
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 bind mount source '{}'", source.display()))?;
+    for prefix in allowed_prefixes {
+        if let Some(rel_str) = src_str.strip_prefix(prefix) {
+            if rel_str.is_empty() {
+                return Err(format!("bind source '{src_str}' cannot equal prefix root"));
+            }
+            let rel = Path::new(rel_str);
+            if rel.is_absolute()
+                || rel
+                    .components()
+                    .any(|comp| !matches!(comp, Component::Normal(_)))
+            {
+                return Err(format!("invalid relative bind subpath '{rel_str}'"));
+            }
+            return Ok((Path::new(prefix.trim_end_matches('/')), rel.to_path_buf()));
+        }
+    }
+    Err(format!(
+        "bind source '{src_str}' outside allowlisted prefixes"
+    ))
+}
+
+/// Opens a bind source beneath `base_dir` via `openat2` refusing symlinks and magic links,
+/// allowing only regular files or directories.
+pub fn resolve_bind_source_fd(
+    base_dir: &Path,
+    rel_path: &Path,
+) -> Result<(OwnedFd, FileType), String> {
+    let base_fd = openat2(
+        CWD,
+        base_dir,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(|e| format!("open bind base '{}': {e}", base_dir.display()))?;
+    let src_fd = openat2(
+        &base_fd,
+        rel_path,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(|e| {
+        format!(
+            "open bind source '{}' beneath '{}': {e}",
+            rel_path.display(),
+            base_dir.display()
+        )
+    })?;
+    let st =
+        fstat(&src_fd).map_err(|e| format!("fstat bind source '{}': {e}", rel_path.display()))?;
+    let ftype = FileType::from_raw_mode(st.st_mode);
+    if !matches!(ftype, FileType::Directory | FileType::RegularFile) {
+        return Err(format!(
+            "bind source '{}' must be a regular file or directory",
+            rel_path.display()
+        ));
+    }
+    Ok((src_fd, ftype))
+}
+
+/// Creates and opens a bind target strictly beneath `rootfs_fd` using `openat2` with
+/// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`.
+pub fn prepare_and_open_bind_target_fd(
+    rootfs_fd: &OwnedFd,
+    rel_dst: &Path,
+    is_dir: bool,
+) -> Result<OwnedFd, String> {
+    let mut parts = Vec::new();
+    for comp in rel_dst.components() {
+        match comp {
+            Component::Normal(seg) => parts.push(seg),
+            _ => {
+                return Err(format!(
+                    "invalid bind destination component in '{}'",
+                    rel_dst.display()
+                ));
+            }
+        }
+    }
+    let Some((last, parents)) = parts.split_last() else {
+        return Err("bind destination path is empty".to_owned());
+    };
+
+    let mut cur = openat2(
+        rootfs_fd,
+        ".",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(|e| format!("dup rootfs dirfd: {e}"))?;
+
+    for seg in parents {
+        match mkdirat(&cur, *seg, Mode::from_raw_mode(0o755)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => {
+                return Err(format!(
+                    "mkdir bind parent '{}': {e}",
+                    Path::new(*seg).display()
+                ));
+            }
+        }
+        cur = openat2(
+            &cur,
+            *seg,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(|e| format!("open bind parent '{}': {e}", Path::new(*seg).display()))?;
+    }
+
+    if is_dir {
+        match mkdirat(&cur, *last, Mode::from_raw_mode(0o755)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => {
+                return Err(format!(
+                    "mkdir bind target '{}': {e}",
+                    Path::new(*last).display()
+                ));
+            }
+        }
+        openat2(
+            &cur,
+            *last,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(|e| format!("open bind target dir '{}': {e}", Path::new(*last).display()))
+    } else {
+        let fd = openat2(
+            &cur,
+            *last,
+            OFlags::CREATE | OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o644),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(|e| {
+            format!(
+                "open bind target file '{}': {e}",
+                Path::new(*last).display()
+            )
+        })?;
+        let st =
+            fstat(&fd).map_err(|e| format!("fstat bind target '{}': {e}", rel_dst.display()))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(format!(
+                "bind target '{}' is not a regular file",
+                rel_dst.display()
+            ));
+        }
+        Ok(fd)
+    }
+}
+
+/// Opens and validates a Tier 1 executable via `openat2` (`NO_SYMLINKS | NO_MAGICLINKS`), checking
+/// regular-file, executable-bit, non-writable-by-group/other, and canonical resolved path policy.
+pub fn open_and_validate_workload_exec(exec_path: &str) -> Result<OwnedFd, String> {
+    validate_executable_path(exec_path).map_err(|e| e.to_string())?;
+    let fd = openat2(
+        CWD,
+        exec_path,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(|e| format!("exec target '{exec_path}' unavailable: {e}"))?;
+    let st = fstat(&fd).map_err(|e| format!("fstat exec target '{exec_path}': {e}"))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(format!("exec target '{exec_path}' is not a regular file"));
+    }
+    if (st.st_mode & 0o111) == 0 {
+        return Err(format!("exec target '{exec_path}' is not executable"));
+    }
+    if (st.st_mode & 0o022) != 0 {
+        return Err(format!(
+            "exec target '{exec_path}' must not be group- or world-writable"
+        ));
+    }
+    let resolved = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        .map_err(|e| format!("resolve exec target '{exec_path}': {e}"))?;
+    let resolved_str = resolved
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 resolved exec path for '{exec_path}'"))?;
+    validate_executable_path(resolved_str).map_err(|e| e.to_string())?;
+    Ok(fd)
+}
+
+fn read_cap_last_cap(path: &Path) -> u32 {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map_or(MAX_CAP_BIT, |v| v.min(MAX_CAP_BIT))
+}
+
+fn iter_cap_bits(last_cap: u32) -> impl Iterator<Item = CapabilitySet> {
+    (0..=last_cap.min(MAX_CAP_BIT))
+        .filter_map(|bit| 1u64.checked_shl(bit).map(CapabilitySet::from_bits_retain))
+}
+
+/// Verifies every numeric file descriptor `>= 3` in `fd_dir` (except `skip_fds`) carries `O_CLOEXEC`.
+pub fn audit_cloexec_fds_in(
+    fd_dir: &Path,
+    fdinfo_dir: &Path,
+    skip_fds: &[RawFd],
+) -> Result<(), String> {
+    let entries =
+        fs::read_dir(fd_dir).map_err(|e| format!("read fd dir '{}': {e}", fd_dir.display()))?;
+    let cloexec_bit = libc::O_CLOEXEC.cast_unsigned();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("iterate fd dir '{}': {e}", fd_dir.display()))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(fd_num) = name_str.parse::<RawFd>() else {
+            continue;
+        };
+        if fd_num < 3 || skip_fds.contains(&fd_num) {
+            continue;
+        }
+        let info_path = fdinfo_dir.join(name_str);
+        let content = match fs::read_to_string(&info_path) {
+            Ok(c) => c,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("read fdinfo '{}': {err}", info_path.display())),
+        };
+        let Some(raw_flags) = content
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .map(str::trim)
+        else {
+            return Err(format!("missing flags field in '{}'", info_path.display()));
+        };
+        let flags = u32::from_str_radix(raw_flags, 8).map_err(|e| {
+            format!(
+                "parse flags '{raw_flags}' in '{}': {e}",
+                info_path.display()
+            )
+        })?;
+        if (flags & cloexec_bit) == 0 {
+            return Err(format!(
+                "refusing exec with inheritable non-CLOEXEC fd {fd_num}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Stage 1 entrypoint (`ocad --cotis-trampoline --config-stdin`): refuses any leaked environment,
 /// attaches to cgroup v2 fail-closed, unshares namespaces, and re-execs Stage 2 inside `NEWPID`.
 pub fn run_trampoline_main(args: &[String]) -> Result<(), String> {
@@ -229,9 +617,10 @@ pub fn run_trampoline_main(args: &[String]) -> Result<(), String> {
     run_trampoline_stage1_from_bytes(&raw)
 }
 
-/// Stage 2 entrypoint (`ocad --cotis-trampoline-stage2 --config-stdin`): runs as PID 1 in the new
-/// namespace, pivots rootfs, drops UID/GID/caps, installs seccomp-BPF, then applies workload env and execs.
+/// Stage 2 entrypoint (`ocad --cotis-trampoline-stage2 --config-stdin`): sets `PR_SET_PDEATHSIG`,
+/// pivots rootfs, drops UID/GID/caps, installs seccomp-BPF, audits FDs, then applies env and execs.
 pub fn run_trampoline_stage2_main(args: &[String]) -> Result<(), String> {
+    let _ = set_parent_process_death_signal(Some(Signal::KILL));
     ensure_clean_preisolation_env()?;
     if args != ["--config-stdin"] {
         return Err("expected '--cotis-trampoline-stage2 --config-stdin'".to_owned());
@@ -279,12 +668,60 @@ where
 
 fn read_stdin_bytes() -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
-    let limit = u64::try_from(MAX_TRAMPOLINE_CONFIG_BYTES + 1).unwrap_or(65_537);
+    let limit = u64::try_from(MAX_TRAMPOLINE_CONFIG_BYTES.saturating_add(1)).unwrap_or(65_537);
     std::io::stdin()
         .take(limit)
         .read_to_end(&mut buf)
         .map_err(|e| format!("read trampoline config from stdin: {e}"))?;
     Ok(buf)
+}
+
+fn wait_stage2_forwarding_signals(
+    mut child: std::process::Child,
+    stage2_pidfd: Option<OwnedFd>,
+) -> Result<ExitStatus, String> {
+    let child_pid = child.id();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|e| format!("stage1 signal runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|e| format!("register SIGTERM handler: {e}"))?;
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .map_err(|e| format!("register SIGINT handler: {e}"))?;
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+
+        loop {
+            tokio::select! {
+                _ = sigterm.recv() => {
+                    forward_signal_to_stage2(child_pid, stage2_pidfd.as_ref(), Signal::TERM);
+                }
+                _ = sigint.recv() => {
+                    forward_signal_to_stage2(child_pid, stage2_pidfd.as_ref(), Signal::INT);
+                }
+                _ = tick.tick() => {
+                    if let Some(status) = child.try_wait().map_err(|e| format!("wait stage2 trampoline: {e}"))? {
+                        return Ok(status);
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn forward_signal_to_stage2(pid: u32, pidfd: Option<&OwnedFd>, sig: Signal) {
+    if let Some(fd) = pidfd {
+        let _ = pidfd_send_signal(fd, sig);
+        return;
+    }
+    if let Ok(raw) = i32::try_from(pid)
+        && let Some(p) = Pid::from_raw(raw)
+    {
+        let _ = kill_process(p, sig);
+    }
 }
 
 fn run_trampoline_stage1_from_bytes(raw: &[u8]) -> Result<(), String> {
@@ -317,11 +754,14 @@ fn run_trampoline_stage1_from_bytes(raw: &[u8]) -> Result<(), String> {
     unshare(flags).map_err(|e| format!("unshare Tier 1 namespaces: {e}"))?;
 
     if cfg.use_user_namespace {
-        let _ = fs::write("/proc/self/setgroups", "deny");
-        fs::write("/proc/self/uid_map", format!("0 {outer_uid} 1\n"))
-            .map_err(|e| format!("write uid_map: {e}"))?;
-        fs::write("/proc/self/gid_map", format!("0 {outer_gid} 1\n"))
-            .map_err(|e| format!("write gid_map: {e}"))?;
+        match fs::write("/proc/self/setgroups", "deny") {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("write setgroups: {err}")),
+        }
+        let (uid_map, gid_map) = userns_id_maps(outer_uid, outer_gid, &cfg);
+        fs::write("/proc/self/uid_map", uid_map).map_err(|e| format!("write uid_map: {e}"))?;
+        fs::write("/proc/self/gid_map", gid_map).map_err(|e| format!("write gid_map: {e}"))?;
     }
 
     let self_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
@@ -341,9 +781,12 @@ fn run_trampoline_stage1_from_bytes(raw: &[u8]) -> Result<(), String> {
             return Err(format!("write stage2 config: {err}"));
         }
     }
-    let status = child
-        .wait()
-        .map_err(|e| format!("wait stage2 trampoline: {e}"))?;
+    let stage2_pidfd = i32::try_from(child.id())
+        .ok()
+        .and_then(Pid::from_raw)
+        .and_then(|p| pidfd_open(p, PidfdFlags::NONBLOCK).ok());
+
+    let status = wait_stage2_forwarding_signals(child, stage2_pidfd)?;
     if !status.success() {
         return Err(format!("stage2 exited with {status}"));
     }
@@ -366,22 +809,33 @@ fn execute_stage2(cfg: &TrampolineConfig) -> Result<(), String> {
         .open("/dev/null")
         .map_err(|e| format!("open /dev/null: {e}"))?;
     dup2_stdin(&dev_null).map_err(|e| format!("redirect stdin to /dev/null: {e}"))?;
+    drop(dev_null);
 
-    let meta = fs::metadata(&cfg.command[0])
-        .map_err(|e| format!("exec target '{}' unavailable: {e}", cfg.command[0]))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "exec target '{}' is not a regular file",
-            cfg.command[0]
-        ));
+    let Some(exec_bin) = cfg.command.first() else {
+        return Err("missing workload executable in trampoline command".to_owned());
+    };
+    let rest = cfg.command.get(1..).unwrap_or(&[]);
+    let exec_fd = open_and_validate_workload_exec(exec_bin)?;
+
+    // Production Tier 1 workloads always run with `isolate_namespaces = true` under `ipisd`,
+    // which guarantees clean stdio-only FDs. Unprivileged host dev/test runs (`false`) may
+    // inherit shell/IDE FDs lacking `O_CLOEXEC`.
+    if cfg.isolate_namespaces {
+        audit_cloexec_fds_in(
+            Path::new("/proc/self/fd"),
+            Path::new("/proc/self/fdinfo"),
+            &[exec_fd.as_raw_fd()],
+        )?;
     }
 
-    let err = Command::new(&cfg.command[0])
-        .args(&cfg.command[1..])
+    let fd_path = format!("/proc/self/fd/{}", exec_fd.as_raw_fd());
+    let err = Command::new(fd_path)
+        .arg0(exec_bin)
+        .args(rest)
         .env_clear()
         .envs(&cfg.env)
         .exec();
-    Err(format!("exec '{}' failed: {err}", cfg.command[0]))
+    Err(format!("exec '{exec_bin}' failed: {err}"))
 }
 
 fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<(), String> {
@@ -397,8 +851,19 @@ fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<(), String>
     .map_err(|e| format!("mount MS_PRIVATE: {e}"))?;
 
     fs::create_dir_all(rootfs).map_err(|e| format!("create rootfs '{}': {e}", rootfs.display()))?;
+    fs::set_permissions(rootfs, Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod rootfs '{}': {e}", rootfs.display()))?;
     mount_bind_recursive(rootfs, rootfs)
         .map_err(|e| format!("bind-mount rootfs self '{}': {e}", rootfs.display()))?;
+
+    let rootfs_fd = openat2(
+        CWD,
+        rootfs,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(|e| format!("open rootfs '{}': {e}", rootfs.display()))?;
 
     let proc_dir = rootfs.join("proc");
     fs::create_dir_all(&proc_dir).map_err(|e| format!("create /proc: {e}"))?;
@@ -422,25 +887,31 @@ fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<(), String>
     )
     .map_err(|e| format!("mount /tmp tmpfs: {e}"))?;
 
-    let dev_null = rootfs.join("dev/null");
-    if let Some(parent) = dev_null.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create /dev: {e}"))?;
-    }
-    touch_mount_target(&dev_null, "/dev/null")?;
-    mount_bind("/dev/null", &dev_null).map_err(|e| format!("bind /dev/null: {e}"))?;
+    let dev_null_fd = prepare_and_open_bind_target_fd(&rootfs_fd, Path::new("dev/null"), false)?;
+    mount_bind(
+        "/dev/null",
+        format!("/proc/self/fd/{}", dev_null_fd.as_raw_fd()),
+    )
+    .map_err(|e| format!("bind /dev/null: {e}"))?;
+    drop(dev_null_fd);
 
     for bind in &cfg.bind_mounts {
+        let (base_dir, rel_src) =
+            split_allowed_bind_source(&bind.source, ALLOWED_MOUNT_SOURCE_PREFIXES)?;
+        let (src_fd, ftype) = resolve_bind_source_fd(base_dir, &rel_src)?;
         let rel_dst = bind
             .destination
             .strip_prefix("/")
             .map_err(|e| format!("strip bind dst '{}': {e}", bind.destination.display()))?;
-        let target = rootfs.join(rel_dst);
-        prepare_bind_target(&bind.source, &target)?;
-        mount_bind_recursive(&bind.source, &target).map_err(|e| {
+        let dst_fd =
+            prepare_and_open_bind_target_fd(&rootfs_fd, rel_dst, ftype == FileType::Directory)?;
+        let src_proc = format!("/proc/self/fd/{}", src_fd.as_raw_fd());
+        let dst_proc = format!("/proc/self/fd/{}", dst_fd.as_raw_fd());
+        mount_bind_recursive(&src_proc, &dst_proc).map_err(|e| {
             format!(
                 "bind mount {} -> {}: {e}",
                 bind.source.display(),
-                target.display()
+                bind.destination.display()
             )
         })?;
 
@@ -449,8 +920,11 @@ fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<(), String>
         } else {
             MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV
         };
-        let target_str = target.to_string_lossy().into_owned();
-        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let target_canonical = fs::read_link(&dst_proc)
+            .map_err(|e| format!("resolve bind target '{}': {e}", bind.destination.display()))?;
+        let target_str = target_canonical.to_string_lossy().into_owned();
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| format!("read /proc/self/mountinfo: {e}"))?;
         let mut submounts = submounts_under_target(&mountinfo, &target_str);
         if submounts.is_empty() {
             submounts.push(target_str);
@@ -460,22 +934,37 @@ fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<(), String>
         }
     }
 
-    let cmd_rel = Path::new(&cfg.command[0])
+    let Some(exec_bin) = cfg.command.first() else {
+        return Err("missing workload executable in trampoline command".to_owned());
+    };
+    let cmd_rel = Path::new(exec_bin)
         .strip_prefix("/")
-        .map_err(|e| format!("strip cmd '{}': {e}", cfg.command[0]))?;
-    let target_cmd = rootfs.join(cmd_rel);
-    if !target_cmd.exists() {
-        if let Some(parent) = target_cmd.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create cmd parent: {e}"))?;
-        }
-        touch_mount_target(&target_cmd, "cmd mountpoint")?;
-        mount_bind(&cfg.command[0], &target_cmd).map_err(|e| format!("bind cmd binary: {e}"))?;
+        .map_err(|e| format!("strip cmd '{exec_bin}': {e}"))?;
+    let already_exists = openat2(
+        &rootfs_fd,
+        cmd_rel,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    );
+    if matches!(already_exists, Err(Errno::NOENT)) {
+        let cmd_fd = open_and_validate_workload_exec(exec_bin)?;
+        let dst_cmd_fd = prepare_and_open_bind_target_fd(&rootfs_fd, cmd_rel, false)?;
+        let src_cmd = format!("/proc/self/fd/{}", cmd_fd.as_raw_fd());
+        let dst_cmd = format!("/proc/self/fd/{}", dst_cmd_fd.as_raw_fd());
+        mount_bind(&src_cmd, &dst_cmd).map_err(|e| format!("bind cmd binary: {e}"))?;
+        let dst_cmd_path = fs::read_link(&dst_cmd)
+            .map_err(|e| format!("resolve cmd bind target '{exec_bin}': {e}"))?;
+        drop(dst_cmd_fd);
+        drop(cmd_fd);
         mount_remount(
-            &target_cmd,
+            &dst_cmd_path,
             MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
             "",
         )
         .map_err(|e| format!("remount cmd binary read-only: {e}"))?;
+    } else if let Err(err) = already_exists {
+        return Err(format!("check cmd target '{exec_bin}' in rootfs: {err}"));
     }
 
     let put_old = rootfs.join(".old_root");
@@ -484,53 +973,127 @@ fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<(), String>
     std::env::set_current_dir("/").map_err(|e| format!("chdir /: {e}"))?;
     unmount("/.old_root", UnmountFlags::DETACH).map_err(|e| format!("umount /.old_root: {e}"))?;
     let _ = fs::remove_dir("/.old_root");
+
+    harden_proc_mounts()?;
+    mount_remount(
+        "/",
+        MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
+        "",
+    )
+    .map_err(|e| format!("remount rootfs read-only: {e}"))?;
     Ok(())
 }
 
-fn touch_mount_target(path: &Path, label: &str) -> Result<(), String> {
-    OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .map(|_| ())
-        .map_err(|e| format!("touch {label} '{}': {e}", path.display()))
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProcHardeningOp {
+    ReadOnlyBind(PathBuf),
+    MaskDirTmpfs(PathBuf),
+    MaskFileDevNull(PathBuf),
 }
 
-fn prepare_bind_target(source: &Path, target: &Path) -> Result<(), String> {
-    let meta = fs::metadata(source)
-        .map_err(|e| format!("stat bind source '{}': {e}", source.display()))?;
-    if meta.is_dir() {
-        fs::create_dir_all(target)
-            .map_err(|e| format!("create bind dst dir '{}': {e}", target.display()))?;
-    } else {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create bind dst parent '{}': {e}", parent.display()))?;
+fn plan_proc_hardening(root: &Path) -> Result<Vec<ProcHardeningOp>, String> {
+    let mut ops = Vec::new();
+    for &raw_path in READONLY_PROC_PATHS {
+        let rel = raw_path
+            .strip_prefix('/')
+            .ok_or_else(|| format!("invalid readonly proc path '{raw_path}'"))?;
+        let target = root.join(rel);
+        match fs::symlink_metadata(&target) {
+            Ok(_) => ops.push(ProcHardeningOp::ReadOnlyBind(target)),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("stat proc path '{}': {err}", target.display())),
         }
-        touch_mount_target(target, "bind dst file")?;
+    }
+
+    for &raw_path in MASKED_PROC_PATHS {
+        let rel = raw_path
+            .strip_prefix('/')
+            .ok_or_else(|| format!("invalid masked proc path '{raw_path}'"))?;
+        let target = root.join(rel);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() => ops.push(ProcHardeningOp::MaskDirTmpfs(target)),
+            Ok(_) => ops.push(ProcHardeningOp::MaskFileDevNull(target)),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "stat masked proc path '{}': {err}",
+                    target.display()
+                ));
+            }
+        }
+    }
+    Ok(ops)
+}
+
+fn harden_proc_mounts() -> Result<(), String> {
+    let ro_flags = MountFlags::BIND
+        | MountFlags::RDONLY
+        | MountFlags::NOSUID
+        | MountFlags::NODEV
+        | MountFlags::NOEXEC;
+    for op in plan_proc_hardening(Path::new("/"))? {
+        match op {
+            ProcHardeningOp::ReadOnlyBind(path) => {
+                mount_bind(&path, &path)
+                    .map_err(|e| format!("bind readonly proc '{}': {e}", path.display()))?;
+                mount_remount(&path, ro_flags, "")
+                    .map_err(|e| format!("remount readonly proc '{}': {e}", path.display()))?;
+            }
+            ProcHardeningOp::MaskDirTmpfs(path) => {
+                mount(
+                    "tmpfs",
+                    &path,
+                    "tmpfs",
+                    MountFlags::RDONLY
+                        | MountFlags::NOSUID
+                        | MountFlags::NODEV
+                        | MountFlags::NOEXEC,
+                    Some(c"size=0,mode=0000"),
+                )
+                .map_err(|e| format!("mask proc dir '{}': {e}", path.display()))?;
+            }
+            ProcHardeningOp::MaskFileDevNull(path) => {
+                mount_bind("/dev/null", &path)
+                    .map_err(|e| format!("mask proc file '{}': {e}", path.display()))?;
+                mount_remount(&path, ro_flags, "")
+                    .map_err(|e| format!("remount masked proc file '{}': {e}", path.display()))?;
+            }
+        }
     }
     Ok(())
 }
 
 fn drop_privileges_and_capabilities(cfg: &TrampolineConfig) -> Result<(), String> {
+    let last_cap = read_cap_last_cap(Path::new(CAP_LAST_CAP_PATH));
     clear_ambient_capability_set().map_err(|e| format!("clear ambient caps: {e}"))?;
 
-    let has_setpcap = capabilities(None)
-        .map(|sets| sets.effective.contains(CapabilitySet::SETPCAP))
-        .unwrap_or(false);
+    let sets = capabilities(None).ok();
+    let has_setpcap = sets
+        .as_ref()
+        .is_some_and(|s| s.effective.contains(CapabilitySet::SETPCAP));
     if has_setpcap {
-        for bit in 0u64..=40 {
-            let cap = CapabilitySet::from_bits_retain(1u64 << bit);
+        for cap in iter_cap_bits(last_cap) {
             if capability_is_in_bounding_set(cap).unwrap_or(false) {
                 remove_capability_from_bounding_set(cap)
-                    .map_err(|e| format!("drop bounding cap {bit}: {e}"))?;
+                    .map_err(|e| format!("drop bounding cap: {e}"))?;
             }
+        }
+        let target_secbits =
+            CapabilitiesSecureBits::NO_ROOT | CapabilitiesSecureBits::NO_ROOT_LOCKED;
+        let cur_secbits = capabilities_secure_bits().unwrap_or(CapabilitiesSecureBits::empty());
+        if (cur_secbits & target_secbits) != target_secbits {
+            set_capabilities_secure_bits(cur_secbits | target_secbits)
+                .map_err(|e| format!("set securebits NO_ROOT|NO_ROOT_LOCKED: {e}"))?;
         }
     }
 
     let is_root = geteuid().as_raw() == 0;
-    if is_root {
+    let can_switch_ids = is_root
+        || sets.as_ref().is_some_and(|s| {
+            s.effective
+                .contains(CapabilitySet::SETUID | CapabilitySet::SETGID)
+        });
+    if can_switch_ids && !cfg.use_user_namespace {
         if cfg.uid == 0 || cfg.gid == 0 {
             return Err("refusing to drop into UID/GID 0".to_owned());
         }
@@ -551,7 +1114,7 @@ fn drop_privileges_and_capabilities(cfg: &TrampolineConfig) -> Result<(), String
             inheritable: CapabilitySet::empty(),
         },
     );
-    if is_root {
+    if can_switch_ids || has_setpcap {
         cap_res.map_err(|e| format!("clear capabilities: {e}"))?;
     } else if let Err(err) = cap_res {
         let cur = capabilities(None).map_err(|e| format!("query capabilities: {e}"))?;
@@ -584,15 +1147,74 @@ mod tests {
         }
     }
 
+    /// Minimal classic-BPF interpreter evaluating seccomp-BPF programs against synthetic `seccomp_data`.
+    fn eval_seccomp_bpf(prog: &[sock_filter], nr: u32, arch: u32, args: [u64; 6]) -> u32 {
+        let mut data = [0u8; 64];
+        data[0..4].copy_from_slice(&nr.to_le_bytes());
+        data[4..8].copy_from_slice(&arch.to_le_bytes());
+        for (i, arg) in args.iter().enumerate() {
+            let off = 16 + i * 8;
+            data[off..off + 8].copy_from_slice(&arg.to_le_bytes());
+        }
+        let load_u32 =
+            |off: usize| -> u32 { u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) };
+
+        let mut pc = 0usize;
+        let mut acc = 0u32;
+        loop {
+            let insn = &prog[pc];
+            match insn.code {
+                0x20 => acc = load_u32(insn.k as usize), // BPF_LD | BPF_W | BPF_ABS
+                0x54 => acc &= insn.k,                   // BPF_ALU | BPF_AND | BPF_K
+                0x05 => {
+                    pc += 1 + insn.k as usize; // BPF_JMP | BPF_JA
+                    continue;
+                }
+                0x15 => {
+                    // BPF_JMP | BPF_JEQ | BPF_K
+                    pc += 1 + if acc == insn.k { insn.jt } else { insn.jf } as usize;
+                    continue;
+                }
+                0x25 => {
+                    // BPF_JMP | BPF_JGT | BPF_K
+                    pc += 1 + if acc > insn.k { insn.jt } else { insn.jf } as usize;
+                    continue;
+                }
+                0x35 => {
+                    // BPF_JMP | BPF_JGE | BPF_K
+                    pc += 1 + if acc >= insn.k { insn.jt } else { insn.jf } as usize;
+                    continue;
+                }
+                0x06 => return insn.k, // BPF_RET | BPF_K
+                other => panic!("unexpected BPF opcode {other:#x} at pc={pc}"),
+            }
+            pc += 1;
+        }
+    }
+
+    fn native_audit_arch() -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            62 | 0x8000_0000 | 0x4000_0000
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            183 | 0x8000_0000 | 0x4000_0000
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            243 | 0x8000_0000 | 0x4000_0000
+        }
+    }
+
     #[test]
-    fn validates_trampoline_json_seccomp_and_mountinfo_submounts() {
+    fn validates_trampoline_json_seccomp_vm_and_mountinfo_submounts() {
         let json = serde_json::to_vec(&valid_config()).unwrap();
         let parsed = parse_trampoline_config_json(&json).unwrap();
         assert_eq!(parsed.uid, 65534);
         assert_eq!(parsed.gid, 65534);
         assert!(parsed.isolate_namespaces);
 
-        // Reject root UID/GID when namespace isolation is active.
         let mut root_cfg = valid_config();
         root_cfg.uid = 0;
         assert!(
@@ -601,10 +1223,17 @@ mod tests {
                 .contains("UID/GID 0")
         );
 
-        // Reject forbidden shell bypasses and host secret mounts inside trampoline config too.
+        let mut no_rootfs = valid_config();
+        no_rootfs.rootfs_dir = None;
+        assert!(parse_trampoline_config_json(&serde_json::to_vec(&no_rootfs).unwrap()).is_err());
+
         let mut shell_cfg = valid_config();
         shell_cfg.command = vec!["//bin/sh".to_owned()];
         assert!(parse_trampoline_config_json(&serde_json::to_vec(&shell_cfg).unwrap()).is_err());
+
+        let mut nul_cmd = valid_config();
+        nul_cmd.command.push("bad\0arg".to_owned());
+        assert!(parse_trampoline_config_json(&serde_json::to_vec(&nul_cmd).unwrap()).is_err());
 
         let mut secret_mount = valid_config();
         secret_mount.bind_mounts = vec![TrampolineBindMount {
@@ -618,11 +1247,14 @@ mod tests {
         bad_env.env.insert("BAD=KEY".to_owned(), "v".to_owned());
         assert!(parse_trampoline_config_json(&serde_json::to_vec(&bad_env).unwrap()).is_err());
 
+        let mut nul_env = valid_config();
+        nul_env.env.insert("KEY".to_owned(), "v\0x".to_owned());
+        assert!(parse_trampoline_config_json(&serde_json::to_vec(&nul_env).unwrap()).is_err());
+
         assert!(
             parse_trampoline_config_json(&vec![b' '; MAX_TRAMPOLINE_CONFIG_BYTES + 1]).is_err()
         );
 
-        // Submount extraction captures mount itself and nested submounts in deterministic order.
         let mountinfo = "\
 101 10 0:1 / /var/lib/ibitus/cotes/app-01/rootfs/data rw,relatime - ext4 /dev/vda rw
 102 101 0:2 / /var/lib/ibitus/cotes/app-01/rootfs/data/sub\\040dir rw,relatime - tmpfs tmp rw
@@ -636,15 +1268,108 @@ mod tests {
                 "/var/lib/ibitus/cotes/app-01/rootfs/data/sub dir"
             ]
         );
+        assert_eq!(submounts_under_target(mountinfo, "/").len(), 3);
 
-        // Tier 1 seccomp BPF filter compiles cleanly and includes io_uring + kexec + ptrace + mount.
-        let blocked = blocked_tier1_syscalls();
-        assert!(blocked.contains(&libc::SYS_io_uring_setup));
-        assert!(blocked.contains(&libc::SYS_ptrace));
-        assert!(blocked.contains(&libc::SYS_mount));
-        assert!(blocked.contains(&libc::SYS_unshare));
+        // Execute compiled seccomp-BPF program in pure-Rust VM.
         let bpf = build_tier1_seccomp_filter().unwrap();
-        assert!(!bpf.is_empty());
+        let arch = native_audit_arch();
+        let eperm_ret = libc::SECCOMP_RET_ERRNO | (u32::try_from(libc::EPERM).unwrap() & 0xFFFF);
+        let allow_ret = libc::SECCOMP_RET_ALLOW;
+
+        assert_eq!(
+            eval_seccomp_bpf(
+                &bpf,
+                u32::try_from(libc::SYS_getpid).unwrap(),
+                0xDEAD_BEEF,
+                [0; 6]
+            ),
+            libc::SECCOMP_RET_KILL_PROCESS
+        );
+        for x32_nr in [
+            u32::try_from(libc::SYS_io_uring_setup).unwrap() | X32_SYSCALL_BIT,
+            u32::try_from(libc::SYS_getpid).unwrap() | X32_SYSCALL_BIT,
+            u32::MAX,
+        ] {
+            assert_eq!(
+                eval_seccomp_bpf(&bpf, x32_nr, arch, [0; 6]),
+                eperm_ret,
+                "x32 nr {x32_nr:#x} must return EPERM"
+            );
+        }
+        assert_eq!(
+            eval_seccomp_bpf(&bpf, u32::try_from(libc::SYS_clone3).unwrap(), arch, [0; 6]),
+            eperm_ret
+        );
+        for flag in blocked_clone_namespace_flags() {
+            assert_eq!(
+                eval_seccomp_bpf(
+                    &bpf,
+                    u32::try_from(libc::SYS_clone).unwrap(),
+                    arch,
+                    [flag, 0, 0, 0, 0, 0]
+                ),
+                eperm_ret
+            );
+            assert_eq!(
+                eval_seccomp_bpf(
+                    &bpf,
+                    u32::try_from(libc::SYS_clone).unwrap(),
+                    arch,
+                    [
+                        flag | u64::from(libc::SIGCHLD.cast_unsigned()),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0
+                    ]
+                ),
+                eperm_ret
+            );
+        }
+        let thread_flags = u64::from(libc::CLONE_VM.cast_unsigned())
+            | u64::from(libc::CLONE_FS.cast_unsigned())
+            | u64::from(libc::CLONE_FILES.cast_unsigned())
+            | u64::from(libc::CLONE_SIGHAND.cast_unsigned())
+            | u64::from(libc::CLONE_THREAD.cast_unsigned());
+        assert_eq!(
+            eval_seccomp_bpf(
+                &bpf,
+                u32::try_from(libc::SYS_clone).unwrap(),
+                arch,
+                [thread_flags, 0, 0, 0, 0, 0]
+            ),
+            allow_ret
+        );
+
+        let mut new_blocked = vec![
+            libc::SYS_personality,
+            libc::SYS_pidfd_getfd,
+            libc::SYS_name_to_handle_at,
+            libc::SYS_quotactl,
+            libc::SYS_kcmp,
+            libc::SYS_sethostname,
+            libc::SYS_setdomainname,
+            libc::SYS_io_uring_setup,
+            libc::SYS_ptrace,
+            libc::SYS_mount,
+            libc::SYS_unshare,
+        ];
+        #[cfg(target_arch = "x86_64")]
+        new_blocked.extend_from_slice(&[libc::SYS_iopl, libc::SYS_ioperm, libc::SYS_modify_ldt]);
+        for nr in new_blocked {
+            assert_eq!(
+                eval_seccomp_bpf(&bpf, u32::try_from(nr).unwrap(), arch, [0; 6]),
+                eperm_ret,
+                "blocked syscall {nr} must return EPERM"
+            );
+        }
+        for allowed_nr in [libc::SYS_read, libc::SYS_write, libc::SYS_getpid] {
+            assert_eq!(
+                eval_seccomp_bpf(&bpf, u32::try_from(allowed_nr).unwrap(), arch, [0; 6]),
+                allow_ret
+            );
+        }
 
         // Fail-closed cgroup attach: missing cgroup.procs rejects before namespaces/exec.
         let dir = tempfile::tempdir().unwrap();
@@ -654,6 +1379,166 @@ mod tests {
         let err = run_trampoline_stage1_from_bytes(&serde_json::to_vec(&missing_cg).unwrap())
             .unwrap_err();
         assert!(err.contains("attach cgroup fail-closed"));
+    }
+
+    #[test]
+    fn openat2_bind_and_exec_validation_block_symlinks_traversal_and_special_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes = dir.path().join("volumes");
+        let rootfs = dir.path().join("rootfs");
+        fs::create_dir_all(volumes.join("v1/sub")).unwrap();
+        fs::create_dir_all(&rootfs).unwrap();
+
+        let src_file = volumes.join("v1/data.txt");
+        fs::write(&src_file, b"ok").unwrap();
+        let prefix = format!("{}/", volumes.display());
+        let prefixes = [prefix.as_str()];
+        let (base, rel) = split_allowed_bind_source(&src_file, &prefixes).unwrap();
+        assert_eq!(base, volumes.as_path());
+        assert_eq!(rel, PathBuf::from("v1/data.txt"));
+        assert!(split_allowed_bind_source(&volumes, &[prefix.as_str()]).is_err());
+        assert!(split_allowed_bind_source(&volumes.join("../escape"), &[prefix.as_str()]).is_err());
+        assert!(split_allowed_bind_source(Path::new("/etc/passwd"), &[prefix.as_str()]).is_err());
+
+        let (_fd, ftype) = resolve_bind_source_fd(base, &rel).unwrap();
+        assert_eq!(ftype, FileType::RegularFile);
+        let (_dfd, dft) = resolve_bind_source_fd(base, Path::new("v1/sub")).unwrap();
+        assert_eq!(dft, FileType::Directory);
+
+        let sym_src = volumes.join("v1/sym");
+        std::os::unix::fs::symlink(&src_file, &sym_src).unwrap();
+        assert!(resolve_bind_source_fd(base, Path::new("v1/sym")).is_err());
+
+        let fifo_src = volumes.join("v1/fifo");
+        rustix::fs::mknodat(
+            CWD,
+            &fifo_src,
+            FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert!(resolve_bind_source_fd(base, Path::new("v1/fifo")).is_err());
+
+        let rootfs_fd = openat2(
+            CWD,
+            &rootfs,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        )
+        .unwrap();
+        assert!(prepare_and_open_bind_target_fd(&rootfs_fd, Path::new("a/b/file"), false).is_ok());
+        assert!(prepare_and_open_bind_target_fd(&rootfs_fd, Path::new("a/c/dir"), true).is_ok());
+        assert!(prepare_and_open_bind_target_fd(&rootfs_fd, Path::new(""), false).is_err());
+        assert!(
+            prepare_and_open_bind_target_fd(&rootfs_fd, Path::new("../escape"), false).is_err()
+        );
+
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, rootfs.join("sym_parent")).unwrap();
+        assert!(
+            prepare_and_open_bind_target_fd(&rootfs_fd, Path::new("sym_parent/x"), false).is_err()
+        );
+        std::os::unix::fs::symlink(&src_file, rootfs.join("sym_final")).unwrap();
+        assert!(
+            prepare_and_open_bind_target_fd(&rootfs_fd, Path::new("sym_final"), false).is_err()
+        );
+
+        // Executable validation.
+        let good_bin = dir.path().join("probe");
+        fs::write(&good_bin, b"elf").unwrap();
+        fs::set_permissions(&good_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(open_and_validate_workload_exec(good_bin.to_str().unwrap()).is_ok());
+
+        let sym_bin = dir.path().join("probe-link");
+        std::os::unix::fs::symlink(&good_bin, &sym_bin).unwrap();
+        assert!(open_and_validate_workload_exec(sym_bin.to_str().unwrap()).is_err());
+
+        let noexec_bin = dir.path().join("probe-noexec");
+        fs::write(&noexec_bin, b"elf").unwrap();
+        fs::set_permissions(&noexec_bin, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(open_and_validate_workload_exec(noexec_bin.to_str().unwrap()).is_err());
+
+        for mode in [0o775, 0o757] {
+            let writable = dir.path().join(format!("probe-{mode:o}"));
+            fs::write(&writable, b"elf").unwrap();
+            fs::set_permissions(&writable, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(open_and_validate_workload_exec(writable.to_str().unwrap()).is_err());
+        }
+
+        let sh_bin = dir.path().join("sh");
+        fs::write(&sh_bin, b"elf").unwrap();
+        fs::set_permissions(&sh_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(open_and_validate_workload_exec(sh_bin.to_str().unwrap()).is_err());
+
+        let dir_bin = dir.path().join("dir-bin");
+        fs::create_dir_all(&dir_bin).unwrap();
+        assert!(open_and_validate_workload_exec(dir_bin.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn audits_cloexec_fds_userns_maps_caps_and_stage2_signal_forwarding() {
+        let dir = tempfile::tempdir().unwrap();
+        let fd_dir = dir.path().join("fd");
+        let fdinfo_dir = dir.path().join("fdinfo");
+        fs::create_dir_all(&fd_dir).unwrap();
+        fs::create_dir_all(&fdinfo_dir).unwrap();
+        fs::write(fd_dir.join("0"), "").unwrap();
+        fs::write(fdinfo_dir.join("0"), "pos:\t0\nflags:\t0100002\n").unwrap();
+        fs::write(fd_dir.join("4"), "").unwrap();
+        fs::write(fdinfo_dir.join("4"), "pos:\t0\nflags:\t02100000\n").unwrap(); // O_CLOEXEC=02000000
+        assert!(audit_cloexec_fds_in(&fd_dir, &fdinfo_dir, &[]).is_ok());
+
+        fs::write(fd_dir.join("5"), "").unwrap();
+        fs::write(fdinfo_dir.join("5"), "pos:\t0\nflags:\t0100002\n").unwrap();
+        assert!(
+            audit_cloexec_fds_in(&fd_dir, &fdinfo_dir, &[])
+                .unwrap_err()
+                .contains("non-CLOEXEC fd 5")
+        );
+        assert!(audit_cloexec_fds_in(&fd_dir, &fdinfo_dir, &[5]).is_ok());
+
+        let cfg = valid_config();
+        assert_eq!(
+            userns_id_maps(0, 0, &cfg),
+            ("0 65534 1\n".to_owned(), "0 65534 1\n".to_owned())
+        );
+        assert_eq!(
+            userns_id_maps(1000, 1001, &cfg),
+            ("0 1000 1\n".to_owned(), "0 1001 1\n".to_owned())
+        );
+
+        let cap_file = dir.path().join("cap_last_cap");
+        assert_eq!(read_cap_last_cap(&cap_file), 63);
+        fs::write(&cap_file, "41\n").unwrap();
+        assert_eq!(read_cap_last_cap(&cap_file), 41);
+        assert_eq!(iter_cap_bits(41).count(), 42);
+
+        assert!(READONLY_PROC_PATHS.contains(&"/proc/sys"));
+        assert!(MASKED_PROC_PATHS.contains(&"/proc/kcore"));
+        assert!(MASKED_PROC_PATHS.contains(&"/proc/sched_debug"));
+
+        assert!(run_trampoline_main(&[]).is_err());
+        assert!(run_trampoline_stage2_main(&[]).is_err());
+
+        // Real subprocess signal forwarding check (using /usr/bin/sleep or current test binary).
+        let child = Command::new("/usr/bin/sleep")
+            .arg("10")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let pidfd = pidfd_open(
+            Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+            PidfdFlags::NONBLOCK,
+        )
+        .ok();
+        let handle = std::thread::spawn(move || wait_stage2_forwarding_signals(child, pidfd));
+        std::thread::sleep(Duration::from_millis(50));
+        forward_signal_to_stage2(pid, None, Signal::TERM);
+        let status = handle.join().unwrap().unwrap();
+        assert!(!status.success());
     }
 
     #[test]
@@ -690,5 +1575,59 @@ mod tests {
         assert!(sentinel_only.is_ok());
         #[cfg(not(coverage))]
         assert!(sentinel_only.is_err());
+    }
+
+    #[test]
+    fn plans_proc_hardening_drops_nonroot_caps_and_rejects_bad_configs_and_unprivileged_unshare() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_root = dir.path().join("root");
+        fs::create_dir_all(fake_root.join("proc/sys")).unwrap();
+        fs::create_dir_all(fake_root.join("proc/acpi")).unwrap();
+        fs::write(fake_root.join("proc/kcore"), b"").unwrap();
+        let ops = plan_proc_hardening(&fake_root).unwrap();
+        assert_eq!(
+            ops,
+            vec![
+                ProcHardeningOp::ReadOnlyBind(fake_root.join("proc/sys")),
+                ProcHardeningOp::MaskFileDevNull(fake_root.join("proc/kcore")),
+                ProcHardeningOp::MaskDirTmpfs(fake_root.join("proc/acpi")),
+            ]
+        );
+
+        let cfg = valid_config();
+        assert!(drop_privileges_and_capabilities(&cfg).is_ok());
+
+        let mut empty_cmd = valid_config();
+        empty_cmd.command.clear();
+        assert!(parse_trampoline_config_json(&serde_json::to_vec(&empty_cmd).unwrap()).is_err());
+
+        let mut rel_rootfs = valid_config();
+        rel_rootfs.rootfs_dir = Some(PathBuf::from("relative/rootfs"));
+        assert!(parse_trampoline_config_json(&serde_json::to_vec(&rel_rootfs).unwrap()).is_err());
+
+        let mut traversal_rootfs = valid_config();
+        traversal_rootfs.rootfs_dir = Some(PathBuf::from("/var/lib/../escape"));
+        assert!(
+            parse_trampoline_config_json(&serde_json::to_vec(&traversal_rootfs).unwrap()).is_err()
+        );
+
+        // Unprivileged namespace unshare fails closed with a clear diagnostic.
+        if geteuid().as_raw() != 0 {
+            let mut ns_cfg = valid_config();
+            ns_cfg.cgroup_dir = None;
+            let err = run_trampoline_stage1_from_bytes(&serde_json::to_vec(&ns_cfg).unwrap())
+                .unwrap_err();
+            assert!(err.contains("unshare Tier 1 namespaces"), "got: {err}");
+
+            let mut userns_cfg = valid_config();
+            userns_cfg.cgroup_dir = None;
+            userns_cfg.use_user_namespace = true;
+            let err2 = run_trampoline_stage1_from_bytes(&serde_json::to_vec(&userns_cfg).unwrap())
+                .unwrap_err();
+            assert!(
+                err2.contains("unshare") || err2.contains("uid_map") || err2.contains("setgroups"),
+                "got: {err2}"
+            );
+        }
     }
 }

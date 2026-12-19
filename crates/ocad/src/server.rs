@@ -8,13 +8,12 @@ use std::sync::Arc;
 
 use clap::Parser;
 use ibitus_cotis_rt::{
-    CotisServerHandle, PeerAuthPolicy, bind_secure_uds, parse_socket_mode,
+    CotisServerHandle, PeerAuthPolicy, bind_secure_uds, grpc_server_builder, parse_socket_mode,
     serve_router_with_shutdown, shutdown_signal,
 };
 use quatiara::v0::cotis_service_server::CotisServiceServer;
 use tecus::{JsonlSagaStore, SagaRunner};
 use tokio::net::UnixListener;
-use tonic::transport::Server;
 
 use crate::runtime::OcadRuntime;
 use crate::service::OcadServiceImpl;
@@ -47,6 +46,10 @@ pub struct OcadArgs {
     #[arg(long = "allowed-peer-uid")]
     pub allowed_peer_uids: Vec<u32>,
 
+    /// Optional allowed cgroup v2 path(s) enforced on accepted UDS peers.
+    #[arg(long = "allowed-peer-cgroup")]
+    pub allowed_peer_cgroups: Vec<String>,
+
     /// Hardened UDS permissions (`0600` or `0660`).
     #[arg(long, default_value = "0600")]
     pub socket_mode: String,
@@ -66,7 +69,8 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let svc = OcadServiceImpl::new(runtime);
-    let router = Server::builder().add_service(CotisServiceServer::new(svc));
+    let router = grpc_server_builder("ocad")
+        .add_service(CotisServiceServer::new(svc).max_decoding_message_size(4 * 1024 * 1024));
     serve_router_with_shutdown(listener, policy, router, shutdown)
 }
 
@@ -91,7 +95,10 @@ where
 pub async fn run_cli(args: OcadArgs) -> Result<(), String> {
     let (sock_mode, parent_mode) =
         parse_socket_mode(&args.socket_mode).map_err(|e| e.to_string())?;
-    let policy = PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids);
+    let mut policy = PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids);
+    if !args.allowed_peer_cgroups.is_empty() {
+        policy = policy.with_cgroup_allowlist(args.allowed_peer_cgroups.clone());
+    }
     let listener = bind_secure_uds(&args.uds, sock_mode, parent_mode).map_err(|e| e.to_string())?;
 
     let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
@@ -127,10 +134,12 @@ mod tests {
 
     #[tokio::test]
     async fn parses_default_args_rejects_empty_uds_and_unauthorized_peercred() {
-        let parsed = OcadArgs::try_parse_from(["ocad"]).unwrap();
+        let parsed =
+            OcadArgs::try_parse_from(["ocad", "--allowed-peer-cgroup", "/system/oquenad"]).unwrap();
         assert_eq!(parsed.uds, PathBuf::from("/run/ibitus/ocad.sock"));
         assert!(parsed.isolate_namespaces);
         assert_eq!(parsed.socket_mode, "0600");
+        assert_eq!(parsed.allowed_peer_cgroups, vec!["/system/oquenad"]);
 
         let dir = tempdir().unwrap();
         let err = run_cli(OcadArgs {
@@ -140,6 +149,7 @@ mod tests {
             audit_log: dir.path().join("audit.jsonl"),
             isolate_namespaces: false,
             allowed_peer_uids: vec![],
+            allowed_peer_cgroups: vec![],
             socket_mode: "0600".to_owned(),
         })
         .await

@@ -42,10 +42,16 @@ async fn connect_uds(path: PathBuf) -> tonic::transport::Channel {
 
 #[tokio::test]
 async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
+    use std::os::unix::fs::PermissionsExt;
+
     let ocad_bin = PathBuf::from(env!("CARGO_BIN_EXE_ocad"));
-    let probe_bin = PathBuf::from(env!("CARGO_BIN_EXE_ibitus-cotis-probe"));
+    let raw_probe_bin = PathBuf::from(env!("CARGO_BIN_EXE_ibitus-cotis-probe"));
 
     let dir = tempdir().unwrap();
+    // Copy probe with 0755 so strict group/world-writable check passes regardless of host umask.
+    let probe_bin = dir.path().join("ibitus-cotis-probe");
+    fs::copy(&raw_probe_bin, &probe_bin).unwrap();
+    fs::set_permissions(&probe_bin, fs::Permissions::from_mode(0o755)).unwrap();
     let wal = dir.path().join("tecus/ocad.jsonl");
     let cg_root = dir.path().join("cgroup");
     fs::create_dir_all(cg_root.join("workloads")).unwrap();
@@ -199,6 +205,23 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
         .output()
         .unwrap();
     assert!(!leaked_env.status.success());
+
+    // Invalid stage2 trampoline args must fail closed with diagnostic mentioning stage2.
+    let bad_stage2 = Command::new(&runtime.trampoline_bin)
+        .arg("--cotis-trampoline-stage2")
+        .arg("--bogus")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!bad_stage2.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_stage2.stderr).contains("stage2"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_stage2.stderr)
+    );
 
     // Fail-closed cgroup requirement: runtime without cgroup workloads dir must refuse spawn.
     let no_cg_rt = OcadRuntime::new(
@@ -449,6 +472,17 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
         .unwrap();
     assert_eq!(started.state, CotisState::Running as i32);
     assert!(started.pid > 0);
+    assert!(
+        runtime
+            .workloads
+            .lock()
+            .unwrap()
+            .get("probe-01")
+            .unwrap()
+            .pidfd
+            .is_some(),
+        "running workload must hold a pidfd"
+    );
     // Duplicate start and thaw while Running must fail precondition.
     assert_eq!(
         client
@@ -551,6 +585,49 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
         .unwrap();
     assert_eq!(hot.spec.unwrap().limits.unwrap().pids_max, 32);
 
+    // Invalid io_weight / CPU quota rejected on both AllocateCotis and HotplugResources.
+    assert_eq!(
+        client
+            .hotplug_resources(HotplugResourcesRequest {
+                cotis_id: "probe-01".to_owned(),
+                updated_limits: Some(ResourceLimits {
+                    memory_max_bytes: 64 * 1024 * 1024,
+                    cpu_quota_micros: 500,
+                    cpu_period_micros: 100_000,
+                    pids_max: 32,
+                    io_weight: 200,
+                }),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        client
+            .allocate_cotis(AllocateCotisRequest {
+                spec: Some(CotisSpec {
+                    cotis_id: "bad-io".to_owned(),
+                    tier: CotisTier::Oci as i32,
+                    image_ref: "oci://local/probe".to_owned(),
+                    command: vec![probe_bin.display().to_string()],
+                    trusted_workload: true,
+                    limits: Some(ResourceLimits {
+                        memory_max_bytes: 32 * 1024 * 1024,
+                        cpu_quota_micros: 100_000,
+                        cpu_period_micros: 100_000,
+                        pids_max: 16,
+                        io_weight: 10_001,
+                    }),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
     let dbg = client
         .attach_debug_cotis(AttachDebugCotisRequest {
             target_cotis_id: "probe-01".to_owned(),
@@ -601,6 +678,32 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert!(runtime.debug_sessions.lock().unwrap().is_empty());
 
+    // Enforce per-Cotis debug session cap (4 -> 5th ResourceExhausted) and immediate revocation on FreeCotis.
+    for _ in 0..4 {
+        client
+            .attach_debug_cotis(AttachDebugCotisRequest {
+                target_cotis_id: "probe-01".to_owned(),
+                debug_image_ref: "oci://local/nettrace".to_owned(),
+                ttl_seconds: 60,
+                ebpf_profiles: vec![],
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        client
+            .attach_debug_cotis(AttachDebugCotisRequest {
+                target_cotis_id: "probe-01".to_owned(),
+                debug_image_ref: "oci://local/nettrace".to_owned(),
+                ttl_seconds: 60,
+                ebpf_profiles: vec![],
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+
     assert!(
         client
             .free_cotis(FreeCotisRequest {
@@ -611,6 +714,8 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
             .into_inner()
             .removed
     );
+    assert!(runtime.debug_sessions.lock().unwrap().is_empty());
+    assert!(runtime.debug_reapers.lock().unwrap().is_empty());
 
     assert_eq!(
         client
@@ -635,19 +740,47 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
 #[tokio::test]
 async fn ocad_rejects_duplicate_alloc_reloads_on_restart_and_isolates_debug_and_thaw_states() {
     use rustix::process::{Pid, Signal, kill_process};
+    use std::os::unix::fs::PermissionsExt;
 
     let ocad_bin = PathBuf::from(env!("CARGO_BIN_EXE_ocad"));
-    let probe_bin = PathBuf::from(env!("CARGO_BIN_EXE_ibitus-cotis-probe"));
+    let raw_probe_bin = PathBuf::from(env!("CARGO_BIN_EXE_ibitus-cotis-probe"));
 
     let dir = tempdir().unwrap();
+    let probe_bin = dir.path().join("ibitus-cotis-probe");
+    fs::copy(&raw_probe_bin, &probe_bin).unwrap();
+    fs::set_permissions(&probe_bin, fs::Permissions::from_mode(0o755)).unwrap();
     let wal = dir.path().join("tecus/ocad.jsonl");
     let cg_root = dir.path().join("cgroup");
-    fs::create_dir_all(cg_root.join("workloads")).unwrap();
+    fs::create_dir_all(cg_root.join("workloads/stale-orphan")).unwrap();
+    let stale_kill = cg_root.join("workloads/stale-orphan/cgroup.kill");
+    fs::write(&stale_kill, "0\n").unwrap();
 
-    // Seed a corrupt meta.json entry to verify startup ignores bad entries without failing.
+    // Seed corrupt and policy-violating meta.json entries to verify startup rejects both.
     let corrupt_dir = dir.path().join("cotes/corrupt-01");
     fs::create_dir_all(&corrupt_dir).unwrap();
     fs::write(corrupt_dir.join("meta.json"), b"{not valid json").unwrap();
+    let tampered_dir = dir.path().join("cotes/tampered-01");
+    fs::create_dir_all(&tampered_dir).unwrap();
+    fs::write(
+        tampered_dir.join("meta.json"),
+        serde_json::json!({
+            "cotis_id": "tampered-01",
+            "tier": CotisTier::Oci as i32,
+            "image_ref": "oci://evil",
+            "command": ["/bin/sh"],
+            "trusted_workload": true,
+            "limits": {
+                "memory_max_bytes": 1024,
+                "cpu_quota_micros": 0,
+                "cpu_period_micros": 0,
+                "pids_max": 4,
+                "io_weight": 0
+            },
+            "created_unix_ms": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
 
     let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
     let runtime = Arc::new(
@@ -660,6 +793,14 @@ async fn ocad_rejects_duplicate_alloc_reloads_on_restart_and_isolates_debug_and_
             SagaRunner::new(store),
         )
         .unwrap(),
+    );
+    assert_eq!(fs::read_to_string(&stale_kill).unwrap(), "1\n");
+    assert!(
+        !runtime
+            .workloads
+            .lock()
+            .unwrap()
+            .contains_key("tampered-01")
     );
 
     let uds = dir.path().join("ocad-restart.sock");

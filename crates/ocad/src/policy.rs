@@ -6,13 +6,12 @@ use std::fs;
 use std::path::Path;
 
 use ibitus_cotis_rt::{DEFAULT_AUDIT_LOG_MAX_BYTES, append_bounded_jsonl, now_unix_ms};
-use quatiara::v0::{CotisSpec, CotisTier, DiskCacheMode};
+use quatiara::v0::{CotisSpec, CotisTier, DiskCacheMode, ResourceLimits};
 use serde::Serialize;
 use thiserror::Error;
 
-/// System Cotis names reserved by `ipisd` (never allocatable or debuggable as workloads).
-pub const SYSTEM_COTIS_NAMES: &[&str] =
-    &["arond", "oquenad", "ocad", "pisand", "maiand", "pisasud"];
+/// System and host Cotis names reserved by `quatiara`/`ipisd` (never allocatable or debuggable as workloads).
+pub const SYSTEM_COTIS_NAMES: &[&str] = quatiara::spiffe::RESERVED_COTIS_NAMES;
 
 /// Shell, privilege-escalation, and SSH binaries prohibited in Cotis commands.
 pub const FORBIDDEN_EXECUTABLES: &[&str] = &[
@@ -143,9 +142,27 @@ pub fn append_audit_event(
     }
 }
 
+/// Validates cgroup v2 workload resource limits fail-closed.
+pub fn validate_resource_limits(limits: &ResourceLimits) -> Result<(), PolicyValidationError> {
+    if limits.memory_max_bytes == 0 || limits.pids_max == 0 {
+        return Err(PolicyValidationError::InvalidLimits);
+    }
+    if (limits.cpu_quota_micros > 0 || limits.cpu_period_micros > 0)
+        && (limits.cpu_quota_micros < 1_000
+            || !(1_000..=1_000_000).contains(&limits.cpu_period_micros))
+    {
+        return Err(PolicyValidationError::InvalidLimits);
+    }
+    if limits.io_weight > 0 && !(1..=10_000).contains(&limits.io_weight) {
+        return Err(PolicyValidationError::InvalidLimits);
+    }
+    Ok(())
+}
+
 /// Validates a workload `CotisSpec` enforcing ADR-0005/ADR-0006 invariants fail-closed.
 pub fn validate_cotis_spec(spec: &CotisSpec) -> Result<(), PolicyValidationError> {
-    if !is_valid_cotis_id(&spec.cotis_id) || SYSTEM_COTIS_NAMES.contains(&spec.cotis_id.as_str()) {
+    let normalized_id = spec.cotis_id.to_ascii_lowercase();
+    if !is_valid_cotis_id(&spec.cotis_id) || SYSTEM_COTIS_NAMES.contains(&normalized_id.as_str()) {
         return Err(PolicyValidationError::InvalidCotisId(spec.cotis_id.clone()));
     }
 
@@ -177,9 +194,7 @@ pub fn validate_cotis_spec(spec: &CotisSpec) -> Result<(), PolicyValidationError
     let Some(limits) = spec.limits.as_ref() else {
         return Err(PolicyValidationError::InvalidLimits);
     };
-    if limits.memory_max_bytes == 0 || limits.pids_max == 0 {
-        return Err(PolicyValidationError::InvalidLimits);
-    }
+    validate_resource_limits(limits)?;
 
     let Some(bin) = spec.command.first() else {
         return Err(PolicyValidationError::InvalidCommand("<empty>".to_owned()));
@@ -265,7 +280,10 @@ pub fn validate_debug_request(
     debug_image_ref: &str,
     ttl_seconds: u32,
 ) -> Result<(), PolicyValidationError> {
-    if !is_valid_cotis_id(target_cotis_id) || SYSTEM_COTIS_NAMES.contains(&target_cotis_id) {
+    let normalized_target = target_cotis_id.to_ascii_lowercase();
+    if !is_valid_cotis_id(target_cotis_id)
+        || SYSTEM_COTIS_NAMES.contains(&normalized_target.as_str())
+    {
         return Err(PolicyValidationError::InvalidDebug(format!(
             "cannot attach debug cotis to '{target_cotis_id}'"
         )));
@@ -477,8 +495,94 @@ mod tests {
 
         assert!(validate_debug_request("app-01", "oci://dbg", 300).is_ok());
         assert!(validate_debug_request("app-01", "oci://dbg", 900).is_ok());
-        assert!(validate_debug_request("arond", "oci://dbg", 300).is_err());
+        for reserved in ["arond", "ipisd", "root", "system", "ntpd-rs", "init.scope"] {
+            let mut rspec = valid_oci_spec();
+            rspec.cotis_id = reserved.to_owned();
+            assert!(
+                matches!(
+                    validate_cotis_spec(&rspec),
+                    Err(PolicyValidationError::InvalidCotisId(_))
+                ),
+                "reserved name '{reserved}' must be rejected in validate_cotis_spec"
+            );
+            assert!(
+                validate_debug_request(reserved, "oci://dbg", 300).is_err(),
+                "reserved name '{reserved}' must be rejected in validate_debug_request"
+            );
+        }
         assert!(validate_debug_request("app-01", "oci://dbg", 901).is_err());
+
+        // validate_resource_limits bounds checks.
+        assert!(
+            validate_resource_limits(&ResourceLimits {
+                memory_max_bytes: 1024,
+                cpu_quota_micros: 0,
+                cpu_period_micros: 0,
+                pids_max: 1,
+                io_weight: 0,
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_resource_limits(&ResourceLimits {
+                memory_max_bytes: 1024,
+                cpu_quota_micros: 1_000,
+                cpu_period_micros: 1_000_000,
+                pids_max: 1,
+                io_weight: 10_000,
+            })
+            .is_ok()
+        );
+        for bad_limits in [
+            ResourceLimits {
+                memory_max_bytes: 1024,
+                cpu_quota_micros: 50_000,
+                cpu_period_micros: 0,
+                pids_max: 4,
+                io_weight: 100,
+            },
+            ResourceLimits {
+                memory_max_bytes: 1024,
+                cpu_quota_micros: 0,
+                cpu_period_micros: 100_000,
+                pids_max: 4,
+                io_weight: 100,
+            },
+            ResourceLimits {
+                memory_max_bytes: 1024,
+                cpu_quota_micros: 999,
+                cpu_period_micros: 100_000,
+                pids_max: 4,
+                io_weight: 100,
+            },
+            ResourceLimits {
+                memory_max_bytes: 1024,
+                cpu_quota_micros: 50_000,
+                cpu_period_micros: 999,
+                pids_max: 4,
+                io_weight: 100,
+            },
+            ResourceLimits {
+                memory_max_bytes: 1024,
+                cpu_quota_micros: 50_000,
+                cpu_period_micros: 1_000_001,
+                pids_max: 4,
+                io_weight: 100,
+            },
+            ResourceLimits {
+                memory_max_bytes: 1024,
+                cpu_quota_micros: 50_000,
+                cpu_period_micros: 100_000,
+                pids_max: 4,
+                io_weight: 10_001,
+            },
+        ] {
+            assert_eq!(
+                validate_resource_limits(&bad_limits),
+                Err(PolicyValidationError::InvalidLimits),
+                "expected InvalidLimits for {bad_limits:?}"
+            );
+        }
 
         let dir = tempdir().unwrap();
         let audit_path = dir.path().join("nested/dir/audit.jsonl");
