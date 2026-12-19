@@ -192,6 +192,20 @@ async fn start_listeners(
         )
         .map_err(|e| e.to_string())?,
     );
+    match state.recover_incomplete_sagas() {
+        Ok(report) => {
+            if !report.recovered.is_empty() || !report.failed.is_empty() {
+                tracing::info!(
+                    recovered = report.recovered.len(),
+                    failed = report.failed.len(),
+                    "oquenad completed startup tecus saga recovery"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "oquenad startup tecus saga recovery failed");
+        }
+    }
 
     let mut handles = Vec::new();
     if let Some(uds_path) = &args.uds {

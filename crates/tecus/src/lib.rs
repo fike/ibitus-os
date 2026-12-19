@@ -8,8 +8,8 @@ pub mod runner;
 pub mod store;
 
 pub use error::SagaError;
-pub use runner::{SagaOutcome, SagaRunner, SagaStep};
+pub use runner::{RecoveryReport, SagaOutcome, SagaRunner, SagaStep};
 pub use store::{
-    InMemorySagaStore, JsonlSagaStore, SCHEMA_VERSION, SagaEvent, SagaEventKind, SagaId,
-    SagaRecord, SagaState, SagaStore,
+    DEFAULT_AUTO_COMPACT_EVENTS, DEFAULT_MAX_TERMINAL_SAGAS, InMemorySagaStore, JsonlSagaStore,
+    SCHEMA_VERSION, SagaEvent, SagaEventKind, SagaId, SagaRecord, SagaState, SagaStore, crc32c,
 };

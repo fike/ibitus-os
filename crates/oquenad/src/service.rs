@@ -325,6 +325,55 @@ impl NodeState {
         self
     }
 
+    /// Replays and compensates any incomplete `tecus` gateway sagas persisted before a crash.
+    pub fn recover_incomplete_sagas(&self) -> Result<tecus::RecoveryReport, tecus::SagaError> {
+        struct BootConfirmRecoveryStep<'a> {
+            boot_confirmed: &'a AtomicBool,
+        }
+        impl SagaStep<()> for BootConfirmRecoveryStep<'_> {
+            fn name(&self) -> &'static str {
+                "mark_slot_boot_confirmed"
+            }
+            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate_recovered(
+                &self,
+                _ctx: &mut (),
+                persisted_context: Option<&serde_json::Value>,
+            ) -> Result<(), String> {
+                if let Some(prev) = persisted_context
+                    .and_then(|v| v.get("previous"))
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    self.boot_confirmed.store(prev, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        }
+
+        let s_confirm = BootConfirmRecoveryStep {
+            boot_confirmed: &self.boot_confirmed,
+        };
+        let s_reboot = LifecycleIntentStep {
+            name: "record_reboot_intent",
+        };
+        let s_shutdown = LifecycleIntentStep {
+            name: "record_shutdown_intent",
+        };
+        let mut registry: std::collections::HashMap<&str, &dyn SagaStep<()>> =
+            std::collections::HashMap::new();
+        registry.insert(s_confirm.name(), &s_confirm);
+        registry.insert(s_reboot.name(), &s_reboot);
+        registry.insert(s_shutdown.name(), &s_shutdown);
+        let mut ctx = ();
+        self.saga_runner
+            .recover_incomplete_report(&registry, &mut ctx)
+    }
+
     fn with_telemetry_mode(
         node_id: impl Into<String>,
         trust_domain: impl Into<String>,
@@ -519,6 +568,10 @@ impl SagaStep<()> for LifecycleIntentStep {
 
     fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
         Ok(())
+    }
+
+    fn context_json(&self, _ctx: &()) -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "step": self.name }))
     }
 }
 
@@ -764,6 +817,10 @@ impl SagaStep<()> for MarkBootConfirmedStep {
             .boot_confirmed
             .store(self.previous, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn context_json(&self, _ctx: &()) -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "previous": self.previous }))
     }
 }
 
@@ -1238,5 +1295,45 @@ tmpfs /run tmpfs rw,nosuid,nodev,mode=0755 0 0\n";
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(fs::read_to_string(&power_path).unwrap(), "reboot\n");
+    }
+
+    #[test]
+    fn recovers_incomplete_boot_confirm_saga_on_startup() {
+        use tecus::{SagaEvent, SagaEventKind, SagaId, SagaStore};
+
+        let store = Arc::new(tecus::InMemorySagaStore::new());
+        let state = NodeState::new(
+            "node-rec",
+            "ibitus.internal",
+            SagaRunner::new(store.clone()),
+        )
+        .unwrap();
+        state.boot_confirmed.store(true, Ordering::SeqCst);
+
+        let saga_id = SagaId::from_string("OQUENAD-CRASH-1");
+        store
+            .append(SagaEvent::new(
+                saga_id.clone(),
+                1,
+                SagaEventKind::Started {
+                    saga_name: "confirm_boot_health".to_owned(),
+                },
+            ))
+            .unwrap();
+        store
+            .append(SagaEvent::new(
+                saga_id.clone(),
+                2,
+                SagaEventKind::StepStarted {
+                    step: "mark_slot_boot_confirmed".to_owned(),
+                    context: Some(serde_json::json!({ "previous": false })),
+                },
+            ))
+            .unwrap();
+
+        let report = state.recover_incomplete_sagas().unwrap();
+        assert_eq!(report.recovered, vec![saga_id]);
+        assert!(report.failed.is_empty());
+        assert!(!state.boot_confirmed.load(Ordering::SeqCst));
     }
 }

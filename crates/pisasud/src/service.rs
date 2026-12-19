@@ -83,6 +83,14 @@ where
         }
         Ok(())
     }
+
+    fn context_json(&self, prev_snapshot: &Option<SlotState>) -> Option<serde_json::Value> {
+        if let Some(prev) = prev_snapshot {
+            return serde_json::to_value(prev).ok();
+        }
+        let guard = self.state.slots.lock().ok()?;
+        serde_json::to_value(&*guard).ok()
+    }
 }
 
 fn write_power_request(path: &Path) -> Result<(), Status> {

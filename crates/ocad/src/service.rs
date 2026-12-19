@@ -133,6 +133,9 @@ impl CotisService for OcadServiceImpl {
                 self.runtime.cleanup_disk_artifacts(&self.spec.cotis_id);
                 Ok(())
             }
+            fn context_json(&self, _ctx: &()) -> Option<serde_json::Value> {
+                Some(serde_json::json!({ "cotis_id": self.spec.cotis_id }))
+            }
         }
 
         let rt_step = Arc::clone(&self.runtime);
@@ -223,6 +226,12 @@ impl CotisService for OcadServiceImpl {
                 }
                 let _ = std::fs::remove_dir(self.runtime.workload_cgroup_dir(&self.spec.cotis_id));
                 Ok(())
+            }
+            fn context_json(
+                &self,
+                _ctx: &Option<std::process::Child>,
+            ) -> Option<serde_json::Value> {
+                Some(serde_json::json!({ "cotis_id": self.spec.cotis_id }))
             }
         }
 

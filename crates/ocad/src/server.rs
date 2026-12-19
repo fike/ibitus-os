@@ -112,6 +112,20 @@ pub async fn run_cli(args: OcadArgs) -> Result<(), String> {
         Some(args.audit_log),
         SagaRunner::new(store),
     )?);
+    match runtime.recover_incomplete_sagas() {
+        Ok(report) => {
+            if !report.recovered.is_empty() || !report.failed.is_empty() {
+                tracing::info!(
+                    recovered = report.recovered.len(),
+                    failed = report.failed.len(),
+                    "ocad completed startup tecus saga recovery"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "ocad startup tecus saga recovery failed");
+        }
+    }
 
     let handle = serve_uds_with_policy(listener, runtime, policy, shutdown_signal());
     tracing::info!(uds = %args.uds.display(), socket_mode = %args.socket_mode, "ocad ready");

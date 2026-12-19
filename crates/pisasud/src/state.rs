@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Persistent atomic state management for A/B update slots, volumes, and OCI image metadata.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -12,7 +13,7 @@ use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::{ImageRecord, SlotId, SlotMetadata, VolumeRecord};
 use rustix::fs::statvfs;
 use serde::{Deserialize, Serialize};
-use tecus::SagaRunner;
+use tecus::{RecoveryReport, SagaError, SagaRunner, SagaStep};
 use thiserror::Error;
 
 const MAX_LOCAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
@@ -246,6 +247,73 @@ impl PisasuState {
     #[must_use]
     pub fn slots_path(&self) -> PathBuf {
         self.state_dir.join("pisasu/slots.json")
+    }
+
+    /// Replays and compensates any incomplete `tecus` slot-mutation sagas persisted before a crash.
+    pub fn recover_incomplete_sagas(&self) -> Result<RecoveryReport, SagaError> {
+        struct SlotRecoveryStep {
+            name: &'static str,
+            slots_path: PathBuf,
+            slots: Arc<Mutex<SlotState>>,
+        }
+        impl SagaStep<()> for SlotRecoveryStep {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate_recovered(
+                &self,
+                _ctx: &mut (),
+                persisted_context: Option<&serde_json::Value>,
+            ) -> Result<(), String> {
+                let Some(val) = persisted_context else {
+                    return Ok(());
+                };
+                let prev: SlotState = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid persisted slot snapshot: {e}"))?;
+                let mut guard = self.slots.lock().map_err(|e| e.to_string())?;
+                atomic_write_json(&self.slots_path, &prev).map_err(|e| e.to_string())?;
+                *guard = prev;
+                Ok(())
+            }
+        }
+
+        let path = self.slots_path();
+        let s_stage = SlotRecoveryStep {
+            name: "write_staged_slot_metadata",
+            slots_path: path.clone(),
+            slots: Arc::clone(&self.slots),
+        };
+        let s_commit = SlotRecoveryStep {
+            name: "switch_active_slot_next_boot",
+            slots_path: path.clone(),
+            slots: Arc::clone(&self.slots),
+        };
+        let s_rollback = SlotRecoveryStep {
+            name: "rollback_active_slot",
+            slots_path: path.clone(),
+            slots: Arc::clone(&self.slots),
+        };
+        let s_confirm = SlotRecoveryStep {
+            name: "mark_slot_boot_confirmed",
+            slots_path: path,
+            slots: Arc::clone(&self.slots),
+        };
+
+        let mut registry: HashMap<&str, &dyn SagaStep<()>> = HashMap::new();
+        registry.insert(s_stage.name(), &s_stage);
+        registry.insert(s_commit.name(), &s_commit);
+        registry.insert(s_rollback.name(), &s_rollback);
+        registry.insert(s_confirm.name(), &s_confirm);
+
+        let mut ctx = ();
+        self.saga_runner
+            .recover_incomplete_report(&registry, &mut ctx)
     }
 
     /// Queries real capacity (`statvfs`), LUKS encryption (`mountinfo` + `sysfs`), and genuine TPM-sealed state.
@@ -927,5 +995,54 @@ mod tests {
         assert_eq!((removed_all, reclaimed_all), (1, 25));
         assert!(reopened.delete_volume("pg-data").unwrap());
         assert!(reopened.delete_volume("pg-data").is_err());
+    }
+
+    #[test]
+    fn recovers_incomplete_slot_saga_from_persisted_context() {
+        use tecus::{SagaEvent, SagaEventKind, SagaId, SagaStore};
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(InMemorySagaStore::new());
+        let state = PisasuState::open(
+            dir.path(),
+            SagaRunner::new(store.clone()),
+            "0.1.0",
+            &"1".repeat(64),
+        )
+        .unwrap();
+        let original = state.slots.lock().unwrap().clone();
+        let snapshot = serde_json::to_value(&original).unwrap();
+
+        // Mutate slots.json as if crashed mid-stage.
+        {
+            let mut guard = state.slots.lock().unwrap();
+            guard.staged_slot = SlotId::B as i32;
+            atomic_write_json(&state.slots_path(), &*guard).unwrap();
+        }
+        let saga_id = SagaId::from_string("PISASU-CRASH-1");
+        store
+            .append(SagaEvent::new(
+                saga_id.clone(),
+                1,
+                SagaEventKind::Started {
+                    saga_name: "stage_update".to_owned(),
+                },
+            ))
+            .unwrap();
+        store
+            .append(SagaEvent::new(
+                saga_id.clone(),
+                2,
+                SagaEventKind::StepStarted {
+                    step: "write_staged_slot_metadata".to_owned(),
+                    context: Some(snapshot),
+                },
+            ))
+            .unwrap();
+
+        let report = state.recover_incomplete_sagas().unwrap();
+        assert_eq!(report.recovered, vec![saga_id]);
+        assert!(report.failed.is_empty());
+        assert_eq!(state.slots.lock().unwrap().staged_slot, 0);
     }
 }
