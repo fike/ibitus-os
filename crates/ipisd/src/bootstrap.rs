@@ -3,12 +3,18 @@
 
 use std::ffi::CString;
 use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use rustix::fs::{FileType, Mode, OFlags, chown, fstat, open};
 use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
+use rustix::process::{Gid, Uid, geteuid};
 use rustix::system::{RebootCommand, reboot};
 use thiserror::Error;
+
+use crate::manifest::SystemCotisSpec;
 
 /// Declarative mount entry executed by `ipisd` during early PID 1 bootstrap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,7 +119,7 @@ impl Default for BootPlan {
                     no_suid: true,
                     no_dev: true,
                     no_exec: true,
-                    options: Some("hidepid=invisible"),
+                    options: Some("hidepid=invisible,gid=1010"),
                 },
                 MountSpec {
                     source: "sysfs",
@@ -139,17 +145,8 @@ impl Default for BootPlan {
                     fstype: "tmpfs",
                     no_suid: true,
                     no_dev: true,
-                    no_exec: false,
-                    options: Some("mode=0755,size=64m"),
-                },
-                MountSpec {
-                    source: "tmpfs",
-                    target: "/etc",
-                    fstype: "tmpfs",
-                    no_suid: true,
-                    no_dev: true,
                     no_exec: true,
-                    options: Some("mode=0755,size=16m"),
+                    options: Some("mode=0755,size=64m"),
                 },
             ],
             sysctls: SysctlPlan::default(),
@@ -177,6 +174,14 @@ pub enum BootError {
     #[error("failed writing sysctl {path}: {source}")]
     SysctlIo {
         /// Target `/proc/sys/...` path.
+        path: PathBuf,
+        /// OS error.
+        source: std::io::Error,
+    },
+    /// Failed to create or set permissions on a runtime or state directory.
+    #[error("failed preparing directory {path}: {source}")]
+    DirIo {
+        /// Target directory path.
         path: PathBuf,
         /// OS error.
         source: std::io::Error,
@@ -259,18 +264,22 @@ pub fn execute_mounts(plan: &BootPlan) -> Result<(), BootError> {
                     fstype: spec.fstype.to_owned(),
                     message: err.to_string(),
                 })?;
-        mount(
+        match mount(
             spec.source,
             spec.target,
             spec.fstype,
             flags,
             data_cstr.as_deref(),
-        )
-        .map_err(|err| BootError::Mount {
-            target: spec.target.to_owned(),
-            fstype: spec.fstype.to_owned(),
-            message: err.to_string(),
-        })?;
+        ) {
+            Ok(()) | Err(rustix::io::Errno::BUSY) => {}
+            Err(err) => {
+                return Err(BootError::Mount {
+                    target: spec.target.to_owned(),
+                    fstype: spec.fstype.to_owned(),
+                    message: err.to_string(),
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -324,60 +333,101 @@ pub enum PowerAction {
 }
 
 /// Mounts the persistent state partition (`ext4` on `device`) onto `target` with
-/// `nosuid,nodev,noexec`. Fails closed if `device` exists but `ext4` mount fails; falls back
-/// to hardened `tmpfs` only when no block device node exists (stateless PoC-1 mode).
-pub fn mount_state_partition(device: &Path, target: &Path) -> Result<StateMountOutcome, BootError> {
+/// `nosuid,nodev,noexec`. Fails closed if `device` exists and is not a block device or `ext4`
+/// mount fails; falls back to hardened `tmpfs` only when `allow_ephemeral_state` is `true` and
+/// the block device is absent.
+pub fn mount_state_partition(
+    device: &Path,
+    target: &Path,
+    allow_ephemeral_state: bool,
+) -> Result<StateMountOutcome, BootError> {
     if !target.exists() {
         return Ok(StateMountOutcome::Skipped);
     }
 
+    if is_pid_one() && device.starts_with("/dev") {
+        for _ in 0..20u8 {
+            if fs::symlink_metadata(device).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
-    if device.exists() {
-        mount(device, target, "ext4", flags, None).map_err(|err| BootError::Mount {
+    match fs::symlink_metadata(device) {
+        Ok(meta) => {
+            if !meta.file_type().is_block_device() {
+                return Err(BootError::Mount {
+                    target: target.display().to_string(),
+                    fstype: "ext4".to_owned(),
+                    message: format!("state device '{}' is not a block device", device.display()),
+                });
+            }
+            match mount(device, target, "ext4", flags, None) {
+                Ok(()) | Err(rustix::io::Errno::BUSY) => Ok(StateMountOutcome::Ext4),
+                Err(err) => Err(BootError::Mount {
+                    target: target.display().to_string(),
+                    fstype: "ext4".to_owned(),
+                    message: err.to_string(),
+                }),
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if !allow_ephemeral_state {
+                return Err(BootError::Mount {
+                    target: target.display().to_string(),
+                    fstype: "ext4".to_owned(),
+                    message: format!(
+                        "state device '{}' not found and ephemeral tmpfs fallback is disabled",
+                        device.display()
+                    ),
+                });
+            }
+            let opts = CString::new("mode=0750,size=128m").map_err(|e| BootError::Mount {
+                target: target.display().to_string(),
+                fstype: "tmpfs".to_owned(),
+                message: e.to_string(),
+            })?;
+            mount("tmpfs", target, "tmpfs", flags, Some(opts.as_c_str())).map_err(|e| {
+                BootError::Mount {
+                    target: target.display().to_string(),
+                    fstype: "tmpfs".to_owned(),
+                    message: e.to_string(),
+                }
+            })?;
+            Ok(StateMountOutcome::TmpfsFallback)
+        }
+        Err(err) => Err(BootError::Mount {
             target: target.display().to_string(),
             fstype: "ext4".to_owned(),
             message: err.to_string(),
-        })?;
-        return Ok(StateMountOutcome::Ext4);
+        }),
     }
-
-    let opts = CString::new("mode=0750,size=128m").map_err(|err| BootError::Mount {
-        target: target.display().to_string(),
-        fstype: "tmpfs".to_owned(),
-        message: err.to_string(),
-    })?;
-    mount("tmpfs", target, "tmpfs", flags, Some(opts.as_c_str())).map_err(|err| {
-        BootError::Mount {
-            target: target.display().to_string(),
-            fstype: "tmpfs".to_owned(),
-            message: err.to_string(),
-        }
-    })?;
-    Ok(StateMountOutcome::TmpfsFallback)
 }
 
 /// Creates expected runtime directories under `run_root` (`0750`) and writable subdirectories
 /// under `state_root` (`0700` for `aron`, `0750` for sibling state directories).
 pub fn ensure_runtime_dirs(run_root: &Path, state_root: &Path) -> Result<(), BootError> {
     let run_ibitus = run_root.join("ibitus");
-    fs::create_dir_all(&run_ibitus).map_err(|source| BootError::SysctlIo {
+    fs::create_dir_all(&run_ibitus).map_err(|source| BootError::DirIo {
         path: run_ibitus.clone(),
         source,
     })?;
     fs::set_permissions(&run_ibitus, Permissions::from_mode(0o750)).map_err(|source| {
-        BootError::SysctlIo {
+        BootError::DirIo {
             path: run_ibitus,
             source,
         }
     })?;
 
     let run_tecus = run_root.join("ibitus/tecus");
-    fs::create_dir_all(&run_tecus).map_err(|source| BootError::SysctlIo {
+    fs::create_dir_all(&run_tecus).map_err(|source| BootError::DirIo {
         path: run_tecus.clone(),
         source,
     })?;
     fs::set_permissions(&run_tecus, Permissions::from_mode(0o750)).map_err(|source| {
-        BootError::SysctlIo {
+        BootError::DirIo {
             path: run_tecus,
             source,
         }
@@ -388,23 +438,212 @@ pub fn ensure_runtime_dirs(run_root: &Path, state_root: &Path) -> Result<(), Boo
             "pisasu", "pisan", "aron", "cotes", "volumes", "images", "tecus",
         ] {
             let dir = state_root.join(sub);
-            fs::create_dir_all(&dir).map_err(|source| BootError::SysctlIo {
+            fs::create_dir_all(&dir).map_err(|source| BootError::DirIo {
                 path: dir.clone(),
                 source,
             })?;
             let mode = if sub == "aron" { 0o700 } else { 0o750 };
             fs::set_permissions(&dir, Permissions::from_mode(mode))
-                .map_err(|source| BootError::SysctlIo { path: dir, source })?;
+                .map_err(|source| BootError::DirIo { path: dir, source })?;
         }
     }
 
     Ok(())
 }
 
-/// Reads and unlinks a pending power transition command (`reboot` or `poweroff`) at `request_path`.
+/// Provisions per-Cotis runtime directories (`audit` `02770`, `power` `0700`, `<name>` `02750`
+/// for non-root Cotes, `state/oquenad` `0700`) and applies least-privilege ownership when running
+/// as root with non-root System Cotes configured.
+pub fn prepare_cotis_runtime_ownership(
+    run_root: &Path,
+    state_root: &Path,
+    cgroup_root: &Path,
+    dev_root: &Path,
+    specs: &[SystemCotisSpec],
+) -> Result<(), BootError> {
+    let mk_chmod = |path: &Path, mode: u32| -> Result<(), BootError> {
+        fs::create_dir_all(path).map_err(|source| BootError::DirIo {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        fs::set_permissions(path, Permissions::from_mode(mode)).map_err(|source| BootError::DirIo {
+            path: path.to_path_buf(),
+            source,
+        })
+    };
+    let do_chown = |path: &Path, uid: u32, gid: u32, mode: Option<u32>| -> Result<(), BootError> {
+        chown(path, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))).map_err(|err| {
+            BootError::DirIo {
+                path: path.to_path_buf(),
+                source: std::io::Error::from(err),
+            }
+        })?;
+        if let Some(m) = mode {
+            fs::set_permissions(path, Permissions::from_mode(m)).map_err(|source| {
+                BootError::DirIo {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            })?;
+        }
+        Ok(())
+    };
+
+    let run_ibitus = run_root.join("ibitus");
+    let audit_dir = run_ibitus.join("audit");
+    let power_dir = run_ibitus.join("power");
+    mk_chmod(&audit_dir, 0o2770)?;
+    mk_chmod(&power_dir, 0o0700)?;
+    for spec in specs {
+        let dir_mode = if spec.uid.is_some() { 0o2750 } else { 0o0750 };
+        mk_chmod(&run_ibitus.join(&spec.name), dir_mode)?;
+    }
+    let oquenad_state = state_root.join("oquenad");
+    if state_root.exists() {
+        mk_chmod(&oquenad_state, 0o0700)?;
+    }
+
+    if geteuid().as_raw() != 0 || !specs.iter().any(|s| s.uid.is_some()) {
+        return Ok(());
+    }
+
+    let ipc_gid = specs
+        .iter()
+        .find_map(|s| s.supplementary_gids.first().copied())
+        .unwrap_or(1000);
+
+    do_chown(&run_ibitus, 0, ipc_gid, Some(0o0750))?;
+    do_chown(&audit_dir, 0, ipc_gid, Some(0o2770))?;
+    if state_root.exists() {
+        do_chown(state_root, 0, ipc_gid, Some(0o0750))?;
+        let tecus_dir = state_root.join("tecus");
+        if tecus_dir.exists() {
+            do_chown(&tecus_dir, 0, ipc_gid, Some(0o1770))?;
+        }
+    }
+
+    for spec in specs {
+        let Some(u) = spec.uid else {
+            continue;
+        };
+        let g = spec.gid.unwrap_or(u);
+        do_chown(&run_ibitus.join(&spec.name), u, ipc_gid, Some(0o2750))?;
+        match spec.name.as_str() {
+            "oquenad" => {
+                do_chown(&power_dir, u, g, Some(0o0700))?;
+                let run_tecus = run_ibitus.join("tecus");
+                if run_tecus.exists() {
+                    do_chown(&run_tecus, u, g, Some(0o0750))?;
+                }
+                if oquenad_state.exists() {
+                    do_chown(&oquenad_state, u, g, Some(0o0700))?;
+                    let server_key = oquenad_state.join("server.key");
+                    if server_key.exists() {
+                        do_chown(&server_key, u, g, Some(0o0600))?;
+                    }
+                }
+            }
+            "arond" => {
+                let aron_dir = state_root.join("aron");
+                if aron_dir.exists() {
+                    do_chown(&aron_dir, u, g, Some(0o0700))?;
+                }
+                let tpm = dev_root.join("tpmrm0");
+                if tpm.exists() {
+                    do_chown(&tpm, u, g, Some(0o0600))?;
+                }
+            }
+            "pisasud" => {
+                let pisasu_dir = state_root.join("pisasu");
+                if pisasu_dir.exists() {
+                    do_chown(&pisasu_dir, u, g, Some(0o0750))?;
+                }
+                for sub in ["volumes", "images"] {
+                    let p = state_root.join(sub);
+                    if p.exists() {
+                        do_chown(&p, u, ipc_gid, Some(0o2750))?;
+                    }
+                }
+            }
+            "pisand" => {
+                let pisan_dir = state_root.join("pisan");
+                if pisan_dir.exists() {
+                    do_chown(&pisan_dir, u, g, Some(0o0750))?;
+                }
+            }
+            "maiand" => {
+                let kmsg = dev_root.join("kmsg");
+                if kmsg.exists() {
+                    do_chown(&kmsg, 0, g, Some(0o0640))?;
+                }
+            }
+            "ocad" => {
+                let cotes_dir = state_root.join("cotes");
+                if cotes_dir.exists() {
+                    do_chown(&cotes_dir, u, g, Some(0o0750))?;
+                }
+                let root_procs = cgroup_root.join("cgroup.procs");
+                if root_procs.exists() {
+                    do_chown(&root_procs, 0, g, Some(0o0664))?;
+                }
+                let workloads_cg = cgroup_root.join("workloads");
+                if workloads_cg.exists() {
+                    do_chown(&workloads_cg, u, g, Some(0o0750))?;
+                    for node in ["cgroup.procs", "cgroup.subtree_control", "cgroup.threads"] {
+                        let p = workloads_cg.join(node);
+                        if p.exists() {
+                            do_chown(&p, u, g, None)?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+const MAX_POWER_REQUEST_BYTES: usize = 64;
+
+/// Reads and unlinks a pending power transition command (`reboot` or `poweroff`) at `request_path`,
+/// allowing only UID 0 or the current effective UID.
 #[must_use]
 pub fn check_power_request(request_path: &Path) -> Option<PowerAction> {
-    let raw = fs::read_to_string(request_path).ok()?;
+    let allowed = [0u32, rustix::process::geteuid().as_raw()];
+    check_power_request_owned(request_path, &allowed)
+}
+
+/// Safely reads and unlinks a pending power transition command at `request_path` using
+/// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, requiring a regular file owned by one of `allowed_uids`
+/// and at most `64` bytes in length.
+#[must_use]
+pub fn check_power_request_owned(request_path: &Path, allowed_uids: &[u32]) -> Option<PowerAction> {
+    let fd = open(
+        request_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let st = fstat(&fd).ok()?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return None;
+    }
+    if !allowed_uids.contains(&st.st_uid) {
+        return None;
+    }
+    if st.st_size < 0 || st.st_size > 64 {
+        return None;
+    }
+
+    let mut file = fs::File::from(fd);
+    let mut buf = Vec::with_capacity(65);
+    (&mut file).take(65).read_to_end(&mut buf).ok()?;
+    if buf.len() > MAX_POWER_REQUEST_BYTES {
+        return None;
+    }
+
+    let raw = std::str::from_utf8(&buf).ok()?;
     let _ = fs::remove_file(request_path);
     match raw.trim() {
         "reboot" => Some(PowerAction::Reboot),
@@ -440,7 +679,15 @@ mod tests {
         assert!(plan.mounts.iter().any(|m| {
             m.target == "/sys/fs/cgroup" && m.fstype == "cgroup2" && m.options == Some("nsdelegate")
         }));
-        assert!(plan.mounts.iter().any(|m| m.target == "/run" && m.no_suid));
+        assert!(
+            plan.mounts
+                .iter()
+                .any(|m| m.target == "/run" && m.no_suid && m.no_dev && m.no_exec)
+        );
+        assert!(
+            !plan.mounts.iter().any(|m| m.target == "/etc"),
+            "/etc must remain immutable on rootfs instead of empty tmpfs"
+        );
         assert!(plan.sysctls.entries.iter().any(|e| {
             e.key == "kernel.io_uring_disabled" && e.value == "2" && !e.optional_when_absent
         }));
@@ -515,7 +762,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let missing_target = dir.path().join("absent-state");
         assert_eq!(
-            mount_state_partition(Path::new("/dev/nonexistent"), &missing_target).unwrap(),
+            mount_state_partition(Path::new("/dev/nonexistent"), &missing_target, false).unwrap(),
             StateMountOutcome::Skipped
         );
 
@@ -568,19 +815,79 @@ mod tests {
         fs::write(&power_file, "invalid\n").unwrap();
         assert_eq!(check_power_request(&power_file), None);
 
-        // Existing device whose ext4 mount fails must fail closed as fstype="ext4" (never tmpfs fallback).
+        // Existing non-block device must fail closed as fstype="ext4" (never tmpfs fallback).
         let fake_device = dir.path().join("fake-vda6");
         fs::write(&fake_device, b"corrupt-dev").unwrap();
-        match mount_state_partition(&fake_device, &state_root) {
+        match mount_state_partition(&fake_device, &state_root, true) {
             Err(BootError::Mount { fstype, .. }) => assert_eq!(fstype, "ext4"),
             other => panic!("expected ext4 BootError::Mount, got {other:?}"),
         }
 
-        // Absent device triggers tmpfs mount attempt (hits expected EPERM BootError::Mount unprivileged).
-        match mount_state_partition(Path::new("/dev/nonexistent"), &state_root) {
+        // Absent device with allow_ephemeral_state=false fails closed as ext4.
+        match mount_state_partition(Path::new("/dev/nonexistent"), &state_root, false) {
+            Err(BootError::Mount { fstype, .. }) => assert_eq!(fstype, "ext4"),
+            other => {
+                panic!("expected ext4 BootError::Mount when ephemeral disabled, got {other:?}")
+            }
+        }
+
+        // Absent device with allow_ephemeral_state=true triggers tmpfs mount attempt (hits expected EPERM unprivileged).
+        match mount_state_partition(Path::new("/dev/nonexistent"), &state_root, true) {
             Err(BootError::Mount { fstype, .. }) => assert_eq!(fstype, "tmpfs"),
             other => panic!("expected tmpfs BootError::Mount, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn power_request_rejects_symlink_oversized_fifo_and_unauthorized_uid() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("real-req");
+        fs::write(&target, "reboot\n").unwrap();
+        let link = dir.path().join("power.link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(check_power_request(&link), None);
+        assert!(target.exists());
+
+        let big = dir.path().join("power.big");
+        fs::write(&big, "r".repeat(65)).unwrap();
+        assert_eq!(check_power_request(&big), None);
+        assert!(big.exists());
+
+        let fifo = dir.path().join("power.fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert_eq!(check_power_request(&fifo), None);
+
+        let wrong_uid = dir.path().join("power.uid");
+        fs::write(&wrong_uid, "poweroff\n").unwrap();
+        let disallowed = u32::MAX - 1;
+        assert_eq!(check_power_request_owned(&wrong_uid, &[disallowed]), None);
+        assert!(wrong_uid.exists());
+
+        let shutdown_file = dir.path().join("power.shutdown");
+        fs::write(&shutdown_file, "shutdown\n").unwrap();
+        assert_eq!(
+            check_power_request(&shutdown_file),
+            Some(PowerAction::PowerOff)
+        );
+        assert!(!shutdown_file.exists());
+    }
+
+    #[test]
+    fn ensure_runtime_dirs_reports_dir_io_on_file_conflict() {
+        let dir = tempdir().unwrap();
+        let bad_run = dir.path().join("run-file");
+        fs::write(&bad_run, b"not-a-dir").unwrap();
+        let state_root = dir.path().join("state");
+        fs::create_dir_all(&state_root).unwrap();
+        let err = ensure_runtime_dirs(&bad_run, &state_root).unwrap_err();
+        assert!(matches!(err, BootError::DirIo { .. }));
     }
 
     #[test]
@@ -599,5 +906,55 @@ mod tests {
             matches!(res, Ok(EfivarMountOutcome::Skipped))
                 || matches!(res, Err(BootError::Mount { ref fstype, .. }) if fstype == "efivarfs")
         );
+    }
+
+    #[test]
+    fn prepares_cotis_runtime_dirs_with_least_privilege_modes() {
+        let dir = tempdir().unwrap();
+        let run_root = dir.path().join("run");
+        let state_root = dir.path().join("state");
+        let cg_root = dir.path().join("cg");
+        let dev_root = dir.path().join("dev");
+        fs::create_dir_all(&run_root).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&cg_root).unwrap();
+        fs::create_dir_all(&dev_root).unwrap();
+        ensure_runtime_dirs(&run_root, &state_root).unwrap();
+
+        let specs = vec![
+            SystemCotisSpec {
+                name: "oquenad".to_owned(),
+                exec_path: "/usr/libexec/ibitus/oquenad".to_owned(),
+                args: vec![],
+                memory_max_bytes: 1024,
+                pids_max: 8,
+                restart_on_failure: true,
+                uid: Some(1001),
+                gid: Some(1001),
+                supplementary_gids: vec![1000, 1010],
+                capabilities: vec![],
+            },
+            SystemCotisSpec {
+                name: "rootless-none".to_owned(),
+                exec_path: "/usr/libexec/ibitus/arond".to_owned(),
+                args: vec![],
+                memory_max_bytes: 1024,
+                pids_max: 8,
+                restart_on_failure: true,
+                uid: None,
+                gid: None,
+                supplementary_gids: vec![],
+                capabilities: vec![],
+            },
+        ];
+
+        prepare_cotis_runtime_ownership(&run_root, &state_root, &cg_root, &dev_root, &specs)
+            .unwrap();
+        let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode_of(&run_root.join("ibitus/audit")), 0o2770);
+        assert_eq!(mode_of(&run_root.join("ibitus/power")), 0o0700);
+        assert_eq!(mode_of(&run_root.join("ibitus/oquenad")), 0o2750);
+        assert_eq!(mode_of(&run_root.join("ibitus/rootless-none")), 0o0750);
+        assert_eq!(mode_of(&state_root.join("oquenad")), 0o0700);
     }
 }

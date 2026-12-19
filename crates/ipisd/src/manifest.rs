@@ -10,20 +10,6 @@ use thiserror::Error;
 /// Supported `SystemManifest` schema version.
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
-/// Binaries strictly prohibited in System Cotis manifests (zero-shell / zero-SSH invariant).
-pub const FORBIDDEN_BINARIES: &[&str] = &[
-    "/bin/sh",
-    "/bin/bash",
-    "/bin/ash",
-    "/bin/dash",
-    "/usr/bin/sh",
-    "/usr/bin/bash",
-    "/usr/sbin/sshd",
-    "/usr/bin/ssh",
-    "/usr/bin/sudo",
-    "/usr/bin/su",
-];
-
 /// Prohibited shell, interpreter, and privilege-escalation basenames.
 pub const FORBIDDEN_BASENAMES: &[&str] = &[
     "sh", "bash", "ash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox", "toybox", "env",
@@ -44,6 +30,7 @@ pub const ALLOWED_CAPABILITIES: &[&str] = &[
     "CAP_SETPCAP",
     "CAP_CHOWN",
     "CAP_FOWNER",
+    "CAP_SYS_TIME",
 ];
 
 /// Errors produced when loading or validating a `SystemManifest`.
@@ -177,12 +164,14 @@ fn is_valid_cotis_name(name: &str) -> bool {
 }
 
 pub(crate) fn validate_exec_path(path: &str) -> Result<(), ManifestError> {
-    if !path.starts_with('/')
-        || path.ends_with('/')
+    let Some(rest) = path.strip_prefix('/') else {
+        return Err(ManifestError::InvalidExecutable(path.to_owned()));
+    };
+    if path.ends_with('/')
         || path
             .bytes()
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-        || path[1..]
+        || rest
             .split('/')
             .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {

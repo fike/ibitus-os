@@ -2,6 +2,7 @@
 //! Cgroup v2 manager enforcing the Linux No Internal Process Constraint (`init.scope` leaf).
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -96,8 +97,10 @@ impl CgroupV2Manager {
                 .map(str::trim)
                 .filter(|line| !line.is_empty() && *line != pid_str)
                 .collect();
-            // Clear migrated PID from simulated root file if present in test environments.
-            if contents.lines().any(|line| line.trim() == pid_str) {
+            // Clear migrated PID from simulated root file only in non-live test roots.
+            if self.root != Path::new("/sys/fs/cgroup")
+                && contents.lines().any(|line| line.trim() == pid_str)
+            {
                 let updated = if remaining.is_empty() {
                     String::new()
                 } else {
@@ -106,10 +109,9 @@ impl CgroupV2Manager {
                 write_file(&root_procs, updated)?;
             }
             let stray_userspace = remaining.into_iter().any(|other_pid| {
-                !self
-                    .proc_root
+                self.proc_root
                     .as_deref()
-                    .is_some_and(|proc_dir| is_kernel_thread(proc_dir, other_pid))
+                    .is_none_or(|proc_dir| is_stray_userspace_pid(proc_dir, other_pid))
             });
             if stray_userspace {
                 return Err(CgroupError::RootProcessConstraint {
@@ -170,11 +172,32 @@ impl CgroupV2Manager {
         write_file(&procs, format!("{pid}\n"))
     }
 
+    /// Returns the path to `<root>/system/<name>/cgroup.procs`.
+    pub fn cotis_procs_path(&self, name: &str) -> Result<PathBuf, CgroupError> {
+        validate_segment(name)?;
+        Ok(self.root.join("system").join(name).join("cgroup.procs"))
+    }
+
     /// Atomically terminates all processes in `<root>/system/<name>` via `cgroup.kill`.
     pub fn kill_cotis(&self, name: &str) -> Result<(), CgroupError> {
         validate_segment(name)?;
         let kill_file = self.root.join("system").join(name).join("cgroup.kill");
         write_file(&kill_file, "1\n")
+    }
+
+    /// Returns `true` when `<root>/system/<name>/cgroup.events` reports `populated 1`.
+    /// Returns `Ok(false)` when `cgroup.events` is absent (e.g. tempdir unit tests).
+    pub fn is_cotis_populated(&self, name: &str) -> Result<bool, CgroupError> {
+        validate_segment(name)?;
+        let events_file = self.root.join("system").join(name).join("cgroup.events");
+        match fs::read_to_string(&events_file) {
+            Ok(contents) => Ok(contents.lines().any(|line| line.trim() == "populated 1")),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(CgroupError::Io {
+                path: events_file,
+                source,
+            }),
+        }
     }
 }
 
@@ -185,6 +208,21 @@ pub fn is_kernel_thread(proc_root: &Path, pid: &str) -> bool {
         return false;
     };
     status.lines().any(|line| {
+        line.strip_prefix("Kthread:")
+            .is_some_and(|val| val.trim() == "1")
+    })
+}
+
+/// Returns `true` when `pid` under `proc_root` is an active userspace process (exempting kernel
+/// threads and processes that vanished with `ENOENT` between reading `cgroup.procs` and `status`).
+#[must_use]
+pub fn is_stray_userspace_pid(proc_root: &Path, pid: &str) -> bool {
+    let status = match fs::read_to_string(proc_root.join(pid).join("status")) {
+        Ok(content) => content,
+        Err(err) if err.kind() == ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    !status.lines().any(|line| {
         line.strip_prefix("Kthread:")
             .is_some_and(|val| val.trim() == "1")
     })
@@ -331,14 +369,22 @@ mod tests {
         assert!(is_kernel_thread(&proc_dir, "2"));
         assert!(!is_kernel_thread(&proc_dir, "42"));
         assert!(!is_kernel_thread(&proc_dir, "999"));
+        assert!(!is_stray_userspace_pid(&proc_dir, "2"));
+        assert!(is_stray_userspace_pid(&proc_dir, "42"));
+        assert!(!is_stray_userspace_pid(&proc_dir, "999"));
 
         let mgr = CgroupV2Manager::with_proc_root(&cg_dir, &proc_dir);
         assert_eq!(mgr.proc_root(), Some(proc_dir.as_path()));
+        assert_eq!(
+            mgr.cotis_procs_path("oquenad").unwrap(),
+            cg_dir.join("system/oquenad/cgroup.procs")
+        );
+        assert!(mgr.cotis_procs_path("../escape").is_err());
 
-        // Only PID 1 + kernel thread PID 2 -> succeeds after migrating PID 1.
-        fs::write(cg_dir.join("cgroup.procs"), "1\n2\n").unwrap();
+        // Only PID 1 + kernel thread PID 2 + vanished PID 999 -> succeeds after migrating PID 1.
+        fs::write(cg_dir.join("cgroup.procs"), "1\n2\n999\n").unwrap();
         mgr.init_root_leaf("init.scope", 1)
-            .expect("kernel threads in root cgroup are exempt");
+            .expect("kernel threads and vanished PIDs in root cgroup are exempt");
 
         // Adding userspace stray PID 42 -> refused with RootProcessConstraint.
         fs::write(cg_dir.join("cgroup.procs"), "2\n42\n").unwrap();
@@ -346,5 +392,15 @@ mod tests {
             mgr.init_root_leaf("init.scope", 1),
             Err(CgroupError::RootProcessConstraint { pid: 1, .. })
         ));
+
+        // Check cgroup.events populated parsing.
+        let events_dir = cg_dir.join("system/oquenad");
+        fs::create_dir_all(&events_dir).unwrap();
+        assert!(!mgr.is_cotis_populated("oquenad").unwrap());
+        fs::write(events_dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        assert!(mgr.is_cotis_populated("oquenad").unwrap());
+        fs::write(events_dir.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        assert!(!mgr.is_cotis_populated("oquenad").unwrap());
+        assert!(mgr.is_cotis_populated("../bad").is_err());
     }
 }

@@ -2,74 +2,49 @@
 //! Command-line flag parser, `--cotis-exec` privilege dropper, and PID 1 entry runner for `ipisd`.
 
 use std::fs;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rustix::process::{Gid, Uid, geteuid};
+use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+use rustix::io::Errno;
+use rustix::process::{Gid, Uid, geteuid, getpid, setsid};
 use rustix::thread::{
-    CapabilitySet, CapabilitySets, capabilities, capability_is_in_bounding_set,
-    clear_ambient_capability_set, configure_capability_in_ambient_set,
-    remove_capability_from_bounding_set, set_capabilities, set_keep_capabilities, set_no_new_privs,
-    set_thread_groups, set_thread_res_gid, set_thread_res_uid,
+    CapabilitiesSecureBits, CapabilitySet, CapabilitySets, capabilities,
+    capability_is_in_bounding_set, clear_ambient_capability_set,
+    configure_capability_in_ambient_set, remove_capability_from_bounding_set, set_capabilities,
+    set_capabilities_secure_bits, set_keep_capabilities, set_no_new_privs, set_thread_groups,
+    set_thread_res_gid, set_thread_res_uid,
 };
 
 use crate::bootstrap::{
-    EfivarMountOutcome, PowerAction, StateMountOutcome, apply_sysctls_to_root, check_power_request,
-    ensure_runtime_dirs, execute_host_power_action, execute_mounts, is_pid_one,
-    mount_efivarfs_readonly, mount_state_partition,
+    EfivarMountOutcome, PowerAction, StateMountOutcome, apply_sysctls_to_root,
+    check_power_request_owned, ensure_runtime_dirs, execute_host_power_action, execute_mounts,
+    is_pid_one, mount_efivarfs_readonly, mount_state_partition, prepare_cotis_runtime_ownership,
 };
 use crate::manifest::validate_exec_path;
 use crate::{
     BootPlan, CgroupV2Manager, RustixProcessDriver, Supervisor, SupervisorConfig, SystemManifest,
 };
 
-const ALL_CAP_BITS: &[CapabilitySet] = &[
-    CapabilitySet::CHOWN,
-    CapabilitySet::DAC_OVERRIDE,
-    CapabilitySet::DAC_READ_SEARCH,
-    CapabilitySet::FOWNER,
-    CapabilitySet::FSETID,
-    CapabilitySet::KILL,
-    CapabilitySet::SETGID,
-    CapabilitySet::SETUID,
-    CapabilitySet::SETPCAP,
-    CapabilitySet::LINUX_IMMUTABLE,
-    CapabilitySet::NET_BIND_SERVICE,
-    CapabilitySet::NET_BROADCAST,
-    CapabilitySet::NET_ADMIN,
-    CapabilitySet::NET_RAW,
-    CapabilitySet::IPC_LOCK,
-    CapabilitySet::IPC_OWNER,
-    CapabilitySet::SYS_MODULE,
-    CapabilitySet::SYS_RAWIO,
-    CapabilitySet::SYS_CHROOT,
-    CapabilitySet::SYS_PTRACE,
-    CapabilitySet::SYS_PACCT,
-    CapabilitySet::SYS_ADMIN,
-    CapabilitySet::SYS_BOOT,
-    CapabilitySet::SYS_NICE,
-    CapabilitySet::SYS_RESOURCE,
-    CapabilitySet::SYS_TIME,
-    CapabilitySet::SYS_TTY_CONFIG,
-    CapabilitySet::MKNOD,
-    CapabilitySet::LEASE,
-    CapabilitySet::AUDIT_WRITE,
-    CapabilitySet::AUDIT_CONTROL,
-    CapabilitySet::SETFCAP,
-    CapabilitySet::MAC_OVERRIDE,
-    CapabilitySet::MAC_ADMIN,
-    CapabilitySet::SYSLOG,
-    CapabilitySet::WAKE_ALARM,
-    CapabilitySet::BLOCK_SUSPEND,
-    CapabilitySet::AUDIT_READ,
-    CapabilitySet::PERFMON,
-    CapabilitySet::BPF,
-    CapabilitySet::CHECKPOINT_RESTORE,
-];
+const DEFAULT_MANIFEST_PRIMARY: &str = "/usr/lib/ibitus/system-cotes.toml";
+const DEFAULT_MANIFEST_FALLBACK: &str = "/etc/ibitus/system-cotes.toml";
+const DEFAULT_STATE_DEVICE: &str = "/dev/vda6";
+const CAP_LAST_CAP_PATH: &str = "/proc/sys/kernel/cap_last_cap";
+const MAX_CAP_BIT: u32 = 63;
+
+#[derive(Debug, PartialEq, Eq)]
+struct CliConfig {
+    manifest_path: PathBuf,
+    state_device: PathBuf,
+    dry_run: bool,
+    allow_ephemeral_state: bool,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct CotisExecConfig {
+    cgroup_procs: Option<PathBuf>,
     uid: Option<u32>,
     gid: Option<u32>,
     supplementary_gids: Vec<u32>,
@@ -77,41 +52,72 @@ struct CotisExecConfig {
     command: Vec<String>,
 }
 
-/// Executes `ipisd` from command-line arguments (`--manifest`, `--state-device`, `--dry-run`, `--cotis-exec`).
-pub fn run_from_args(args: &[String]) -> Result<(), String> {
-    if args.get(1).map(String::as_str) == Some("--cotis-exec") {
-        return run_cotis_exec_args(&args[2..]);
+fn resolve_default_manifest_path(primary: &Path, fallback: &Path) -> PathBuf {
+    if primary.exists() {
+        primary.to_path_buf()
+    } else {
+        fallback.to_path_buf()
     }
+}
 
-    let mut manifest_path = "/etc/ibitus/system-cotes.toml";
-    let mut state_device = "/dev/vda6";
+fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<CliConfig, String> {
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut state_device = PathBuf::from(DEFAULT_STATE_DEVICE);
     let mut dry_run = false;
+    let mut allow_ephemeral_state = false;
 
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--dry-run" | "--validate-manifest" => dry_run = true,
+            "--allow-ephemeral-state" => allow_ephemeral_state = true,
             "--manifest" => {
-                manifest_path = iter
+                let raw = iter
                     .next()
-                    .map(String::as_str)
                     .ok_or_else(|| "--manifest requires a file path".to_owned())?;
+                manifest_path = Some(PathBuf::from(raw));
             }
             "--state-device" => {
-                state_device = iter
+                let raw = iter
                     .next()
-                    .map(String::as_str)
                     .ok_or_else(|| "--state-device requires a block device path".to_owned())?;
+                state_device = PathBuf::from(raw);
             }
             other => return Err(format!("unknown flag '{other}'")),
         }
     }
 
-    let raw = fs::read_to_string(manifest_path)
-        .map_err(|e| format!("failed reading manifest '{manifest_path}': {e}"))?;
+    Ok(CliConfig {
+        manifest_path: manifest_path
+            .unwrap_or_else(|| resolve_default_manifest_path(primary, fallback)),
+        state_device,
+        dry_run,
+        allow_ephemeral_state,
+    })
+}
+
+/// Executes `ipisd` from command-line arguments (`--manifest`, `--state-device`,
+/// `--allow-ephemeral-state`, `--dry-run`, `--cotis-exec`).
+pub fn run_from_args(args: &[String]) -> Result<(), String> {
+    if args.get(1).map(String::as_str) == Some("--cotis-exec") {
+        return run_cotis_exec_args(args.get(2..).unwrap_or(&[]));
+    }
+
+    let cfg = parse_cli_args(
+        args,
+        Path::new(DEFAULT_MANIFEST_PRIMARY),
+        Path::new(DEFAULT_MANIFEST_FALLBACK),
+    )?;
+
+    let raw = fs::read_to_string(&cfg.manifest_path).map_err(|e| {
+        format!(
+            "failed reading manifest '{}': {e}",
+            cfg.manifest_path.display()
+        )
+    })?;
     let manifest = SystemManifest::from_toml_str(&raw).map_err(|e| e.to_string())?;
 
-    if dry_run {
+    if cfg.dry_run {
         println!(
             "ipisd manifest valid: {} System Cotes configured",
             manifest.cotes.len()
@@ -133,7 +139,9 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     }
 
     let state_path = Path::new("/var/lib/ibitus");
-    match mount_state_partition(Path::new(state_device), state_path).map_err(|e| e.to_string())? {
+    match mount_state_partition(&cfg.state_device, state_path, cfg.allow_ephemeral_state)
+        .map_err(|e| e.to_string())?
+    {
         StateMountOutcome::Ext4 => println!("ipisd: state partition mounted (ext4)"),
         StateMountOutcome::TmpfsFallback => println!("ipisd: state partition mounted (tmpfs)"),
         StateMountOutcome::Skipped => {}
@@ -148,11 +156,30 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
         .init_root_leaf("init.scope", 1)
         .map_err(|e| e.to_string())?;
     cgroup.init_workloads_root().map_err(|e| e.to_string())?;
+    prepare_cotis_runtime_ownership(
+        Path::new("/run"),
+        state_path,
+        Path::new("/sys/fs/cgroup"),
+        Path::new("/dev"),
+        &manifest.cotes,
+    )
+    .map_err(|e| e.to_string())?;
     println!("ipisd: cgroup v2 init.scope ready");
+
+    let mut power_allowed_uids = vec![0u32];
+    if let Some(oq_uid) = manifest
+        .cotes
+        .iter()
+        .find(|s| s.name == "oquenad")
+        .and_then(|s| s.uid)
+        && !power_allowed_uids.contains(&oq_uid)
+    {
+        power_allowed_uids.push(oq_uid);
+    }
 
     let cote_count = manifest.cotes.len();
     let mut supervisor = Supervisor::new(
-        RustixProcessDriver::default(),
+        RustixProcessDriver::new_with_cgroup_root("/sys/fs/cgroup"),
         cgroup,
         manifest.cotes,
         SupervisorConfig::default(),
@@ -160,16 +187,24 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     supervisor.start_all().map_err(|e| e.to_string())?;
     println!("ipisd: started {cote_count} System Cotes");
 
+    let power_request_dir_path = Path::new("/run/ibitus/power/power.request");
     let power_request_path = Path::new("/run/ibitus/power.request");
     loop {
-        if let Some(action) = check_power_request(power_request_path) {
+        if let Some(action) = check_power_request_owned(power_request_dir_path, &power_allowed_uids)
+            .or_else(|| check_power_request_owned(power_request_path, &power_allowed_uids))
+        {
             let label = match action {
                 PowerAction::Reboot => "reboot",
                 PowerAction::PowerOff => "poweroff",
             };
             println!("ipisd: executing graceful {label}");
-            let _ = supervisor.shutdown_all();
-            let _ = execute_host_power_action(action, state_path);
+            if let Err(err) = supervisor.shutdown_all() {
+                eprintln!("ipisd warning: shutdown_all error: {err}");
+            }
+            if let Err(err) = execute_host_power_action(action, state_path) {
+                eprintln!("ipisd error: host {label} failed ({err}); restarting System Cotes");
+                let _ = supervisor.start_all();
+            }
         }
         if let Err(err) = supervisor.tick() {
             eprintln!("ipisd supervisor tick warning: {err}");
@@ -179,16 +214,32 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
 }
 
 fn parse_cotis_exec_args(args: &[String]) -> Result<CotisExecConfig, String> {
+    let mut cgroup_procs = None;
     let mut uid = None;
     let mut gid = None;
     let mut supplementary_gids = Vec::new();
     let mut desired_caps = CapabilitySet::empty();
     let mut idx = 0usize;
 
-    while idx < args.len() {
-        match args[idx].as_str() {
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--cgroup-procs" => {
+                idx = idx.saturating_add(1);
+                let raw = args
+                    .get(idx)
+                    .ok_or("--cgroup-procs requires a cgroup.procs path")?;
+                let path = Path::new(raw);
+                if !path.is_absolute()
+                    || path.file_name().and_then(|n| n.to_str()) != Some("cgroup.procs")
+                {
+                    return Err(format!(
+                        "invalid --cgroup-procs '{raw}': must be an absolute path ending in cgroup.procs"
+                    ));
+                }
+                cgroup_procs = Some(path.to_path_buf());
+            }
             "--uid" => {
-                idx += 1;
+                idx = idx.saturating_add(1);
                 let raw = args.get(idx).ok_or("--uid requires a numeric UID")?;
                 uid = Some(
                     raw.parse::<u32>()
@@ -196,7 +247,7 @@ fn parse_cotis_exec_args(args: &[String]) -> Result<CotisExecConfig, String> {
                 );
             }
             "--gid" => {
-                idx += 1;
+                idx = idx.saturating_add(1);
                 let raw = args.get(idx).ok_or("--gid requires a numeric GID")?;
                 gid = Some(
                     raw.parse::<u32>()
@@ -204,7 +255,7 @@ fn parse_cotis_exec_args(args: &[String]) -> Result<CotisExecConfig, String> {
                 );
             }
             "--sup-gid" => {
-                idx += 1;
+                idx = idx.saturating_add(1);
                 let raw = args.get(idx).ok_or("--sup-gid requires a numeric GID")?;
                 supplementary_gids.push(
                     raw.parse::<u32>()
@@ -212,26 +263,27 @@ fn parse_cotis_exec_args(args: &[String]) -> Result<CotisExecConfig, String> {
                 );
             }
             "--cap" => {
-                idx += 1;
+                idx = idx.saturating_add(1);
                 let raw = args.get(idx).ok_or("--cap requires a capability name")?;
                 desired_caps |= capability_from_name(raw)?;
             }
             "--" => {
-                idx += 1;
+                idx = idx.saturating_add(1);
                 break;
             }
             other => return Err(format!("unknown --cotis-exec flag '{other}'")),
         }
-        idx += 1;
+        idx = idx.saturating_add(1);
     }
 
-    let command = args[idx..].to_vec();
+    let command = args.get(idx..).unwrap_or(&[]).to_vec();
     let Some(exec_path) = command.first() else {
         return Err("missing System Cotis executable after '--'".to_owned());
     };
     validate_exec_path(exec_path).map_err(|e| e.to_string())?;
 
     Ok(CotisExecConfig {
+        cgroup_procs,
         uid,
         gid,
         supplementary_gids,
@@ -253,21 +305,70 @@ fn capability_from_name(name: &str) -> Result<CapabilitySet, String> {
         "CAP_SETPCAP" => Ok(CapabilitySet::SETPCAP),
         "CAP_CHOWN" => Ok(CapabilitySet::CHOWN),
         "CAP_FOWNER" => Ok(CapabilitySet::FOWNER),
+        "CAP_SYS_TIME" => Ok(CapabilitySet::SYS_TIME),
         other => Err(format!("unsupported capability '{other}'")),
     }
 }
 
-fn run_cotis_exec_args(args: &[String]) -> Result<(), String> {
-    let cfg = parse_cotis_exec_args(args)?;
+fn read_cap_last_cap(path: &Path) -> u32 {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map_or(MAX_CAP_BIT, |v| v.min(MAX_CAP_BIT))
+}
 
-    let meta = fs::metadata(&cfg.command[0])
-        .map_err(|e| format!("exec target '{}' unavailable: {e}", cfg.command[0]))?;
-    if !meta.is_file() {
+fn iter_cap_bits(last_cap: u32) -> impl Iterator<Item = CapabilitySet> {
+    (0..=last_cap.min(MAX_CAP_BIT))
+        .filter_map(|bit| 1u64.checked_shl(bit).map(CapabilitySet::from_bits_retain))
+}
+
+fn write_pid_to_cgroup(procs_path: &Path, pid: i32) -> Result<(), String> {
+    fs::write(procs_path, format!("{pid}\n"))
+        .map_err(|e| format!("attach PID {pid} to '{}': {e}", procs_path.display()))
+}
+
+fn open_and_validate_exec_fd(exec_path: &str) -> Result<OwnedFd, String> {
+    let fd = open(
+        exec_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("exec target '{exec_path}' unavailable: {e}"))?;
+    let st = fstat(&fd).map_err(|e| format!("fstat exec target '{exec_path}': {e}"))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(format!("exec target '{exec_path}' is not a regular file"));
+    }
+    if (st.st_mode & 0o111) == 0 {
+        return Err(format!("exec target '{exec_path}' is not executable"));
+    }
+    if (st.st_mode & 0o022) != 0 {
         return Err(format!(
-            "exec target '{}' is not a regular file",
-            cfg.command[0]
+            "exec target '{exec_path}' must not be group- or world-writable"
         ));
     }
+    Ok(fd)
+}
+
+fn run_cotis_exec_args(args: &[String]) -> Result<(), String> {
+    let cfg = parse_cotis_exec_args(args)?;
+    let Some(exec_path) = cfg.command.first() else {
+        return Err("missing System Cotis executable after '--'".to_owned());
+    };
+    let rest = cfg.command.get(1..).unwrap_or(&[]);
+
+    if let Err(err) = setsid()
+        && err != Errno::PERM
+    {
+        return Err(format!("setsid: {err}"));
+    }
+
+    if let Some(ref procs_path) = cfg.cgroup_procs {
+        let self_pid = getpid().as_raw_nonzero().get();
+        write_pid_to_cgroup(procs_path, self_pid)?;
+    }
+
+    let exec_fd = open_and_validate_exec_fd(exec_path)?;
+    let last_cap = read_cap_last_cap(Path::new(CAP_LAST_CAP_PATH));
 
     clear_ambient_capability_set().map_err(|e| format!("clear ambient caps: {e}"))?;
 
@@ -275,7 +376,7 @@ fn run_cotis_exec_args(args: &[String]) -> Result<(), String> {
         .map(|sets| sets.effective.contains(CapabilitySet::SETPCAP))
         .unwrap_or(false);
     if has_setpcap {
-        for &bit in ALL_CAP_BITS {
+        for bit in iter_cap_bits(last_cap) {
             if !cfg.desired_caps.contains(bit)
                 && capability_is_in_bounding_set(bit).unwrap_or(false)
             {
@@ -283,6 +384,10 @@ fn run_cotis_exec_args(args: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("drop bounding cap: {e}"))?;
             }
         }
+        set_capabilities_secure_bits(
+            CapabilitiesSecureBits::NO_ROOT | CapabilitiesSecureBits::NO_ROOT_LOCKED,
+        )
+        .map_err(|e| format!("set securebits NO_ROOT|NO_ROOT_LOCKED: {e}"))?;
     }
 
     let dropping_uid_with_caps = !cfg.desired_caps.is_empty() && cfg.uid.is_some();
@@ -330,7 +435,7 @@ fn run_cotis_exec_args(args: &[String]) -> Result<(), String> {
         }
     }
 
-    for &bit in ALL_CAP_BITS {
+    for bit in iter_cap_bits(last_cap) {
         if cfg.desired_caps.contains(bit) {
             configure_capability_in_ambient_set(bit, true)
                 .map_err(|e| format!("raise ambient cap: {e}"))?;
@@ -339,15 +444,67 @@ fn run_cotis_exec_args(args: &[String]) -> Result<(), String> {
 
     set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
 
-    let err = Command::new(&cfg.command[0]).args(&cfg.command[1..]).exec();
-    Err(format!("exec '{}' failed: {err}", cfg.command[0]))
+    let fd_path = format!("/proc/self/fd/{}", exec_fd.as_raw_fd());
+    let err = Command::new(fd_path)
+        .arg0(exec_path)
+        .args(rest)
+        .env_clear()
+        .exec();
+    Err(format!("exec '{exec_path}' failed: {err}"))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
     use super::*;
+
+    fn s(val: &str) -> String {
+        val.to_owned()
+    }
+
+    #[test]
+    fn resolves_default_manifest_and_parses_cli_flags() {
+        let dir = tempdir().unwrap();
+        let primary = dir.path().join("usr-lib-system-cotes.toml");
+        let fallback = dir.path().join("etc-system-cotes.toml");
+
+        assert_eq!(resolve_default_manifest_path(&primary, &fallback), fallback);
+        fs::write(&primary, "primary").unwrap();
+        assert_eq!(resolve_default_manifest_path(&primary, &fallback), primary);
+
+        let parsed = parse_cli_args(
+            &[
+                s("ipisd"),
+                s("--allow-ephemeral-state"),
+                s("--validate-manifest"),
+                s("--state-device"),
+                s("/dev/vdb1"),
+            ],
+            &primary,
+            &fallback,
+        )
+        .unwrap();
+        assert_eq!(parsed.manifest_path, primary);
+        assert_eq!(parsed.state_device, PathBuf::from("/dev/vdb1"));
+        assert!(parsed.dry_run);
+        assert!(parsed.allow_ephemeral_state);
+
+        let explicit = parse_cli_args(
+            &[s("ipisd"), s("--manifest"), s("/tmp/custom.toml")],
+            &primary,
+            &fallback,
+        )
+        .unwrap();
+        assert_eq!(explicit.manifest_path, PathBuf::from("/tmp/custom.toml"));
+        assert!(!explicit.allow_ephemeral_state);
+        assert!(!explicit.dry_run);
+
+        assert!(parse_cli_args(&[s("ipisd"), s("--manifest")], &primary, &fallback).is_err());
+        assert!(parse_cli_args(&[s("ipisd"), s("--state-device")], &primary, &fallback).is_err());
+        assert!(parse_cli_args(&[s("ipisd"), s("--unknown")], &primary, &fallback).is_err());
+    }
 
     #[test]
     fn validates_manifest_in_dry_run_and_rejects_non_pid1() {
@@ -368,60 +525,75 @@ pids_max = 64
 
         let path_str = manifest_path.to_str().unwrap().to_owned();
         run_from_args(&[
-            "ipisd".to_owned(),
-            "--manifest".to_owned(),
+            s("ipisd"),
+            s("--manifest"),
             path_str.clone(),
-            "--dry-run".to_owned(),
+            s("--dry-run"),
         ])
         .expect("dry-run succeeds");
 
-        let err = run_from_args(&[
-            "ipisd".to_owned(),
-            "--manifest".to_owned(),
-            path_str.clone(),
-        ])
-        .expect_err("non-pid1 refused");
+        let err = run_from_args(&[s("ipisd"), s("--manifest"), path_str.clone()])
+            .expect_err("non-pid1 refused");
         assert!(err.contains("PID 1"));
 
-        let bad_flag = run_from_args(&["ipisd".to_owned(), "--bogus".to_owned()]).unwrap_err();
+        let missing_manifest = run_from_args(&[
+            s("ipisd"),
+            s("--manifest"),
+            dir.path().join("missing.toml").to_str().unwrap().to_owned(),
+        ])
+        .unwrap_err();
+        assert!(missing_manifest.contains("failed reading manifest"));
+
+        let bad_flag = run_from_args(&[s("ipisd"), s("--bogus")]).unwrap_err();
         assert!(bad_flag.contains("unknown flag"));
 
-        let missing_dev =
-            run_from_args(&["ipisd".to_owned(), "--state-device".to_owned()]).unwrap_err();
+        let missing_dev = run_from_args(&[s("ipisd"), s("--state-device")]).unwrap_err();
         assert!(missing_dev.contains("requires a block device path"));
 
         run_from_args(&[
-            "ipisd".to_owned(),
-            "--manifest".to_owned(),
+            s("ipisd"),
+            s("--manifest"),
             path_str,
-            "--state-device".to_owned(),
-            "/dev/vda6".to_owned(),
-            "--dry-run".to_owned(),
+            s("--state-device"),
+            s("/dev/vda6"),
+            s("--allow-ephemeral-state"),
+            s("--dry-run"),
         ])
-        .expect("dry-run with --state-device succeeds");
+        .expect("dry-run with --state-device and --allow-ephemeral-state succeeds");
     }
 
     #[test]
-    fn parses_cotis_exec_flags_and_rejects_forbidden_binaries_or_caps() {
+    fn parses_cotis_exec_flags_and_rejects_invalid_inputs() {
         let parsed = parse_cotis_exec_args(&[
-            "--uid".to_owned(),
-            "1004".to_owned(),
-            "--gid".to_owned(),
-            "1004".to_owned(),
-            "--sup-gid".to_owned(),
-            "1000".to_owned(),
-            "--cap".to_owned(),
-            "CAP_NET_ADMIN".to_owned(),
-            "--".to_owned(),
-            "/usr/libexec/ibitus/pisand".to_owned(),
-            "--uds".to_owned(),
-            "/run/ibitus/pisand.sock".to_owned(),
+            s("--cgroup-procs"),
+            s("/sys/fs/cgroup/system/pisand/cgroup.procs"),
+            s("--uid"),
+            s("1004"),
+            s("--gid"),
+            s("1004"),
+            s("--sup-gid"),
+            s("1000"),
+            s("--cap"),
+            s("CAP_NET_ADMIN"),
+            s("--cap"),
+            s("CAP_SYS_TIME"),
+            s("--"),
+            s("/usr/libexec/ibitus/pisand"),
+            s("--uds"),
+            s("/run/ibitus/pisand.sock"),
         ])
         .unwrap();
+        assert_eq!(
+            parsed.cgroup_procs,
+            Some(PathBuf::from("/sys/fs/cgroup/system/pisand/cgroup.procs"))
+        );
         assert_eq!(parsed.uid, Some(1004));
         assert_eq!(parsed.gid, Some(1004));
         assert_eq!(parsed.supplementary_gids, vec![1000]);
-        assert_eq!(parsed.desired_caps, CapabilitySet::NET_ADMIN);
+        assert_eq!(
+            parsed.desired_caps,
+            CapabilitySet::NET_ADMIN | CapabilitySet::SYS_TIME
+        );
         assert_eq!(
             parsed.command,
             vec![
@@ -431,26 +603,119 @@ pids_max = 64
             ]
         );
 
-        assert!(parse_cotis_exec_args(&["--unknown".to_owned()]).is_err());
-        assert!(parse_cotis_exec_args(&["--".to_owned()]).is_err());
+        let all_allowed = [
+            "CAP_NET_ADMIN",
+            "CAP_NET_BIND_SERVICE",
+            "CAP_SYS_ADMIN",
+            "CAP_DAC_READ_SEARCH",
+            "CAP_SYSLOG",
+            "CAP_KILL",
+            "CAP_SETUID",
+            "CAP_SETGID",
+            "CAP_SETPCAP",
+            "CAP_CHOWN",
+            "CAP_FOWNER",
+            "CAP_SYS_TIME",
+        ];
+        for name in all_allowed {
+            assert!(capability_from_name(name).is_ok(), "missing {name}");
+        }
+        assert!(capability_from_name("CAP_SYS_PTRACE").is_err());
+
+        for bad_args in [
+            vec![s("--unknown")],
+            vec![s("--")],
+            vec![s("--cgroup-procs")],
+            vec![s("--cgroup-procs"), s("relative/cgroup.procs")],
+            vec![s("--cgroup-procs"), s("/etc/passwd")],
+            vec![s("--uid")],
+            vec![s("--uid"), s("not-a-num")],
+            vec![s("--gid")],
+            vec![s("--gid"), s("-1")],
+            vec![s("--sup-gid")],
+            vec![s("--sup-gid"), s("abc")],
+            vec![s("--cap")],
+            vec![s("--cap"), s("CAP_SYS_PTRACE")],
+            vec![s("--"), s("//bin/sh")],
+        ] {
+            assert!(
+                parse_cotis_exec_args(&bad_args).is_err(),
+                "expected error for {bad_args:?}"
+            );
+        }
+
         assert!(
-            parse_cotis_exec_args(&[
-                "--cap".to_owned(),
-                "CAP_SYS_PTRACE".to_owned(),
-                "--".to_owned(),
-                "/usr/libexec/ibitus/ocad".to_owned()
+            run_from_args(&[
+                s("ipisd"),
+                s("--cotis-exec"),
+                s("--"),
+                s("/definitely/missing/cotis"),
             ])
             .is_err()
         );
-        assert!(parse_cotis_exec_args(&["--".to_owned(), "//bin/sh".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn reads_cap_last_cap_writes_cgroup_and_validates_exec_fd() {
+        let dir = tempdir().unwrap();
+
+        let cap_file = dir.path().join("cap_last_cap");
+        assert_eq!(read_cap_last_cap(&cap_file), 63);
+        fs::write(&cap_file, "40\n").unwrap();
+        assert_eq!(read_cap_last_cap(&cap_file), 40);
+        assert_eq!(iter_cap_bits(40).count(), 41);
+        fs::write(&cap_file, "99\n").unwrap();
+        assert_eq!(read_cap_last_cap(&cap_file), 63);
+        fs::write(&cap_file, "garbage\n").unwrap();
+        assert_eq!(read_cap_last_cap(&cap_file), 63);
+
+        let procs_file = dir.path().join("cgroup.procs");
+        write_pid_to_cgroup(&procs_file, 1234).unwrap();
+        assert_eq!(fs::read_to_string(&procs_file).unwrap(), "1234\n");
+        assert!(write_pid_to_cgroup(&dir.path().join("missing/cgroup.procs"), 1234).is_err());
+
+        let valid_bin = dir.path().join("cotis-bin");
+        fs::write(&valid_bin, b"#!/none").unwrap();
+        fs::set_permissions(&valid_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(open_and_validate_exec_fd(valid_bin.to_str().unwrap()).is_ok());
+
+        let non_exec = dir.path().join("cotis-noexec");
+        fs::write(&non_exec, b"data").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(
-            run_from_args(&[
-                "ipisd".to_owned(),
-                "--cotis-exec".to_owned(),
-                "--".to_owned(),
-                "/definitely/missing/cotis".to_owned(),
-            ])
-            .is_err()
+            open_and_validate_exec_fd(non_exec.to_str().unwrap())
+                .unwrap_err()
+                .contains("not executable")
+        );
+
+        let group_writable = dir.path().join("cotis-gwrite");
+        fs::write(&group_writable, b"data").unwrap();
+        fs::set_permissions(&group_writable, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(
+            open_and_validate_exec_fd(group_writable.to_str().unwrap())
+                .unwrap_err()
+                .contains("group- or world-writable")
+        );
+
+        let world_writable = dir.path().join("cotis-wwrite");
+        fs::write(&world_writable, b"data").unwrap();
+        fs::set_permissions(&world_writable, fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(
+            open_and_validate_exec_fd(world_writable.to_str().unwrap())
+                .unwrap_err()
+                .contains("group- or world-writable")
+        );
+
+        let link = dir.path().join("cotis-link");
+        std::os::unix::fs::symlink(&valid_bin, &link).unwrap();
+        assert!(open_and_validate_exec_fd(link.to_str().unwrap()).is_err());
+
+        let subdir = dir.path().join("cotis-dir");
+        fs::create_dir_all(&subdir).unwrap();
+        assert!(
+            open_and_validate_exec_fd(subdir.to_str().unwrap())
+                .unwrap_err()
+                .contains("not a regular file")
         );
     }
 }
