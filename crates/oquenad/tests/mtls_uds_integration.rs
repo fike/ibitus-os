@@ -389,7 +389,7 @@ async fn uds_and_tcp_enforce_mtls_and_cedar_rbac() {
         ("init.scope", false, true),
         ("system", false, true),
         ("workloads", false, true),
-        ("ntpd-rs", false, true),
+        ("ntpd-rs", true, false),
         ("root", false, true),
         ("admin", false, true),
     ] {

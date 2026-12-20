@@ -157,6 +157,7 @@ pub(super) async fn exec_cotis(
                     requires_io_uring: io_uring,
                     disk_cache_mode: resolved_cache_mode,
                     workload_spiffe_id: spiffe,
+                    trust_attestation: Vec::new(),
                 })
                 .await?
                 .cotis

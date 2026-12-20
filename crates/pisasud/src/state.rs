@@ -125,6 +125,8 @@ impl From<&ImageEntry> for ImageRecord {
             digest_sha256: e.digest_sha256.clone(),
             size_bytes: e.size_bytes,
             pulled_unix_ms: e.pulled_unix_ms,
+            signature_verified: false,
+            verified_signer: String::new(),
         }
     }
 }

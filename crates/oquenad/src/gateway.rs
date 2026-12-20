@@ -21,21 +21,27 @@ use quatiara::v0::{
     AllocateCotisRequest, AllocateCotisResponse, AttachDebugCotisRequest, AttachDebugCotisResponse,
     BundleChunk, ConfigureInterfaceRequest, ConfigureInterfaceResponse,
     ConfigureWireGuardPeerRequest, ConfigureWireGuardPeerResponse, CreateVolumeRequest,
-    CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse, FreeCotisRequest,
+    CreateVolumeResponse, DebugSessionInput, DebugSessionOutput, DeleteVolumeRequest,
+    DeleteVolumeResponse, EscrowRecoveryKeyRequest, EscrowRecoveryKeyResponse,
+    ExportMetricsSnapshotRequest, ExportMetricsSnapshotResponse, FreeCotisRequest,
     FreeCotisResponse, FreezeCotisRequest, FreezeCotisResponse, GenerateSupportBundleRequest,
-    GetAttestationStatusRequest, GetAttestationStatusResponse, GetCgroupStatsRequest,
-    GetCgroupStatsResponse, GetClockReadinessRequest, GetClockReadinessResponse, GetCotisRequest,
-    GetCotisResponse, GetDatapathStatsRequest, GetDatapathStatsResponse, GetMeshStatusRequest,
-    GetMeshStatusResponse, GetStatePartitionStatusRequest, GetStatePartitionStatusResponse,
-    GetTrustBundleRequest, GetTrustBundleResponse, HotplugResourcesRequest,
-    HotplugResourcesResponse, ListCotesRequest, ListCotesResponse, ListImagesRequest,
-    ListImagesResponse, ListInterfacesRequest, ListInterfacesResponse, ListProcessesRequest,
-    ListProcessesResponse, ListVolumesRequest, ListVolumesResponse, LogEntry, LsmEvent,
-    MintJwtSvidRequest, MintJwtSvidResponse, PacketFrame, PruneImagesRequest, PruneImagesResponse,
-    PullImageRequest, PullImageResponse, RestoreCotisRequest, RestoreCotisResponse,
-    SnapshotCotisRequest, SnapshotCotisResponse, StartCotisRequest, StartCotisResponse,
-    StartPacketCaptureRequest, StopCotisRequest, StopCotisResponse, StreamKernelLogsRequest,
-    StreamLsmEventsRequest, ThawCotisRequest, ThawCotisResponse,
+    GetAttestationQuoteRequest, GetAttestationQuoteResponse, GetAttestationStatusRequest,
+    GetAttestationStatusResponse, GetCgroupStatsRequest, GetCgroupStatsResponse,
+    GetClockReadinessRequest, GetClockReadinessResponse, GetCotisRequest, GetCotisResponse,
+    GetDatapathStatsRequest, GetDatapathStatsResponse, GetHardwareHealthRequest,
+    GetHardwareHealthResponse, GetMeshStatusRequest, GetMeshStatusResponse,
+    GetStatePartitionStatusRequest, GetStatePartitionStatusResponse,
+    GetTelemetryExportConfigRequest, GetTelemetryExportConfigResponse, GetTrustBundleRequest,
+    GetTrustBundleResponse, HotplugResourcesRequest, HotplugResourcesResponse, ListCotesRequest,
+    ListCotesResponse, ListImagesRequest, ListImagesResponse, ListInterfacesRequest,
+    ListInterfacesResponse, ListProcessesRequest, ListProcessesResponse, ListVolumesRequest,
+    ListVolumesResponse, LogEntry, LsmEvent, MintJwtSvidRequest, MintJwtSvidResponse, NodeEvent,
+    PacketFrame, PruneImagesRequest, PruneImagesResponse, PullImageRequest, PullImageResponse,
+    RemoveWireGuardPeerRequest, RemoveWireGuardPeerResponse, RestoreCotisRequest,
+    RestoreCotisResponse, SnapshotCotisRequest, SnapshotCotisResponse, StartCotisRequest,
+    StartCotisResponse, StartPacketCaptureRequest, StopCotisRequest, StopCotisResponse,
+    StreamKernelLogsRequest, StreamLsmEventsRequest, ThawCotisRequest, ThawCotisResponse,
+    WatchEventsRequest,
 };
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
@@ -215,6 +221,15 @@ impl StorageService for OquenadStorageService {
             .list_volumes(request.into_inner())
             .await
     }
+
+    async fn escrow_recovery_key(
+        &self,
+        _request: Request<EscrowRecoveryKeyRequest>,
+    ) -> Result<Response<EscrowRecoveryKeyResponse>, Status> {
+        Err(Status::unimplemented(
+            "EscrowRecoveryKey is not yet implemented",
+        ))
+    }
 }
 
 /// Gateway proxy implementing `ibitus.v0.PisanService` -> `pisand`.
@@ -294,6 +309,15 @@ impl PisanService for OquenadPisanService {
             .await?
             .get_datapath_stats(request.into_inner())
             .await
+    }
+
+    async fn remove_wire_guard_peer(
+        &self,
+        _request: Request<RemoveWireGuardPeerRequest>,
+    ) -> Result<Response<RemoveWireGuardPeerResponse>, Status> {
+        Err(Status::unimplemented(
+            "RemoveWireGuardPeer is not yet implemented",
+        ))
     }
 }
 
@@ -411,6 +435,15 @@ impl AronService for OquenadAronService {
             .get_clock_readiness(request.into_inner())
             .await
     }
+
+    async fn get_attestation_quote(
+        &self,
+        _request: Request<GetAttestationQuoteRequest>,
+    ) -> Result<Response<GetAttestationQuoteResponse>, Status> {
+        Err(Status::unimplemented(
+            "GetAttestationQuote is not yet implemented",
+        ))
+    }
 }
 
 /// Gateway proxy implementing `ibitus.v0.CotisService` -> `ocad`.
@@ -435,8 +468,12 @@ impl OquenadCotisService {
     }
 }
 
+type DebugSessionProxyStream =
+    Pin<Box<dyn Stream<Item = Result<DebugSessionOutput, Status>> + Send + 'static>>;
+
 #[tonic::async_trait]
 impl CotisService for OquenadCotisService {
+    type OpenDebugSessionStream = DebugSessionProxyStream;
     async fn allocate_cotis(
         &self,
         request: Request<AllocateCotisRequest>,
@@ -644,12 +681,22 @@ impl CotisService for OquenadCotisService {
             .attach_debug_cotis(request.into_inner())
             .await
     }
+
+    async fn open_debug_session(
+        &self,
+        _request: Request<Streaming<DebugSessionInput>>,
+    ) -> Result<Response<Self::OpenDebugSessionStream>, Status> {
+        Err(Status::unimplemented(
+            "OpenDebugSession is not yet implemented",
+        ))
+    }
 }
 
 type LogProxyStream = Pin<Box<dyn Stream<Item = Result<LogEntry, Status>> + Send + 'static>>;
 type LsmProxyStream = Pin<Box<dyn Stream<Item = Result<LsmEvent, Status>> + Send + 'static>>;
 type PktProxyStream = Pin<Box<dyn Stream<Item = Result<PacketFrame, Status>> + Send + 'static>>;
 type BundleProxyStream = Pin<Box<dyn Stream<Item = Result<BundleChunk, Status>> + Send + 'static>>;
+type NodeEventProxyStream = Pin<Box<dyn Stream<Item = Result<NodeEvent, Status>> + Send + 'static>>;
 
 /// Gateway proxy implementing `ibitus.v0.InspectService` -> `maiand`.
 #[derive(Clone)]
@@ -679,6 +726,7 @@ impl InspectService for OquenadInspectService {
     type StreamLsmEventsStream = LsmProxyStream;
     type StartPacketCaptureStream = PktProxyStream;
     type GenerateSupportBundleStream = BundleProxyStream;
+    type WatchEventsStream = NodeEventProxyStream;
 
     async fn list_processes(
         &self,
@@ -780,5 +828,39 @@ impl InspectService for OquenadInspectService {
         }
         let resp = self.client().await?.generate_support_bundle(fwd).await?;
         Ok(Response::new(proxy_stream(resp.into_inner())))
+    }
+
+    async fn watch_events(
+        &self,
+        _request: Request<WatchEventsRequest>,
+    ) -> Result<Response<Self::WatchEventsStream>, Status> {
+        Err(Status::unimplemented("WatchEvents is not yet implemented"))
+    }
+
+    async fn get_hardware_health(
+        &self,
+        _request: Request<GetHardwareHealthRequest>,
+    ) -> Result<Response<GetHardwareHealthResponse>, Status> {
+        Err(Status::unimplemented(
+            "GetHardwareHealth is not yet implemented",
+        ))
+    }
+
+    async fn get_telemetry_export_config(
+        &self,
+        _request: Request<GetTelemetryExportConfigRequest>,
+    ) -> Result<Response<GetTelemetryExportConfigResponse>, Status> {
+        Err(Status::unimplemented(
+            "GetTelemetryExportConfig is not yet implemented",
+        ))
+    }
+
+    async fn export_metrics_snapshot(
+        &self,
+        _request: Request<ExportMetricsSnapshotRequest>,
+    ) -> Result<Response<ExportMetricsSnapshotResponse>, Status> {
+        Err(Status::unimplemented(
+            "ExportMetricsSnapshot is not yet implemented",
+        ))
     }
 }

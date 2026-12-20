@@ -79,6 +79,10 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
             mtu: 1420,
             cidr_addrs: vec!["10.42.0.10/24".to_owned()],
             vlan_id: 0,
+            dhcp_v4: false,
+            slaac_v6: false,
+            dns_servers: Vec::new(),
+            static_routes: Vec::new(),
         })
         .await
         .unwrap()
@@ -100,6 +104,10 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
                 mtu: 1200,
                 cidr_addrs: vec!["fd00::1/64".to_owned()],
                 vlan_id: 0,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: Vec::new(),
+                static_routes: Vec::new(),
             })
             .await
             .unwrap_err()
@@ -114,6 +122,10 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
                 mtu: 12,
                 cidr_addrs: vec![],
                 vlan_id: 0,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: Vec::new(),
+                static_routes: Vec::new(),
             })
             .await
             .unwrap_err()
@@ -127,6 +139,10 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
                 mtu: 0,
                 cidr_addrs: vec![],
                 vlan_id: 5000,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: Vec::new(),
+                static_routes: Vec::new(),
             })
             .await
             .unwrap_err()
@@ -140,6 +156,10 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
                 mtu: 0,
                 cidr_addrs: vec![],
                 vlan_id: 100,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: Vec::new(),
+                static_routes: Vec::new(),
             })
             .await
             .unwrap_err()
@@ -153,6 +173,10 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
                 mtu: 1500,
                 cidr_addrs: vec![],
                 vlan_id: 0,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: Vec::new(),
+                static_routes: Vec::new(),
             })
             .await
             .unwrap_err()

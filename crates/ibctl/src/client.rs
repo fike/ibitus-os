@@ -359,6 +359,7 @@ impl IbitusClient {
             .pull_image(PullImageRequest {
                 image_ref,
                 expected_digest_sha256,
+                cosign_policy: None,
             })
             .await?
             .into_inner())
@@ -399,6 +400,10 @@ impl IbitusClient {
                 mtu,
                 cidr_addrs,
                 vlan_id,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: Vec::new(),
+                static_routes: Vec::new(),
             })
             .await?
             .into_inner())

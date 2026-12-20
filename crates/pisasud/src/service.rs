@@ -10,12 +10,14 @@ use quatiara::v0::storage_service_server::StorageService;
 use quatiara::v0::{
     CommitUpdateRequest, CommitUpdateResponse, ConfirmBootHealthRequest, ConfirmBootHealthResponse,
     CreateVolumeRequest, CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse,
-    GetSagaStatusRequest, GetSagaStatusResponse, GetSlotStatusRequest, GetSlotStatusResponse,
+    EscrowRecoveryKeyRequest, EscrowRecoveryKeyResponse, GetSagaStatusRequest,
+    GetSagaStatusResponse, GetSlotStatusRequest, GetSlotStatusResponse,
     GetStatePartitionStatusRequest, GetStatePartitionStatusResponse, ImageRecord,
-    ListImagesRequest, ListImagesResponse, ListVolumesRequest, ListVolumesResponse,
+    ListImagesRequest, ListImagesResponse, ListSysextsRequest, ListSysextsResponse,
+    ListVolumesRequest, ListVolumesResponse, MountSysextRequest, MountSysextResponse,
     PruneImagesRequest, PruneImagesResponse, PullImageRequest, PullImageResponse,
     RollbackUpdateRequest, RollbackUpdateResponse, SlotId, SlotMetadata, StageUpdateRequest,
-    StageUpdateResponse, VolumeRecord,
+    StageUpdateResponse, UnmountSysextRequest, UnmountSysextResponse, VolumeRecord,
 };
 use tecus::SagaStep;
 use tonic::{Request, Response, Status};
@@ -454,6 +456,29 @@ impl PisasuService for PisasudUpdateService {
             last_error: record.last_error.unwrap_or_default(),
         }))
     }
+
+    async fn list_sysexts(
+        &self,
+        _request: Request<ListSysextsRequest>,
+    ) -> Result<Response<ListSysextsResponse>, Status> {
+        Err(Status::unimplemented("ListSysexts is not yet implemented"))
+    }
+
+    async fn mount_sysext(
+        &self,
+        _request: Request<MountSysextRequest>,
+    ) -> Result<Response<MountSysextResponse>, Status> {
+        Err(Status::unimplemented("MountSysext is not yet implemented"))
+    }
+
+    async fn unmount_sysext(
+        &self,
+        _request: Request<UnmountSysextRequest>,
+    ) -> Result<Response<UnmountSysextResponse>, Status> {
+        Err(Status::unimplemented(
+            "UnmountSysext is not yet implemented",
+        ))
+    }
 }
 
 #[tonic::async_trait]
@@ -470,6 +495,9 @@ impl StorageService for PisasudStorageService {
             total_bytes: info.total_bytes,
             free_bytes: info.free_bytes,
             filesystem: info.filesystem,
+            tpm_pcr_indices: Vec::new(),
+            recovery_key_escrowed: false,
+            luks_uuid: String::new(),
         }))
     }
 
@@ -545,6 +573,15 @@ impl StorageService for PisasudStorageService {
         Ok(Response::new(ListVolumesResponse {
             volumes: vols.iter().map(VolumeRecord::from).collect(),
         }))
+    }
+
+    async fn escrow_recovery_key(
+        &self,
+        _request: Request<EscrowRecoveryKeyRequest>,
+    ) -> Result<Response<EscrowRecoveryKeyResponse>, Status> {
+        Err(Status::unimplemented(
+            "EscrowRecoveryKey is not yet implemented",
+        ))
     }
 }
 
