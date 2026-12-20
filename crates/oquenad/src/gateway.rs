@@ -4,6 +4,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use quatiara::policy::{Action, RequestContext, TargetResource};
 use quatiara::spiffe::{RESERVED_COTIS_NAMES, SYSTEM_COTIS_NAMES, SpiffeId};
@@ -41,7 +42,7 @@ use quatiara::v0::{
     RestoreCotisResponse, SnapshotCotisRequest, SnapshotCotisResponse, StartCotisRequest,
     StartCotisResponse, StartPacketCaptureRequest, StopCotisRequest, StopCotisResponse,
     StreamKernelLogsRequest, StreamLsmEventsRequest, ThawCotisRequest, ThawCotisResponse,
-    WatchEventsRequest,
+    WatchEventsRequest, debug_session_input,
 };
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
@@ -91,8 +92,9 @@ fn require_peer(ext: &tonic::Extensions) -> Result<&PeerIdentity, Status> {
 }
 
 fn authz_node(state: &NodeState, ext: &tonic::Extensions, action: Action) -> Result<(), Status> {
+    let evaluator = state.active_evaluator();
     authorize_request_with_context(
-        &state.evaluator,
+        &evaluator,
         ext,
         action,
         &TargetResource::node(&state.node_id, &state.trust_domain),
@@ -109,9 +111,10 @@ fn authz_cotis(
     cotis_id: &str,
     ctx: RequestContext,
 ) -> Result<(), Status> {
+    let evaluator = state.active_evaluator();
     let target = canonicalize_cotis_target(cotis_id, &state.trust_domain);
     authorize_request_with_context(
-        &state.evaluator,
+        &evaluator,
         ext,
         action,
         &target,
@@ -119,6 +122,57 @@ fn authz_cotis(
         state.backends.audit_log.as_deref(),
     )
     .map(|_| ())
+}
+
+fn is_crockford_base32(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9'
+            | b'A'..=b'H'
+            | b'J'..=b'K'
+            | b'M'..=b'N'
+            | b'P'..=b'T'
+            | b'V'..=b'Z'
+            | b'a'..=b'h'
+            | b'j'..=b'k'
+            | b'm'..=b'n'
+            | b'p'..=b't'
+            | b'v'..=b'z'
+    )
+}
+
+fn is_valid_ulid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 26
+        && bytes.first().is_some_and(|b| (b'0'..=b'7').contains(b))
+        && bytes.iter().all(|&b| is_crockford_base32(b))
+}
+
+/// Extracts `target_cotis_id` from a `dbg-<target>-<ulid>` identifier, safely supporting
+/// hyphenated target names (e.g. `dbg-cotis-db-01-<26-char-ULID>`).
+pub fn parse_debug_cotis_target(debug_cotis_id: &str) -> Result<&str, Status> {
+    if debug_cotis_id.is_empty() || debug_cotis_id.trim() != debug_cotis_id {
+        return Err(Status::invalid_argument(
+            "debug_cotis_id must be a non-empty trimmed identifier",
+        ));
+    }
+    let rest = debug_cotis_id
+        .strip_prefix("dbg-")
+        .ok_or_else(|| Status::invalid_argument("debug_cotis_id must start with 'dbg-'"))?;
+    let (target_cotis_id, ulid_part) = rest.rsplit_once('-').ok_or_else(|| {
+        Status::invalid_argument("debug_cotis_id must follow 'dbg-<target>-<ulid>'")
+    })?;
+    if !is_valid_ulid(ulid_part) {
+        return Err(Status::invalid_argument(
+            "debug_cotis_id contains invalid 26-character ULID suffix",
+        ));
+    }
+    if target_cotis_id.is_empty() {
+        return Err(Status::invalid_argument(
+            "debug_cotis_id has empty target_cotis_id",
+        ));
+    }
+    Ok(target_cotis_id)
 }
 
 fn proxy_stream<T: Send + 'static>(
@@ -391,9 +445,10 @@ impl AronService for OquenadAronService {
             ));
         }
 
+        let evaluator = self.state.active_evaluator();
         let target = canonicalize_cotis_target(subject, &self.state.trust_domain);
         let peer = authorize_request_with_context(
-            &self.state.evaluator,
+            &evaluator,
             request.extensions(),
             Action::AronMintJwt,
             &target,
@@ -707,11 +762,130 @@ impl CotisService for OquenadCotisService {
 
     async fn open_debug_session(
         &self,
-        _request: Request<Streaming<DebugSessionInput>>,
+        request: Request<Streaming<DebugSessionInput>>,
     ) -> Result<Response<Self::OpenDebugSessionStream>, Status> {
-        Err(Status::unimplemented(
-            "OpenDebugSession is not yet implemented",
-        ))
+        let _ = require_peer(request.extensions())?;
+        let (_meta, ext, mut in_stream) = request.into_parts();
+
+        let first_frame = tokio::time::timeout(Duration::from_secs(10), in_stream.message())
+            .await
+            .map_err(|_| Status::deadline_exceeded("timed out waiting for DebugSessionOpen frame"))?
+            .map_err(|e| Status::invalid_argument(format!("failed reading DebugSessionOpen: {e}")))?
+            .ok_or_else(|| Status::invalid_argument("missing initial DebugSessionOpen frame"))?;
+
+        let open = match first_frame.frame {
+            Some(debug_session_input::Frame::Open(open)) => open,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "first DebugSessionInput frame must be Open",
+                ));
+            }
+        };
+
+        let target_cotis_id = parse_debug_cotis_target(&open.debug_cotis_id)?;
+        quatiara::validation::validate_debug_ttl_seconds(open.ttl_seconds)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+        authz_cotis(
+            &self.state,
+            &ext,
+            Action::CotisDebug,
+            target_cotis_id,
+            RequestContext::with_ttl(i64::from(open.ttl_seconds)),
+        )?;
+
+        let ttl_duration = Duration::from_secs(u64::from(open.ttl_seconds.min(900)));
+        let deadline = tokio::time::Instant::now() + ttl_duration;
+
+        let mut client = self.client().await?;
+        let (fwd_tx, fwd_rx) = tokio::sync::mpsc::channel::<DebugSessionInput>(64);
+        fwd_tx
+            .send(DebugSessionInput {
+                frame: Some(debug_session_input::Frame::Open(open)),
+            })
+            .await
+            .map_err(|_| Status::internal("failed queuing DebugSessionOpen frame"))?;
+
+        let fwd_task = tokio::spawn(async move {
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    () = &mut sleep => {
+                        let _ = fwd_tx.send(DebugSessionInput {
+                            frame: Some(debug_session_input::Frame::Close(true)),
+                        }).await;
+                        break;
+                    }
+                    msg = in_stream.message() => {
+                        match msg {
+                            Ok(Some(frame)) => {
+                                let is_close = matches!(
+                                    frame.frame,
+                                    Some(debug_session_input::Frame::Close(true))
+                                );
+                                if fwd_tx.send(frame).await.is_err() || is_close {
+                                    break;
+                                }
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        let upstream_resp = match client
+            .open_debug_session(Request::new(tokio_stream::wrappers::ReceiverStream::new(
+                fwd_rx,
+            )))
+            .await
+        {
+            Ok(resp) => resp,
+            Err(status) => {
+                fwd_task.abort();
+                return Err(status);
+            }
+        };
+
+        let mut upstream = upstream_resp.into_inner();
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<DebugSessionOutput, Status>>(64);
+        tokio::spawn(async move {
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    () = &mut sleep => {
+                        let _ = out_tx
+                            .send(Err(Status::deadline_exceeded("debug session TTL expired")))
+                            .await;
+                        break;
+                    }
+                    () = out_tx.closed() => {
+                        break;
+                    }
+                    msg = upstream.message() => {
+                        match msg {
+                            Ok(Some(item)) => {
+                                if out_tx.send(Ok(item)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(status) => {
+                                let _ = out_tx.send(Err(status)).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            fwd_task.abort();
+        });
+
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(out_rx),
+        )))
     }
 }
 
@@ -897,5 +1071,46 @@ impl InspectService for OquenadInspectService {
             .await?
             .export_metrics_snapshot(request.into_inner())
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hyphenated_debug_cotis_ids_and_rejects_malformed_ulids() {
+        let ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        assert_eq!(
+            parse_debug_cotis_target(&format!("dbg-app01-{ulid}")).unwrap(),
+            "app01"
+        );
+        assert_eq!(
+            parse_debug_cotis_target(&format!("dbg-cotis-db-01-{ulid}")).unwrap(),
+            "cotis-db-01"
+        );
+        assert_eq!(
+            parse_debug_cotis_target(&format!("dbg-oquenad-{ulid}")).unwrap(),
+            "oquenad"
+        );
+
+        for bad in [
+            "",
+            "app01-01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "dbg-app01",
+            "dbg--01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "dbg-app01-short",
+            "dbg-app01-81ARZ3NDEKTSV4RRFFQ69G5FAV", // overflow first char '8'
+            "dbg-app01-01ARZ3NDEKTSV4RRFFQ69G5FAI", // invalid Crockford char 'I'
+            "dbg-app01-01ARZ3NDEKTSV4RRFFQ69G5FAL", // invalid Crockford char 'L'
+            "dbg-app01-01ARZ3NDEKTSV4RRFFQ69G5FAO", // invalid Crockford char 'O'
+            "dbg-app01-01ARZ3NDEKTSV4RRFFQ69G5FAU", // invalid Crockford char 'U'
+            " dbg-app01-01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        ] {
+            assert!(
+                parse_debug_cotis_target(bad).is_err(),
+                "must reject malformed debug_cotis_id '{bad}'"
+            );
+        }
     }
 }

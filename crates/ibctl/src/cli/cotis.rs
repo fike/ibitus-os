@@ -2,19 +2,28 @@
 //! Workload Cotis lifecycle, snapshot/restore, hotplug, and Debug Cotis command handlers (`ibctl`).
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::time::Duration;
 
 use quatiara::spiffe::SpiffeId as ValidatedSpiffeId;
 use quatiara::v0::{
-    CotisRecord, CotisSpec, CotisTier, DiskCacheMode, PrivateMount, ResourceLimits, SpiffeId,
+    CotisRecord, CotisSpec, CotisTier, DebugSessionInput, DebugSessionOpen, DebugSessionOutput,
+    DiskCacheMode, PrivateMount, ResourceLimits, SpiffeId, debug_session_input,
+    debug_session_output,
 };
+use quatiara::validation::validate_debug_ttl_seconds;
 
 use super::CotisSubcommand;
 use crate::client::IbitusClient;
 use crate::error::IbctlError;
 use crate::format::{
     OutputFormat, format_cotis_state, format_cotis_tier, format_disk_cache_mode, format_output,
-    render_table,
+    render_table, sanitize_cell,
 };
+
+const DEFAULT_DEBUG_COLS: u32 = 80;
+const DEFAULT_DEBUG_ROWS: u32 = 24;
+const MAX_DEBUG_DIM: u32 = 1000;
 
 pub(super) fn parse_env_var(raw: &str) -> Result<(String, String), IbctlError> {
     let Some((key, val)) = raw.split_once('=') else {
@@ -78,6 +87,256 @@ pub(super) fn parse_mount_spec(raw: &str) -> Result<PrivateMount, IbctlError> {
         read_only,
         virtio_fs_dax,
     })
+}
+
+pub(super) fn validate_debug_session_open(
+    debug_cotis_id: String,
+    ttl_seconds: u32,
+    cols: Option<u32>,
+    rows: Option<u32>,
+) -> Result<DebugSessionOpen, IbctlError> {
+    if debug_cotis_id.trim().is_empty() {
+        return Err(IbctlError::InvalidArgument(
+            "debug_cotis_id must not be empty".to_owned(),
+        ));
+    }
+    validate_debug_ttl_seconds(ttl_seconds)
+        .map_err(|e| IbctlError::InvalidArgument(e.to_string()))?;
+    let cols = cols.unwrap_or(DEFAULT_DEBUG_COLS);
+    let rows = rows.unwrap_or(DEFAULT_DEBUG_ROWS);
+    if !(1..=MAX_DEBUG_DIM).contains(&cols) || !(1..=MAX_DEBUG_DIM).contains(&rows) {
+        return Err(IbctlError::InvalidArgument(format!(
+            "terminal dimensions cols={cols} rows={rows} must be in 1..={MAX_DEBUG_DIM}"
+        )));
+    }
+    Ok(DebugSessionOpen {
+        debug_cotis_id,
+        ttl_seconds,
+        cols,
+        rows,
+    })
+}
+
+fn spawn_blocking_stdin_forwarder(tx: tokio::sync::mpsc::Sender<DebugSessionInput>) {
+    let _ = std::thread::Builder::new()
+        .name("ibctl-debug-stdin".to_owned())
+        .spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = vec![0u8; 4096];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx
+                            .blocking_send(DebugSessionInput {
+                                frame: Some(debug_session_input::Frame::Stdin(buf[..n].to_vec())),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+}
+
+pub(super) async fn exec_cotis_to_writer(
+    client: &IbitusClient,
+    out: OutputFormat,
+    cmd: CotisSubcommand,
+    writer: &mut (dyn Write + Send),
+    stream_timeout_secs: u64,
+) -> Result<(), IbctlError> {
+    match cmd {
+        CotisSubcommand::DebugSession {
+            id,
+            ttl,
+            cols,
+            rows,
+        } => {
+            let open = validate_debug_session_open(id, ttl, cols, rows)?;
+            let code =
+                run_debug_session_interactive(client, out, open, writer, stream_timeout_secs, None)
+                    .await?;
+            if code != 0 {
+                return Err(IbctlError::Io(std::io::Error::other(format!(
+                    "debug session exited with code {code}"
+                ))));
+            }
+            Ok(())
+        }
+        CotisSubcommand::Debug {
+            target,
+            image,
+            ttl,
+            ebpf_profiles,
+            interactive: true,
+            cols,
+            rows,
+        } => {
+            let _ = validate_debug_session_open("placeholder".to_owned(), ttl, cols, rows)?;
+            let r = client
+                .attach_debug_cotis(target, image, ttl, ebpf_profiles)
+                .await?;
+            let open = validate_debug_session_open(r.debug_cotis_id, ttl, cols, rows)?;
+            let code =
+                run_debug_session_interactive(client, out, open, writer, stream_timeout_secs, None)
+                    .await?;
+            if code != 0 {
+                return Err(IbctlError::Io(std::io::Error::other(format!(
+                    "debug session exited with code {code}"
+                ))));
+            }
+            Ok(())
+        }
+        other => {
+            let rendered = exec_cotis(client, out, other).await?;
+            writeln!(writer, "{rendered}")?;
+            Ok(())
+        }
+    }
+}
+
+/// Runs `OpenDebugSession` streaming `scripted_stdin` (or `std::io::stdin()` when `None`)
+/// into `DebugSessionInput` frames and writing decoded output frames to `writer`.
+pub async fn run_debug_session_interactive(
+    client: &IbitusClient,
+    out: OutputFormat,
+    open: DebugSessionOpen,
+    writer: &mut (dyn Write + Send),
+    stream_timeout_secs: u64,
+    scripted_stdin: Option<Vec<u8>>,
+) -> Result<i32, IbctlError> {
+    let effective_secs = stream_timeout_secs.min(u64::from(open.ttl_seconds).saturating_add(5));
+    let (tx, rx) = tokio::sync::mpsc::channel::<DebugSessionInput>(64);
+    tx.send(DebugSessionInput {
+        frame: Some(debug_session_input::Frame::Open(open)),
+    })
+    .await
+    .map_err(|_| IbctlError::InvalidArgument("debug session input channel closed".to_owned()))?;
+
+    let mut stream = client.open_debug_session(rx).await?;
+    if let Some(bytes) = scripted_stdin {
+        if !bytes.is_empty() {
+            let _ = tx
+                .send(DebugSessionInput {
+                    frame: Some(debug_session_input::Frame::Stdin(bytes)),
+                })
+                .await;
+        }
+        drop(tx);
+    } else {
+        spawn_blocking_stdin_forwarder(tx);
+    }
+
+    let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(effective_secs));
+    let mut exit_code: i32 = 0;
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                break;
+            }
+            res = async {
+                match deadline {
+                    Some(dl) => tokio::time::timeout_at(dl, stream.message()).await,
+                    None => Ok(stream.message().await),
+                }
+            } => {
+                match res {
+                    Ok(Ok(Some(msg))) => {
+                        if let Some(code) = write_debug_output_frame(out, &msg, writer)? {
+                            exit_code = code;
+                        }
+                        writer.flush()?;
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(status)) if status.code() == tonic::Code::DeadlineExceeded => {
+                        break;
+                    }
+                    Ok(Err(status)) => {
+                        return Err(crate::client::ClientError::from(status).into());
+                    }
+                    Err(_elapsed) => {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    writer.flush()?;
+    Ok(exit_code)
+}
+
+fn write_debug_output_frame(
+    out: OutputFormat,
+    msg: &DebugSessionOutput,
+    writer: &mut (dyn Write + Send),
+) -> Result<Option<i32>, IbctlError> {
+    let mut seen_exit = None;
+    match msg.frame.as_ref() {
+        Some(debug_session_output::Frame::AuditEventId(id)) => match out {
+            OutputFormat::Json => {
+                let line = serde_json::to_string(&serde_json::json!({
+                    "type": "audit_event_id",
+                    "audit_event_id": id,
+                }))?;
+                writeln!(writer, "{line}")?;
+            }
+            OutputFormat::Table => {
+                writeln!(writer, "[audit_event_id: {}]", sanitize_cell(id))?;
+            }
+        },
+        Some(debug_session_output::Frame::Stdout(bytes)) => {
+            let text = String::from_utf8_lossy(bytes);
+            match out {
+                OutputFormat::Json => {
+                    let line = serde_json::to_string(&serde_json::json!({
+                        "type": "stdout",
+                        "data": text,
+                    }))?;
+                    writeln!(writer, "{line}")?;
+                }
+                OutputFormat::Table => {
+                    writer.write_all(bytes)?;
+                }
+            }
+        }
+        Some(debug_session_output::Frame::Stderr(bytes)) => {
+            let text = String::from_utf8_lossy(bytes);
+            match out {
+                OutputFormat::Json => {
+                    let line = serde_json::to_string(&serde_json::json!({
+                        "type": "stderr",
+                        "data": text,
+                    }))?;
+                    writeln!(writer, "{line}")?;
+                }
+                OutputFormat::Table => {
+                    writer.write_all(bytes)?;
+                }
+            }
+        }
+        Some(debug_session_output::Frame::ExitCode(code)) => {
+            seen_exit = Some(*code);
+            match out {
+                OutputFormat::Json => {
+                    let line = serde_json::to_string(&serde_json::json!({
+                        "type": "exit_code",
+                        "exit_code": code,
+                    }))?;
+                    writeln!(writer, "{line}")?;
+                }
+                OutputFormat::Table => {
+                    writeln!(writer, "[exit_code: {code}]")?;
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(seen_exit)
 }
 
 pub(super) async fn exec_cotis(
@@ -314,6 +573,8 @@ pub(super) async fn exec_cotis(
             image,
             ttl,
             ebpf_profiles,
+            interactive: false,
+            ..
         } => {
             let r = client
                 .attach_debug_cotis(target, image, ttl, ebpf_profiles)
@@ -329,6 +590,12 @@ pub(super) async fn exec_cotis(
                 )
             })
         }
+        CotisSubcommand::DebugSession { .. }
+        | CotisSubcommand::Debug {
+            interactive: true, ..
+        } => Err(IbctlError::InvalidArgument(
+            "interactive debug session is not supported in buffered/fan-out mode".to_owned(),
+        )),
     }
 }
 
@@ -402,5 +669,20 @@ mod tests {
         assert!(parse_mount_spec("/a:/b:ro,rw").is_err());
         assert!(parse_mount_spec("/only-one").is_err());
         assert!(parse_mount_spec("/a:/b:badopt").is_err());
+    }
+
+    #[test]
+    fn validates_debug_session_open_bounds() {
+        let ok = validate_debug_session_open("dbg-app-01".to_owned(), 60, None, None).unwrap();
+        assert_eq!(ok.cols, DEFAULT_DEBUG_COLS);
+        assert_eq!(ok.rows, DEFAULT_DEBUG_ROWS);
+        assert_eq!(ok.ttl_seconds, 60);
+
+        assert!(validate_debug_session_open("".to_owned(), 60, None, None).is_err());
+        assert!(validate_debug_session_open("dbg-1".to_owned(), 0, None, None).is_err());
+        assert!(validate_debug_session_open("dbg-1".to_owned(), 901, None, None).is_err());
+        assert!(validate_debug_session_open("dbg-1".to_owned(), 60, Some(0), None).is_err());
+        assert!(validate_debug_session_open("dbg-1".to_owned(), 60, None, Some(0)).is_err());
+        assert!(validate_debug_session_open("dbg-1".to_owned(), 60, Some(1001), None).is_err());
     }
 }

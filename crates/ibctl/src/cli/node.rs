@@ -2,11 +2,20 @@
 //! Node, Pisasu A/B update, and Aron identity/clock command handlers (`ibctl`).
 
 use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
+use std::path::Path;
 
 use aws_lc_rs::rand::SystemRandom;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use serde::Serialize;
+use quatiara::spiffe::SpiffeId as ValidatedSpiffeId;
+use quatiara::v0::{
+    BreakGlassApproval, ConfigDriftItem, NodeConfig, NodeConfigInterface, NodeConfigVolume,
+    NodeConfigWireGuardPeer, SignedPolicyBundle, SpiffeId, SysctlEntry,
+};
+use rustix::fs::{Mode, OFlags, open};
+use serde::{Deserialize, Serialize};
 
 use super::{AronSubcommand, NodeSubcommand, PisasuSubcommand};
 use crate::attest::{
@@ -18,6 +27,484 @@ use crate::error::IbctlError;
 use crate::format::{
     OutputFormat, format_health_state, format_output, format_slot_id, render_table,
 };
+
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum BytesOrBase64 {
+    Base64(String),
+    Bytes(Vec<u8>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SpiffeIdInput {
+    Uri(String),
+    Parts { trust_domain: String, path: String },
+}
+
+#[derive(Debug, Deserialize)]
+struct SysctlEntryInput {
+    key: String,
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SysctlsInput {
+    List(Vec<SysctlEntryInput>),
+    Map(BTreeMap<String, String>),
+}
+
+impl Default for SysctlsInput {
+    fn default() -> Self {
+        Self::List(Vec::new())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeConfigInterfaceInput {
+    name: String,
+    #[serde(default)]
+    mtu: u32,
+    #[serde(default)]
+    cidr_addrs: Vec<String>,
+    #[serde(default)]
+    vlan_id: u32,
+    #[serde(default)]
+    dhcp_v4: bool,
+    #[serde(default)]
+    slaac_v6: bool,
+    #[serde(default)]
+    dns_servers: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeConfigWireGuardPeerInput {
+    interface_name: String,
+    peer_public_key_b64: String,
+    #[serde(default)]
+    endpoint: String,
+    #[serde(default)]
+    allowed_ips: Vec<String>,
+    #[serde(default)]
+    persistent_keepalive_secs: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeConfigVolumeInput {
+    volume_id: String,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct BreakGlassApprovalInput {
+    approver: Option<SpiffeIdInput>,
+    key_id: String,
+    ticket_id: String,
+    approved_unix_ms: u64,
+    #[serde(default)]
+    signature: Option<BytesOrBase64>,
+    #[serde(default)]
+    signature_b64: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SignedPolicyBundleInput {
+    revision: u64,
+    policy_cedar: String,
+    signer_key_id: String,
+    #[serde(default)]
+    signature_algorithm: String,
+    #[serde(default)]
+    signature: Option<BytesOrBase64>,
+    #[serde(default)]
+    signature_b64: Option<String>,
+    issued_unix_ms: u64,
+    expires_unix_ms: u64,
+    #[serde(default)]
+    break_glass_approvals: Vec<BreakGlassApprovalInput>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeConfigInput {
+    schema_version: u64,
+    node_id: String,
+    trust_domain: String,
+    #[serde(default)]
+    sysctls: SysctlsInput,
+    #[serde(default)]
+    interfaces: Vec<NodeConfigInterfaceInput>,
+    #[serde(default)]
+    wireguard_peers: Vec<NodeConfigWireGuardPeerInput>,
+    #[serde(default)]
+    volumes: Vec<NodeConfigVolumeInput>,
+    #[serde(default)]
+    policy_bundle: Option<SignedPolicyBundleInput>,
+}
+
+fn decode_signature_bytes(
+    sig: Option<BytesOrBase64>,
+    sig_b64: Option<String>,
+    label: &str,
+) -> Result<Vec<u8>, IbctlError> {
+    if let Some(b64) = sig_b64 {
+        if sig.is_some() {
+            return Err(IbctlError::InvalidArgument(format!(
+                "{label}: specify either 'signature' or 'signature_b64', not both"
+            )));
+        }
+        return STANDARD.decode(b64.trim()).map_err(|e| {
+            IbctlError::InvalidArgument(format!("{label}: invalid base64 signature_b64: {e}"))
+        });
+    }
+    match sig {
+        Some(BytesOrBase64::Base64(s)) => STANDARD.decode(s.trim()).map_err(|e| {
+            IbctlError::InvalidArgument(format!("{label}: invalid base64 signature: {e}"))
+        }),
+        Some(BytesOrBase64::Bytes(b)) => Ok(b),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn convert_spiffe_input(input: SpiffeIdInput) -> Result<SpiffeId, IbctlError> {
+    match input {
+        SpiffeIdInput::Uri(raw) => {
+            let parsed = ValidatedSpiffeId::parse(&raw).map_err(|e| {
+                IbctlError::InvalidArgument(format!("invalid approver SPIFFE ID '{raw}': {e}"))
+            })?;
+            Ok(SpiffeId {
+                trust_domain: parsed.trust_domain().to_owned(),
+                path: parsed.path().to_owned(),
+            })
+        }
+        SpiffeIdInput::Parts { trust_domain, path } => {
+            let parsed = ValidatedSpiffeId::from_parts(trust_domain, path).map_err(|e| {
+                IbctlError::InvalidArgument(format!("invalid approver SPIFFE ID parts: {e}"))
+            })?;
+            Ok(SpiffeId {
+                trust_domain: parsed.trust_domain().to_owned(),
+                path: parsed.path().to_owned(),
+            })
+        }
+    }
+}
+
+fn convert_policy_bundle_input(
+    input: SignedPolicyBundleInput,
+) -> Result<SignedPolicyBundle, IbctlError> {
+    let signature = decode_signature_bytes(input.signature, input.signature_b64, "policy_bundle")?;
+    let mut break_glass_approvals = Vec::with_capacity(input.break_glass_approvals.len());
+    for (idx, appr) in input.break_glass_approvals.into_iter().enumerate() {
+        let approver = appr.approver.map(convert_spiffe_input).transpose()?;
+        let appr_sig = decode_signature_bytes(
+            appr.signature,
+            appr.signature_b64,
+            &format!("break_glass_approvals[{idx}]"),
+        )?;
+        break_glass_approvals.push(BreakGlassApproval {
+            approver,
+            key_id: appr.key_id,
+            ticket_id: appr.ticket_id,
+            approved_unix_ms: appr.approved_unix_ms,
+            signature: appr_sig,
+        });
+    }
+    Ok(SignedPolicyBundle {
+        revision: input.revision,
+        policy_cedar: input.policy_cedar,
+        signer_key_id: input.signer_key_id,
+        signature_algorithm: input.signature_algorithm,
+        signature,
+        issued_unix_ms: input.issued_unix_ms,
+        expires_unix_ms: input.expires_unix_ms,
+        break_glass_approvals,
+    })
+}
+
+fn read_manifest_text(path: &Path) -> Result<String, IbctlError> {
+    if path.as_os_str().is_empty() || path.file_name().is_none() {
+        return Err(IbctlError::InvalidArgument(
+            "manifest --file path must name a regular file".to_owned(),
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(IbctlError::InvalidArgument(format!(
+                        "refusing symlink or non-directory parent '{}'",
+                        parent.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(IbctlError::Io(err)),
+        }
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        IbctlError::InvalidArgument(format!("stat manifest '{}': {e}", path.display()))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(IbctlError::InvalidArgument(format!(
+            "refusing symlink or non-regular manifest file '{}'",
+            path.display()
+        )));
+    }
+    let limit_u64 = u64::try_from(MAX_MANIFEST_BYTES).unwrap_or(u64::MAX);
+    if meta.len() > limit_u64 {
+        return Err(IbctlError::InvalidArgument(format!(
+            "manifest '{}' exceeds {MAX_MANIFEST_BYTES} byte limit",
+            path.display()
+        )));
+    }
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| IbctlError::InvalidArgument(format!("open manifest '{}': {e}", path.display())))?;
+    let file = File::from(fd);
+    let mut buf = Vec::new();
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_MANIFEST_BYTES {
+        return Err(IbctlError::InvalidArgument(format!(
+            "manifest '{}' exceeds {MAX_MANIFEST_BYTES} byte limit",
+            path.display()
+        )));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        IbctlError::InvalidArgument(format!(
+            "manifest '{}' is not valid UTF-8: {e}",
+            path.display()
+        ))
+    })
+}
+
+fn parse_manifest_by_path<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, IbctlError> {
+    let text = read_manifest_text(path)?;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let is_json = match ext.as_deref() {
+        Some("json") => true,
+        Some("toml") => false,
+        _ => text.trim_start().starts_with('{'),
+    };
+    if is_json {
+        serde_json::from_str::<T>(&text).map_err(|e| {
+            IbctlError::InvalidArgument(format!(
+                "failed parsing JSON manifest '{}': {e}",
+                path.display()
+            ))
+        })
+    } else {
+        toml::from_str::<T>(&text).map_err(|e| {
+            IbctlError::InvalidArgument(format!(
+                "failed parsing TOML manifest '{}': {e}",
+                path.display()
+            ))
+        })
+    }
+}
+
+/// Loads and validates a TOML or JSON `NodeConfig` manifest from `path`.
+pub(super) fn load_node_config_manifest(path: &Path) -> Result<NodeConfig, IbctlError> {
+    let input: NodeConfigInput = parse_manifest_by_path(path)?;
+    let sysctls = match input.sysctls {
+        SysctlsInput::List(entries) => entries
+            .into_iter()
+            .map(|e| SysctlEntry {
+                key: e.key,
+                value: e.value,
+            })
+            .collect(),
+        SysctlsInput::Map(map) => map
+            .into_iter()
+            .map(|(key, value)| SysctlEntry { key, value })
+            .collect(),
+    };
+    let interfaces = input
+        .interfaces
+        .into_iter()
+        .map(|i| NodeConfigInterface {
+            name: i.name,
+            mtu: i.mtu,
+            cidr_addrs: i.cidr_addrs,
+            vlan_id: i.vlan_id,
+            dhcp_v4: i.dhcp_v4,
+            slaac_v6: i.slaac_v6,
+            dns_servers: i.dns_servers,
+        })
+        .collect();
+    let wireguard_peers = input
+        .wireguard_peers
+        .into_iter()
+        .map(|p| NodeConfigWireGuardPeer {
+            interface_name: p.interface_name,
+            peer_public_key_b64: p.peer_public_key_b64,
+            endpoint: p.endpoint,
+            allowed_ips: p.allowed_ips,
+            persistent_keepalive_secs: p.persistent_keepalive_secs,
+        })
+        .collect();
+    let volumes = input
+        .volumes
+        .into_iter()
+        .map(|v| NodeConfigVolume {
+            volume_id: v.volume_id,
+            size_bytes: v.size_bytes,
+        })
+        .collect();
+    let policy_bundle = input
+        .policy_bundle
+        .map(convert_policy_bundle_input)
+        .transpose()?;
+    Ok(NodeConfig {
+        schema_version: input.schema_version,
+        node_id: input.node_id,
+        trust_domain: input.trust_domain,
+        sysctls,
+        interfaces,
+        wireguard_peers,
+        volumes,
+        policy_bundle,
+    })
+}
+
+/// Loads and validates a TOML or JSON `SignedPolicyBundle` manifest from `path`.
+pub(super) fn load_policy_bundle_manifest(path: &Path) -> Result<SignedPolicyBundle, IbctlError> {
+    let input: SignedPolicyBundleInput = parse_manifest_by_path(path)?;
+    convert_policy_bundle_input(input)
+}
+
+#[derive(Serialize)]
+struct DriftItemView {
+    field_path: String,
+    current_value: String,
+    desired_value: String,
+    action: String,
+}
+
+fn to_drift_views(drifts: Vec<ConfigDriftItem>) -> Vec<DriftItemView> {
+    drifts
+        .into_iter()
+        .map(|d| DriftItemView {
+            field_path: d.field_path,
+            current_value: d.current_value,
+            desired_value: d.desired_value,
+            action: d.action,
+        })
+        .collect()
+}
+
+fn render_drift_table(drifts: &[DriftItemView]) -> String {
+    let rows: Vec<Vec<String>> = drifts
+        .iter()
+        .map(|d| {
+            vec![
+                d.field_path.clone(),
+                d.action.clone(),
+                d.current_value.clone(),
+                d.desired_value.clone(),
+            ]
+        })
+        .collect();
+    render_table(&["FIELD_PATH", "ACTION", "CURRENT", "DESIRED"], &rows)
+}
+
+pub(super) async fn exec_diff(
+    client: &IbitusClient,
+    out: OutputFormat,
+    file: &Path,
+) -> Result<String, IbctlError> {
+    let desired = load_node_config_manifest(file)?;
+    let r = client.diff_node_config(desired).await?;
+    let drifts = to_drift_views(r.drifts);
+    let view = serde_json::json!({
+        "in_sync": r.in_sync,
+        "drifts": drifts,
+    });
+    format_output(out, &view, || {
+        if drifts.is_empty() {
+            render_table(
+                &["IN_SYNC", "DRIFTS"],
+                &[vec![r.in_sync.to_string(), "0".to_owned()]],
+            )
+        } else {
+            render_drift_table(&drifts)
+        }
+    })
+}
+
+pub(super) async fn exec_apply(
+    client: &IbitusClient,
+    out: OutputFormat,
+    file: &Path,
+    show_diff: bool,
+    dry_run: bool,
+) -> Result<String, IbctlError> {
+    let desired = load_node_config_manifest(file)?;
+    let pre_diff = if show_diff {
+        Some(client.diff_node_config(desired.clone()).await?)
+    } else {
+        None
+    };
+    let r = client.apply_node_config(desired, dry_run).await?;
+    let drifts = to_drift_views(r.drifts);
+    let view = if let Some(ref diff_resp) = pre_diff {
+        let diff_views: Vec<DriftItemView> = diff_resp
+            .drifts
+            .iter()
+            .map(|d| DriftItemView {
+                field_path: d.field_path.clone(),
+                current_value: d.current_value.clone(),
+                desired_value: d.desired_value.clone(),
+                action: d.action.clone(),
+            })
+            .collect();
+        serde_json::json!({
+            "in_sync": diff_resp.in_sync,
+            "diff_drifts": diff_views,
+            "applied": r.applied,
+            "dry_run": dry_run,
+            "saga_id": r.saga_id,
+            "drifts": drifts,
+        })
+    } else {
+        serde_json::json!({
+            "applied": r.applied,
+            "dry_run": dry_run,
+            "saga_id": r.saga_id,
+            "drifts": drifts,
+        })
+    };
+    format_output(out, &view, || {
+        let summary = render_table(
+            &["APPLIED", "DRY_RUN", "SAGA_ID", "DRIFT_COUNT"],
+            &[vec![
+                r.applied.to_string(),
+                dry_run.to_string(),
+                if r.saga_id.is_empty() {
+                    "-".to_owned()
+                } else {
+                    r.saga_id.clone()
+                },
+                drifts.len().to_string(),
+            ]],
+        );
+        if drifts.is_empty() {
+            summary
+        } else {
+            format!("{summary}\n{}", render_drift_table(&drifts))
+        }
+    })
+}
 
 #[derive(Serialize)]
 struct NodeInfoView {
@@ -289,6 +776,31 @@ pub(super) async fn exec_node(
                         r.accepted.to_string(),
                         r.saga_id,
                         args.reboot_to_maintenance.to_string(),
+                    ]],
+                )
+            })
+        }
+        NodeSubcommand::InstallPolicy { file, dry_run } => {
+            let bundle = load_policy_bundle_manifest(&file)?;
+            let r = client.install_policy_bundle(bundle, dry_run).await?;
+            let view = serde_json::json!({
+                "installed": r.installed,
+                "dry_run": dry_run,
+                "active_revision": r.active_revision,
+                "saga_id": r.saga_id,
+            });
+            format_output(out, &view, || {
+                render_table(
+                    &["INSTALLED", "DRY_RUN", "ACTIVE_REVISION", "SAGA_ID"],
+                    &[vec![
+                        r.installed.to_string(),
+                        dry_run.to_string(),
+                        r.active_revision.to_string(),
+                        if r.saga_id.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            r.saga_id
+                        },
                     ]],
                 )
             })
@@ -721,5 +1233,119 @@ pub(super) async fn exec_aron(
                 )
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn parses_toml_and_json_node_config_and_policy_bundle_manifests() {
+        let dir = tempdir().unwrap();
+
+        let toml_path = dir.path().join("node.toml");
+        let sig_b64 = STANDARD.encode(b"sig-bytes");
+        let appr_sig_b64 = STANDARD.encode(b"appr-sig");
+        fs::write(
+            &toml_path,
+            format!(
+                r#"
+schema_version = 1
+node_id = "node-01"
+trust_domain = "ibitus.internal"
+
+[[sysctls]]
+key = "net.core.somaxconn"
+value = "4096"
+
+[[interfaces]]
+name = "eth0"
+mtu = 1500
+cidr_addrs = ["10.0.2.15/24"]
+dhcp_v4 = true
+
+[[volumes]]
+volume_id = "vol-data"
+size_bytes = 1048576
+
+[policy_bundle]
+revision = 2
+policy_cedar = "permit(principal, action, resource);"
+signer_key_id = "pol-k1"
+signature_algorithm = "ed25519"
+signature = "{sig_b64}"
+issued_unix_ms = 100
+expires_unix_ms = 200
+
+[[policy_bundle.break_glass_approvals]]
+approver = "spiffe://ibitus.internal/role/operator/alice"
+key_id = "op-alice"
+ticket_id = "INC-10"
+approved_unix_ms = 150
+signature_b64 = "{appr_sig_b64}"
+"#
+            ),
+        )
+        .unwrap();
+
+        let cfg_toml = load_node_config_manifest(&toml_path).unwrap();
+        assert_eq!(cfg_toml.node_id, "node-01");
+        assert_eq!(cfg_toml.sysctls.len(), 1);
+        assert_eq!(cfg_toml.sysctls[0].key, "net.core.somaxconn");
+        assert_eq!(cfg_toml.interfaces.len(), 1);
+        assert_eq!(cfg_toml.volumes[0].volume_id, "vol-data");
+        let pb = cfg_toml.policy_bundle.unwrap();
+        assert_eq!(pb.signature, b"sig-bytes");
+        assert_eq!(
+            pb.break_glass_approvals[0].approver.as_ref().unwrap().path,
+            "/role/operator/alice"
+        );
+        assert_eq!(pb.break_glass_approvals[0].signature, b"appr-sig");
+
+        // JSON manifest + map-style sysctls also parse cleanly.
+        let json_path = dir.path().join("node.json");
+        fs::write(
+            &json_path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "node_id": "node-02",
+                "trust_domain": "ibitus.internal",
+                "sysctls": { "vm.swappiness": "10" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cfg_json = load_node_config_manifest(&json_path).unwrap();
+        assert_eq!(cfg_json.sysctls[0].key, "vm.swappiness");
+        assert_eq!(cfg_json.sysctls[0].value, "10");
+
+        // Standalone policy bundle TOML + symlink refusal.
+        let bundle_path = dir.path().join("bundle.toml");
+        fs::write(
+            &bundle_path,
+            format!(
+                r#"
+revision = 5
+policy_cedar = "permit(principal, action, resource);"
+signer_key_id = "pol-k1"
+signature = "{sig_b64}"
+issued_unix_ms = 10
+expires_unix_ms = 90
+"#
+            ),
+        )
+        .unwrap();
+        let bundle = load_policy_bundle_manifest(&bundle_path).unwrap();
+        assert_eq!(bundle.revision, 5);
+        assert_eq!(bundle.signature, b"sig-bytes");
+
+        let sym_path = dir.path().join("sym.toml");
+        symlink(&bundle_path, &sym_path).unwrap();
+        assert!(load_policy_bundle_manifest(&sym_path).is_err());
     }
 }

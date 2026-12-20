@@ -8,17 +8,27 @@ mod storage_pisan;
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use quatiara::v0::{CotisTier, DiskCacheMode, NodeEventKind, TelemetryFormat};
+use tokio::task::JoinSet;
 
 use crate::client::{
     EndpointTarget, IbitusClient, MtlsClientMaterials, TransportTimeouts, build_mtls_client_config,
 };
+use crate::completions::ShellKind;
+use crate::contexts::{
+    ConnectionOverrides, ContextArgs, MAX_FANOUT_CONCURRENCY, NodeContext, ResolvedConnection,
+    exec_context, parse_nodes_list, read_contexts_file, resolve_connection, resolve_contexts_path,
+    validate_context_name,
+};
+use crate::doctor;
 use crate::error::IbctlError;
 pub use crate::format::OutputFormat;
+use crate::format::sanitize_cell;
+pub use cotis::run_debug_session_interactive;
 
 /// Default per-RPC timeout in seconds for unary and snapshot operations.
 pub const DEFAULT_UNARY_TIMEOUT_SECS: u64 = 30;
@@ -125,7 +135,7 @@ impl From<TelemetryFormatArg> for TelemetryFormat {
 }
 
 /// Top-level `ibctl` CLI options and subcommands.
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(
     name = "ibctl",
     version,
@@ -133,13 +143,20 @@ impl From<TelemetryFormatArg> for TelemetryFormat {
 )]
 pub struct IbctlCli {
     /// Target `oquenad` endpoint (`unix:///abs/path` or `https://host:port`).
-    #[arg(
-        long,
-        global = true,
-        env = "IBITUS_ENDPOINT",
-        default_value = "unix:///run/ibitus/oquenad.sock"
-    )]
-    pub endpoint: String,
+    #[arg(long, global = true, env = "IBITUS_ENDPOINT")]
+    pub endpoint: Option<String>,
+
+    /// Named context from `contexts.toml` to target.
+    #[arg(long, global = true, conflicts_with = "nodes")]
+    pub context: Option<String>,
+
+    /// Comma-separated list of context names for concurrent bounded fan-out.
+    #[arg(long, global = true)]
+    pub nodes: Option<String>,
+
+    /// Override path to `contexts.toml` (defaults to `$XDG_CONFIG_HOME/ibitus/contexts.toml`).
+    #[arg(long, global = true)]
+    pub contexts_file: Option<PathBuf>,
 
     /// PEM-encoded trust bundle CA certificate(s).
     #[arg(long, global = true, env = "IBITUS_CA_CERT")]
@@ -158,19 +175,14 @@ pub struct IbctlCli {
     pub server_name: Option<String>,
 
     /// Expected SPIFFE trust domain for verifying server `spiffe://<trust_domain>/system/oquenad`.
-    #[arg(
-        long,
-        global = true,
-        env = "IBITUS_TRUST_DOMAIN",
-        default_value = "ibitus.internal"
-    )]
-    pub trust_domain: String,
+    #[arg(long, global = true, env = "IBITUS_TRUST_DOMAIN")]
+    pub trust_domain: Option<String>,
 
     /// Output format (`table` or `json`).
     #[arg(long, short = 'o', global = true, value_enum, default_value_t = OutputFormat::Table)]
     pub output: OutputFormat,
 
-    /// Per-RPC deadline in seconds (defaults to 30s, or 3600s for `kmsg --follow` / `capture`).
+    /// Per-RPC deadline in seconds (defaults to 30s, or 3600s for streaming/debug sessions).
     #[arg(long, global = true)]
     pub timeout_secs: Option<u64>,
 
@@ -180,9 +192,9 @@ pub struct IbctlCli {
 }
 
 /// Top-level resource command groups covering all 7 `quatiara.v0` services.
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum TopCommand {
-    /// Sovereign node info, health, System Cotes, and power control (`NodeService`).
+    /// Sovereign node info, health, System Cotes, policy install, and power control (`NodeService`).
     Node(NodeArgs),
     /// A/B immutable update slots and sagas (`PisasuService`).
     Pisasu(PisasuArgs),
@@ -198,10 +210,38 @@ pub enum TopCommand {
     Inspect(InspectArgs),
     /// Remote cryptographic wipe and factory reset (`NodeService.ResetNode` alias for `node reset`).
     Reset(NodeResetArgs),
+    /// Declaratively reconcile a TOML or JSON `NodeConfig` manifest (`NodeService.ApplyNodeConfig`).
+    Apply {
+        /// Path to TOML or JSON `NodeConfig` manifest file.
+        #[arg(long)]
+        file: PathBuf,
+        /// Show computed configuration diff alongside apply result.
+        #[arg(long, default_value_t = false)]
+        diff: bool,
+        /// Validate and compute drifts without mutating node state.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// Compare a TOML or JSON `NodeConfig` manifest against live node state (`NodeService.DiffNodeConfig`).
+    Diff {
+        /// Path to TOML or JSON `NodeConfig` manifest file.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Run 7 PQ-mTLS node readiness checks against target node(s).
+    Doctor,
+    /// Manage saved node connection profiles in `~/.config/ibitus/contexts.toml`.
+    Context(ContextArgs),
+    /// Generate shell completion scripts (`bash`, `zsh`, `fish`).
+    Completions {
+        /// Target shell dialect.
+        #[arg(value_enum)]
+        shell: ShellKind,
+    },
 }
 
 /// Arguments shared by `ibctl node reset` and top-level `ibctl reset`.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct NodeResetArgs {
     /// Cryptographically wipe LUKS2 headers and `/var/lib/ibitus` state directories.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -221,7 +261,7 @@ pub struct NodeResetArgs {
 }
 
 /// Arguments for `ibctl node`.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct NodeArgs {
     /// Node subcommand.
     #[command(subcommand)]
@@ -229,7 +269,7 @@ pub struct NodeArgs {
 }
 
 /// `ibctl node` operations.
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum NodeSubcommand {
     /// Show sovereign node metadata.
     Info,
@@ -259,10 +299,19 @@ pub enum NodeSubcommand {
     },
     /// Remote cryptographic wipe and factory reset guarded by Cedar `NodeReset`.
     Reset(NodeResetArgs),
+    /// Verify and hot-swap a signed Cedar policy bundle (`NodeService.InstallPolicyBundle`).
+    InstallPolicy {
+        /// Path to TOML or JSON `SignedPolicyBundle` manifest file.
+        #[arg(long)]
+        file: PathBuf,
+        /// Validate signatures, quorum, and Cedar compilation without activating.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
 }
 
 /// Arguments for `ibctl pisasu`.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct PisasuArgs {
     /// Pisasu subcommand.
     #[command(subcommand)]
@@ -270,7 +319,7 @@ pub struct PisasuArgs {
 }
 
 /// `ibctl pisasu` operations.
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum PisasuSubcommand {
     /// Show active A/B slot, boot confirmation status, and per-slot metadata.
     Status,
@@ -318,7 +367,7 @@ pub enum PisasuSubcommand {
 }
 
 /// Arguments for `ibctl pisasu sysext`.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct SysextArgs {
     /// Sysext subcommand.
     #[command(subcommand)]
@@ -326,7 +375,7 @@ pub struct SysextArgs {
 }
 
 /// `ibctl pisasu sysext` operations.
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum SysextSubcommand {
     /// List registered `sysext` extensions.
     List,
@@ -354,7 +403,7 @@ pub enum SysextSubcommand {
 }
 
 /// Arguments for `ibctl storage`.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct StorageArgs {
     /// Storage subcommand.
     #[command(subcommand)]
@@ -362,7 +411,7 @@ pub struct StorageArgs {
 }
 
 /// `ibctl storage` operations.
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum StorageSubcommand {
     /// Show `/var/lib/ibitus` filesystem capacity and encryption posture.
     Status,
@@ -427,7 +476,7 @@ pub enum StorageSubcommand {
 }
 
 /// Arguments for `ibctl pisan`.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct PisanArgs {
     /// Pisan subcommand.
     #[command(subcommand)]
@@ -435,7 +484,7 @@ pub struct PisanArgs {
 }
 
 /// `ibctl pisan` operations.
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum PisanSubcommand {
     /// List network interfaces discovered via sysfs + `NETLINK_ROUTE`.
     Interfaces,
@@ -500,7 +549,7 @@ pub enum PisanSubcommand {
 }
 
 /// Arguments for `ibctl aron`.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct AronArgs {
     /// Aron subcommand.
     #[command(subcommand)]
@@ -508,7 +557,7 @@ pub struct AronArgs {
 }
 
 /// `ibctl aron` operations.
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum AronSubcommand {
     /// Show TPM 2.0 resource manager and Bottom Turtle attestation status.
     Status,
@@ -547,7 +596,7 @@ pub enum AronSubcommand {
 }
 
 /// Arguments for `ibctl cotis`.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct CotisArgs {
     /// Cotis subcommand.
     #[command(subcommand)]
@@ -555,7 +604,7 @@ pub struct CotisArgs {
 }
 
 /// `ibctl cotis` operations.
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum CotisSubcommand {
     /// Allocate a new isolated Workload Cotis.
     Allocate {
@@ -705,11 +754,35 @@ pub enum CotisSubcommand {
         /// Approved eBPF diagnostic profile names.
         #[arg(long = "ebpf-profile")]
         ebpf_profiles: Vec<String>,
+        /// Immediately open an interactive `OpenDebugSession` stream after attaching.
+        #[arg(long, default_value_t = false)]
+        interactive: bool,
+        /// Initial terminal columns when `--interactive` is enabled (defaults to 80).
+        #[arg(long)]
+        cols: Option<u32>,
+        /// Initial terminal rows when `--interactive` is enabled (defaults to 24).
+        #[arg(long)]
+        rows: Option<u32>,
+    },
+    /// Open an interactive non-shell `OpenDebugSession` stream on an attached Debug Cotis.
+    DebugSession {
+        /// Attached Debug Cotis identifier (`dbg-<target>-<ulid>`).
+        #[arg(long)]
+        id: String,
+        /// Session TTL in seconds (`1..=900`).
+        #[arg(long)]
+        ttl: u32,
+        /// Initial terminal columns (defaults to 80).
+        #[arg(long)]
+        cols: Option<u32>,
+        /// Initial terminal rows (defaults to 24).
+        #[arg(long)]
+        rows: Option<u32>,
     },
 }
 
 /// Arguments for `ibctl inspect`.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct InspectArgs {
     /// Inspect subcommand.
     #[command(subcommand)]
@@ -717,7 +790,7 @@ pub struct InspectArgs {
 }
 
 /// `ibctl inspect` zero-SSH observability operations.
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum InspectSubcommand {
     /// List processes with PID, Cotis, RSS, and open FDs.
     Processes {
@@ -837,13 +910,348 @@ where
     execute_cli_to_writer(cli, &mut stdout).await
 }
 
-fn require_path<'a>(
-    opt: &'a Option<PathBuf>,
-    flag: &str,
-    env: &str,
-) -> Result<&'a Path, IbctlError> {
-    opt.as_deref()
-        .ok_or_else(|| IbctlError::InvalidArgument(format!("missing required {flag} (or {env})")))
+async fn connect_for_resolved(
+    conn: &ResolvedConnection,
+    rpc_secs: u64,
+) -> Result<IbitusClient, IbctlError> {
+    let target = EndpointTarget::parse(&conn.endpoint).map_err(crate::client::ClientError::from)?;
+    // Drop and zeroize client private key PEM immediately after building TLS config.
+    let tls = {
+        let materials =
+            MtlsClientMaterials::from_pem_files(&conn.ca_cert, &conn.client_cert, &conn.client_key)
+                .map_err(crate::client::ClientError::from)?;
+        build_mtls_client_config(&materials, &conn.trust_domain)?
+    };
+    let timeouts = TransportTimeouts {
+        rpc: Duration::from_secs(rpc_secs),
+        ..Default::default()
+    };
+    Ok(IbitusClient::connect(&target, tls, conn.server_name.as_deref(), timeouts).await?)
+}
+
+fn load_single_context(cli: &IbctlCli) -> Result<Option<NodeContext>, IbctlError> {
+    if let Some(ref ctx_name) = cli.context {
+        validate_context_name(ctx_name)?;
+        let path = resolve_contexts_path(cli.contexts_file.as_deref())?;
+        let file = read_contexts_file(&path)?.ok_or_else(|| {
+            IbctlError::InvalidArgument(format!(
+                "contexts file '{}' does not exist",
+                path.display()
+            ))
+        })?;
+        let ctx = file.contexts.get(ctx_name).cloned().ok_or_else(|| {
+            IbctlError::InvalidArgument(format!(
+                "unknown context '{ctx_name}' in '{}'",
+                path.display()
+            ))
+        })?;
+        return Ok(Some(ctx));
+    }
+
+    let path = match cli.contexts_file.as_deref() {
+        Some(p) => resolve_contexts_path(Some(p))?,
+        None => match resolve_contexts_path(None) {
+            Ok(p) => p,
+            Err(_) => return Ok(None),
+        },
+    };
+    let Some(file) = read_contexts_file(&path)? else {
+        return Ok(None);
+    };
+    let Some(active_name) = file.active_context.as_deref() else {
+        return Ok(None);
+    };
+    let ctx = file.contexts.get(active_name).cloned().ok_or_else(|| {
+        IbctlError::InvalidArgument(format!(
+            "active_context '{active_name}' not found in '{}'",
+            path.display()
+        ))
+    })?;
+    Ok(Some(ctx))
+}
+
+fn command_supports_fanout(cmd: &TopCommand) -> bool {
+    !matches!(
+        cmd,
+        TopCommand::Context(_)
+            | TopCommand::Completions { .. }
+            | TopCommand::Inspect(InspectArgs {
+                command: InspectSubcommand::Kmsg { follow: true, .. }
+                    | InspectSubcommand::Capture { .. }
+                    | InspectSubcommand::Bundle { .. },
+            })
+            | TopCommand::Storage(StorageArgs {
+                command: StorageSubcommand::EscrowKey { out: Some(_), .. },
+            })
+            | TopCommand::Cotis(CotisArgs {
+                command: CotisSubcommand::DebugSession { .. }
+                    | CotisSubcommand::Debug {
+                        interactive: true,
+                        ..
+                    },
+            })
+    )
+}
+
+struct NodeFanoutOutcome {
+    ok: bool,
+    result_json: Option<serde_json::Value>,
+    table_text: Option<String>,
+    error: Option<String>,
+}
+
+async fn execute_single_node_buffered(
+    client: &IbitusClient,
+    out: OutputFormat,
+    cmd: TopCommand,
+    rpc_secs: u64,
+) -> Result<String, IbctlError> {
+    match cmd {
+        TopCommand::Node(n) => node::exec_node(client, out, n.command).await,
+        TopCommand::Pisasu(p) => node::exec_pisasu(client, out, p.command).await,
+        TopCommand::Aron(a) => node::exec_aron(client, out, a.command).await,
+        TopCommand::Storage(s) => storage_pisan::exec_storage(client, out, s.command).await,
+        TopCommand::Pisan(p) => storage_pisan::exec_pisan(client, out, p.command).await,
+        TopCommand::Cotis(c) => cotis::exec_cotis(client, out, c.command).await,
+        TopCommand::Inspect(i) => {
+            let mut buf = Vec::new();
+            inspect::exec_inspect_to_writer(client, out, i.command, &mut buf, rpc_secs).await?;
+            let rendered = String::from_utf8(buf).map_err(|e| {
+                IbctlError::InvalidArgument(format!("non-UTF8 inspect output: {e}"))
+            })?;
+            Ok(rendered.trim_end_matches('\n').to_owned())
+        }
+        TopCommand::Reset(r) => node::exec_node(client, out, NodeSubcommand::Reset(r)).await,
+        TopCommand::Apply {
+            file,
+            diff,
+            dry_run,
+        } => node::exec_apply(client, out, &file, diff, dry_run).await,
+        TopCommand::Diff { file } => node::exec_diff(client, out, &file).await,
+        TopCommand::Doctor | TopCommand::Context(_) | TopCommand::Completions { .. } => {
+            Err(IbctlError::InvalidArgument(
+                "command cannot be dispatched as a buffered node RPC".to_owned(),
+            ))
+        }
+    }
+}
+
+async fn execute_fanout_to_writer(
+    cli: IbctlCli,
+    nodes_raw: &str,
+    rpc_secs: u64,
+    writer: &mut (dyn Write + Send),
+) -> Result<(), IbctlError> {
+    if !command_supports_fanout(&cli.command) {
+        return Err(IbctlError::InvalidArgument(
+            "this subcommand is interactive, streaming, local, or file-output and does not support --nodes fan-out".to_owned(),
+        ));
+    }
+    let node_names = parse_nodes_list(nodes_raw)?;
+    let path = resolve_contexts_path(cli.contexts_file.as_deref())?;
+    let file = read_contexts_file(&path)?.ok_or_else(|| {
+        IbctlError::InvalidArgument(format!(
+            "contexts file '{}' does not exist (required for --nodes)",
+            path.display()
+        ))
+    })?;
+
+    let mut targets = Vec::with_capacity(node_names.len());
+    for name in &node_names {
+        let ctx = file.contexts.get(name).ok_or_else(|| {
+            IbctlError::InvalidArgument(format!(
+                "unknown context '{name}' in '{}' (--nodes)",
+                path.display()
+            ))
+        })?;
+        let conn = resolve_connection(
+            ConnectionOverrides {
+                endpoint: cli.endpoint.as_deref(),
+                trust_domain: cli.trust_domain.as_deref(),
+                ca_cert: cli.ca_cert.as_deref(),
+                client_cert: cli.client_cert.as_deref(),
+                client_key: cli.client_key.as_deref(),
+                server_name: cli.server_name.as_deref(),
+            },
+            Some(ctx),
+        )?;
+        targets.push((name.clone(), conn));
+    }
+
+    let total = targets.len();
+    let mut outcomes: Vec<Option<(String, NodeFanoutOutcome)>> = (0..total).map(|_| None).collect();
+    let mut next_idx = 0usize;
+    let mut join_set: JoinSet<(usize, String, NodeFanoutOutcome)> = JoinSet::new();
+
+    let spawn_one = |join_set: &mut JoinSet<(usize, String, NodeFanoutOutcome)>,
+                     idx: usize,
+                     node_name: String,
+                     conn: ResolvedConnection,
+                     cmd: TopCommand,
+                     out: OutputFormat| {
+        join_set.spawn(async move {
+            let outcome = match connect_for_resolved(&conn, rpc_secs).await {
+                Err(err) => NodeFanoutOutcome {
+                    ok: false,
+                    result_json: None,
+                    table_text: None,
+                    error: Some(sanitize_cell(&err.to_string())),
+                },
+                Ok(client) => match cmd {
+                    TopCommand::Doctor => {
+                        let report = doctor::run_doctor(&client).await;
+                        let ok = report.healthy;
+                        let error = (!ok).then(|| {
+                            format!(
+                                "doctor readiness check failed: {}/{} checks passed",
+                                report.passed_checks, report.total_checks
+                            )
+                        });
+                        let result_json = serde_json::to_value(&report).ok();
+                        let table_text =
+                            doctor::render_doctor_report(OutputFormat::Table, &report).ok();
+                        NodeFanoutOutcome {
+                            ok,
+                            result_json,
+                            table_text,
+                            error,
+                        }
+                    }
+                    other => {
+                        match execute_single_node_buffered(&client, out, other, rpc_secs).await {
+                            Ok(rendered) => match out {
+                                OutputFormat::Json => {
+                                    let val = serde_json::from_str::<serde_json::Value>(&rendered)
+                                        .unwrap_or(serde_json::Value::String(rendered));
+                                    NodeFanoutOutcome {
+                                        ok: true,
+                                        result_json: Some(val),
+                                        table_text: None,
+                                        error: None,
+                                    }
+                                }
+                                OutputFormat::Table => NodeFanoutOutcome {
+                                    ok: true,
+                                    result_json: None,
+                                    table_text: Some(rendered),
+                                    error: None,
+                                },
+                            },
+                            Err(err) => NodeFanoutOutcome {
+                                ok: false,
+                                result_json: None,
+                                table_text: None,
+                                error: Some(sanitize_cell(&err.to_string())),
+                            },
+                        }
+                    }
+                },
+            };
+            (idx, node_name, outcome)
+        });
+    };
+
+    while next_idx < total && join_set.len() < MAX_FANOUT_CONCURRENCY {
+        let (node_name, conn) = targets[next_idx].clone();
+        spawn_one(
+            &mut join_set,
+            next_idx,
+            node_name,
+            conn,
+            cli.command.clone(),
+            cli.output,
+        );
+        next_idx += 1;
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok((idx, node_name, outcome)) => {
+                if let Some(slot) = outcomes.get_mut(idx) {
+                    *slot = Some((node_name, outcome));
+                }
+            }
+            Err(join_err) => {
+                return Err(IbctlError::Io(std::io::Error::other(format!(
+                    "fan-out task panicked or was cancelled: {join_err}"
+                ))));
+            }
+        }
+        if next_idx < total {
+            let (node_name, conn) = targets[next_idx].clone();
+            spawn_one(
+                &mut join_set,
+                next_idx,
+                node_name,
+                conn,
+                cli.command.clone(),
+                cli.output,
+            );
+            next_idx += 1;
+        }
+    }
+
+    let ordered: Vec<(String, NodeFanoutOutcome)> = outcomes.into_iter().flatten().collect();
+    let failed_count = ordered.iter().filter(|(_, o)| !o.ok).count();
+
+    match cli.output {
+        OutputFormat::Json => {
+            let json_items: Vec<serde_json::Value> = ordered
+                .iter()
+                .map(|(name, outcome)| {
+                    if outcome.ok {
+                        serde_json::json!({
+                            "node": name,
+                            "ok": true,
+                            "result": outcome.result_json,
+                        })
+                    } else if let Some(ref res) = outcome.result_json {
+                        serde_json::json!({
+                            "node": name,
+                            "ok": false,
+                            "result": res,
+                            "error": outcome.error.clone().unwrap_or_default(),
+                        })
+                    } else {
+                        serde_json::json!({
+                            "node": name,
+                            "ok": false,
+                            "error": outcome.error.clone().unwrap_or_default(),
+                        })
+                    }
+                })
+                .collect();
+            let rendered = serde_json::to_string_pretty(&json_items)?;
+            writeln!(writer, "{rendered}")?;
+        }
+        OutputFormat::Table => {
+            let mut sections = Vec::with_capacity(ordered.len());
+            for (name, outcome) in &ordered {
+                let status = if outcome.ok { "ok" } else { "error" };
+                let header = format!("NODE  {}  STATUS  {}", sanitize_cell(name), status);
+                let body = match (&outcome.table_text, &outcome.error) {
+                    (Some(tbl), Some(err)) => format!("{tbl}\nerror: {err}"),
+                    (Some(tbl), None) => tbl.clone(),
+                    (None, Some(err)) => format!("error: {err}"),
+                    (None, None) => String::new(),
+                };
+                if body.is_empty() {
+                    sections.push(header);
+                } else {
+                    sections.push(format!("{header}\n{body}"));
+                }
+            }
+            writeln!(writer, "{}", sections.join("\n\n"))?;
+        }
+    }
+    writer.flush()?;
+
+    if failed_count > 0 {
+        return Err(IbctlError::Io(std::io::Error::other(format!(
+            "multi-node fan-out failed on {failed_count}/{total} node(s)"
+        ))));
+    }
+    Ok(())
 }
 
 /// Connects to `oquenad` using `cli` options and streams output into `writer`.
@@ -851,22 +1259,48 @@ pub async fn execute_cli_to_writer(
     cli: IbctlCli,
     writer: &mut (dyn Write + Send),
 ) -> Result<(), IbctlError> {
-    let ca_cert = require_path(&cli.ca_cert, "--ca-cert", "IBITUS_CA_CERT")?;
-    let client_cert = require_path(&cli.client_cert, "--client-cert", "IBITUS_CLIENT_CERT")?;
-    let client_key = require_path(&cli.client_key, "--client-key", "IBITUS_CLIENT_KEY")?;
-    let target = EndpointTarget::parse(&cli.endpoint).map_err(crate::client::ClientError::from)?;
-    // Drop and zeroize client private key PEM immediately after building TLS config.
-    let tls = {
-        let materials = MtlsClientMaterials::from_pem_files(ca_cert, client_cert, client_key)
-            .map_err(crate::client::ClientError::from)?;
-        build_mtls_client_config(&materials, &cli.trust_domain)?
-    };
+    match &cli.command {
+        TopCommand::Context(ctx_args) => {
+            if cli.nodes.is_some() {
+                return Err(IbctlError::InvalidArgument(
+                    "--nodes is not supported with `ibctl context`".to_owned(),
+                ));
+            }
+            let rendered = exec_context(
+                cli.contexts_file.as_deref(),
+                cli.output,
+                ctx_args.command.clone(),
+            )?;
+            writeln!(writer, "{rendered}")?;
+            writer.flush()?;
+            return Ok(());
+        }
+        TopCommand::Completions { shell } => {
+            if cli.nodes.is_some() {
+                return Err(IbctlError::InvalidArgument(
+                    "--nodes is not supported with `ibctl completions`".to_owned(),
+                ));
+            }
+            let script = crate::completions::generate_completions(&IbctlCli::command(), *shell);
+            write!(writer, "{script}")?;
+            writer.flush()?;
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let is_long_stream = matches!(
         cli.command,
         TopCommand::Inspect(InspectArgs {
             command: InspectSubcommand::Kmsg { follow: true, .. }
                 | InspectSubcommand::Watch { follow: true, .. }
                 | InspectSubcommand::Capture { .. },
+        }) | TopCommand::Cotis(CotisArgs {
+            command: CotisSubcommand::DebugSession { .. }
+                | CotisSubcommand::Debug {
+                    interactive: true,
+                    ..
+                },
         })
     );
     let rpc_secs = match cli.timeout_secs {
@@ -874,11 +1308,24 @@ pub async fn execute_cli_to_writer(
         None if is_long_stream => DEFAULT_LONG_STREAM_TIMEOUT_SECS,
         None => DEFAULT_UNARY_TIMEOUT_SECS,
     };
-    let timeouts = TransportTimeouts {
-        rpc: Duration::from_secs(rpc_secs),
-        ..Default::default()
-    };
-    let client = IbitusClient::connect(&target, tls, cli.server_name.as_deref(), timeouts).await?;
+
+    if let Some(nodes_raw) = cli.nodes.clone() {
+        return execute_fanout_to_writer(cli, &nodes_raw, rpc_secs, writer).await;
+    }
+
+    let active_ctx = load_single_context(&cli)?;
+    let conn = resolve_connection(
+        ConnectionOverrides {
+            endpoint: cli.endpoint.as_deref(),
+            trust_domain: cli.trust_domain.as_deref(),
+            ca_cert: cli.ca_cert.as_deref(),
+            client_cert: cli.client_cert.as_deref(),
+            client_key: cli.client_key.as_deref(),
+            server_name: cli.server_name.as_deref(),
+        },
+        active_ctx.as_ref(),
+    )?;
+    let client = connect_for_resolved(&conn, rpc_secs).await?;
 
     match cli.command {
         TopCommand::Node(n) => {
@@ -902,8 +1349,7 @@ pub async fn execute_cli_to_writer(
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Cotis(c) => {
-            let rendered = cotis::exec_cotis(&client, cli.output, c.command).await?;
-            writeln!(writer, "{rendered}")?;
+            cotis::exec_cotis_to_writer(&client, cli.output, c.command, writer, rpc_secs).await?;
         }
         TopCommand::Inspect(i) => {
             inspect::exec_inspect_to_writer(&client, cli.output, i.command, writer, rpc_secs)
@@ -913,6 +1359,22 @@ pub async fn execute_cli_to_writer(
             let rendered = node::exec_node(&client, cli.output, NodeSubcommand::Reset(r)).await?;
             writeln!(writer, "{rendered}")?;
         }
+        TopCommand::Apply {
+            file,
+            diff,
+            dry_run,
+        } => {
+            let rendered = node::exec_apply(&client, cli.output, &file, diff, dry_run).await?;
+            writeln!(writer, "{rendered}")?;
+        }
+        TopCommand::Diff { file } => {
+            let rendered = node::exec_diff(&client, cli.output, &file).await?;
+            writeln!(writer, "{rendered}")?;
+        }
+        TopCommand::Doctor => {
+            doctor::exec_doctor_to_writer(&client, cli.output, writer).await?;
+        }
+        TopCommand::Context(_) | TopCommand::Completions { .. } => {}
     }
     writer.flush()?;
     Ok(())

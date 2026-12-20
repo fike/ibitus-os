@@ -5,8 +5,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use quatiara::policy::{Action, PolicyEvaluator, RequestContext, TargetResource};
@@ -383,8 +383,14 @@ pub struct NodeState {
     pub boot_confirmed: AtomicBool,
     /// Transactional saga runner for A/B and lifecycle operations.
     pub saga_runner: SagaRunner,
-    /// Validated default-deny Cedar evaluator.
-    pub evaluator: PolicyEvaluator,
+    /// Validated default-deny Cedar evaluator (atomically swappable on policy bundle updates).
+    pub evaluator: Arc<RwLock<Arc<PolicyEvaluator>>>,
+    /// Persistent state directory root (default `/var/lib/ibitus`).
+    pub state_dir: PathBuf,
+    /// Trusted Ed25519 verifying keys for signed Cedar policy bundles and break-glass approvals.
+    pub policy_trust_anchors: crate::node_config::PolicyTrustAnchors,
+    /// Monotonically increasing revision of the currently active `SignedPolicyBundle` (`0` = baseline).
+    pub active_policy_revision: AtomicU64,
     /// Start instant for reporting uptime.
     pub started_at: Instant,
     /// Fallback baseline status snapshot of compartmentalized System Cotes.
@@ -467,6 +473,37 @@ impl NodeState {
         self
     }
 
+    /// Overrides the persistent state directory root used for `node-config.json` and `policy-bundle.json`.
+    #[must_use]
+    pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = state_dir.into();
+        self
+    }
+
+    /// Configures Ed25519 trust anchors required by `InstallPolicyBundle` and `ApplyNodeConfig` policy updates.
+    #[must_use]
+    pub fn with_policy_trust_anchors(
+        mut self,
+        anchors: crate::node_config::PolicyTrustAnchors,
+    ) -> Self {
+        self.policy_trust_anchors = anchors;
+        self
+    }
+
+    /// Returns a handle to the currently active default-deny Cedar [`PolicyEvaluator`].
+    #[must_use]
+    pub fn active_evaluator(&self) -> Arc<PolicyEvaluator> {
+        match self.evaluator.read() {
+            Ok(guard) => Arc::clone(&guard),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+
+    /// Reloads `<state_dir>/oquenad/policy-bundle.json` if present and valid under `policy_trust_anchors`.
+    pub fn reload_persisted_policy_bundle(&self) -> Result<bool, String> {
+        crate::node_config::reload_persisted_policy_bundle_for_state(self)
+    }
+
     /// Replays and compensates any incomplete `tecus` gateway sagas persisted before a crash.
     pub fn recover_incomplete_sagas(&self) -> Result<tecus::RecoveryReport, tecus::SagaError> {
         struct BootConfirmRecoveryStep<'a> {
@@ -506,11 +543,31 @@ impl NodeState {
         let s_shutdown = LifecycleIntentStep {
             name: "record_shutdown_intent",
         };
+        let s_sysctls = crate::node_config::SysctlRecoveryStep;
+        let s_ifaces = crate::node_config::BackendStepRecovery {
+            step_name: "reconcile_interfaces",
+        };
+        let s_wg = crate::node_config::BackendStepRecovery {
+            step_name: "reconcile_wireguard_peers",
+        };
+        let s_vols = crate::node_config::BackendStepRecovery {
+            step_name: "reconcile_volumes",
+        };
+        let s_policy = crate::node_config::PolicyBundleRecoveryStep { state: self };
+        let s_persist = crate::node_config::PersistNodeConfigRecoveryStep {
+            state_dir: &self.state_dir,
+        };
         let mut registry: std::collections::HashMap<&str, &dyn SagaStep<()>> =
             std::collections::HashMap::new();
         registry.insert(s_confirm.name(), &s_confirm);
         registry.insert(s_reboot.name(), &s_reboot);
         registry.insert(s_shutdown.name(), &s_shutdown);
+        registry.insert(s_sysctls.name(), &s_sysctls);
+        registry.insert(s_ifaces.name(), &s_ifaces);
+        registry.insert(s_wg.name(), &s_wg);
+        registry.insert(s_vols.name(), &s_vols);
+        registry.insert(s_policy.name(), &s_policy);
+        registry.insert(s_persist.name(), &s_persist);
         let mut ctx = ();
         self.saga_runner
             .recover_incomplete_report(&registry, &mut ctx)
@@ -524,7 +581,9 @@ impl NodeState {
         backends: BackendEndpoints,
     ) -> Result<Self, quatiara::policy::PolicyError> {
         let trust_domain = trust_domain.into();
-        let evaluator = PolicyEvaluator::for_trust_domain(&trust_domain)?;
+        let evaluator = Arc::new(RwLock::new(Arc::new(PolicyEvaluator::for_trust_domain(
+            &trust_domain,
+        )?)));
         let system_cotes = ["arond", "oquenad", "ocad", "pisand", "maiand", "pisasud"]
             .into_iter()
             .map(|name| SystemCotisStatus {
@@ -552,6 +611,9 @@ impl NodeState {
             boot_confirmed: AtomicBool::new(false),
             saga_runner,
             evaluator,
+            state_dir: PathBuf::from(crate::reset::DEFAULT_STATE_DIR),
+            policy_trust_anchors: crate::node_config::PolicyTrustAnchors::default(),
+            active_policy_revision: AtomicU64::new(0),
             started_at: Instant::now(),
             system_cotes,
             telemetry_mode,
@@ -600,8 +662,9 @@ impl NodeState {
         ext: &tonic::Extensions,
         action: Action,
     ) -> Result<crate::tls::PeerIdentity, Status> {
+        let evaluator = self.active_evaluator();
         authorize_request_with_context(
-            &self.evaluator,
+            &evaluator,
             ext,
             action,
             &self.node_target(),
@@ -899,29 +962,46 @@ impl NodeService for OquenadNodeService {
 
     async fn diff_node_config(
         &self,
-        _request: Request<DiffNodeConfigRequest>,
+        request: Request<DiffNodeConfigRequest>,
     ) -> Result<Response<DiffNodeConfigResponse>, Status> {
-        Err(Status::unimplemented(
-            "DiffNodeConfig is not yet implemented",
-        ))
+        self.state
+            .authorize_node(request.extensions(), Action::NodeRead)?;
+        let resp = crate::node_config::diff_node_config(&self.state, request.into_inner()).await?;
+        Ok(Response::new(resp))
     }
 
     async fn apply_node_config(
         &self,
-        _request: Request<ApplyNodeConfigRequest>,
+        request: Request<ApplyNodeConfigRequest>,
     ) -> Result<Response<ApplyNodeConfigResponse>, Status> {
-        Err(Status::unimplemented(
-            "ApplyNodeConfig is not yet implemented",
-        ))
+        self.state
+            .authorize_node(request.extensions(), Action::NodeConfigApply)?;
+        if request
+            .get_ref()
+            .desired
+            .as_ref()
+            .and_then(|d| d.policy_bundle.as_ref())
+            .is_some()
+        {
+            self.state
+                .authorize_node(request.extensions(), Action::PolicyBundleInstall)?;
+        }
+        let (meta, ext, req) = request.into_parts();
+        let _ = meta;
+        let resp = crate::node_config::apply_node_config(&self.state, &ext, req).await?;
+        Ok(Response::new(resp))
     }
 
     async fn install_policy_bundle(
         &self,
-        _request: Request<InstallPolicyBundleRequest>,
+        request: Request<InstallPolicyBundleRequest>,
     ) -> Result<Response<InstallPolicyBundleResponse>, Status> {
-        Err(Status::unimplemented(
-            "InstallPolicyBundle is not yet implemented",
-        ))
+        self.state
+            .authorize_node(request.extensions(), Action::PolicyBundleInstall)?;
+        let (meta, ext, req) = request.into_parts();
+        let _ = meta;
+        let resp = crate::node_config::install_policy_bundle(&self.state, &ext, req).await?;
+        Ok(Response::new(resp))
     }
 
     async fn reset_node(

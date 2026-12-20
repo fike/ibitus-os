@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 pub const DEFAULT_TLS_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 use crate::backend::BackendEndpoints;
+use crate::node_config::PolicyTrustAnchors;
 use crate::server::{OquenadHandle, serve_tcp, serve_uds};
 use crate::service::{NodeState, TelemetryMode};
 use crate::tls::{ReloadableTlsHandles, build_mtls_server_config_reloadable, load_certified_key};
@@ -59,6 +60,14 @@ pub struct OquenadArgs {
     /// Path to persistent `tecus` JSONL WAL file.
     #[arg(long, default_value = "/var/lib/ibitus/tecus/oquenad.jsonl")]
     pub wal_path: PathBuf,
+
+    /// Persistent node state directory root (default `/var/lib/ibitus`).
+    #[arg(long, default_value = "/var/lib/ibitus")]
+    pub state_dir: PathBuf,
+
+    /// Optional JSON keyring file mapping `key_id` to Ed25519 verifying keys for policy bundles.
+    #[arg(long)]
+    pub policy_trust_anchors: Option<PathBuf>,
 
     /// Optional `pisasud` UDS backend socket.
     #[arg(long)]
@@ -235,16 +244,21 @@ async fn start_listeners(
         power_request_path: args.power_request_path.clone(),
         allow_host_reboot: args.allow_host_reboot,
     };
-    let state = Arc::new(
-        NodeState::with_backends(
-            &args.node_id,
-            &args.trust_domain,
-            runner,
-            TelemetryMode::Live,
-            backends,
-        )
-        .map_err(|e| e.to_string())?,
-    );
+    let mut node_state = NodeState::with_backends(
+        &args.node_id,
+        &args.trust_domain,
+        runner,
+        TelemetryMode::Live,
+        backends,
+    )
+    .map_err(|e| e.to_string())?
+    .with_state_dir(&args.state_dir);
+
+    if let Some(anchors_path) = &args.policy_trust_anchors {
+        let anchors = PolicyTrustAnchors::load_from_path(anchors_path)?;
+        node_state = node_state.with_policy_trust_anchors(anchors);
+    }
+    let state = Arc::new(node_state);
     match state.recover_incomplete_sagas() {
         Ok(report) => {
             if !report.recovered.is_empty() || !report.failed.is_empty() {
@@ -257,6 +271,20 @@ async fn start_listeners(
         }
         Err(err) => {
             tracing::warn!(error = %err, "oquenad startup tecus saga recovery failed");
+        }
+    }
+    match state.reload_persisted_policy_bundle() {
+        Ok(true) => {
+            tracing::info!(
+                revision = state
+                    .active_policy_revision
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                "reloaded persisted Cedar policy bundle on startup"
+            );
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "failed reloading persisted Cedar policy bundle on startup; keeping baseline policy");
         }
     }
 
@@ -454,6 +482,28 @@ mod tests {
         ])
         .unwrap();
         assert!(default_args.require_pq);
+        assert_eq!(default_args.state_dir, PathBuf::from("/var/lib/ibitus"));
+        assert!(default_args.policy_trust_anchors.is_none());
+
+        let with_policy = OquenadArgs::try_parse_from([
+            "oquenad",
+            "--ca-cert",
+            "/tmp/ca.pem",
+            "--server-cert",
+            "/tmp/srv.pem",
+            "--server-key",
+            "/tmp/srv.key",
+            "--state-dir",
+            "/tmp/state",
+            "--policy-trust-anchors",
+            "/tmp/anchors.json",
+        ])
+        .unwrap();
+        assert_eq!(with_policy.state_dir, PathBuf::from("/tmp/state"));
+        assert_eq!(
+            with_policy.policy_trust_anchors,
+            Some(PathBuf::from("/tmp/anchors.json"))
+        );
 
         let bare_flag = OquenadArgs::try_parse_from([
             "oquenad",
