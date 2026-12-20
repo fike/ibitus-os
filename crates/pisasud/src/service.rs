@@ -17,7 +17,7 @@ use quatiara::v0::{
     ListVolumesRequest, ListVolumesResponse, MountSysextRequest, MountSysextResponse,
     PruneImagesRequest, PruneImagesResponse, PullImageRequest, PullImageResponse,
     RollbackUpdateRequest, RollbackUpdateResponse, SlotId, SlotMetadata, StageUpdateRequest,
-    StageUpdateResponse, UnmountSysextRequest, UnmountSysextResponse, VolumeRecord,
+    StageUpdateResponse, SysextRecord, UnmountSysextRequest, UnmountSysextResponse, VolumeRecord,
 };
 use tecus::SagaStep;
 use tonic::{Request, Response, Status};
@@ -259,10 +259,24 @@ impl PisasuService for PisasudUpdateService {
             .slots
             .lock()
             .map_err(|e| Status::internal(e.to_string()))?;
+        let esp_dir = &self.state.ota_config.slot_targets.esp_linux_dir;
+        let slots = guard
+            .slots
+            .iter()
+            .map(|entry| {
+                let mut meta = SlotMetadata::from(entry);
+                if let Some((left, _done)) =
+                    crate::ota::inspect_esp_boot_attempts(esp_dir, entry.slot)
+                {
+                    meta.boot_attempts_remaining = left;
+                }
+                meta
+            })
+            .collect();
         Ok(Response::new(GetSlotStatusResponse {
             active_slot: guard.active_slot,
             boot_confirmed: guard.boot_confirmed,
-            slots: guard.slots.iter().map(SlotMetadata::from).collect(),
+            slots,
         }))
     }
 
@@ -295,7 +309,50 @@ impl PisasuService for PisasudUpdateService {
         }
 
         let verity = req.expected_verity_root_hash;
-        let version = req.tuf_target;
+        let mut version = req.tuf_target.clone();
+        if (req.tuf_target.starts_with("file://")
+            || req.tuf_target.starts_with("https://")
+            || req.tuf_target.starts_with("http://"))
+            && !req.dry_run
+        {
+            let anchors_path = self
+                .state
+                .ota_config
+                .trust_anchors_path
+                .as_ref()
+                .ok_or_else(|| {
+                    Status::failed_precondition(
+                        "OTA trust_anchors_path not configured (fail-closed)",
+                    )
+                })?;
+            let anchors =
+                crate::ota::load_ota_trust_anchors(anchors_path).map_err(map_state_err)?;
+            let raw_manifest = crate::ota::fetch_ota_uri_bytes(
+                &req.tuf_target,
+                self.state.ota_config.allowed_file_root.as_deref(),
+                u64::try_from(crate::ota::MAX_OTA_MANIFEST_BYTES).unwrap_or(262_144),
+                &self.state.http_client,
+            )
+            .await
+            .map_err(map_state_err)?;
+            let signed: crate::ota::SignedOtaManifest = serde_json::from_slice(&raw_manifest)
+                .map_err(|e| Status::invalid_argument(format!("invalid OTA manifest JSON: {e}")))?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            crate::ota::verify_signed_ota_manifest(&signed, &anchors, &verity, now_ms)
+                .map_err(map_state_err)?;
+            crate::ota::stage_ota_bundle_to_slot(
+                inactive_slot,
+                &signed.manifest,
+                &self.state.ota_config,
+                &self.state.http_client,
+            )
+            .await
+            .map_err(map_state_err)?;
+            version = signed.manifest.target_version;
+        }
         let st = Arc::clone(&self.state);
         let outcome = self
             .state
@@ -564,6 +621,10 @@ impl PisasuService for PisasudUpdateService {
             .lock()
             .map_err(|e| Status::internal(e.to_string()))?
             .active_slot;
+        let _ = crate::ota::confirm_slot_uki_healthy(
+            &self.state.ota_config.slot_targets.esp_linux_dir,
+            active,
+        );
 
         Ok(Response::new(ConfirmBootHealthResponse {
             confirmed_slot: active,
@@ -597,23 +658,151 @@ impl PisasuService for PisasudUpdateService {
         &self,
         _request: Request<ListSysextsRequest>,
     ) -> Result<Response<ListSysextsResponse>, Status> {
-        Err(Status::unimplemented("ListSysexts is not yet implemented"))
+        let st = Arc::clone(&self.state);
+        let items = run_storage_blocking(move || st.list_sysexts()).await?;
+        let sysexts = items
+            .into_iter()
+            .map(|e| SysextRecord {
+                name: e.name,
+                version: e.version,
+                verity_root_hash: e.verity_root_hash,
+                mount_path: e.mount_path,
+                verified: e.verified,
+                mounted: e.mounted,
+            })
+            .collect();
+        Ok(Response::new(ListSysextsResponse { sysexts }))
     }
 
     async fn mount_sysext(
         &self,
-        _request: Request<MountSysextRequest>,
+        request: Request<MountSysextRequest>,
     ) -> Result<Response<MountSysextResponse>, Status> {
-        Err(Status::unimplemented("MountSysext is not yet implemented"))
+        let req = request.into_inner();
+        let st_step = Arc::clone(&self.state);
+        let name = req.name;
+        let image_path = PathBuf::from(req.image_path);
+        let verity_hash = req.expected_verity_root_hash;
+        let signature = req.signature;
+        let outcome = self
+            .state
+            .saga_runner
+            .execute_blocking(move |runner| {
+                struct MountSysextStep {
+                    state: Arc<PisasuState>,
+                    name: String,
+                    image_path: PathBuf,
+                    verity_hash: String,
+                    signature: Vec<u8>,
+                }
+                impl SagaStep<Option<crate::sysext::SysextEntry>> for MountSysextStep {
+                    fn name(&self) -> &'static str {
+                        "mount_verified_sysext"
+                    }
+                    fn execute(
+                        &self,
+                        out: &mut Option<crate::sysext::SysextEntry>,
+                    ) -> Result<(), String> {
+                        let entry = self
+                            .state
+                            .mount_sysext_verified(
+                                &self.name,
+                                &self.image_path,
+                                &self.verity_hash,
+                                &self.signature,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        *out = Some(entry);
+                        Ok(())
+                    }
+                    fn compensate(
+                        &self,
+                        out: &mut Option<crate::sysext::SysextEntry>,
+                    ) -> Result<(), String> {
+                        if let Some(entry) = out.take() {
+                            let _ = self.state.unmount_sysext_entry(&entry.name);
+                        }
+                        Ok(())
+                    }
+                }
+                let step = MountSysextStep {
+                    state: st_step,
+                    name,
+                    image_path,
+                    verity_hash,
+                    signature,
+                };
+                let mut ctx = None;
+                let res = runner.execute("mount_sysext", &[&step], &mut ctx)?;
+                Ok::<_, tecus::SagaError>((res, ctx))
+            })
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let (saga_outcome, mounted_entry) = outcome;
+        if let Some(cause) = saga_outcome.failure_cause {
+            return Err(Status::failed_precondition(cause));
+        }
+        let sysext = mounted_entry.map(|e| SysextRecord {
+            name: e.name,
+            version: e.version,
+            verity_root_hash: e.verity_root_hash,
+            mount_path: e.mount_path,
+            verified: e.verified,
+            mounted: e.mounted,
+        });
+        Ok(Response::new(MountSysextResponse {
+            sysext,
+            saga_id: saga_outcome.saga_id.to_string(),
+        }))
     }
 
     async fn unmount_sysext(
         &self,
-        _request: Request<UnmountSysextRequest>,
+        request: Request<UnmountSysextRequest>,
     ) -> Result<Response<UnmountSysextResponse>, Status> {
-        Err(Status::unimplemented(
-            "UnmountSysext is not yet implemented",
-        ))
+        let name = request.into_inner().name;
+        let st_step = Arc::clone(&self.state);
+        let outcome = self
+            .state
+            .saga_runner
+            .execute_blocking(move |runner| {
+                struct UnmountSysextStep {
+                    state: Arc<PisasuState>,
+                    name: String,
+                }
+                impl SagaStep<bool> for UnmountSysextStep {
+                    fn name(&self) -> &'static str {
+                        "unmount_sysext"
+                    }
+                    fn execute(&self, done: &mut bool) -> Result<(), String> {
+                        *done = self
+                            .state
+                            .unmount_sysext_entry(&self.name)
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
+                    }
+                    fn compensate(&self, _done: &mut bool) -> Result<(), String> {
+                        Ok(())
+                    }
+                }
+                let step = UnmountSysextStep {
+                    state: st_step,
+                    name,
+                };
+                let mut ctx = false;
+                let res = runner.execute("unmount_sysext", &[&step], &mut ctx)?;
+                Ok::<_, tecus::SagaError>((res, ctx))
+            })
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let (saga_outcome, unmounted) = outcome;
+        if let Some(cause) = saga_outcome.failure_cause {
+            return Err(Status::failed_precondition(cause));
+        }
+        Ok(Response::new(UnmountSysextResponse {
+            unmounted,
+            saga_id: saga_outcome.saga_id.to_string(),
+        }))
     }
 }
 
@@ -642,11 +831,42 @@ impl StorageService for PisasudStorageService {
         request: Request<PullImageRequest>,
     ) -> Result<Response<PullImageResponse>, Status> {
         let req = request.into_inner();
-        let st = Arc::clone(&self.state);
-        let entry = run_storage_blocking(move || {
-            st.pull_image(&req.image_ref, &req.expected_digest_sha256)
-        })
-        .await?;
+        let entry = if crate::oci::looks_like_remote_registry(&req.image_ref) {
+            let oci_ref = crate::oci::parse_oci_reference(&req.image_ref).map_err(map_state_err)?;
+            let pulled = crate::oci::pull_oci_distribution_v2(
+                &oci_ref,
+                &req.expected_digest_sha256,
+                req.cosign_policy.as_ref(),
+                &self.state.state_dir.join("images/blobs"),
+                &self.state.http_client,
+            )
+            .await
+            .map_err(map_state_err)?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let record = crate::state::ImageEntry {
+                image_ref: req.image_ref,
+                digest_sha256: pulled.digest_sha256,
+                size_bytes: pulled.total_bytes,
+                pulled_unix_ms: now_ms,
+                signature_verified: pulled.signature_verified,
+                verified_signer: pulled.verified_signer,
+            };
+            let st = Arc::clone(&self.state);
+            run_storage_blocking(move || st.record_pulled_image(record)).await?
+        } else {
+            let st = Arc::clone(&self.state);
+            run_storage_blocking(move || {
+                st.pull_image_with_policy(
+                    &req.image_ref,
+                    &req.expected_digest_sha256,
+                    req.cosign_policy.as_ref(),
+                )
+            })
+            .await?
+        };
         Ok(Response::new(PullImageResponse {
             image: Some(ImageRecord::from(&entry)),
         }))

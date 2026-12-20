@@ -1371,25 +1371,50 @@ impl PisasuService for OquenadPisasuService {
 
     async fn list_sysexts(
         &self,
-        _request: Request<ListSysextsRequest>,
+        request: Request<ListSysextsRequest>,
     ) -> Result<Response<ListSysextsResponse>, Status> {
-        Err(Status::unimplemented("ListSysexts is not yet implemented"))
+        self.state
+            .authorize_node(request.extensions(), Action::PisasuRead)?;
+        let ch = self
+            .state
+            .backend_pool
+            .channel(&self.state.backends.pisasud, "pisasud")?;
+        PisasuServiceClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .list_sysexts(request.into_inner())
+            .await
     }
 
     async fn mount_sysext(
         &self,
-        _request: Request<MountSysextRequest>,
+        request: Request<MountSysextRequest>,
     ) -> Result<Response<MountSysextResponse>, Status> {
-        Err(Status::unimplemented("MountSysext is not yet implemented"))
+        self.state
+            .authorize_node(request.extensions(), Action::PisasuSysextManage)?;
+        let ch = self
+            .state
+            .backend_pool
+            .channel(&self.state.backends.pisasud, "pisasud")?;
+        PisasuServiceClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .mount_sysext(request.into_inner())
+            .await
     }
 
     async fn unmount_sysext(
         &self,
-        _request: Request<UnmountSysextRequest>,
+        request: Request<UnmountSysextRequest>,
     ) -> Result<Response<UnmountSysextResponse>, Status> {
-        Err(Status::unimplemented(
-            "UnmountSysext is not yet implemented",
-        ))
+        self.state
+            .authorize_node(request.extensions(), Action::PisasuSysextManage)?;
+        let ch = self
+            .state
+            .backend_pool
+            .channel(&self.state.backends.pisasud, "pisasud")?;
+        PisasuServiceClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .unmount_sysext(request.into_inner())
+            .await
     }
 }
 

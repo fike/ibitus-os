@@ -379,19 +379,46 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     .unwrap();
 
     let pisasu_uds = dir.path().join("pisasud.sock");
+    let sysext_pkcs8 =
+        aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new())
+            .unwrap();
+    let sysext_kp =
+        aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(sysext_pkcs8.as_ref()).unwrap();
+    let mut sysext_signers = std::collections::BTreeMap::new();
+    sysext_signers.insert(
+        "cli-ext-key".to_owned(),
+        STANDARD.encode(aws_lc_rs::signature::KeyPair::public_key(&sysext_kp).as_ref()),
+    );
+    struct CliMockSysextMounter;
+    impl pisasud::sysext::SysextMounter for CliMockSysextMounter {
+        fn mount_erofs_ro(
+            &self,
+            _image_path: &std::path::Path,
+            mount_path: &std::path::Path,
+        ) -> Result<(), pisasud::state::StateError> {
+            fs::create_dir_all(mount_path)
+                .map_err(|e| pisasud::state::StateError::Io(e.to_string()))
+        }
+        fn unmount(&self, _mount_path: &std::path::Path) -> Result<(), pisasud::state::StateError> {
+            Ok(())
+        }
+    }
+    let mut pisasu_state = PisasuState::open(
+        &state_dir,
+        SagaRunner::new(Arc::new(
+            JsonlSagaStore::open(state_dir.join("tecus/pisasud.jsonl")).unwrap(),
+        )),
+        "0.1.0",
+        &"1".repeat(64),
+    )
+    .unwrap();
+    pisasu_state.sysext_anchors = pisasud::ota::OtaTrustAnchors {
+        signers: sysext_signers,
+    };
+    pisasu_state.sysext_mounter = Arc::new(CliMockSysextMounter);
     let h_pisasu = pisasud::server::serve_uds_with_shutdown(
         UnixListener::bind(&pisasu_uds).unwrap(),
-        Arc::new(
-            PisasuState::open(
-                &state_dir,
-                SagaRunner::new(Arc::new(
-                    JsonlSagaStore::open(state_dir.join("tecus/pisasud.jsonl")).unwrap(),
-                )),
-                "0.1.0",
-                &"1".repeat(64),
-            )
-            .unwrap(),
-        ),
+        Arc::new(pisasu_state),
         std::future::pending(),
     );
 
@@ -1328,6 +1355,152 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     );
     follow_task.abort();
     let _ = follow_task.await;
+
+    // Exercise `ibctl pisasu sysext` (list/mount/unmount) and `storage pull-image --cosign-*`.
+    let sysext_empty: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "pisasu", "sysext", "list"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sysext_empty.as_array().unwrap().len(), 0);
+    let sysext_tbl = run(&["pisasu", "sysext", "list"]).await.unwrap();
+    assert!(sysext_tbl.contains("NAME"));
+    assert!(!sysext_tbl.contains('\t'));
+
+    let mut cli_erofs = vec![0x01u8; 4_096];
+    cli_erofs[pisasud::sysext::EROFS_SUPER_OFFSET..pisasud::sysext::EROFS_SUPER_OFFSET + 4]
+        .copy_from_slice(&pisasud::sysext::EROFS_SUPER_MAGIC_LE);
+    let cli_sysext_img = dir.path().join("cli-ext.erofs");
+    fs::write(&cli_sysext_img, &cli_erofs).unwrap();
+    let cli_sysext_verity = "e".repeat(64);
+    let cli_sysext_digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &cli_erofs);
+    let cli_sysext_msg = pisasud::sysext::canonical_sysext_signing_message(
+        "cli-ext",
+        &cli_sysext_verity,
+        cli_sysext_digest.as_ref(),
+    );
+    let cli_sysext_sig_path = dir.path().join("cli-ext.sig");
+    fs::write(
+        &cli_sysext_sig_path,
+        sysext_kp.sign(&cli_sysext_msg).as_ref(),
+    )
+    .unwrap();
+
+    let mounted_ext: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "pisasu",
+            "sysext",
+            "mount",
+            "--name",
+            "cli-ext",
+            "--image",
+            cli_sysext_img.to_str().unwrap(),
+            "--verity-hash",
+            &cli_sysext_verity,
+            "--signature",
+            cli_sysext_sig_path.to_str().unwrap(),
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mounted_ext["verified"], true);
+    assert_eq!(mounted_ext["mounted"], true);
+
+    let sysext_one: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "pisasu", "sysext", "list"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sysext_one.as_array().unwrap().len(), 1);
+    assert_eq!(sysext_one[0]["name"], "cli-ext");
+
+    let unmounted_ext: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output", "json", "pisasu", "sysext", "unmount", "--name", "cli-ext",
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unmounted_ext["unmounted"], true);
+
+    let cosign_art = state_dir.join("images/signed.img");
+    fs::write(&cosign_art, b"signed-local-artifact").unwrap();
+    let cosign_digest = format!(
+        "sha256:{}",
+        pisasud::ota::sha256_hex_lower(b"signed-local-artifact")
+    );
+    let cosign_kp = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cosign_pub_path = dir.path().join("cosign.pub.pem");
+    fs::write(&cosign_pub_path, cosign_kp.public_key_pem()).unwrap();
+    assert!(
+        run(&[
+            "--output",
+            "json",
+            "storage",
+            "pull-image",
+            "--image-ref",
+            &format!("file://{}", cosign_art.display()),
+            "--digest",
+            &cosign_digest,
+            "--cosign-required",
+            "--cosign-pubkey",
+            cosign_pub_path.to_str().unwrap(),
+        ])
+        .await
+        .is_err()
+    );
+    let simple_signing = serde_json::to_vec(&serde_json::json!({
+        "critical": {
+            "identity": { "docker-reference": "local/signed" },
+            "image": { "docker-manifest-digest": cosign_digest },
+            "type": "cosign container image signature"
+        }
+    }))
+    .unwrap();
+    let cosign_sig = rcgen::SigningKey::sign(&cosign_kp, &simple_signing).unwrap();
+    let sidecar_path = PathBuf::from(format!("{}.cosign.json", cosign_art.display()));
+    fs::write(
+        &sidecar_path,
+        serde_json::to_vec(&pisasud::oci::CosignSignatureBundle {
+            payload_json: simple_signing,
+            signature_b64: STANDARD.encode(cosign_sig),
+            cert_pem: None,
+            rekor_bundle_json: None,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let pulled_signed: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "storage",
+            "pull-image",
+            "--image-ref",
+            &format!("file://{}", cosign_art.display()),
+            "--digest",
+            &cosign_digest,
+            "--cosign-required",
+            "--cosign-pubkey",
+            cosign_pub_path.to_str().unwrap(),
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pulled_signed["signature_verified"], true);
+    assert!(
+        pulled_signed["verified_signer"]
+            .as_str()
+            .unwrap()
+            .starts_with("key:sha256:")
+    );
 
     // Exercise both `ibctl node reset` and top-level `ibctl reset` alias parsing.
     let top_alias = IbctlCli::try_parse_from([

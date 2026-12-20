@@ -438,6 +438,98 @@ pub(super) async fn exec_pisasu(
                 )
             })
         }
+        PisasuSubcommand::Sysext(sysext_args) => match sysext_args.command {
+            super::SysextSubcommand::List => {
+                let r = client.list_sysexts().await?;
+                let items: Vec<serde_json::Value> = r
+                    .sysexts
+                    .iter()
+                    .map(|e| {
+                        serde_json::json!({
+                            "name": e.name,
+                            "version": e.version,
+                            "verity_root_hash": e.verity_root_hash,
+                            "mount_path": e.mount_path,
+                            "verified": e.verified,
+                            "mounted": e.mounted,
+                        })
+                    })
+                    .collect();
+                format_output(out, &items, || {
+                    let rows: Vec<Vec<String>> = r
+                        .sysexts
+                        .iter()
+                        .map(|e| {
+                            vec![
+                                e.name.clone(),
+                                e.version.clone(),
+                                e.verified.to_string(),
+                                e.mounted.to_string(),
+                                e.mount_path.clone(),
+                            ]
+                        })
+                        .collect();
+                    render_table(
+                        &["NAME", "VERSION", "VERIFIED", "MOUNTED", "MOUNT_PATH"],
+                        &rows,
+                    )
+                })
+            }
+            super::SysextSubcommand::Mount {
+                name,
+                image,
+                verity_hash,
+                signature,
+            } => {
+                let sig_bytes = std::fs::read(&signature).map_err(|e| {
+                    IbctlError::InvalidArgument(format!(
+                        "read sysext signature '{}': {e}",
+                        signature.display()
+                    ))
+                })?;
+                let r = client
+                    .mount_sysext(quatiara::v0::MountSysextRequest {
+                        name,
+                        image_path: image,
+                        expected_verity_root_hash: verity_hash,
+                        signature: sig_bytes,
+                    })
+                    .await?;
+                let ext = r.sysext.unwrap_or_default();
+                let view = serde_json::json!({
+                    "name": ext.name,
+                    "verified": ext.verified,
+                    "mounted": ext.mounted,
+                    "mount_path": ext.mount_path,
+                    "saga_id": r.saga_id,
+                });
+                format_output(out, &view, || {
+                    render_table(
+                        &["NAME", "VERIFIED", "MOUNTED", "SAGA_ID"],
+                        &[vec![
+                            ext.name,
+                            ext.verified.to_string(),
+                            ext.mounted.to_string(),
+                            r.saga_id,
+                        ]],
+                    )
+                })
+            }
+            super::SysextSubcommand::Unmount { name } => {
+                let r = client.unmount_sysext(name.clone()).await?;
+                let view = serde_json::json!({
+                    "name": name,
+                    "unmounted": r.unmounted,
+                    "saga_id": r.saga_id,
+                });
+                format_output(out, &view, || {
+                    render_table(
+                        &["NAME", "UNMOUNTED", "SAGA_ID"],
+                        &[vec![name, r.unmounted.to_string(), r.saga_id]],
+                    )
+                })
+            }
+        },
     }
 }
 
