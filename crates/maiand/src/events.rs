@@ -1,0 +1,860 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Unified `EventHub` and bounded source pollers backing `InspectService.WatchEvents` (`maiand`).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use ibitus_cotis_rt::now_unix_ms;
+use quatiara::v0::{NodeEvent, NodeEventKind};
+use rustix::fs::{Mode, OFlags, open};
+use serde::Deserialize;
+use tokio::sync::broadcast;
+
+use crate::hardware::{NvmeProbe, read_edac_health, read_nvme_health, read_thermal_zones};
+use crate::kmsg::MAX_AUDIT_READ_BYTES;
+use crate::pstore::collect_pstore_crashes;
+use crate::service::MaiandConfig;
+
+/// Maximum historical `NodeEvent` entries retained in memory for `WatchEvents(tail_events)`.
+pub const MAX_WATCH_RING_EVENTS: usize = 1024;
+
+const MAX_STATUS_JSON_BYTES: u64 = 64 * 1024;
+const MAX_AUDIT_REMAINDER_BYTES: usize = 64 * 1024;
+const MIN_POLL_DEBOUNCE: Duration = Duration::from_millis(25);
+
+/// Thread-safe event hub combining a bounded ring buffer (`MAX_WATCH_RING_EVENTS`) and a
+/// `tokio::sync::broadcast` channel with monotonic sequence numbers.
+pub struct EventHub {
+    tx: broadcast::Sender<NodeEvent>,
+    ring: Mutex<VecDeque<NodeEvent>>,
+    next_seq: AtomicU64,
+}
+
+impl Default for EventHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventHub {
+    /// Creates an empty `EventHub` starting sequence numbers at `1`.
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(MAX_WATCH_RING_EVENTS);
+        Self {
+            tx,
+            ring: Mutex::new(VecDeque::with_capacity(64)),
+            next_seq: AtomicU64::new(1),
+        }
+    }
+
+    /// Emits a structured [`NodeEvent`] into the bounded ring buffer and live subscribers.
+    pub fn emit(
+        &self,
+        kind: NodeEventKind,
+        severity: &str,
+        cotis_id: &str,
+        summary: impl Into<String>,
+        attributes: HashMap<String, String>,
+        timestamp_unix_ms: Option<u64>,
+    ) -> NodeEvent {
+        let mut ring = match self.ring.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let sequence = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let event = NodeEvent {
+            sequence,
+            timestamp_unix_ms: timestamp_unix_ms.unwrap_or_else(now_unix_ms),
+            kind: kind as i32,
+            severity: severity.to_owned(),
+            cotis_id: cotis_id.to_owned(),
+            summary: summary.into(),
+            attributes,
+        };
+        if ring.len() >= MAX_WATCH_RING_EVENTS {
+            ring.pop_front();
+        }
+        ring.push_back(event.clone());
+        let _ = self.tx.send(event.clone());
+        event
+    }
+
+    /// Atomically snapshots the bounded ring buffer and subscribes to live subsequent events
+    /// without missing or duplicating sequence numbers.
+    #[must_use]
+    pub fn subscribe(&self) -> (Vec<NodeEvent>, broadcast::Receiver<NodeEvent>) {
+        let ring = match self.ring.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let snapshot: Vec<NodeEvent> = ring.iter().cloned().collect();
+        let rx = self.tx.subscribe();
+        (snapshot, rx)
+    }
+}
+
+/// JSON schema written by `arond` to `svid_status_path` (`/run/ibitus/arond-svid-status.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SvidStatusSnapshot {
+    /// Active SPIFFE ID (`spiffe://...`).
+    pub spiffe_id: String,
+    /// Certificate `notAfter` expiration timestamp in Unix milliseconds.
+    pub not_after_unix_ms: u64,
+    /// Timestamp of the most recent successful SVID rotation, if any.
+    #[serde(default)]
+    pub last_rotated_unix_ms: Option<u64>,
+    /// Most recent rotation error message, if renewal failed.
+    #[serde(default)]
+    pub renewal_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct NtpdStatusSnapshot {
+    updated_unix_secs: u64,
+    nts_peers_active: u32,
+    stratum: u8,
+    offset_micros: i64,
+    synchronized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct SlotStateSnapshot {
+    active_slot: i32,
+    #[serde(default)]
+    next_boot_slot: Option<i32>,
+    boot_confirmed: bool,
+    staged_slot: i32,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAuditRecord {
+    timestamp_unix_ms: u64,
+    cotis_id: String,
+    hook: String,
+    action: String,
+    allowed: bool,
+    detail: String,
+}
+
+#[derive(Default)]
+struct PollerInner {
+    audit_initialized: bool,
+    audit_file_id: Option<(u64, u64)>,
+    audit_offset: u64,
+    audit_remainder: String,
+    slots_initialized: bool,
+    last_slots: Option<SlotStateSnapshot>,
+    last_svid_alert: Option<(String, u64, Option<String>)>,
+    last_ntpd_alert: Option<String>,
+    active_hw_alerts: HashSet<String>,
+    last_polled_at: Option<Instant>,
+}
+
+/// Stateful incremental poller ingesting audit logs, `pstore`, A/B slot state, SVID status,
+/// `ntpd-rs` clock status, and hardware health alerts into [`EventHub`].
+#[derive(Default)]
+pub struct EventPoller {
+    inner: Mutex<PollerInner>,
+}
+
+impl EventPoller {
+    /// Creates a new `EventPoller`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Polls all configured sources (throttled by `MIN_POLL_DEBOUNCE` unless `force` is `true`).
+    pub fn poll(
+        &self,
+        cfg: &MaiandConfig,
+        hub: &EventHub,
+        nvme_probe: Option<&dyn NvmeProbe>,
+        force: bool,
+    ) {
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !force
+            && let Some(prev) = inner.last_polled_at
+            && prev.elapsed() < MIN_POLL_DEBOUNCE
+        {
+            return;
+        }
+        inner.last_polled_at = Some(Instant::now());
+
+        poll_audit_log(&mut inner, &cfg.audit_log_path, hub);
+        poll_pstore(cfg, hub);
+        poll_slots(&mut inner, &cfg.slots_path, hub);
+        poll_svid_status(
+            &mut inner,
+            &cfg.svid_status_path,
+            cfg.svid_warning_window_ms,
+            hub,
+        );
+        poll_ntpd_status(
+            &mut inner,
+            &cfg.ntpd_status_path,
+            cfg.ntpd_max_staleness_secs,
+            hub,
+        );
+        poll_hardware_alerts(&mut inner, cfg, hub, nvme_probe);
+    }
+}
+
+fn poll_audit_log(inner: &mut PollerInner, audit_path: &Path, hub: &EventHub) {
+    if !inner.audit_initialized {
+        let rotated = Path::new(&format!("{}.1", audit_path.display())).to_path_buf();
+        if let Some((file, _)) = open_regular_nofollow(&rotated) {
+            let mut buf = String::new();
+            let _ = file.take(MAX_AUDIT_READ_BYTES).read_to_string(&mut buf);
+            for line in buf.lines() {
+                emit_audit_line(line, hub);
+            }
+        }
+        if let Some((file, file_id)) = open_regular_nofollow(audit_path) {
+            let mut raw = Vec::new();
+            let _ = file.take(MAX_AUDIT_READ_BYTES).read_to_end(&mut raw);
+            let consumed = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+            let text = String::from_utf8_lossy(&raw);
+            if text.ends_with('\n') {
+                for line in text.lines() {
+                    emit_audit_line(line, hub);
+                }
+            } else if let Some((complete, tail)) = text.rsplit_once('\n') {
+                for line in complete.lines() {
+                    emit_audit_line(line, hub);
+                }
+                if tail.len() <= MAX_AUDIT_REMAINDER_BYTES {
+                    inner.audit_remainder = tail.to_owned();
+                }
+            } else if text.len() <= MAX_AUDIT_REMAINDER_BYTES {
+                inner.audit_remainder = text.into_owned();
+            }
+            inner.audit_file_id = Some(file_id);
+            inner.audit_offset = consumed;
+        }
+        inner.audit_initialized = true;
+        return;
+    }
+
+    let Some((mut file, file_id)) = open_regular_nofollow(audit_path) else {
+        return;
+    };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if inner.audit_file_id != Some(file_id) || file_len < inner.audit_offset {
+        inner.audit_file_id = Some(file_id);
+        inner.audit_offset = 0;
+        inner.audit_remainder.clear();
+    }
+    if file_len == inner.audit_offset {
+        return;
+    }
+    if file.seek(SeekFrom::Start(inner.audit_offset)).is_err() {
+        return;
+    }
+    let mut delta = Vec::new();
+    let Ok(read_bytes) = file.take(MAX_AUDIT_READ_BYTES).read_to_end(&mut delta) else {
+        return;
+    };
+    if read_bytes == 0 {
+        return;
+    }
+    inner.audit_offset = inner
+        .audit_offset
+        .saturating_add(u64::try_from(read_bytes).unwrap_or(u64::MAX));
+    inner
+        .audit_remainder
+        .push_str(&String::from_utf8_lossy(&delta));
+
+    while let Some(pos) = inner.audit_remainder.find('\n') {
+        let line: String = inner.audit_remainder.drain(..=pos).collect();
+        emit_audit_line(&line, hub);
+    }
+    if inner.audit_remainder.len() > MAX_AUDIT_REMAINDER_BYTES {
+        inner.audit_remainder.clear();
+    }
+}
+
+fn emit_audit_line(line: &str, hub: &EventHub) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(rec) = serde_json::from_str::<RawAuditRecord>(trimmed) else {
+        return;
+    };
+    let Some((kind, severity)) = classify_audit_record(&rec) else {
+        return;
+    };
+    let mut attrs = HashMap::new();
+    attrs.insert("hook".to_owned(), rec.hook);
+    attrs.insert("action".to_owned(), rec.action.clone());
+    attrs.insert("allowed".to_owned(), rec.allowed.to_string());
+    let summary = if rec.detail.is_empty() {
+        format!(
+            "{} ({})",
+            rec.action,
+            if rec.allowed { "allowed" } else { "denied" }
+        )
+    } else {
+        rec.detail
+    };
+    let cotis_id = if rec.cotis_id.is_empty() {
+        "host"
+    } else {
+        rec.cotis_id.as_str()
+    };
+    hub.emit(
+        kind,
+        severity,
+        cotis_id,
+        summary,
+        attrs,
+        Some(rec.timestamp_unix_ms),
+    );
+}
+
+fn classify_audit_record(rec: &RawAuditRecord) -> Option<(NodeEventKind, &'static str)> {
+    let action_lower = rec.action.to_ascii_lowercase();
+    let hook_lower = rec.hook.to_ascii_lowercase();
+
+    if !rec.allowed {
+        return Some((NodeEventKind::CedarDenial, "warn"));
+    }
+    if action_lower.contains("policybundle")
+        || action_lower.contains("installpolicy")
+        || hook_lower.contains("policy_update")
+    {
+        return Some((NodeEventKind::PolicyUpdated, "info"));
+    }
+    if action_lower.contains("restart")
+        || action_lower.contains("startcotis")
+        || action_lower.contains("stopcotis")
+        || hook_lower.contains("restart")
+        || hook_lower.contains("lifecycle")
+    {
+        return Some((NodeEventKind::CotisRestart, "info"));
+    }
+    if hook_lower.contains("cedar") {
+        return Some((NodeEventKind::CedarDenial, "warn"));
+    }
+    None
+}
+
+fn poll_pstore(cfg: &MaiandConfig, hub: &EventHub) {
+    match collect_pstore_crashes(
+        &cfg.pstore_dir,
+        &cfg.state_dir,
+        cfg.clear_pstore_after_archive,
+    ) {
+        Ok(entries) => {
+            for entry in entries {
+                let mut attrs = HashMap::new();
+                attrs.insert("entry_name".to_owned(), entry.entry_name.clone());
+                attrs.insert("sha256_digest".to_owned(), entry.sha256_digest);
+                attrs.insert("size_bytes".to_owned(), entry.size_bytes.to_string());
+                hub.emit(
+                    NodeEventKind::CrashDumpCollected,
+                    "warn",
+                    "host",
+                    format!(
+                        "collected pstore crash dump '{}' ({} bytes)",
+                        entry.entry_name, entry.size_bytes
+                    ),
+                    attrs,
+                    Some(entry.collected_unix_ms),
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "pstore crash collection error");
+        }
+    }
+}
+
+fn poll_slots(inner: &mut PollerInner, slots_path: &Path, hub: &EventHub) {
+    let current = read_bounded_json::<SlotStateSnapshot>(slots_path);
+    if !inner.slots_initialized {
+        inner.slots_initialized = true;
+        if let Some(ref snap) = current
+            && (snap.next_boot_slot.is_some() || snap.staged_slot != 0 || !snap.boot_confirmed)
+        {
+            emit_slot_change(snap, hub);
+        }
+        inner.last_slots = current;
+        return;
+    }
+
+    if let Some(snap) = current
+        && inner.last_slots.as_ref() != Some(&snap)
+    {
+        emit_slot_change(&snap, hub);
+        inner.last_slots = Some(snap);
+    }
+}
+
+fn emit_slot_change(snap: &SlotStateSnapshot, hub: &EventHub) {
+    let mut attrs = HashMap::new();
+    attrs.insert("active_slot".to_owned(), snap.active_slot.to_string());
+    attrs.insert("staged_slot".to_owned(), snap.staged_slot.to_string());
+    attrs.insert("boot_confirmed".to_owned(), snap.boot_confirmed.to_string());
+    if let Some(next) = snap.next_boot_slot {
+        attrs.insert("next_boot_slot".to_owned(), next.to_string());
+    }
+    let summary = format!(
+        "A/B slot state updated (active={}, staged={}, next_boot={:?}, boot_confirmed={})",
+        snap.active_slot, snap.staged_slot, snap.next_boot_slot, snap.boot_confirmed
+    );
+    hub.emit(
+        NodeEventKind::SlotChange,
+        "info",
+        "pisasud",
+        summary,
+        attrs,
+        None,
+    );
+}
+
+fn poll_svid_status(
+    inner: &mut PollerInner,
+    svid_path: &Path,
+    warning_window_ms: u64,
+    hub: &EventHub,
+) {
+    let Some(snap) = read_bounded_json::<SvidStatusSnapshot>(svid_path) else {
+        inner.last_svid_alert = None;
+        return;
+    };
+    let now_ms = now_unix_ms();
+    let remaining_ms = snap.not_after_unix_ms.saturating_sub(now_ms);
+    let low_ttl = snap.not_after_unix_ms <= now_ms.saturating_add(warning_window_ms);
+    if !low_ttl && snap.renewal_error.is_none() {
+        inner.last_svid_alert = None;
+        return;
+    }
+
+    let key = (
+        snap.spiffe_id.clone(),
+        snap.not_after_unix_ms,
+        snap.renewal_error.clone(),
+    );
+    if inner.last_svid_alert.as_ref() == Some(&key) {
+        return;
+    }
+    inner.last_svid_alert = Some(key);
+
+    let mut attrs = HashMap::new();
+    attrs.insert("spiffe_id".to_owned(), snap.spiffe_id.clone());
+    attrs.insert(
+        "not_after_unix_ms".to_owned(),
+        snap.not_after_unix_ms.to_string(),
+    );
+    attrs.insert("remaining_ms".to_owned(), remaining_ms.to_string());
+    if let Some(ref err) = snap.renewal_error {
+        attrs.insert("renewal_error".to_owned(), err.clone());
+    }
+
+    let (severity, summary) = match snap.renewal_error {
+        Some(ref err) => (
+            "err",
+            format!("X.509-SVID renewal error for '{}': {err}", snap.spiffe_id),
+        ),
+        None if snap.not_after_unix_ms <= now_ms => (
+            "crit",
+            format!("X.509-SVID '{}' is expired", snap.spiffe_id),
+        ),
+        None => (
+            "warn",
+            format!(
+                "X.509-SVID '{}' expiring in {}s",
+                snap.spiffe_id,
+                remaining_ms / 1000
+            ),
+        ),
+    };
+
+    hub.emit(
+        NodeEventKind::SvidExpiryWarning,
+        severity,
+        "arond",
+        summary,
+        attrs,
+        None,
+    );
+}
+
+fn poll_ntpd_status(
+    inner: &mut PollerInner,
+    ntpd_path: &Path,
+    max_staleness_secs: u64,
+    hub: &EventHub,
+) {
+    let Some(snap) = read_bounded_json::<NtpdStatusSnapshot>(ntpd_path) else {
+        inner.last_ntpd_alert = None;
+        return;
+    };
+    let now_secs = now_unix_ms() / 1000;
+    let stale = snap.updated_unix_secs == 0
+        || now_secs.saturating_sub(snap.updated_unix_secs) > max_staleness_secs;
+    let unsynced = !snap.synchronized
+        || snap.nts_peers_active == 0
+        || snap.stratum == 0
+        || snap.stratum >= 16
+        || snap.offset_micros.saturating_abs() > 500_000;
+
+    if !stale && !unsynced {
+        inner.last_ntpd_alert = None;
+        return;
+    }
+
+    let reason = if stale {
+        format!(
+            "ntpd-rs clock status stale (age={}s > {}s)",
+            now_secs.saturating_sub(snap.updated_unix_secs),
+            max_staleness_secs
+        )
+    } else {
+        format!(
+            "ntpd-rs clock unsynchronized (sync={}, nts_peers={}, stratum={}, offset_us={})",
+            snap.synchronized, snap.nts_peers_active, snap.stratum, snap.offset_micros
+        )
+    };
+    if inner.last_ntpd_alert.as_ref() == Some(&reason) {
+        return;
+    }
+    inner.last_ntpd_alert = Some(reason.clone());
+
+    let mut attrs = HashMap::new();
+    attrs.insert("source".to_owned(), "ntpd-rs".to_owned());
+    attrs.insert("synchronized".to_owned(), snap.synchronized.to_string());
+    attrs.insert(
+        "nts_peers_active".to_owned(),
+        snap.nts_peers_active.to_string(),
+    );
+    attrs.insert("stratum".to_owned(), snap.stratum.to_string());
+    attrs.insert("offset_micros".to_owned(), snap.offset_micros.to_string());
+    hub.emit(
+        NodeEventKind::HardwareAlert,
+        "warn",
+        "ntpd-rs",
+        reason,
+        attrs,
+        None,
+    );
+}
+
+fn poll_hardware_alerts(
+    inner: &mut PollerInner,
+    cfg: &MaiandConfig,
+    hub: &EventHub,
+    nvme_probe: Option<&dyn NvmeProbe>,
+) {
+    let mut next_active = HashSet::new();
+
+    for dev in read_nvme_health(&cfg.sys_root, nvme_probe) {
+        if dev.critical_warning || dev.media_errors > 0 || dev.available_spare_percent <= 10 {
+            let key = format!(
+                "nvme:{}:{}:{}:{}",
+                dev.device_path,
+                dev.critical_warning,
+                dev.media_errors,
+                dev.available_spare_percent
+            );
+            if !inner.active_hw_alerts.contains(&key) {
+                let mut attrs = HashMap::new();
+                attrs.insert("subsystem".to_owned(), "nvme".to_owned());
+                attrs.insert("device_path".to_owned(), dev.device_path.clone());
+                attrs.insert("media_errors".to_owned(), dev.media_errors.to_string());
+                attrs.insert(
+                    "available_spare_percent".to_owned(),
+                    dev.available_spare_percent.to_string(),
+                );
+                attrs.insert(
+                    "critical_warning".to_owned(),
+                    dev.critical_warning.to_string(),
+                );
+                let severity = if dev.critical_warning || dev.media_errors > 0 {
+                    "crit"
+                } else {
+                    "warn"
+                };
+                hub.emit(
+                    NodeEventKind::HardwareAlert,
+                    severity,
+                    "host",
+                    format!(
+                        "NVMe health alert on {} (critical={}, media_errors={}, spare={}%)",
+                        dev.device_path,
+                        dev.critical_warning,
+                        dev.media_errors,
+                        dev.available_spare_percent
+                    ),
+                    attrs,
+                    None,
+                );
+            }
+            next_active.insert(key);
+        }
+    }
+
+    for mc in read_edac_health(&cfg.sys_root) {
+        if mc.uncorrected_errors > 0 {
+            let key = format!("edac:{}:{}", mc.controller_name, mc.uncorrected_errors);
+            if !inner.active_hw_alerts.contains(&key) {
+                let mut attrs = HashMap::new();
+                attrs.insert("subsystem".to_owned(), "edac".to_owned());
+                attrs.insert("controller".to_owned(), mc.controller_name.clone());
+                attrs.insert(
+                    "uncorrected_errors".to_owned(),
+                    mc.uncorrected_errors.to_string(),
+                );
+                attrs.insert(
+                    "corrected_errors".to_owned(),
+                    mc.corrected_errors.to_string(),
+                );
+                hub.emit(
+                    NodeEventKind::HardwareAlert,
+                    "crit",
+                    "host",
+                    format!(
+                        "EDAC uncorrected ECC errors on {} (ue={}, ce={})",
+                        mc.controller_name, mc.uncorrected_errors, mc.corrected_errors
+                    ),
+                    attrs,
+                    None,
+                );
+            }
+            next_active.insert(key);
+        }
+    }
+
+    for zone in read_thermal_zones(&cfg.sys_root) {
+        if zone.critical_trip_millicelsius > 0
+            && zone.temperature_millicelsius >= zone.critical_trip_millicelsius
+        {
+            let key = format!(
+                "thermal:{}:{}",
+                zone.zone_name, zone.temperature_millicelsius
+            );
+            if !inner.active_hw_alerts.contains(&key) {
+                let mut attrs = HashMap::new();
+                attrs.insert("subsystem".to_owned(), "thermal".to_owned());
+                attrs.insert("zone".to_owned(), zone.zone_name.clone());
+                attrs.insert(
+                    "temperature_millicelsius".to_owned(),
+                    zone.temperature_millicelsius.to_string(),
+                );
+                attrs.insert(
+                    "critical_trip_millicelsius".to_owned(),
+                    zone.critical_trip_millicelsius.to_string(),
+                );
+                hub.emit(
+                    NodeEventKind::HardwareAlert,
+                    "crit",
+                    "host",
+                    format!(
+                        "Thermal critical trip exceeded on {} ({} mC >= {} mC)",
+                        zone.zone_name,
+                        zone.temperature_millicelsius,
+                        zone.critical_trip_millicelsius
+                    ),
+                    attrs,
+                    None,
+                );
+            }
+            next_active.insert(key);
+        }
+    }
+
+    inner.active_hw_alerts = next_active;
+}
+
+fn open_regular_nofollow(path: &Path) -> Option<(File, (u64, u64))> {
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = File::from(fd);
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    Some((file, (meta.dev(), meta.ino())))
+}
+
+fn read_bounded_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let (file, _) = open_regular_nofollow(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_STATUS_JSON_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Write;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn poller_ingests_audit_pstore_slots_svid_ntpd_and_hardware_alerts() {
+        let dir = tempdir().unwrap();
+        let audit_log = dir.path().join("audit.jsonl");
+        let pstore_dir = dir.path().join("pstore");
+        let state_dir = dir.path().join("state");
+        let slots_path = dir.path().join("slots.json");
+        let svid_path = dir.path().join("svid.json");
+        let ntpd_path = dir.path().join("ntpd.json");
+        let sys_root = dir.path().join("sys");
+
+        fs::create_dir_all(&pstore_dir).unwrap();
+        fs::create_dir_all(sys_root.join("devices/system/edac/mc/mc0")).unwrap();
+        fs::create_dir_all(sys_root.join("class/thermal/thermal_zone0")).unwrap();
+
+        fs::write(
+            &audit_log,
+            concat!(
+                "{\"timestamp_unix_ms\":10,\"cotis_id\":\"app-01\",\"hook\":\"oquenad.cedar\",\"action\":\"NodeAdmin\",\"allowed\":false,\"detail\":\"denied\"}\n",
+                "{\"timestamp_unix_ms\":11,\"cotis_id\":\"ibitus-node-01\",\"hook\":\"oquenad.policy\",\"action\":\"InstallPolicyBundle\",\"allowed\":true,\"detail\":\"rev=2\"}\n",
+                "{\"timestamp_unix_ms\":12,\"cotis_id\":\"app-01\",\"hook\":\"ocad.lifecycle\",\"action\":\"CotisRestart\",\"allowed\":true,\"detail\":\"restarted\"}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(pstore_dir.join("dmesg-ramoops-0"), "kernel oops\n").unwrap();
+        fs::write(
+            &slots_path,
+            r#"{"active_slot":1,"next_boot_slot":null,"boot_confirmed":true,"staged_slot":0}"#,
+        )
+        .unwrap();
+        fs::write(
+            &svid_path,
+            format!(
+                r#"{{"spiffe_id":"spiffe://ibitus.internal/system/oquenad","not_after_unix_ms":{},"last_rotated_unix_ms":100,"renewal_error":null}}"#,
+                now_unix_ms().saturating_add(60_000)
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &ntpd_path,
+            r#"{"updated_unix_secs":100,"nts_peers_active":0,"stratum":16,"offset_micros":0,"synchronized":false}"#,
+        )
+        .unwrap();
+        fs::write(sys_root.join("devices/system/edac/mc/mc0/ce_count"), "2\n").unwrap();
+        fs::write(sys_root.join("devices/system/edac/mc/mc0/ue_count"), "1\n").unwrap();
+        fs::write(sys_root.join("class/thermal/thermal_zone0/type"), "cpu\n").unwrap();
+        fs::write(
+            sys_root.join("class/thermal/thermal_zone0/temp"),
+            "105000\n",
+        )
+        .unwrap();
+        fs::write(
+            sys_root.join("class/thermal/thermal_zone0/trip_point_0_type"),
+            "critical\n",
+        )
+        .unwrap();
+        fs::write(
+            sys_root.join("class/thermal/thermal_zone0/trip_point_0_temp"),
+            "100000\n",
+        )
+        .unwrap();
+
+        let cfg = MaiandConfig {
+            sys_root,
+            pstore_dir,
+            state_dir,
+            audit_log_path: audit_log.clone(),
+            slots_path: slots_path.clone(),
+            svid_status_path: svid_path,
+            ntpd_status_path: ntpd_path,
+            ..MaiandConfig::default()
+        };
+
+        let hub = EventHub::new();
+        let poller = EventPoller::new();
+        poller.poll(&cfg, &hub, None, true);
+
+        let (snapshot, mut rx) = hub.subscribe();
+        let kinds: Vec<i32> = snapshot.iter().map(|e| e.kind).collect();
+        assert!(kinds.contains(&(NodeEventKind::CedarDenial as i32)));
+        assert!(kinds.contains(&(NodeEventKind::PolicyUpdated as i32)));
+        assert!(kinds.contains(&(NodeEventKind::CotisRestart as i32)));
+        assert!(kinds.contains(&(NodeEventKind::CrashDumpCollected as i32)));
+        assert!(kinds.contains(&(NodeEventKind::SvidExpiryWarning as i32)));
+        assert!(kinds.contains(&(NodeEventKind::HardwareAlert as i32)));
+
+        // Subsequent slot change + appended audit line emit live events.
+        fs::write(
+            &slots_path,
+            r#"{"active_slot":1,"next_boot_slot":2,"boot_confirmed":false,"staged_slot":2}"#,
+        )
+        .unwrap();
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&audit_log)
+            .unwrap();
+        writeln!(
+            f,
+            "{{\"timestamp_unix_ms\":20,\"cotis_id\":\"app-02\",\"hook\":\"oquenad.cedar\",\"action\":\"CotisManage\",\"allowed\":false,\"detail\":\"live-denial\"}}"
+        )
+        .unwrap();
+        drop(f);
+
+        poller.poll(&cfg, &hub, None, true);
+        let mut live_kinds = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            live_kinds.push(ev.kind);
+        }
+        assert!(live_kinds.contains(&(NodeEventKind::SlotChange as i32)));
+        assert!(live_kinds.contains(&(NodeEventKind::CedarDenial as i32)));
+
+        // Rotated audit.jsonl.1, truncation reset, ring eviction (>1024), and recovery paths.
+        let rotated = dir.path().join("audit.jsonl.1");
+        fs::write(
+            &rotated,
+            "{\"timestamp_unix_ms\":1,\"cotis_id\":\"old\",\"hook\":\"cedar\",\"action\":\"NodeRead\",\"allowed\":false,\"detail\":\"rot\"}\n",
+        )
+        .unwrap();
+        fs::write(&audit_log, "{\"timestamp_unix_ms\":30,\"cotis_id\":\"\",\"hook\":\"cedar\",\"action\":\"StartCotis\",\"allowed\":true,\"detail\":\"\"}\n").unwrap();
+        let poller2 = EventPoller::new();
+        let hub2 = EventHub::new();
+        poller2.poll(&cfg, &hub2, None, true);
+        // Truncate audit_log and rewrite smaller payload -> triggers offset reset.
+        fs::write(&audit_log, "{\"timestamp_unix_ms\":31,\"cotis_id\":\"c1\",\"hook\":\"cedar\",\"action\":\"StopCotis\",\"allowed\":true,\"detail\":\"ok\"}\n").unwrap();
+        poller2.poll(&cfg, &hub2, None, true);
+        let (snap2, _) = hub2.subscribe();
+        assert!(
+            snap2
+                .iter()
+                .any(|e| e.kind == NodeEventKind::CotisRestart as i32)
+        );
+
+        // Ring eviction bounds at MAX_WATCH_RING_EVENTS.
+        for i in 0..(MAX_WATCH_RING_EVENTS + 10) {
+            hub2.emit(
+                NodeEventKind::PolicyUpdated,
+                "info",
+                "host",
+                format!("ev-{i}"),
+                HashMap::new(),
+                None,
+            );
+        }
+        let (bounded, _) = hub2.subscribe();
+        assert_eq!(bounded.len(), MAX_WATCH_RING_EVENTS);
+    }
+}

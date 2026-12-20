@@ -855,35 +855,47 @@ impl InspectService for OquenadInspectService {
 
     async fn watch_events(
         &self,
-        _request: Request<WatchEventsRequest>,
+        request: Request<WatchEventsRequest>,
     ) -> Result<Response<Self::WatchEventsStream>, Status> {
-        Err(Status::unimplemented("WatchEvents is not yet implemented"))
+        authz_node(&self.state, request.extensions(), Action::InspectRead)?;
+        let resp = self
+            .client()
+            .await?
+            .watch_events(request.into_inner())
+            .await?;
+        Ok(Response::new(proxy_stream(resp.into_inner())))
     }
 
     async fn get_hardware_health(
         &self,
-        _request: Request<GetHardwareHealthRequest>,
+        request: Request<GetHardwareHealthRequest>,
     ) -> Result<Response<GetHardwareHealthResponse>, Status> {
-        Err(Status::unimplemented(
-            "GetHardwareHealth is not yet implemented",
-        ))
+        authz_node(&self.state, request.extensions(), Action::HardwareRead)?;
+        self.client()
+            .await?
+            .get_hardware_health(request.into_inner())
+            .await
     }
 
     async fn get_telemetry_export_config(
         &self,
-        _request: Request<GetTelemetryExportConfigRequest>,
+        request: Request<GetTelemetryExportConfigRequest>,
     ) -> Result<Response<GetTelemetryExportConfigResponse>, Status> {
-        Err(Status::unimplemented(
-            "GetTelemetryExportConfig is not yet implemented",
-        ))
+        authz_node(&self.state, request.extensions(), Action::InspectRead)?;
+        self.client()
+            .await?
+            .get_telemetry_export_config(request.into_inner())
+            .await
     }
 
     async fn export_metrics_snapshot(
         &self,
-        _request: Request<ExportMetricsSnapshotRequest>,
+        request: Request<ExportMetricsSnapshotRequest>,
     ) -> Result<Response<ExportMetricsSnapshotResponse>, Status> {
-        Err(Status::unimplemented(
-            "ExportMetricsSnapshot is not yet implemented",
-        ))
+        authz_node(&self.state, request.extensions(), Action::InspectRead)?;
+        self.client()
+            .await?
+            .export_metrics_snapshot(request.into_inner())
+            .await
     }
 }

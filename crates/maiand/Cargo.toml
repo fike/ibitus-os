@@ -7,25 +7,31 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "IbitusOS zero-SSH observability System Cotis (/proc, cgroup v2 stats, /dev/kmsg stream, LSM/Cedar audit events, sanitized ustar support bundles)"
+description = "IbitusOS zero-SSH observability System Cotis (/proc, cgroup v2 stats, /dev/kmsg stream, LSM/Cedar audit events, pstore, hardware telemetry, OpenMetrics/OTLP, sanitized ustar support bundles)"
 
 [dependencies]
 aws-lc-rs = { workspace = true }
 clap = { workspace = true }
 ibitus-cotis-rt = { workspace = true }
-quatiara = { workspace = true }
+prost = { workspace = true }
+quatiara = { workspace = true, features = ["policy", "client-transport"] }
 rustix = { workspace = true }
+rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+x509-parser = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 hyper-util = { workspace = true }
+rcgen = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true }
 

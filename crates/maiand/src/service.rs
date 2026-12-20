@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! gRPC `InspectService` implementation backed by live procfs, cgroup v2, `/dev/kmsg`, and audit logs.
+//! gRPC `InspectService` implementation backed by live procfs, cgroup v2, `/dev/kmsg`,
+//! `pstore`, sysfs hardware probes, `EventHub`, and OpenMetrics/OTLP exporters (`maiand`).
 
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ibitus_cotis_rt::{PeerAuthPolicy, PeerCredentials};
+use ibitus_cotis_rt::{PeerAuthPolicy, PeerCredentials, now_unix_ms};
 use quatiara::v0::inspect_service_server::InspectService;
 use quatiara::v0::{
     BundleChunk, ExportMetricsSnapshotRequest, ExportMetricsSnapshotResponse,
@@ -14,31 +15,66 @@ use quatiara::v0::{
     GetHardwareHealthRequest, GetHardwareHealthResponse, GetTelemetryExportConfigRequest,
     GetTelemetryExportConfigResponse, ListProcessesRequest, ListProcessesResponse, LogEntry,
     LsmEvent, NodeEvent, PacketFrame, StartPacketCaptureRequest, StreamKernelLogsRequest,
-    StreamLsmEventsRequest, WatchEventsRequest,
+    StreamLsmEventsRequest, TelemetryFormat, WatchEventsRequest,
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 use crate::bundle::{CHUNK_SIZE_BYTES, UstarArchiveBuilder, sanitize_text, sha256_prefix};
+use crate::events::{EventHub, EventPoller, MAX_WATCH_RING_EVENTS};
+use crate::hardware::{NvmeProbe, collect_hardware_health};
 use crate::kmsg::{KmsgReader, MAX_KMSG_TAIL_LINES, read_audit_events, read_kmsg_tail};
+use crate::metrics::{
+    OPENMETRICS_CONTENT_TYPE, OTLP_PROTOBUF_CONTENT_TYPE, TelemetryExportConfig,
+    collect_metrics_snapshot, encode_openmetrics, encode_otlp_bytes,
+};
 use crate::procfs::{InspectIoError, list_processes, read_cgroup_stats};
+use crate::pstore::read_archived_pstore_dumps;
 
-/// Maximum concurrent `StreamKernelLogs(follow=true)` sessions permitted by `maiand`.
+/// Maximum concurrent `StreamKernelLogs(follow=true)` and `WatchEvents(follow=true)` sessions
+/// permitted by `maiand`.
 pub const MAX_CONCURRENT_FOLLOW_STREAMS: usize = 16;
 
-/// Shared host paths and gateway peer trust settings for `maiand`.
+const DEFAULT_SVID_WARNING_WINDOW_MS: u64 = 3_600_000;
+const DEFAULT_NTPD_MAX_STALENESS_SECS: u64 = 120;
+
+/// Shared host paths, gateway peer trust settings, and telemetry exporter config for `maiand`.
 #[derive(Debug, Clone)]
 pub struct MaiandConfig {
     /// `/proc` root directory.
     pub proc_root: PathBuf,
     /// `/sys/fs/cgroup` root directory.
     pub cgroup_root: PathBuf,
+    /// `/sys` root directory for NVMe, EDAC ECC, and thermal probes.
+    pub sys_root: PathBuf,
+    /// Kernel `pstore` / `ramoops` directory (`/sys/fs/pstore`).
+    pub pstore_dir: PathBuf,
+    /// Persistent state directory storing archived `pstore` crash dumps under `maiand/crashes`.
+    pub state_dir: PathBuf,
+    /// Whether to remove volatile source files from `pstore_dir` after durable archive + `sync_all()`.
+    pub clear_pstore_after_archive: bool,
     /// `/dev/kmsg` path (or synthetic file in tests).
     pub kmsg_path: PathBuf,
     /// Audit JSONL file containing Cedar/isolation denials.
     pub audit_log_path: PathBuf,
+    /// `pisasud` A/B slot state JSON path monitored for `SlotChange` events.
+    pub slots_path: PathBuf,
+    /// `arond` X.509-SVID runtime status JSON path monitored for `SvidExpiryWarning` events.
+    pub svid_status_path: PathBuf,
+    /// Remaining SVID validity threshold in milliseconds triggering `SvidExpiryWarning`.
+    pub svid_warning_window_ms: u64,
+    /// `ntpd-rs` NTS clock status JSON path monitored for clock skew/staleness alerts.
+    pub ntpd_status_path: PathBuf,
+    /// Maximum age in seconds before `ntpd-rs` status is flagged stale.
+    pub ntpd_max_staleness_secs: u64,
+    /// Sovereign node identifier included in metrics and authorization targets.
+    pub node_id: String,
+    /// Node SPIFFE trust domain.
+    pub trust_domain: String,
+    /// Telemetry exporter configuration (OpenMetrics HTTPS scrape and OTLP/gRPC push).
+    pub telemetry: TelemetryExportConfig,
     /// Kernel-verified `SO_PEERCRED` UID(s) trusted to pass `x-ibitus-allow-unsanitized: true`.
     pub trusted_gateway_uids: Vec<u32>,
     /// Optional cgroup v2 path(s) required alongside `trusted_gateway_uids`.
@@ -50,8 +86,20 @@ impl Default for MaiandConfig {
         Self {
             proc_root: PathBuf::from("/proc"),
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+            sys_root: PathBuf::from("/sys"),
+            pstore_dir: PathBuf::from("/sys/fs/pstore"),
+            state_dir: PathBuf::from("/var/lib/ibitus"),
+            clear_pstore_after_archive: true,
             kmsg_path: PathBuf::from("/dev/kmsg"),
             audit_log_path: PathBuf::from("/run/ibitus/audit-events.jsonl"),
+            slots_path: PathBuf::from("/var/lib/ibitus/pisasu/slots.json"),
+            svid_status_path: PathBuf::from("/run/ibitus/arond-svid-status.json"),
+            svid_warning_window_ms: DEFAULT_SVID_WARNING_WINDOW_MS,
+            ntpd_status_path: PathBuf::from("/run/ibitus/ntpd-rs/status.json"),
+            ntpd_max_staleness_secs: DEFAULT_NTPD_MAX_STALENESS_SECS,
+            node_id: "ibitus-node-01".to_owned(),
+            trust_domain: "ibitus.internal".to_owned(),
+            telemetry: TelemetryExportConfig::default(),
             trusted_gateway_uids: vec![rustix::process::geteuid().as_raw()],
             trusted_gateway_cgroups: Vec::new(),
         }
@@ -78,27 +126,95 @@ pub fn peer_authorized_for_unsanitized(
     policy.authorize(creds)
 }
 
+/// Shared runtime state backing `maiand` gRPC handlers, event hub, and telemetry exporters.
+pub struct MaiandState {
+    /// Immutable daemon configuration.
+    pub cfg: Arc<MaiandConfig>,
+    /// Unified `WatchEvents` ring buffer and live broadcast hub.
+    pub events: Arc<EventHub>,
+    /// Incremental source poller feeding `events`.
+    pub poller: Arc<EventPoller>,
+    /// Shared semaphore capping concurrent follow streams.
+    pub follow_slots: Arc<Semaphore>,
+    /// Daemon start instant used for uptime metrics.
+    pub started_at: Instant,
+    /// Optional pluggable NVMe SMART probe.
+    nvme_probe: Option<Arc<dyn NvmeProbe>>,
+}
+
+impl MaiandState {
+    /// Constructs a [`MaiandState`] using `cfg` and `MAX_CONCURRENT_FOLLOW_STREAMS`.
+    #[must_use]
+    pub fn new(cfg: Arc<MaiandConfig>) -> Self {
+        Self::with_follow_limit(cfg, MAX_CONCURRENT_FOLLOW_STREAMS)
+    }
+
+    /// Constructs a [`MaiandState`] with an explicit concurrent follow-stream limit.
+    #[must_use]
+    pub fn with_follow_limit(cfg: Arc<MaiandConfig>, max_follow_streams: usize) -> Self {
+        Self {
+            cfg,
+            events: Arc::new(EventHub::new()),
+            poller: Arc::new(EventPoller::new()),
+            follow_slots: Arc::new(Semaphore::new(max_follow_streams)),
+            started_at: Instant::now(),
+            nvme_probe: None,
+        }
+    }
+
+    /// Attaches a custom [`NvmeProbe`] implementation to this state.
+    #[must_use]
+    pub fn with_nvme_probe(mut self, probe: Arc<dyn NvmeProbe>) -> Self {
+        self.nvme_probe = Some(probe);
+        self
+    }
+
+    /// Runs one synchronous source polling pass (audit logs, `pstore`, slots, SVID, `ntpd-rs`,
+    /// and hardware alerts), emitting any new events into [`Self::events`].
+    pub fn poll_events_once(&self, force: bool) {
+        self.poller
+            .poll(&self.cfg, &self.events, self.nvme_probe.as_deref(), force);
+    }
+
+    /// Returns the optional pluggable NVMe probe reference.
+    #[must_use]
+    pub fn nvme_probe(&self) -> Option<Arc<dyn NvmeProbe>> {
+        self.nvme_probe.clone()
+    }
+}
+
 /// `InspectService` gRPC server handler.
 #[derive(Clone)]
 pub struct MaiandServiceImpl {
-    cfg: Arc<MaiandConfig>,
-    follow_slots: Arc<Semaphore>,
+    state: Arc<MaiandState>,
 }
 
 impl MaiandServiceImpl {
     /// Creates a `MaiandServiceImpl` using `cfg` and `MAX_CONCURRENT_FOLLOW_STREAMS`.
     #[must_use]
     pub fn new(cfg: Arc<MaiandConfig>) -> Self {
-        Self::with_follow_limit(cfg, MAX_CONCURRENT_FOLLOW_STREAMS)
+        Self::from_state(Arc::new(MaiandState::new(cfg)))
     }
 
     /// Creates a `MaiandServiceImpl` with an explicit concurrent follow-stream cap.
     #[must_use]
     pub fn with_follow_limit(cfg: Arc<MaiandConfig>, max_follow_streams: usize) -> Self {
-        Self {
+        Self::from_state(Arc::new(MaiandState::with_follow_limit(
             cfg,
-            follow_slots: Arc::new(Semaphore::new(max_follow_streams)),
-        }
+            max_follow_streams,
+        )))
+    }
+
+    /// Creates a `MaiandServiceImpl` backed by an existing shared [`MaiandState`].
+    #[must_use]
+    pub fn from_state(state: Arc<MaiandState>) -> Self {
+        Self { state }
+    }
+
+    /// Returns the shared [`MaiandState`].
+    #[must_use]
+    pub fn state(&self) -> &Arc<MaiandState> {
+        &self.state
     }
 }
 
@@ -121,7 +237,7 @@ impl InspectService for MaiandServiceImpl {
         request: Request<ListProcessesRequest>,
     ) -> Result<Response<ListProcessesResponse>, Status> {
         let filter = request.into_inner().cotis_id;
-        let proc_root = self.cfg.proc_root.clone();
+        let proc_root = self.state.cfg.proc_root.clone();
         let processes = tokio::task::spawn_blocking(move || list_processes(&proc_root, &filter))
             .await
             .map_err(|e| Status::internal(format!("list_processes task failed: {e}")))?
@@ -134,7 +250,7 @@ impl InspectService for MaiandServiceImpl {
         request: Request<GetCgroupStatsRequest>,
     ) -> Result<Response<GetCgroupStatsResponse>, Status> {
         let cotis_id = request.into_inner().cotis_id;
-        let cgroup_root = self.cfg.cgroup_root.clone();
+        let cgroup_root = self.state.cfg.cgroup_root.clone();
         let stats = tokio::task::spawn_blocking(move || read_cgroup_stats(&cgroup_root, &cotis_id))
             .await
             .map_err(|e| Status::internal(format!("get_cgroup_stats task failed: {e}")))?
@@ -153,7 +269,7 @@ impl InspectService for MaiandServiceImpl {
         let follow = req.follow;
         let follow_permit = if follow {
             Some(
-                Arc::clone(&self.follow_slots)
+                Arc::clone(&self.state.follow_slots)
                     .try_acquire_owned()
                     .map_err(|_| {
                         Status::resource_exhausted(format!(
@@ -165,7 +281,7 @@ impl InspectService for MaiandServiceImpl {
             None
         };
 
-        let kmsg_path = self.cfg.kmsg_path.clone();
+        let kmsg_path = self.state.cfg.kmsg_path.clone();
         let (reader, initial) = tokio::task::spawn_blocking(move || {
             let mut reader = KmsgReader::open(&kmsg_path)?;
             let initial = reader.drain_available(tail)?;
@@ -232,7 +348,7 @@ impl InspectService for MaiandServiceImpl {
         request: Request<StreamLsmEventsRequest>,
     ) -> Result<Response<Self::StreamLsmEventsStream>, Status> {
         let req = request.into_inner();
-        let audit_path = self.cfg.audit_log_path.clone();
+        let audit_path = self.state.cfg.audit_log_path.clone();
         let events = tokio::task::spawn_blocking(move || {
             read_audit_events(&audit_path, &req.cotis_id, req.denied_only)
         })
@@ -271,7 +387,7 @@ impl InspectService for MaiandServiceImpl {
             == Some("true");
         let peer_creds = request.extensions().get::<PeerCredentials>().cloned();
         let allow_unsanitized = if allow_unsanitized_header {
-            if peer_authorized_for_unsanitized(&self.cfg, peer_creds.as_ref()) {
+            if peer_authorized_for_unsanitized(&self.state.cfg, peer_creds.as_ref()) {
                 true
             } else {
                 tracing::warn!(
@@ -288,13 +404,16 @@ impl InspectService for MaiandServiceImpl {
         let req = request.into_inner();
         // Fail closed: redact unless a trusted gateway peer explicitly granted `InspectExportUnsanitized`.
         let sanitize = req.sanitize_secrets || !allow_unsanitized;
-        let cfg = Arc::clone(&self.cfg);
+        let state = Arc::clone(&self.state);
+        let cfg = Arc::clone(&self.state.cfg);
         let cotis_id = req.cotis_id;
 
         let (bundle_id, tar_bytes) = tokio::task::spawn_blocking(move || {
+            state.poll_events_once(false);
             let processes = list_processes(&cfg.proc_root, &cotis_id).map_err(map_io_err)?;
             let kmsg_lines = read_kmsg_tail(&cfg.kmsg_path, 200).unwrap_or_default();
             let lsm_events = read_audit_events(&cfg.audit_log_path, &cotis_id, false);
+            let pstore_dumps = read_archived_pstore_dumps(&cfg.state_dir).unwrap_or_default();
 
             let proc_json = serde_json::to_string_pretty(&SerializableProcesses {
                 count: processes.len(),
@@ -346,6 +465,22 @@ impl InspectService for MaiandServiceImpl {
             archive
                 .add_file("ibitus-bundle/lsm-audit.log", lsm_out.as_bytes())
                 .map_err(Status::internal)?;
+            for (entry_name, raw_dump) in pstore_dumps {
+                let archive_path = format!("ibitus-bundle/pstore/{entry_name}");
+                let dump_payload = if sanitize {
+                    sanitize_text(&String::from_utf8_lossy(&raw_dump)).into_bytes()
+                } else {
+                    raw_dump
+                };
+                if let Err(err) = archive.add_file(&archive_path, &dump_payload) {
+                    tracing::warn!(
+                        entry = %archive_path,
+                        error = %err,
+                        "skipping pstore entry that exceeds support bundle archive limits"
+                    );
+                    break;
+                }
+            }
             let tar_bytes = archive.finish();
             let bundle_id = format!("bundle-{}", sha256_prefix(&tar_bytes));
             Ok::<_, Status>((bundle_id, tar_bytes))
@@ -391,37 +526,191 @@ impl InspectService for MaiandServiceImpl {
 
     async fn watch_events(
         &self,
-        _request: Request<WatchEventsRequest>,
+        request: Request<WatchEventsRequest>,
     ) -> Result<Response<Self::WatchEventsStream>, Status> {
-        Err(Status::unimplemented("WatchEvents is not yet implemented"))
+        let req = request.into_inner();
+        if !req.cotis_id.is_empty() && !is_valid_cotis_filter(&req.cotis_id) {
+            return Err(Status::invalid_argument(format!(
+                "invalid cotis_id filter '{}'",
+                req.cotis_id
+            )));
+        }
+
+        let follow_permit = if req.follow {
+            Some(
+                Arc::clone(&self.state.follow_slots)
+                    .try_acquire_owned()
+                    .map_err(|_| {
+                        Status::resource_exhausted(format!(
+                            "concurrent follow stream limit ({MAX_CONCURRENT_FOLLOW_STREAMS}) reached"
+                        ))
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || state.poll_events_once(true))
+            .await
+            .map_err(|e| Status::internal(format!("watch_events poll failed: {e}")))?;
+
+        let (snapshot, mut rx) = self.state.events.subscribe();
+        let kinds = req.kinds;
+        let cotis_id = req.cotis_id;
+        let tail_limit = usize::try_from(req.tail_events)
+            .unwrap_or(MAX_WATCH_RING_EVENTS)
+            .min(MAX_WATCH_RING_EVENTS);
+
+        let matching_hist: Vec<NodeEvent> = snapshot
+            .into_iter()
+            .filter(|ev| event_matches(ev, &kinds, &cotis_id))
+            .collect();
+        let start_idx = matching_hist.len().saturating_sub(tail_limit);
+        let initial: Vec<NodeEvent> = matching_hist.into_iter().skip(start_idx).collect();
+
+        let (tx, rx_out) = mpsc::channel(64);
+        let follow = req.follow;
+        let bg_state = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            let _permit = follow_permit;
+            let mut last_sent_seq = 0u64;
+            for ev in initial {
+                last_sent_seq = last_sent_seq.max(ev.sequence);
+                if tx.send(Ok(ev)).await.is_err() {
+                    return;
+                }
+            }
+            if !follow {
+                return;
+            }
+
+            let mut poll_tick = tokio::time::interval(Duration::from_millis(100));
+            poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = tx.closed() => return,
+                    _ = poll_tick.tick() => {
+                        let st = Arc::clone(&bg_state);
+                        let _ = tokio::task::spawn_blocking(move || st.poll_events_once(false)).await;
+                    }
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(ev) => {
+                                if ev.sequence <= last_sent_seq {
+                                    continue;
+                                }
+                                last_sent_seq = ev.sequence;
+                                if event_matches(&ev, &kinds, &cotis_id)
+                                    && tx.send(Ok(ev)).await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(skipped, "WatchEvents subscriber lagged behind EventHub");
+                            }
+                            Err(broadcast::error::RecvError::Closed) => return,
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx_out))))
     }
 
     async fn get_hardware_health(
         &self,
         _request: Request<GetHardwareHealthRequest>,
     ) -> Result<Response<GetHardwareHealthResponse>, Status> {
-        Err(Status::unimplemented(
-            "GetHardwareHealth is not yet implemented",
-        ))
+        let state = Arc::clone(&self.state);
+        let resp = tokio::task::spawn_blocking(move || {
+            state.poll_events_once(false);
+            collect_hardware_health(
+                &state.cfg.sys_root,
+                &state.cfg.state_dir,
+                state.nvme_probe().as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| Status::internal(format!("get_hardware_health task failed: {e}")))?;
+        Ok(Response::new(resp))
     }
 
     async fn get_telemetry_export_config(
         &self,
         _request: Request<GetTelemetryExportConfigRequest>,
     ) -> Result<Response<GetTelemetryExportConfigResponse>, Status> {
-        Err(Status::unimplemented(
-            "GetTelemetryExportConfig is not yet implemented",
-        ))
+        Ok(Response::new(GetTelemetryExportConfigResponse {
+            exporters: self.state.cfg.telemetry.descriptors(),
+        }))
     }
 
     async fn export_metrics_snapshot(
         &self,
-        _request: Request<ExportMetricsSnapshotRequest>,
+        request: Request<ExportMetricsSnapshotRequest>,
     ) -> Result<Response<ExportMetricsSnapshotResponse>, Status> {
-        Err(Status::unimplemented(
-            "ExportMetricsSnapshot is not yet implemented",
-        ))
+        let raw_format = request.into_inner().format;
+        let format = TelemetryFormat::try_from(raw_format).map_err(|_| {
+            Status::invalid_argument(format!("unsupported telemetry format {raw_format}"))
+        })?;
+        if format == TelemetryFormat::Unspecified {
+            return Err(Status::invalid_argument(
+                "telemetry format must be OPENMETRICS or OTLP_GRPC",
+            ));
+        }
+
+        let state = Arc::clone(&self.state);
+        let (content_type, payload, sampled_unix_ms) = tokio::task::spawn_blocking(move || {
+            let snap = collect_metrics_snapshot(
+                &state.cfg,
+                state.started_at,
+                state.nvme_probe().as_deref(),
+            );
+            let ts = snap.sampled_unix_ms.max(now_unix_ms());
+            match format {
+                TelemetryFormat::Openmetrics => (
+                    OPENMETRICS_CONTENT_TYPE.to_owned(),
+                    encode_openmetrics(&snap).into_bytes(),
+                    ts,
+                ),
+                TelemetryFormat::OtlpGrpc => (
+                    OTLP_PROTOBUF_CONTENT_TYPE.to_owned(),
+                    encode_otlp_bytes(&snap),
+                    ts,
+                ),
+                TelemetryFormat::Unspecified => (String::new(), Vec::new(), ts),
+            }
+        })
+        .await
+        .map_err(|e| Status::internal(format!("export_metrics_snapshot task failed: {e}")))?;
+
+        Ok(Response::new(ExportMetricsSnapshotResponse {
+            format: format as i32,
+            content_type,
+            payload,
+            sampled_unix_ms,
+        }))
     }
+}
+
+fn event_matches(ev: &NodeEvent, kinds: &[i32], cotis_id: &str) -> bool {
+    (kinds.is_empty() || kinds.contains(&ev.kind))
+        && (cotis_id.is_empty() || ev.cotis_id == cotis_id)
+}
+
+fn is_valid_cotis_filter(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s != "."
+        && s != ".."
+        && !s.contains("..")
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains('\0')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 #[derive(serde::Serialize)]
@@ -447,5 +736,102 @@ fn map_io_err(err: InspectIoError) -> Status {
         }
         InspectIoError::CgroupNotFound(_) => Status::not_found(err.to_string()),
         InspectIoError::Io(_) => Status::internal(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use quatiara::v0::NodeEventKind;
+    use tempfile::tempdir;
+
+    use crate::hardware::NvmeSmartTelemetry;
+
+    use super::*;
+
+    struct TestProbe;
+    impl NvmeProbe for TestProbe {
+        fn probe_smart(&self, _controller_name: &str) -> Option<NvmeSmartTelemetry> {
+            Some(NvmeSmartTelemetry {
+                device_path: Some("/dev/nvme9n1".to_owned()),
+                percentage_used: 15,
+                media_errors: 0,
+                temperature_celsius: Some(36),
+                available_spare_percent: 95,
+                critical_warning: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn service_state_builders_and_error_paths() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("sys/class/nvme/nvme9")).unwrap();
+        let cfg = Arc::new(MaiandConfig {
+            proc_root: dir.path().join("proc"),
+            cgroup_root: dir.path().join("cg"),
+            sys_root: dir.path().join("sys"),
+            pstore_dir: dir.path().join("pstore"),
+            state_dir: dir.path().join("state"),
+            slots_path: dir.path().join("slots.json"),
+            svid_status_path: dir.path().join("svid.json"),
+            ntpd_status_path: dir.path().join("ntpd.json"),
+            audit_log_path: dir.path().join("audit.jsonl"),
+            kmsg_path: dir.path().join("kmsg"),
+            ..MaiandConfig::default()
+        });
+        let state =
+            Arc::new(MaiandState::new(Arc::clone(&cfg)).with_nvme_probe(Arc::new(TestProbe)));
+        let svc = MaiandServiceImpl::from_state(state);
+        assert!(svc.state().nvme_probe().is_some());
+
+        let hw = svc
+            .get_hardware_health(Request::new(GetHardwareHealthRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(hw.nvme_devices.len(), 1);
+        assert_eq!(hw.nvme_devices[0].device_path, "/dev/nvme9n1");
+
+        let limited = MaiandServiceImpl::with_follow_limit(cfg, 1);
+        let s1 = limited
+            .watch_events(Request::new(WatchEventsRequest {
+                kinds: vec![NodeEventKind::HardwareAlert as i32],
+                cotis_id: String::new(),
+                follow: true,
+                tail_events: 0,
+            }))
+            .await
+            .unwrap();
+        assert!(
+            limited
+                .watch_events(Request::new(WatchEventsRequest {
+                    kinds: vec![],
+                    cotis_id: String::new(),
+                    follow: true,
+                    tail_events: 0,
+                }))
+                .await
+                .is_err()
+        );
+        drop(s1);
+
+        assert!(
+            limited
+                .export_metrics_snapshot(Request::new(ExportMetricsSnapshotRequest { format: 99 }))
+                .await
+                .is_err()
+        );
+
+        let mut ev_stream = limited
+            .watch_events(Request::new(WatchEventsRequest {
+                kinds: vec![],
+                cotis_id: "host".to_owned(),
+                follow: false,
+                tail_events: 5,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let _ = tokio_stream::StreamExt::next(&mut ev_stream).await;
     }
 }

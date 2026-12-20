@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use quatiara::v0::{CotisTier, DiskCacheMode};
+use quatiara::v0::{CotisTier, DiskCacheMode, NodeEventKind, TelemetryFormat};
 
 use crate::client::{
     EndpointTarget, IbitusClient, MtlsClientMaterials, TransportTimeouts, build_mtls_client_config,
@@ -69,6 +69,57 @@ impl From<DiskCacheModeArg> for DiskCacheMode {
             DiskCacheModeArg::Writeback => Self::Writeback,
             DiskCacheModeArg::Writethrough => Self::Writethrough,
             DiskCacheModeArg::DirectSync => Self::DirectSync,
+        }
+    }
+}
+
+/// Structured node event kind filter accepted by `ibctl inspect watch --kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum NodeEventKindArg {
+    /// Cotis restart or lifecycle transition.
+    CotisRestart,
+    /// Cedar policy authorization denial.
+    CedarDenial,
+    /// A/B slot transition or boot confirmation.
+    SlotChange,
+    /// X.509-SVID expiry warning or rotation error.
+    SvidExpiryWarning,
+    /// NVMe/EDAC/thermal/clock hardware health alert.
+    HardwareAlert,
+    /// Archived pstore/ramoops kernel crash dump.
+    CrashDumpCollected,
+    /// Signed Cedar policy bundle update.
+    PolicyUpdated,
+}
+
+impl From<NodeEventKindArg> for NodeEventKind {
+    fn from(arg: NodeEventKindArg) -> Self {
+        match arg {
+            NodeEventKindArg::CotisRestart => Self::CotisRestart,
+            NodeEventKindArg::CedarDenial => Self::CedarDenial,
+            NodeEventKindArg::SlotChange => Self::SlotChange,
+            NodeEventKindArg::SvidExpiryWarning => Self::SvidExpiryWarning,
+            NodeEventKindArg::HardwareAlert => Self::HardwareAlert,
+            NodeEventKindArg::CrashDumpCollected => Self::CrashDumpCollected,
+            NodeEventKindArg::PolicyUpdated => Self::PolicyUpdated,
+        }
+    }
+}
+
+/// Metrics export serialization format accepted by `ibctl inspect metrics --format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TelemetryFormatArg {
+    /// OpenMetrics 1.0 text exposition format.
+    Openmetrics,
+    /// OTLP/gRPC protobuf `ExportMetricsServiceRequest` payload.
+    OtlpGrpc,
+}
+
+impl From<TelemetryFormatArg> for TelemetryFormat {
+    fn from(arg: TelemetryFormatArg) -> Self {
+        match arg {
+            TelemetryFormatArg::Openmetrics => Self::Openmetrics,
+            TelemetryFormatArg::OtlpGrpc => Self::OtlpGrpc,
         }
     }
 }
@@ -732,6 +783,34 @@ pub enum InspectSubcommand {
         #[arg(long, default_value_t = false)]
         no_sanitize: bool,
     },
+    /// Show NVMe SMART, EDAC ECC, thermal zone, and archived `pstore` crash telemetry.
+    Hardware,
+    /// Stream structured node lifecycle, Cedar, slot, SVID, hardware, and crash events.
+    Watch {
+        /// Filter by event kind (repeatable).
+        #[arg(long = "kind", value_enum)]
+        kinds: Vec<NodeEventKindArg>,
+        /// Optional Cotis filter.
+        #[arg(long, default_value = "")]
+        cotis_id: String,
+        /// Follow live events incrementally until Ctrl+C / EOF.
+        #[arg(long, default_value_t = false)]
+        follow: bool,
+        /// Number of trailing historical events to emit before following or exiting.
+        #[arg(long, default_value_t = 25)]
+        tail: u32,
+    },
+    /// Export an on-demand OpenMetrics 1.0 or OTLP/gRPC metrics snapshot.
+    Metrics {
+        /// Metrics serialization format (`openmetrics` or `otlp-grpc`).
+        #[arg(long, value_enum, default_value_t = TelemetryFormatArg::Openmetrics)]
+        format: TelemetryFormatArg,
+        /// Write raw payload bytes directly to stdout (ideal for scrapers or binary OTLP).
+        #[arg(long, default_value_t = false)]
+        raw: bool,
+    },
+    /// Show configured OpenMetrics / OTLP telemetry export endpoints.
+    TelemetryConfig,
 }
 
 /// Parses OS arguments (printing `--help` / `--version` cleanly to stdout with `Ok(())`),
@@ -786,6 +865,7 @@ pub async fn execute_cli_to_writer(
         cli.command,
         TopCommand::Inspect(InspectArgs {
             command: InspectSubcommand::Kmsg { follow: true, .. }
+                | InspectSubcommand::Watch { follow: true, .. }
                 | InspectSubcommand::Capture { .. },
         })
     );
