@@ -17,7 +17,7 @@ use arond::tpm::{
     build_tpms_attest_quote, compute_ak_key_id, pcr_mask_to_indices, verify_attestation_quote,
 };
 use aws_lc_rs::digest;
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 use hyper_util::rt::TokioIo;
 use quatiara::v0::aron_service_client::AronServiceClient;
@@ -304,8 +304,10 @@ async fn arond_serves_bundle_tpm_status_jwks_spire_and_attested_jwt_svid() {
         Code::NotFound
     );
 
-    let mut quote_nonce = vec![0u8; 32];
-    SystemRandom::new().fill(&mut quote_nonce).unwrap();
+    let quote_nonce = aws_lc_rs::rand::generate::<[u8; 32]>(&SystemRandom::new())
+        .unwrap()
+        .expose()
+        .to_vec();
     let quote_resp = client
         .get_attestation_quote(GetAttestationQuoteRequest {
             nonce: quote_nonce.clone(),
@@ -317,16 +319,12 @@ async fn arond_serves_bundle_tpm_status_jwks_spire_and_attested_jwt_svid() {
         .into_inner();
     assert_eq!(quote_resp.tcg_event_log, synthetic_tcg_log);
     assert_eq!(quote_resp.pcr_mask, DEFAULT_ATTESTATION_PCR_MASK);
-    let pcr_map: BTreeMap<u32, Vec<u8>> = quote_resp.pcr_values.into_iter().collect();
+    let parsed_quote = AttestationQuote::from(&quote_resp);
+    let pcr_map = parsed_quote.pcr_values.clone();
     verify_attestation_quote(
-        &quote_resp.ak_public_der,
-        &quote_resp.ak_key_id,
-        &quote_resp.tpms_attest,
-        &quote_resp.signature,
-        &quote_resp.signature_algorithm,
+        &parsed_quote,
         &quote_nonce,
         DEFAULT_ATTESTATION_PCR_MASK,
-        &pcr_map,
         Some(&pcr_map),
     )
     .unwrap();
@@ -591,8 +589,10 @@ async fn unattested_peer_tpm_failure_and_clock_skew_block_jwt_minting_fail_close
         .code(),
         Code::FailedPrecondition
     );
-    let mut bad_nonce = vec![0u8; 16];
-    SystemRandom::new().fill(&mut bad_nonce).unwrap();
+    let bad_nonce = aws_lc_rs::rand::generate::<[u8; 16]>(&SystemRandom::new())
+        .unwrap()
+        .expose()
+        .to_vec();
     assert_eq!(
         c2.get_attestation_quote(GetAttestationQuoteRequest {
             nonce: bad_nonce,

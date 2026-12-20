@@ -583,17 +583,12 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
         .await
         .unwrap()
         .into_inner();
-    let op_pcrs: std::collections::BTreeMap<u32, Vec<u8>> =
-        op_quote.pcr_values.into_iter().collect();
+    let op_parsed = arond::tpm::AttestationQuote::from(&op_quote);
+    let op_pcrs = op_parsed.pcr_values.clone();
     arond::tpm::verify_attestation_quote(
-        &op_quote.ak_public_der,
-        &op_quote.ak_key_id,
-        &op_quote.tpms_attest,
-        &op_quote.signature,
-        &op_quote.signature_algorithm,
+        &op_parsed,
         &op_nonce,
         arond::tpm::DEFAULT_ATTESTATION_PCR_MASK,
-        &op_pcrs,
         Some(&op_pcrs),
     )
     .unwrap();
@@ -609,17 +604,11 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
         .await
         .unwrap()
         .into_inner();
-    let aud_pcrs: std::collections::BTreeMap<u32, Vec<u8>> =
-        aud_quote.pcr_values.into_iter().collect();
+    let aud_parsed = arond::tpm::AttestationQuote::from(&aud_quote);
     arond::tpm::verify_attestation_quote(
-        &aud_quote.ak_public_der,
-        &aud_quote.ak_key_id,
-        &aud_quote.tpms_attest,
-        &aud_quote.signature,
-        &aud_quote.signature_algorithm,
+        &aud_parsed,
         &aud_nonce,
         arond::tpm::DEFAULT_ATTESTATION_PCR_MASK,
-        &aud_pcrs,
         None,
     )
     .unwrap();

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::SystemRandom;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
@@ -472,13 +472,11 @@ pub(super) async fn exec_aron(
                 Some(hex) => {
                     parse_hex_bytes(&hex).map_err(|e| IbctlError::InvalidArgument(e.to_string()))?
                 }
-                None => {
-                    let mut buf = [0u8; 32];
-                    SystemRandom::new().fill(&mut buf).map_err(|e| {
+                None => aws_lc_rs::rand::generate::<[u8; 32]>(&SystemRandom::new())
+                    .map(|r| r.expose().to_vec())
+                    .map_err(|e| {
                         IbctlError::InvalidArgument(format!("failed generating nonce: {e}"))
-                    })?;
-                    buf.to_vec()
-                }
+                    })?,
             };
             let mask = parse_pcr_mask(pcr_mask.as_deref())
                 .map_err(|e| IbctlError::InvalidArgument(e.to_string()))?;

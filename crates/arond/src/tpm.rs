@@ -115,6 +115,24 @@ pub struct AttestationQuote {
     pub pcr_values: BTreeMap<u32, Vec<u8>>,
 }
 
+impl From<&quatiara::v0::GetAttestationQuoteResponse> for AttestationQuote {
+    fn from(resp: &quatiara::v0::GetAttestationQuoteResponse) -> Self {
+        Self {
+            ak_public_der: resp.ak_public_der.clone(),
+            ak_key_id: resp.ak_key_id.clone(),
+            tpms_attest: resp.tpms_attest.clone(),
+            signature: resp.signature.clone(),
+            signature_algorithm: resp.signature_algorithm.clone(),
+            pcr_mask: resp.pcr_mask,
+            pcr_values: resp
+                .pcr_values
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect(),
+        }
+    }
+}
+
 /// Verified TPM 2.0 attestation quote fields returned by [`verify_attestation_quote`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedQuote {
@@ -887,20 +905,14 @@ pub fn build_get_random_cmd(num_bytes: u16) -> [u8; 12] {
 /// Encodes a `TPM2_FlushContext` command to release a transient handle.
 #[must_use]
 pub fn build_flush_context_cmd(handle: u32) -> [u8; 14] {
-    let mut cmd = [0u8; 14];
-    if let Some(s) = cmd.get_mut(0..2) {
-        s.copy_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(2..6) {
-        s.copy_from_slice(&14u32.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(6..10) {
-        s.copy_from_slice(&TPM_CC_FLUSH_CONTEXT.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(10..14) {
-        s.copy_from_slice(&handle.to_be_bytes());
-    }
-    cmd
+    let tag = TPM_ST_NO_SESSIONS.to_be_bytes();
+    let len = 14u32.to_be_bytes();
+    let cc = TPM_CC_FLUSH_CONTEXT.to_be_bytes();
+    let h = handle.to_be_bytes();
+    [
+        tag[0], tag[1], len[0], len[1], len[2], len[3], cc[0], cc[1], cc[2], cc[3], h[0], h[1],
+        h[2], h[3],
+    ]
 }
 
 /// Encodes a `TPM2_PCR_Read` command targeting the given SHA-256 PCR indices.
@@ -1020,20 +1032,14 @@ pub fn build_policy_pcr_cmd(
 /// Encodes a `TPM2_PolicyGetDigest` command for `session_handle`.
 #[must_use]
 pub fn build_policy_get_digest_cmd(session_handle: u32) -> [u8; 14] {
-    let mut cmd = [0u8; 14];
-    if let Some(s) = cmd.get_mut(0..2) {
-        s.copy_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(2..6) {
-        s.copy_from_slice(&14u32.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(6..10) {
-        s.copy_from_slice(&TPM_CC_POLICY_GET_DIGEST.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(10..14) {
-        s.copy_from_slice(&session_handle.to_be_bytes());
-    }
-    cmd
+    let tag = TPM_ST_NO_SESSIONS.to_be_bytes();
+    let len = 14u32.to_be_bytes();
+    let cc = TPM_CC_POLICY_GET_DIGEST.to_be_bytes();
+    let h = session_handle.to_be_bytes();
+    [
+        tag[0], tag[1], len[0], len[1], len[2], len[3], cc[0], cc[1], cc[2], cc[3], h[0], h[1],
+        h[2], h[3],
+    ]
 }
 
 /// Parses the `policyDigest` bytes from a `TPM2_PolicyGetDigest` response.
@@ -1570,22 +1576,22 @@ pub fn extract_ecc_p256_spki_from_tpm2b_public(pub_blob: &[u8]) -> Result<Vec<u8
     Ok(spki)
 }
 
-/// Encodes a `TPM2_Quote` command signed by `ak_handle` with `qualifyingData = nonce`.
+/// Encodes a `TPM2_Quote` command signed by `ak_handle` with `qualifyingData`.
 pub fn build_quote_cmd(
     ak_handle: u32,
-    nonce: &[u8],
+    qualifying_data: &[u8],
     pcr_indices: &[u8],
 ) -> Result<Vec<u8>, TpmError> {
-    let nonce_len = u16::try_from(nonce.len())
-        .map_err(|_| TpmError::MalformedResponse("nonce exceeds u16".to_owned()))?;
-    let mut cmd = Vec::with_capacity(48usize.saturating_add(nonce.len()));
+    let qd_len = u16::try_from(qualifying_data.len())
+        .map_err(|_| TpmError::MalformedResponse("qualifyingData exceeds u16".to_owned()))?;
+    let mut cmd = Vec::with_capacity(48usize.saturating_add(qualifying_data.len()));
     cmd.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
     cmd.extend_from_slice(&0u32.to_be_bytes());
     cmd.extend_from_slice(&TPM_CC_QUOTE.to_be_bytes());
     cmd.extend_from_slice(&ak_handle.to_be_bytes());
     push_auth_session(&mut cmd, TPM_RH_PW);
-    cmd.extend_from_slice(&nonce_len.to_be_bytes());
-    cmd.extend_from_slice(nonce);
+    cmd.extend_from_slice(&qd_len.to_be_bytes());
+    cmd.extend_from_slice(qualifying_data);
     // Use the restricted AK's built-in ECDSA-SHA256 signing scheme.
     cmd.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
     push_pcr_selection_list(&mut cmd, pcr_indices)?;
@@ -1887,20 +1893,20 @@ fn load_ak_blob(path: &Path) -> Result<(Vec<u8>, Vec<u8>), TpmError> {
 
 /// Builds a TPM 2.0 spec-compliant `TPMS_ATTEST` quote payload for tests and mock attestation.
 pub fn build_tpms_attest_quote(
-    nonce: &[u8],
+    extra_data: &[u8],
     pcr_indices: &[u8],
     pcr_digest: &[u8; 32],
 ) -> Result<Vec<u8>, TpmError> {
-    let nonce_len = u16::try_from(nonce.len())
-        .map_err(|_| TpmError::MalformedResponse("nonce exceeds u16".to_owned()))?;
-    let mut out = Vec::with_capacity(96usize.saturating_add(nonce.len()));
+    let extra_len = u16::try_from(extra_data.len())
+        .map_err(|_| TpmError::MalformedResponse("extraData exceeds u16".to_owned()))?;
+    let mut out = Vec::with_capacity(96usize.saturating_add(extra_data.len()));
     out.extend_from_slice(&TPM_GENERATED_VALUE.to_be_bytes());
     out.extend_from_slice(&TPM_ST_ATTEST_QUOTE.to_be_bytes());
     // qualifiedSigner: empty TPM2B_NAME placeholder (length-prefixed)
     out.extend_from_slice(&0u16.to_be_bytes());
-    // extraData: caller nonce
-    out.extend_from_slice(&nonce_len.to_be_bytes());
-    out.extend_from_slice(nonce);
+    // extraData: TPM2B_DATA qualifying value
+    out.extend_from_slice(&extra_len.to_be_bytes());
+    out.extend_from_slice(extra_data);
     // clockInfo: clock(8) + resetCount(4) + restartCount(4) + safe(1) = 17 bytes
     out.extend_from_slice(&0u64.to_be_bytes());
     out.extend_from_slice(&1u32.to_be_bytes());
@@ -1918,18 +1924,18 @@ pub fn build_tpms_attest_quote(
 
 /// Offline verifier validating an attestation quote's AK fingerprint, ECDSA P-256 signature,
 /// `TPMS_ATTEST` magic/type, replay nonce, PCR mask, SHA-256 `pcrDigest`, and optional pinned PCRs.
-#[allow(clippy::too_many_arguments)]
 pub fn verify_attestation_quote(
-    ak_public_der: &[u8],
-    ak_key_id: &str,
-    tpms_attest: &[u8],
-    signature: &[u8],
-    signature_algorithm: &str,
+    quote: &AttestationQuote,
     expected_nonce: &[u8],
     expected_pcr_mask: u32,
-    pcr_values: &BTreeMap<u32, Vec<u8>>,
     expected_pcrs: Option<&BTreeMap<u32, Vec<u8>>>,
 ) -> Result<VerifiedQuote, QuoteVerifyError> {
+    let ak_public_der = quote.ak_public_der.as_slice();
+    let ak_key_id = quote.ak_key_id.as_str();
+    let tpms_attest = quote.tpms_attest.as_slice();
+    let signature = quote.signature.as_slice();
+    let signature_algorithm = quote.signature_algorithm.as_str();
+    let pcr_values = &quote.pcr_values;
     validate_attestation_nonce(expected_nonce)
         .map_err(|e| QuoteVerifyError::InvalidParameter(e.to_string()))?;
     validate_pcr_mask(expected_pcr_mask)
@@ -2760,9 +2766,9 @@ mod tests {
                 }
                 TPM_CC_QUOTE => {
                     // Header(10) + akHandle(4) + authSize(4) + auth(9) = 27
-                    let nonce_len = usize::from(read_u16_be(cmd, 27, "nonce.size")?);
-                    let nonce = read_slice(cmd, 29, nonce_len, "nonce")?;
-                    let sel_off = 29 + nonce_len + 2 + 4 + 2 + 1;
+                    let qualifying_len = usize::from(read_u16_be(cmd, 27, "qualifyingData.size")?);
+                    let qualifying_data = read_slice(cmd, 29, qualifying_len, "qualifyingData")?;
+                    let sel_off = 29 + qualifying_len + 2 + 4 + 2 + 1;
                     let bitmap = read_slice(cmd, sel_off, 3, "bitmap")?;
                     let mut indices = Vec::new();
                     for i in 0..=MAX_PCR_INDEX {
@@ -2775,7 +2781,7 @@ mod tests {
                         ctx.update(self.pcrs.get(i).unwrap());
                     }
                     let pcr_digest: [u8; 32] = ctx.finish().as_ref().try_into().unwrap();
-                    let attest = build_tpms_attest_quote(nonce, &indices, &pcr_digest)?;
+                    let attest = build_tpms_attest_quote(qualifying_data, &indices, &pcr_digest)?;
                     let der_sig = self
                         .ak
                         .key_pair
@@ -2841,8 +2847,9 @@ mod tests {
             | (1 << 7)
             | (1 << 11)
             | (1 << 12);
-        let mut nonce = vec![0u8; 32];
-        SystemRandom::new().fill(&mut nonce).unwrap();
+        let nonce: [u8; 32] = aws_lc_rs::rand::generate(&SystemRandom::new())
+            .unwrap()
+            .expose();
 
         let quote1 = dev
             .generate_quote_with_transport(&mut wire, &nonce, mask_10)
@@ -2855,18 +2862,8 @@ mod tests {
             0o600
         );
 
-        let verified = verify_attestation_quote(
-            &quote1.ak_public_der,
-            &quote1.ak_key_id,
-            &quote1.tpms_attest,
-            &quote1.signature,
-            &quote1.signature_algorithm,
-            &nonce,
-            mask_10,
-            &quote1.pcr_values,
-            Some(&quote1.pcr_values),
-        )
-        .unwrap();
+        let verified =
+            verify_attestation_quote(&quote1, &nonce, mask_10, Some(&quote1.pcr_values)).unwrap();
         assert_eq!(verified.ak_key_id, quote1.ak_key_id);
         assert_eq!(verified.pcr_mask, mask_10);
 
@@ -2878,96 +2875,49 @@ mod tests {
         assert_eq!(quote2.ak_key_id, quote1.ak_key_id);
 
         // Replay nonce mismatch.
-        let mut wrong_nonce = nonce.clone();
+        let mut wrong_nonce = nonce;
         wrong_nonce[0] ^= 0xFF;
         assert!(matches!(
-            verify_attestation_quote(
-                &quote1.ak_public_der,
-                &quote1.ak_key_id,
-                &quote1.tpms_attest,
-                &quote1.signature,
-                &quote1.signature_algorithm,
-                &wrong_nonce,
-                mask_10,
-                &quote1.pcr_values,
-                None,
-            ),
+            verify_attestation_quote(&quote1, &wrong_nonce, mask_10, None),
             Err(QuoteVerifyError::NonceMismatch)
         ));
 
         // Tampered signature rejected.
-        let mut bad_sig = quote1.signature.clone();
-        let last = bad_sig.len() - 1;
-        bad_sig[last] ^= 0x01;
+        let mut bad_sig_quote = quote1.clone();
+        let last = bad_sig_quote.signature.len() - 1;
+        bad_sig_quote.signature[last] ^= 0x01;
         assert!(matches!(
-            verify_attestation_quote(
-                &quote1.ak_public_der,
-                &quote1.ak_key_id,
-                &quote1.tpms_attest,
-                &bad_sig,
-                &quote1.signature_algorithm,
-                &nonce,
-                mask_10,
-                &quote1.pcr_values,
-                None,
-            ),
+            verify_attestation_quote(&bad_sig_quote, &nonce, mask_10, None),
             Err(QuoteVerifyError::InvalidSignature)
         ));
 
         // Tampered PCR value rejected.
-        let mut bad_pcrs = quote1.pcr_values.clone();
-        bad_pcrs.get_mut(&7).unwrap()[0] ^= 0xFF;
+        let mut bad_pcr_quote = quote1.clone();
+        bad_pcr_quote.pcr_values.get_mut(&7).unwrap()[0] ^= 0xFF;
         assert!(matches!(
-            verify_attestation_quote(
-                &quote1.ak_public_der,
-                &quote1.ak_key_id,
-                &quote1.tpms_attest,
-                &quote1.signature,
-                &quote1.signature_algorithm,
-                &nonce,
-                mask_10,
-                &bad_pcrs,
-                None,
-            ),
+            verify_attestation_quote(&bad_pcr_quote, &nonce, mask_10, None),
             Err(QuoteVerifyError::PcrMismatch(_))
         ));
 
         // Bad ak_key_id rejected.
+        let mut bad_ak_quote = quote1.clone();
+        bad_ak_quote.ak_key_id = "f".repeat(64);
         assert!(matches!(
-            verify_attestation_quote(
-                &quote1.ak_public_der,
-                &"f".repeat(64),
-                &quote1.tpms_attest,
-                &quote1.signature,
-                &quote1.signature_algorithm,
-                &nonce,
-                mask_10,
-                &quote1.pcr_values,
-                None,
-            ),
+            verify_attestation_quote(&bad_ak_quote, &nonce, mask_10, None),
             Err(QuoteVerifyError::InvalidAttestationKey(_))
         ));
 
         // Bad magic inside signed attest rejected.
-        let mut bad_magic = quote1.tpms_attest.clone();
-        bad_magic[0] ^= 0xFF;
+        let mut bad_magic_quote = quote1.clone();
+        bad_magic_quote.tpms_attest[0] ^= 0xFF;
         let bad_magic_sig = wire
             .ak
             .key_pair
-            .sign(&SystemRandom::new(), &bad_magic)
+            .sign(&SystemRandom::new(), &bad_magic_quote.tpms_attest)
             .unwrap();
+        bad_magic_quote.signature = bad_magic_sig.as_ref().to_vec();
         assert!(matches!(
-            verify_attestation_quote(
-                &quote1.ak_public_der,
-                &quote1.ak_key_id,
-                &bad_magic,
-                bad_magic_sig.as_ref(),
-                &quote1.signature_algorithm,
-                &nonce,
-                mask_10,
-                &quote1.pcr_values,
-                None,
-            ),
+            verify_attestation_quote(&bad_magic_quote, &nonce, mask_10, None),
             Err(QuoteVerifyError::MalformedAttest(_))
         ));
 
@@ -2975,69 +2925,20 @@ mod tests {
         let mut pinned = quote1.pcr_values.clone();
         pinned.get_mut(&11).unwrap()[0] ^= 0xAA;
         assert!(matches!(
-            verify_attestation_quote(
-                &quote1.ak_public_der,
-                &quote1.ak_key_id,
-                &quote1.tpms_attest,
-                &quote1.signature,
-                &quote1.signature_algorithm,
-                &nonce,
-                mask_10,
-                &quote1.pcr_values,
-                Some(&pinned),
-            ),
+            verify_attestation_quote(&quote1, &nonce, mask_10, Some(&pinned)),
             Err(QuoteVerifyError::PcrMismatch(_))
         ));
 
         // Bounds rejections.
-        assert!(
-            verify_attestation_quote(
-                &quote1.ak_public_der,
-                &quote1.ak_key_id,
-                &quote1.tpms_attest,
-                &quote1.signature,
-                &quote1.signature_algorithm,
-                b"short",
-                mask_10,
-                &quote1.pcr_values,
-                None,
-            )
-            .is_err()
-        );
-        assert!(
-            verify_attestation_quote(
-                &quote1.ak_public_der,
-                &quote1.ak_key_id,
-                &quote1.tpms_attest,
-                &quote1.signature,
-                &quote1.signature_algorithm,
-                &nonce,
-                1 << 24,
-                &quote1.pcr_values,
-                None,
-            )
-            .is_err()
-        );
+        assert!(verify_attestation_quote(&quote1, b"short", mask_10, None).is_err());
+        assert!(verify_attestation_quote(&quote1, &nonce, 1 << 24, None).is_err());
 
         // MockTpmDevice healthy & failing quote behavior.
         let mock = MockTpmDevice::healthy();
         let mq = mock
             .generate_quote(&nonce, DEFAULT_ATTESTATION_PCR_MASK)
             .unwrap();
-        assert!(
-            verify_attestation_quote(
-                &mq.ak_public_der,
-                &mq.ak_key_id,
-                &mq.tpms_attest,
-                &mq.signature,
-                &mq.signature_algorithm,
-                &nonce,
-                DEFAULT_ATTESTATION_PCR_MASK,
-                &mq.pcr_values,
-                None,
-            )
-            .is_ok()
-        );
+        assert!(verify_attestation_quote(&mq, &nonce, DEFAULT_ATTESTATION_PCR_MASK, None).is_ok());
         assert!(
             MockTpmDevice::failing("no tpm")
                 .generate_quote(&nonce, DEFAULT_ATTESTATION_PCR_MASK)
