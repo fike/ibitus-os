@@ -790,7 +790,7 @@ pub fn check_power_request_owned(request_path: &Path, allowed_uids: &[u32]) -> O
     let raw = std::str::from_utf8(&buf).ok()?;
     let _ = fs::remove_file(request_path);
     match raw.trim() {
-        "reboot" => Some(PowerAction::Reboot),
+        "reboot" | "reboot-maintenance" => Some(PowerAction::Reboot),
         "poweroff" | "shutdown" => Some(PowerAction::PowerOff),
         _ => None,
     }
@@ -1044,6 +1044,11 @@ mod tests {
             Some(PowerAction::PowerOff)
         );
         assert!(!shutdown_file.exists());
+
+        let maint_file = dir.path().join("power.maint");
+        fs::write(&maint_file, "reboot-maintenance\n").unwrap();
+        assert_eq!(check_power_request(&maint_file), Some(PowerAction::Reboot));
+        assert!(!maint_file.exists());
     }
 
     #[test]

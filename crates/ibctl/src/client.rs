@@ -30,12 +30,13 @@ use quatiara::v0::{
     ListInterfacesResponse, ListProcessesRequest, ListProcessesResponse, ListSystemCotesRequest,
     ListSystemCotesResponse, ListVolumesRequest, ListVolumesResponse, LogEntry, LsmEvent,
     MintJwtSvidRequest, MintJwtSvidResponse, PacketFrame, PruneImagesRequest, PruneImagesResponse,
-    PullImageRequest, PullImageResponse, RebootRequest, RebootResponse, ResourceLimits,
-    RestoreCotisRequest, RestoreCotisResponse, RollbackUpdateRequest, RollbackUpdateResponse,
-    ShutdownRequest, ShutdownResponse, SnapshotCotisRequest, SnapshotCotisResponse,
-    StageUpdateRequest, StageUpdateResponse, StartCotisRequest, StartCotisResponse,
-    StartPacketCaptureRequest, StopCotisRequest, StopCotisResponse, StreamKernelLogsRequest,
-    StreamLsmEventsRequest, ThawCotisRequest, ThawCotisResponse,
+    PullImageRequest, PullImageResponse, RebootRequest, RebootResponse, ResetNodeRequest,
+    ResetNodeResponse, ResourceLimits, RestoreCotisRequest, RestoreCotisResponse,
+    RollbackUpdateRequest, RollbackUpdateResponse, ShutdownRequest, ShutdownResponse,
+    SnapshotCotisRequest, SnapshotCotisResponse, StageUpdateRequest, StageUpdateResponse,
+    StartCotisRequest, StartCotisResponse, StartPacketCaptureRequest, StopCotisRequest,
+    StopCotisResponse, StreamKernelLogsRequest, StreamLsmEventsRequest, ThawCotisRequest,
+    ThawCotisResponse,
 };
 use rustls::ClientConfig;
 use thiserror::Error;
@@ -230,6 +231,17 @@ impl IbitusClient {
     ) -> Result<ShutdownResponse, ClientError> {
         Ok(NodeServiceClient::new(self.channel.clone())
             .shutdown(ShutdownRequest { reason, force })
+            .await?
+            .into_inner())
+    }
+
+    /// Invokes `NodeService.ResetNode`.
+    pub async fn reset_node(
+        &self,
+        req: ResetNodeRequest,
+    ) -> Result<ResetNodeResponse, ClientError> {
+        Ok(NodeServiceClient::new(self.channel.clone())
+            .reset_node(req)
             .await?
             .into_inner())
     }

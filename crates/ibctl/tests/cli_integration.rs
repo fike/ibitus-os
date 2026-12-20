@@ -495,6 +495,14 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
         srv_key.serialize_pem().as_bytes(),
     )
     .unwrap();
+    let reset_sandbox = dir.path().join("reset-sandbox");
+    let reset_state = reset_sandbox.join("state");
+    fs::create_dir_all(reset_state.join("volumes")).unwrap();
+    fs::write(reset_state.join("volumes/demo.json"), b"{}").unwrap();
+    let reset_sealed = reset_sandbox.join("state-luks.sealed");
+    fs::write(&reset_sealed, b"sealed").unwrap();
+    let reset_marker = reset_sandbox.join("maintenance.mode");
+
     let gw_state = Arc::new(
         NodeState::with_backends(
             "node-all7",
@@ -514,7 +522,13 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
                 allow_host_reboot: true,
             },
         )
-        .unwrap(),
+        .unwrap()
+        .with_reset_config(oquenad::ResetConfig {
+            state_dir: reset_state.clone(),
+            luks_device: None,
+            tpm_sealed_blob_path: reset_sealed.clone(),
+            maintenance_marker_path: reset_marker.clone(),
+        }),
     );
 
     let gw_uds = dir.path().join("oquenad.sock");
@@ -1314,6 +1328,40 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     );
     follow_task.abort();
     let _ = follow_task.await;
+
+    // Exercise both `ibctl node reset` and top-level `ibctl reset` alias parsing.
+    let top_alias = IbctlCli::try_parse_from([
+        "ibctl",
+        "reset",
+        "--confirm-token",
+        "RESET:node-all7",
+        "--reboot-to-maintenance",
+    ])
+    .unwrap();
+    assert!(matches!(
+        top_alias.command,
+        ibctl::cli::TopCommand::Reset(_)
+    ));
+
+    let reset_json: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "node",
+            "reset",
+            "--confirm-token",
+            "RESET:node-all7",
+            "--reboot-to-maintenance",
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reset_json["accepted"], true);
+    assert_eq!(reset_json["reboot_to_maintenance"], true);
+    assert!(!reset_sealed.exists());
+    assert!(!reset_state.join("volumes").exists());
+    assert!(reset_marker.exists());
 
     h_gw.shutdown().await.unwrap();
     h_maian.shutdown().await.unwrap();

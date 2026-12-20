@@ -33,6 +33,10 @@ use tonic::{Request, Response, Status};
 
 use crate::auth::authorize_request_with_context;
 use crate::backend::{BackendEndpoints, BackendPool};
+use crate::reset::{
+    ResetConfig, clear_tpm_seal_artifacts, crypto_erase_luks2_header, validate_reset_confirmation,
+    wipe_state_directory, write_maintenance_marker,
+};
 use crate::server::MAX_GRPC_MESSAGE_BYTES;
 
 static POWER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -393,6 +397,8 @@ pub struct NodeState {
     pub backends: BackendEndpoints,
     /// Pooled HTTP/2 UDS client channel cache for sibling System Cotes.
     pub backend_pool: Arc<BackendPool>,
+    /// Target paths for remote cryptographic wipe and factory reset (`ResetNode`).
+    pub reset_config: ResetConfig,
 }
 
 impl NodeState {
@@ -451,6 +457,13 @@ impl NodeState {
     #[must_use]
     pub fn with_sysroot(mut self, root: impl Into<PathBuf>) -> Self {
         self.telemetry_sysroot = root.into();
+        self
+    }
+
+    /// Overrides target paths used by `NodeService.ResetNode` (tests/custom deployments).
+    #[must_use]
+    pub fn with_reset_config(mut self, cfg: ResetConfig) -> Self {
+        self.reset_config = cfg;
         self
     }
 
@@ -545,6 +558,7 @@ impl NodeState {
             telemetry_sysroot: PathBuf::from("/"),
             backends,
             backend_pool: Arc::new(BackendPool::new()),
+            reset_config: ResetConfig::default(),
         })
     }
 
@@ -912,9 +926,157 @@ impl NodeService for OquenadNodeService {
 
     async fn reset_node(
         &self,
-        _request: Request<ResetNodeRequest>,
+        request: Request<ResetNodeRequest>,
     ) -> Result<Response<ResetNodeResponse>, Status> {
-        Err(Status::unimplemented("ResetNode is not yet implemented"))
+        self.state
+            .authorize_node(request.extensions(), Action::NodeReset)?;
+        let req = request.into_inner();
+        if !req.wipe_state_partition && !req.clear_tpm_seal && !req.reboot_to_maintenance {
+            return Err(Status::invalid_argument(
+                "ResetNode requires at least one of wipe_state_partition, clear_tpm_seal, or reboot_to_maintenance",
+            ));
+        }
+        validate_reset_confirmation(&self.state.node_id, &req.confirmation_token)
+            .map_err(Status::invalid_argument)?;
+        if !self.state.backends.allow_host_reboot {
+            return Err(Status::failed_precondition(
+                "host reset/reboot is disabled (--allow-host-reboot=false)",
+            ));
+        }
+
+        let cfg = self.state.reset_config.clone();
+        let reason = req.reason;
+        let wipe_state = req.wipe_state_partition;
+        let clear_tpm = req.clear_tpm_seal;
+        let maintenance = req.reboot_to_maintenance;
+
+        let outcome = self
+            .state
+            .saga_runner
+            .execute_blocking(move |runner| {
+                let s_intent = ResetIntentStep {
+                    wipe_state,
+                    clear_tpm,
+                    maintenance,
+                    reason: reason.clone(),
+                };
+                let s_tpm = ClearTpmSealStep { cfg: cfg.clone() };
+                let s_wipe = CryptoEraseStateStep { cfg: cfg.clone() };
+                let s_maint = WriteMaintenanceModeStep { cfg, reason };
+                let mut steps: Vec<&dyn SagaStep<()>> = vec![&s_intent];
+                if clear_tpm {
+                    steps.push(&s_tpm);
+                }
+                if wipe_state {
+                    steps.push(&s_wipe);
+                }
+                if maintenance {
+                    steps.push(&s_maint);
+                }
+                let mut ctx = ();
+                runner.execute("node_factory_reset", &steps, &mut ctx)
+            })
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "failed executing node_factory_reset saga");
+                Status::internal("failed executing factory reset")
+            })?;
+        if let Some(cause) = outcome.failure_cause {
+            return Err(Status::failed_precondition(cause));
+        }
+
+        let power_cmd = if maintenance {
+            "reboot-maintenance"
+        } else {
+            "poweroff"
+        };
+        schedule_host_power_request(&self.state.backends, power_cmd);
+
+        Ok(Response::new(ResetNodeResponse {
+            accepted: true,
+            saga_id: outcome.saga_id.to_string(),
+        }))
+    }
+}
+
+struct ResetIntentStep {
+    wipe_state: bool,
+    clear_tpm: bool,
+    maintenance: bool,
+    reason: String,
+}
+
+impl SagaStep<()> for ResetIntentStep {
+    fn name(&self) -> &'static str {
+        "record_reset_intent"
+    }
+    fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+        Ok(())
+    }
+    fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+        Ok(())
+    }
+    fn context_json(&self, _ctx: &()) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "wipe_state_partition": self.wipe_state,
+            "clear_tpm_seal": self.clear_tpm,
+            "reboot_to_maintenance": self.maintenance,
+            "reason": self.reason,
+        }))
+    }
+}
+
+struct ClearTpmSealStep {
+    cfg: ResetConfig,
+}
+
+impl SagaStep<()> for ClearTpmSealStep {
+    fn name(&self) -> &'static str {
+        "clear_tpm_seal"
+    }
+    fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+        let _ = clear_tpm_seal_artifacts(&self.cfg.tpm_sealed_blob_path, &self.cfg.state_dir)?;
+        Ok(())
+    }
+    fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct CryptoEraseStateStep {
+    cfg: ResetConfig,
+}
+
+impl SagaStep<()> for CryptoEraseStateStep {
+    fn name(&self) -> &'static str {
+        "crypto_erase_state"
+    }
+    fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+        if let Some(ref luks_dev) = self.cfg.luks_device {
+            let _ = crypto_erase_luks2_header(luks_dev)?;
+        }
+        let _ = wipe_state_directory(&self.cfg.state_dir)?;
+        Ok(())
+    }
+    fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct WriteMaintenanceModeStep {
+    cfg: ResetConfig,
+    reason: String,
+}
+
+impl SagaStep<()> for WriteMaintenanceModeStep {
+    fn name(&self) -> &'static str {
+        "write_maintenance_mode"
+    }
+    fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+        write_maintenance_marker(&self.cfg.maintenance_marker_path, &self.reason)
+    }
+    fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+        Ok(())
     }
 }
 
