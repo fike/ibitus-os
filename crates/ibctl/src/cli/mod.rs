@@ -369,6 +369,21 @@ pub enum AronSubcommand {
         #[arg(long, default_value = "default")]
         subject_cotis_id: String,
     },
+    /// Request a signed TPM 2.0 remote attestation quote and verify it offline by default.
+    Quote {
+        /// Optional hex-encoded nonce (8..=64 bytes). Generated via OS CSPRNG when omitted.
+        #[arg(long)]
+        nonce: Option<String>,
+        /// Optional PCR selection bitmask (decimal or `0x` hex; defaults to PCRs 7, 11, 12).
+        #[arg(long)]
+        pcr_mask: Option<String>,
+        /// Skip offline cryptographic verification (emits raw quote marked `verified: false`).
+        #[arg(long, default_value_t = false)]
+        no_verify: bool,
+        /// Optional expected PCR digest pin(s) formatted as `IDX=64-HEX` (repeatable).
+        #[arg(long = "expected-pcr")]
+        expected_pcr: Vec<String>,
+    },
 }
 
 /// Arguments for `ibctl cotis`.

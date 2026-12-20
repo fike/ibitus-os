@@ -755,6 +755,51 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
         serde_json::from_str(&run(&["--output", "json", "aron", "clock"]).await.unwrap()).unwrap();
     assert_eq!(clock["synchronized"], true);
 
+    let quote_json: serde_json::Value =
+        serde_json::from_str(&run(&["--output", "json", "aron", "quote"]).await.unwrap()).unwrap();
+    assert_eq!(quote_json["verified"], true);
+    assert_eq!(quote_json["pcr_mask"], "0x001880");
+    assert_eq!(quote_json["signature_algorithm"], "ecdsa-p256-sha256");
+    assert!(!quote_json["ak_key_id"].as_str().unwrap().is_empty());
+    let pcr_vals = quote_json["pcr_values"].as_object().unwrap();
+    assert_eq!(pcr_vals.len(), 3);
+    let pcr7_hex = pcr_vals["7"].as_str().unwrap().to_owned();
+
+    let quote_tbl = run(&["aron", "quote"]).await.unwrap();
+    assert!(quote_tbl.contains("VERIFIED"));
+    assert!(quote_tbl.contains("true"));
+    assert!(quote_tbl.contains("0x001880"));
+
+    let pin_ok: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "aron",
+            "quote",
+            "--expected-pcr",
+            &format!("7={pcr7_hex}"),
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pin_ok["verified"], true);
+
+    let flipped_byte = u8::from_str_radix(&pcr7_hex[..2], 16).unwrap() ^ 0xFF;
+    let bad_pcr7 = format!("{flipped_byte:02x}{}", &pcr7_hex[2..]);
+    assert!(
+        run(&[
+            "--output",
+            "json",
+            "aron",
+            "quote",
+            "--expected-pcr",
+            &format!("7={bad_pcr7}"),
+        ])
+        .await
+        .is_err()
+    );
+
     let health_all7: serde_json::Value =
         serde_json::from_str(&run(&["--output", "json", "node", "health"]).await.unwrap()).unwrap();
     assert_eq!(health_all7["clock_synchronized"], true);
