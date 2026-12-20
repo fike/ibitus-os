@@ -525,7 +525,7 @@ impl AronService for ArondServiceImpl {
             rtc_synced: report.rtc_synced,
             estimated_offset_micros: report.estimated_offset_micros,
             source_daemon: report.source_daemon,
-            nts_verified: false,
+            nts_verified: report.nts_verified,
         }))
     }
 

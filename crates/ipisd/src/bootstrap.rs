@@ -433,9 +433,21 @@ pub fn ensure_runtime_dirs(run_root: &Path, state_root: &Path) -> Result<(), Boo
         }
     })?;
 
+    let run_ntpd = run_root.join("ibitus/ntpd-rs");
+    fs::create_dir_all(&run_ntpd).map_err(|source| BootError::DirIo {
+        path: run_ntpd.clone(),
+        source,
+    })?;
+    fs::set_permissions(&run_ntpd, Permissions::from_mode(0o750)).map_err(|source| {
+        BootError::DirIo {
+            path: run_ntpd,
+            source,
+        }
+    })?;
+
     if state_root.exists() {
         for sub in [
-            "pisasu", "pisan", "aron", "cotes", "volumes", "images", "tecus",
+            "pisasu", "pisan", "aron", "cotes", "volumes", "images", "tecus", "ntpd-rs",
         ] {
             let dir = state_root.join(sub);
             fs::create_dir_all(&dir).map_err(|source| BootError::DirIo {
@@ -575,6 +587,12 @@ pub fn prepare_cotis_runtime_ownership(
                 let kmsg = dev_root.join("kmsg");
                 if kmsg.exists() {
                     do_chown(&kmsg, 0, g, Some(0o0640))?;
+                }
+            }
+            "ntpd-rs" => {
+                let ntpd_dir = state_root.join("ntpd-rs");
+                if ntpd_dir.exists() {
+                    do_chown(&ntpd_dir, u, g, Some(0o0750))?;
                 }
             }
             "ocad" => {
@@ -772,7 +790,9 @@ mod tests {
         fs::create_dir_all(&state_root).unwrap();
         ensure_runtime_dirs(&run_root, &state_root).unwrap();
         assert!(run_root.join("ibitus/tecus").is_dir());
+        assert!(run_root.join("ibitus/ntpd-rs").is_dir());
         assert!(state_root.join("pisasu").is_dir());
+        assert!(state_root.join("ntpd-rs").is_dir());
         assert!(state_root.join("volumes").is_dir());
         assert_eq!(
             fs::metadata(run_root.join("ibitus"))
