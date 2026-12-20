@@ -445,7 +445,7 @@ fn file_sig(meta: &fs::Metadata) -> FileSig {
     )
 }
 
-fn create_missing_dirs_0700(dir: &Path) -> Result<(), SagaError> {
+pub(crate) fn create_missing_dirs_0700(dir: &Path) -> Result<(), SagaError> {
     if dir.as_os_str().is_empty() || dir.exists() {
         return Ok(());
     }
@@ -473,7 +473,7 @@ fn create_missing_dirs_0700(dir: &Path) -> Result<(), SagaError> {
     Ok(())
 }
 
-fn sync_parent_dir(path: &Path) -> Result<(), SagaError> {
+pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), SagaError> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -488,7 +488,7 @@ fn sync_parent_dir(path: &Path) -> Result<(), SagaError> {
     Ok(())
 }
 
-fn open_secure_file(path: &Path, flags: OFlags) -> Result<File, SagaError> {
+pub(crate) fn open_secure_file(path: &Path, flags: OFlags) -> Result<File, SagaError> {
     let mode = Mode::from_raw_mode(0o600);
     let fd = open(path, flags | OFlags::NOFOLLOW, mode)
         .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;

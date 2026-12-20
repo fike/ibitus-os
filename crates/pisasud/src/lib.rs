@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod migrations;
 pub mod server;
 pub mod service;
 pub mod state;

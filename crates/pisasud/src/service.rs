@@ -97,16 +97,126 @@ where
     }
 }
 
+struct CommitContext {
+    snapshot_id: Option<String>,
+    prev_slots: Option<SlotState>,
+}
+
+struct StageStateSnapshotStep {
+    state: Arc<PisasuState>,
+    expected_saga: String,
+}
+
+impl SagaStep<CommitContext> for StageStateSnapshotStep {
+    fn name(&self) -> &'static str {
+        "stage_pre_upgrade_state_snapshot"
+    }
+
+    fn execute(&self, ctx: &mut CommitContext) -> Result<(), String> {
+        let target_slot = {
+            let guard = self.state.slots.lock().map_err(|e| e.to_string())?;
+            if guard.staged_slot == 0 {
+                return Err("no staged update pending commit".to_owned());
+            }
+            if guard.staged_saga_id.as_deref() != Some(&self.expected_saga) {
+                return Err(format!("staged saga_id mismatch: '{}'", self.expected_saga));
+            }
+            if guard.staged_slot == guard.active_slot {
+                return Err("staged_slot matches currently running slot".to_owned());
+            }
+            guard.staged_slot
+        };
+        let snap_id = self
+            .state
+            .capture_pre_upgrade_snapshot(target_slot)
+            .map_err(|e| e.to_string())?;
+        ctx.snapshot_id = Some(snap_id);
+        Ok(())
+    }
+
+    fn compensate(&self, ctx: &mut CommitContext) -> Result<(), String> {
+        if let Some(snap_id) = ctx.snapshot_id.take() {
+            self.state.remove_snapshot(&snap_id);
+        }
+        Ok(())
+    }
+
+    fn context_json(&self, ctx: &CommitContext) -> Option<serde_json::Value> {
+        ctx.snapshot_id
+            .as_ref()
+            .map(|id| serde_json::json!({ "snapshot_id": id }))
+    }
+}
+
+struct CommitSlotMutationStep {
+    state: Arc<PisasuState>,
+    expected_saga: String,
+}
+
+impl SagaStep<CommitContext> for CommitSlotMutationStep {
+    fn name(&self) -> &'static str {
+        "switch_active_slot_next_boot"
+    }
+
+    fn execute(&self, ctx: &mut CommitContext) -> Result<(), String> {
+        let mut guard = self.state.slots.lock().map_err(|e| e.to_string())?;
+        let snapshot = guard.clone();
+        let mut next = snapshot.clone();
+        if next.staged_slot == 0 {
+            return Err("no staged update pending commit".to_owned());
+        }
+        if next.staged_saga_id.as_deref() != Some(&self.expected_saga) {
+            return Err(format!("staged saga_id mismatch: '{}'", self.expected_saga));
+        }
+        let target_slot = next.staged_slot;
+        if target_slot == next.active_slot {
+            return Err("staged_slot matches currently running slot".to_owned());
+        }
+        let target_idx = slot_index(target_slot);
+        if !next.slots[target_idx].bootable {
+            return Err("target slot is not staged/bootable".to_owned());
+        }
+        // Never flip active_slot or entry.active before reboot!
+        next.next_boot_slot = Some(target_slot);
+        next.staged_slot = 0;
+        next.staged_saga_id = None;
+        next.boot_confirmed = false;
+        next.state_snapshot_id.clone_from(&ctx.snapshot_id);
+        next.rollback_schema_target = Some(1);
+        atomic_write_json(&self.state.slots_path(), &next).map_err(|e| e.to_string())?;
+        *guard = next;
+        ctx.prev_slots = Some(snapshot);
+        Ok(())
+    }
+
+    fn compensate(&self, ctx: &mut CommitContext) -> Result<(), String> {
+        if let Some(prev) = ctx.prev_slots.take() {
+            let mut guard = self.state.slots.lock().map_err(|e| e.to_string())?;
+            atomic_write_json(&self.state.slots_path(), &prev).map_err(|e| e.to_string())?;
+            *guard = prev;
+        }
+        Ok(())
+    }
+
+    fn context_json(&self, ctx: &CommitContext) -> Option<serde_json::Value> {
+        if let Some(prev) = &ctx.prev_slots {
+            return serde_json::to_value(prev).ok();
+        }
+        let guard = self.state.slots.lock().ok()?;
+        serde_json::to_value(&*guard).ok()
+    }
+}
+
 struct WritePowerRequestStep {
     path: PathBuf,
 }
 
-impl SagaStep<Option<SlotState>> for WritePowerRequestStep {
+impl SagaStep<CommitContext> for WritePowerRequestStep {
     fn name(&self) -> &'static str {
         "write_power_request"
     }
 
-    fn execute(&self, _ctx: &mut Option<SlotState>) -> Result<(), String> {
+    fn execute(&self, _ctx: &mut CommitContext) -> Result<(), String> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -115,14 +225,14 @@ impl SagaStep<Option<SlotState>> for WritePowerRequestStep {
         atomic_write_bytes(&self.path, b"reboot\n").map_err(|e| e.to_string())
     }
 
-    fn compensate(&self, _ctx: &mut Option<SlotState>) -> Result<(), String> {
+    fn compensate(&self, _ctx: &mut CommitContext) -> Result<(), String> {
         if self.path.exists() {
             let _ = fs::remove_file(&self.path);
         }
         Ok(())
     }
 
-    fn context_json(&self, _ctx: &Option<SlotState>) -> Option<serde_json::Value> {
+    fn context_json(&self, _ctx: &CommitContext) -> Option<serde_json::Value> {
         Some(serde_json::json!({ "path": self.path.display().to_string() }))
     }
 }
@@ -258,43 +368,34 @@ impl PisasuService for PisasudUpdateService {
         } else {
             None
         };
-        let st = Arc::clone(&self.state);
+        let st_snap = Arc::clone(&self.state);
+        let st_slot = Arc::clone(&self.state);
+        let expected_snap = expected_saga.clone();
         let outcome = self
             .state
             .saga_runner
             .execute_blocking(move |runner| {
-                let slot_step = PersistSlotMutationStep {
-                    name: "switch_active_slot_next_boot",
-                    state: st,
-                    mutate: move |slots: &mut SlotState| {
-                        if slots.staged_slot == 0 {
-                            return Err("no staged update pending commit".to_owned());
-                        }
-                        if slots.staged_saga_id.as_deref() != Some(&expected_saga) {
-                            return Err(format!("staged saga_id mismatch: '{expected_saga}'"));
-                        }
-                        let target_slot = slots.staged_slot;
-                        if target_slot == slots.active_slot {
-                            return Err("staged_slot matches currently running slot".to_owned());
-                        }
-                        let target_idx = slot_index(target_slot);
-                        if !slots.slots[target_idx].bootable {
-                            return Err("target slot is not staged/bootable".to_owned());
-                        }
-                        // Never flip active_slot or entry.active before reboot!
-                        slots.next_boot_slot = Some(target_slot);
-                        slots.staged_slot = 0;
-                        slots.staged_saga_id = None;
-                        slots.boot_confirmed = false;
-                        Ok(())
-                    },
+                let snap_step = StageStateSnapshotStep {
+                    state: st_snap,
+                    expected_saga: expected_snap,
                 };
-                let mut ctx = None;
+                let slot_step = CommitSlotMutationStep {
+                    state: st_slot,
+                    expected_saga,
+                };
+                let mut ctx = CommitContext {
+                    snapshot_id: None,
+                    prev_slots: None,
+                };
                 if let Some(path) = power_path {
                     let power_step = WritePowerRequestStep { path };
-                    runner.execute("commit_update", &[&slot_step, &power_step], &mut ctx)
+                    runner.execute(
+                        "commit_update",
+                        &[&snap_step, &slot_step, &power_step],
+                        &mut ctx,
+                    )
                 } else {
-                    runner.execute("commit_update", &[&slot_step], &mut ctx)
+                    runner.execute("commit_update", &[&snap_step, &slot_step], &mut ctx)
                 }
             })
             .await
@@ -325,6 +426,34 @@ impl PisasuService for PisasudUpdateService {
         let reason = (!req.reason.trim().is_empty()).then_some(req.reason);
 
         let _ab_guard = self.state.ab_op_lock.lock().await;
+        let (pending_cancel_snap, post_reboot_snap) = {
+            let guard = self
+                .state
+                .slots
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            if guard.staged_slot != 0 {
+                (None, None)
+            } else if guard.next_boot_slot.is_some() {
+                (guard.state_snapshot_id.clone(), None)
+            } else {
+                (
+                    None,
+                    guard
+                        .state_snapshot_id
+                        .clone()
+                        .map(|id| (id, guard.rollback_schema_target.unwrap_or(1))),
+                )
+            }
+        };
+        if let Some((ref snap_id, target_ver)) = post_reboot_snap {
+            let st_mig = Arc::clone(&self.state);
+            let snap_id_owned = snap_id.clone();
+            let _ = run_storage_blocking(move || {
+                st_mig.apply_backward_migration_for_rollback(&snap_id_owned, target_ver)
+            })
+            .await?;
+        }
         let st = Arc::clone(&self.state);
         let outcome = self
             .state
@@ -349,6 +478,8 @@ impl PisasuService for PisasudUpdateService {
                         if slots.next_boot_slot.is_some() {
                             // Case 2: cancel pre-reboot committed switch without faking boot_confirmed.
                             slots.next_boot_slot = None;
+                            slots.state_snapshot_id = None;
+                            slots.rollback_schema_target = None;
                             return Ok(());
                         }
 
@@ -360,6 +491,8 @@ impl PisasuService for PisasudUpdateService {
                         }
                         slots.next_boot_slot = Some(target_slot);
                         slots.boot_confirmed = false;
+                        slots.state_snapshot_id = None;
+                        slots.rollback_schema_target = None;
                         Ok(())
                     },
                 };
@@ -370,6 +503,9 @@ impl PisasuService for PisasudUpdateService {
             .map_err(|e| Status::internal(e.to_string()))?;
         if let Some(cause) = outcome.failure_cause {
             return Err(Status::failed_precondition(cause));
+        }
+        if let Some(snap_id) = pending_cancel_snap {
+            self.state.remove_snapshot(&snap_id);
         }
         let restored = {
             let guard = self

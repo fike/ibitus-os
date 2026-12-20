@@ -14,11 +14,23 @@ use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::{ImageRecord, SlotId, SlotMetadata, VolumeRecord};
 use rustix::fs::{Mode, OFlags, fchmod, open, statvfs};
 use serde::{Deserialize, Serialize};
-use tecus::{RecoveryReport, SagaError, SagaRunner, SagaStep};
+use tecus::{
+    RecoveryReport, SagaError, SagaRunner, SagaStep, SnapshotFileEntry, StateSnapshotManifest,
+    load_snapshot, save_snapshot_atomic,
+};
 use thiserror::Error;
 use ulid::Ulid;
 
+use crate::migrations::{
+    IMAGES_SCHEMA_VERSION, RollbackMigrationReport, SLOTS_SCHEMA_VERSION, VOLUME_SCHEMA_VERSION,
+    images_registry, registry_for_store, slots_registry, volume_registry,
+};
+
 const MAX_LOCAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn default_schema_version_v1() -> u32 {
+    1
+}
 
 /// Errors returned while reading, validating, or persisting `pisasud` state.
 #[derive(Debug, Error)]
@@ -76,6 +88,9 @@ impl From<&SlotEntry> for SlotMetadata {
 /// Root persisted A/B slot table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotState {
+    /// Persisted schema version migrated via `crate::migrations::slots_registry()`.
+    #[serde(default = "default_schema_version_v1")]
+    pub schema_version: u32,
     /// Currently booted/running `SlotId` (`1` = A, `2` = B). Never flipped before reboot.
     pub active_slot: i32,
     /// Optional target slot committed for the next reboot (`None` when not pending reboot).
@@ -96,13 +111,31 @@ pub struct SlotState {
     /// Operator notes recorded by the most recent `ConfirmBootHealth`.
     #[serde(default)]
     pub last_health_notes: Option<String>,
+    /// Identifier of the CRC32C-verified pre-upgrade state snapshot for safe rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_snapshot_id: Option<String>,
+    /// Target state schema version to downgrade to if the committed slot rolls back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_schema_target: Option<u32>,
 }
 
 /// Persisted OCI image index stored under `<state_dir>/images/registry.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRegistry {
+    /// Persisted schema version migrated via `crate::migrations::images_registry()`.
+    #[serde(default = "default_schema_version_v1")]
+    pub schema_version: u32,
     /// Registered local image entries.
     pub images: Vec<ImageEntry>,
+}
+
+impl Default for ImageRegistry {
+    fn default() -> Self {
+        Self {
+            schema_version: IMAGES_SCHEMA_VERSION,
+            images: Vec::new(),
+        }
+    }
 }
 
 /// Single persisted OCI or WASI image entry.
@@ -134,6 +167,9 @@ impl From<&ImageEntry> for ImageRecord {
 /// Persisted volume metadata saved inside `<state_dir>/volumes/<id>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredVolume {
+    /// Persisted schema version migrated via `crate::migrations::volume_registry()`.
+    #[serde(default = "default_schema_version_v1")]
+    pub schema_version: u32,
     /// Volume identifier.
     pub volume_id: String,
     /// Requested quota size in bytes.
@@ -204,16 +240,35 @@ impl PisasuState {
         for sub in ["pisasu", "volumes", "images", "tecus"] {
             fs::create_dir_all(state_dir.join(sub)).map_err(|e| StateError::Io(e.to_string()))?;
         }
+        let snapshots_dir = state_dir.join("pisasu/snapshots");
+        if !snapshots_dir.exists() {
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+                .create(&snapshots_dir)
+                .map_err(|e| StateError::Io(e.to_string()))?;
+        }
+        fs::set_permissions(&snapshots_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| StateError::Io(e.to_string()))?;
 
         let slots_path = state_dir.join("pisasu/slots.json");
         let slot_state = if slots_path.exists() {
             let raw = fs::read_to_string(&slots_path).map_err(|e| StateError::Io(e.to_string()))?;
-            let loaded = serde_json::from_str::<SlotState>(&raw)
+            let mut doc: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| StateError::Io(e.to_string()))?;
+            let outcome = slots_registry()
+                .migrate_to(&mut doc, SLOTS_SCHEMA_VERSION)
+                .map_err(|e| StateError::Io(e.to_string()))?;
+            let loaded = serde_json::from_value::<SlotState>(doc)
                 .map_err(|e| StateError::Io(e.to_string()))?;
             validate_slot_state(&loaded)?;
+            if outcome.from_version != SLOTS_SCHEMA_VERSION {
+                atomic_write_json(&slots_path, &loaded)?;
+            }
             loaded
         } else {
             let seeded = SlotState {
+                schema_version: SLOTS_SCHEMA_VERSION,
                 active_slot: SlotId::A as i32,
                 next_boot_slot: None,
                 boot_confirmed: false,
@@ -239,6 +294,8 @@ impl PisasuState {
                 staged_saga_id: None,
                 last_rollback_reason: None,
                 last_health_notes: None,
+                state_snapshot_id: None,
+                rollback_schema_target: None,
             };
             atomic_write_json(&slots_path, &seeded)?;
             seeded
@@ -261,6 +318,242 @@ impl PisasuState {
     #[must_use]
     pub fn slots_path(&self) -> PathBuf {
         self.state_dir.join("pisasu/slots.json")
+    }
+
+    /// Returns the filesystem directory storing CRC32C-verified pre-upgrade state snapshots.
+    #[must_use]
+    pub fn snapshots_dir(&self) -> PathBuf {
+        self.state_dir.join("pisasu/snapshots")
+    }
+
+    /// Captures an atomic CRC32C-verified pre-upgrade snapshot covering `slots.json`,
+    /// `images/registry.json` (if present), and `volumes/*.json`.
+    pub fn capture_pre_upgrade_snapshot(&self, target_slot: i32) -> Result<String, StateError> {
+        let slots_snapshot = self
+            .slots
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?
+            .clone();
+        let source_slot = slots_snapshot.active_slot;
+        let snapshot_id = format!("snap-{}", Ulid::generate());
+
+        let mut files = Vec::new();
+        let slots_doc =
+            serde_json::to_value(&slots_snapshot).map_err(|e| StateError::Io(e.to_string()))?;
+        files.push(
+            SnapshotFileEntry::from_payload(
+                "pisasu/slots.json",
+                "slots",
+                slots_snapshot.schema_version,
+                slots_doc,
+            )
+            .map_err(|e| StateError::Io(e.to_string()))?,
+        );
+
+        {
+            let _guard = self
+                .storage_lock
+                .lock()
+                .map_err(|e| StateError::Io(e.to_string()))?;
+            let img_path = self.state_dir.join("images/registry.json");
+            if img_path.exists() {
+                let raw =
+                    fs::read_to_string(&img_path).map_err(|e| StateError::Io(e.to_string()))?;
+                let doc: serde_json::Value =
+                    serde_json::from_str(&raw).map_err(|e| StateError::Io(e.to_string()))?;
+                let ver = images_registry()
+                    .read_schema_version(&doc)
+                    .map_err(|e| StateError::Io(e.to_string()))?;
+                files.push(
+                    SnapshotFileEntry::from_payload("images/registry.json", "images", ver, doc)
+                        .map_err(|e| StateError::Io(e.to_string()))?,
+                );
+            }
+
+            let vol_dir = self.state_dir.join("volumes");
+            if vol_dir.exists() {
+                let mut vol_paths = Vec::new();
+                for entry_res in
+                    fs::read_dir(&vol_dir).map_err(|e| StateError::Io(e.to_string()))?
+                {
+                    let entry = entry_res.map_err(|e| StateError::Io(e.to_string()))?;
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                        vol_paths.push(p);
+                    }
+                }
+                vol_paths.sort();
+                for p in vol_paths {
+                    let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let raw = fs::read_to_string(&p).map_err(|e| StateError::Io(e.to_string()))?;
+                    let doc: serde_json::Value =
+                        serde_json::from_str(&raw).map_err(|e| StateError::Io(e.to_string()))?;
+                    let ver = volume_registry()
+                        .read_schema_version(&doc)
+                        .map_err(|e| StateError::Io(e.to_string()))?;
+                    files.push(
+                        SnapshotFileEntry::from_payload(
+                            format!("volumes/{fname}"),
+                            "volume",
+                            ver,
+                            doc,
+                        )
+                        .map_err(|e| StateError::Io(e.to_string()))?,
+                    );
+                }
+            }
+        }
+
+        let manifest = StateSnapshotManifest::new_sealed(
+            snapshot_id.clone(),
+            source_slot,
+            target_slot,
+            now_unix_ms(),
+            files,
+        )
+        .map_err(|e| StateError::Io(e.to_string()))?;
+        let snap_path = self.snapshots_dir().join(format!("{snapshot_id}.json"));
+        save_snapshot_atomic(&snap_path, &manifest).map_err(|e| StateError::Io(e.to_string()))?;
+        Ok(snapshot_id)
+    }
+
+    /// Removes a staged snapshot manifest file after validating `snapshot_id` against traversal.
+    pub fn remove_snapshot(&self, snapshot_id: &str) {
+        if validate_snapshot_id(snapshot_id).is_err() {
+            return;
+        }
+        let path = self.snapshots_dir().join(format!("{snapshot_id}.json"));
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    /// Loads and CRC32C-verifies `snapshot_id`, then migrates persisted `images/registry.json`
+    /// and `volumes/*.json` backward to `target_version` atomically.
+    pub fn apply_backward_migration_for_rollback(
+        &self,
+        snapshot_id: &str,
+        target_version: u32,
+    ) -> Result<RollbackMigrationReport, StateError> {
+        validate_snapshot_id(snapshot_id)?;
+        let snap_path = self.snapshots_dir().join(format!("{snapshot_id}.json"));
+        let manifest = load_snapshot(&snap_path).map_err(|e| StateError::Io(e.to_string()))?;
+
+        let mut downgraded_files = Vec::new();
+        let _guard = self
+            .storage_lock
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?;
+        for entry in &manifest.files {
+            if entry.store == "slots" {
+                continue;
+            }
+            validate_snapshot_relative_path(&entry.relative_path)?;
+            let Some(reg) = registry_for_store(&entry.store) else {
+                continue;
+            };
+            let dest = self.state_dir.join(&entry.relative_path);
+            let mut doc: serde_json::Value = if dest.exists() {
+                let raw = fs::read_to_string(&dest).map_err(|e| StateError::Io(e.to_string()))?;
+                serde_json::from_str(&raw).map_err(|e| StateError::Io(e.to_string()))?
+            } else {
+                entry.payload.clone()
+            };
+            let _ = reg
+                .migrate_to(&mut doc, target_version)
+                .map_err(|e| StateError::Io(e.to_string()))?;
+            atomic_write_json(&dest, &doc)?;
+            downgraded_files.push(entry.relative_path.clone());
+        }
+
+        Ok(RollbackMigrationReport {
+            snapshot_id: snapshot_id.to_owned(),
+            target_schema_version: target_version,
+            downgraded_files,
+        })
+    }
+
+    /// Reconciles persisted `slots.json` against the actual kernel-booted `booted_slot`.
+    ///
+    /// When `next_boot_slot` pointed to the other slot yet the bootloader fell back to
+    /// `active_slot` (e.g. after 3 failed boots), this automatically downgrades persisted state
+    /// files (including `slots.json`) back to `rollback_schema_target` (default `1`).
+    pub fn reconcile_booted_slot(
+        &self,
+        booted_slot: i32,
+    ) -> Result<Option<RollbackMigrationReport>, StateError> {
+        let slot_a = SlotId::A as i32;
+        let slot_b = SlotId::B as i32;
+        if booted_slot != slot_a && booted_slot != slot_b {
+            return Err(StateError::PreconditionFailed(format!(
+                "invalid booted_slot {booted_slot}"
+            )));
+        }
+
+        let pending = {
+            let mut guard = self
+                .slots
+                .lock()
+                .map_err(|e| StateError::Io(e.to_string()))?;
+            let Some(expected_next) = guard.next_boot_slot else {
+                return Ok(None);
+            };
+            if expected_next == booted_slot {
+                // New slot booted successfully; promote active_slot and await ConfirmBootHealth.
+                guard.active_slot = booted_slot;
+                guard.next_boot_slot = None;
+                guard.boot_confirmed = false;
+                for entry in &mut guard.slots {
+                    entry.active = entry.slot == booted_slot;
+                }
+                atomic_write_json(&self.slots_path(), &*guard)?;
+                return Ok(None);
+            }
+            if booted_slot == guard.active_slot {
+                // Bootloader fell back to the previous slot after exhausting retries.
+                let failed_idx = usize::from(expected_next == slot_b);
+                guard.slots[failed_idx].boot_attempts_remaining = 0;
+                guard.slots[failed_idx].active = false;
+                let booted_idx = usize::from(booted_slot == slot_b);
+                guard.slots[booted_idx].active = true;
+                guard.next_boot_slot = None;
+                guard.boot_confirmed = false;
+                let snap_id = guard.state_snapshot_id.take();
+                let target_ver = guard.rollback_schema_target.take().unwrap_or(1);
+                (snap_id, target_ver, guard.clone())
+            } else {
+                return Err(StateError::PreconditionFailed(format!(
+                    "booted_slot {booted_slot} matches neither active_slot {} nor next_boot_slot {expected_next}",
+                    guard.active_slot
+                )));
+            }
+        };
+
+        let (snap_id_opt, target_ver, mut updated_slots) = pending;
+        if let Some(snap_id) = snap_id_opt {
+            let mut report = self.apply_backward_migration_for_rollback(&snap_id, target_ver)?;
+            updated_slots.state_snapshot_id = None;
+            updated_slots.rollback_schema_target = None;
+            let mut slots_doc =
+                serde_json::to_value(&updated_slots).map_err(|e| StateError::Io(e.to_string()))?;
+            let _ = slots_registry()
+                .migrate_to(&mut slots_doc, target_ver)
+                .map_err(|e| StateError::Io(e.to_string()))?;
+            atomic_write_json(&self.slots_path(), &slots_doc)?;
+            let mut guard = self
+                .slots
+                .lock()
+                .map_err(|e| StateError::Io(e.to_string()))?;
+            *guard =
+                serde_json::from_value(slots_doc).map_err(|e| StateError::Io(e.to_string()))?;
+            report.downgraded_files.push("pisasu/slots.json".to_owned());
+            return Ok(Some(report));
+        }
+
+        atomic_write_json(&self.slots_path(), &updated_slots)?;
+        Ok(None)
     }
 
     /// Replays and compensates any incomplete `tecus` slot-mutation sagas persisted before a crash.
@@ -356,12 +649,48 @@ impl PisasuState {
             expected_path: self.power_request_path.clone(),
         };
 
+        struct SnapshotRecoveryStep {
+            snapshots_dir: PathBuf,
+        }
+        impl SagaStep<()> for SnapshotRecoveryStep {
+            fn name(&self) -> &'static str {
+                "stage_pre_upgrade_state_snapshot"
+            }
+            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate_recovered(
+                &self,
+                _ctx: &mut (),
+                persisted_context: Option<&serde_json::Value>,
+            ) -> Result<(), String> {
+                if let Some(snap_id) = persisted_context
+                    .and_then(|v| v.get("snapshot_id"))
+                    .and_then(serde_json::Value::as_str)
+                    && validate_snapshot_id(snap_id).is_ok()
+                {
+                    let p = self.snapshots_dir.join(format!("{snap_id}.json"));
+                    if p.exists() {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+                Ok(())
+            }
+        }
+        let s_snapshot = SnapshotRecoveryStep {
+            snapshots_dir: self.snapshots_dir(),
+        };
+
         let mut registry: HashMap<&str, &dyn SagaStep<()>> = HashMap::new();
         registry.insert(s_stage.name(), &s_stage);
         registry.insert(s_commit.name(), &s_commit);
         registry.insert(s_rollback.name(), &s_rollback);
         registry.insert(s_confirm.name(), &s_confirm);
         registry.insert(s_power.name(), &s_power);
+        registry.insert(s_snapshot.name(), &s_snapshot);
 
         let mut ctx = ();
         self.saga_runner
@@ -423,8 +752,20 @@ impl PisasuState {
                     continue;
                 }
             };
-            match serde_json::from_str::<StoredVolume>(&raw) {
-                Ok(vol) => volumes.push(vol),
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(mut doc) => {
+                    if let Err(err) = volume_registry().migrate_to(&mut doc, VOLUME_SCHEMA_VERSION)
+                    {
+                        tracing::warn!(path = %path.display(), error = %err, "skipping volume metadata with invalid schema");
+                        continue;
+                    }
+                    match serde_json::from_value::<StoredVolume>(doc) {
+                        Ok(vol) => volumes.push(vol),
+                        Err(err) => {
+                            tracing::warn!(path = %path.display(), error = %err, "skipping corrupt volume metadata");
+                        }
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(path = %path.display(), error = %err, "skipping corrupt volume metadata");
                 }
@@ -485,6 +826,7 @@ impl PisasuState {
         fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| StateError::Io(e.to_string()))?;
         let volume = StoredVolume {
+            schema_version: VOLUME_SCHEMA_VERSION,
             volume_id: volume_id.to_owned(),
             size_bytes,
             mount_path: data_dir.display().to_string(),
@@ -927,12 +1269,43 @@ fn is_encrypted_block_device(dev_id: &str, _source: &str, sys_block_root: &Path)
     false
 }
 
+/// Validates safe snapshot identifiers (`[A-Za-z0-9_-]{1,64}`) blocking path traversal.
+pub fn validate_snapshot_id(name: &str) -> Result<(), StateError> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(StateError::InvalidIdentifier(name.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_snapshot_relative_path(rel: &str) -> Result<(), StateError> {
+    if rel == "images/registry.json" {
+        return Ok(());
+    }
+    if let Some(rest) = rel.strip_prefix("volumes/")
+        && let Some(stem) = rest.strip_suffix(".json")
+        && validate_identifier(stem).is_ok()
+    {
+        return Ok(());
+    }
+    Err(StateError::InvalidIdentifier(rel.to_owned()))
+}
+
 fn load_image_registry(path: &Path) -> Result<ImageRegistry, StateError> {
     if !path.exists() {
         return Ok(ImageRegistry::default());
     }
     let raw = fs::read_to_string(path).map_err(|e| StateError::Io(e.to_string()))?;
-    serde_json::from_str(&raw).map_err(|e| StateError::Io(e.to_string()))
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| StateError::Io(e.to_string()))?;
+    let _ = images_registry()
+        .migrate_to(&mut doc, IMAGES_SCHEMA_VERSION)
+        .map_err(|e| StateError::Io(e.to_string()))?;
+    serde_json::from_value(doc).map_err(|e| StateError::Io(e.to_string()))
 }
 
 #[cfg(test)]
@@ -1351,5 +1724,241 @@ mod tests {
         assert_eq!(report.recovered, vec![saga_id]);
         assert!(report.failed.is_empty());
         assert_eq!(state.slots.lock().unwrap().staged_slot, 0);
+    }
+
+    #[test]
+    fn simulated_ab_upgrade_and_three_fail_rollback_migrates_state_bidirectionally() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("pisasu")).unwrap();
+        fs::create_dir_all(dir.path().join("images")).unwrap();
+        fs::create_dir_all(dir.path().join("volumes")).unwrap();
+
+        // Seed v1 Slot A state without schema_version fields.
+        let v1_slots = serde_json::json!({
+            "active_slot": SlotId::A as i32,
+            "boot_confirmed": true,
+            "staged_slot": 0,
+            "slots": [
+                {
+                    "slot": SlotId::A as i32,
+                    "active": true,
+                    "bootable": true,
+                    "os_version": "0.1.0",
+                    "verity_root_hash": "a".repeat(64),
+                    "boot_attempts_remaining": 3
+                },
+                {
+                    "slot": SlotId::B as i32,
+                    "active": false,
+                    "bootable": false,
+                    "os_version": "",
+                    "verity_root_hash": "",
+                    "boot_attempts_remaining": 0
+                }
+            ]
+        });
+        fs::write(
+            dir.path().join("pisasu/slots.json"),
+            serde_json::to_string_pretty(&v1_slots).unwrap(),
+        )
+        .unwrap();
+
+        let v1_images = serde_json::json!({
+            "images": [
+                {
+                    "image_ref": "oci://local/app:1",
+                    "digest_sha256": format!("sha256:{}", "b".repeat(64)),
+                    "size_bytes": 512,
+                    "pulled_unix_ms": 123
+                }
+            ]
+        });
+        fs::write(
+            dir.path().join("images/registry.json"),
+            serde_json::to_string_pretty(&v1_images).unwrap(),
+        )
+        .unwrap();
+
+        let v1_vol = serde_json::json!({
+            "volume_id": "vol-01",
+            "size_bytes": 4096,
+            "mount_path": dir.path().join("volumes/vol-01").display().to_string(),
+            "encrypted": false
+        });
+        fs::write(
+            dir.path().join("volumes/vol-01.json"),
+            serde_json::to_string_pretty(&v1_vol).unwrap(),
+        )
+        .unwrap();
+
+        let state = PisasuState::open(
+            dir.path(),
+            SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+            "0.1.0",
+            &"a".repeat(64),
+        )
+        .unwrap();
+        assert_eq!(
+            state.slots.lock().unwrap().schema_version,
+            SLOTS_SCHEMA_VERSION
+        );
+        assert_eq!(state.list_images().unwrap().len(), 1);
+        assert_eq!(state.list_volumes().unwrap().len(), 1);
+
+        // Stamp v2 forward-extension metadata on images and volumes before capturing the snapshot
+        // so the 3-fail rollback exercises real v2 -> v1 -> v2 preservation across all stores.
+        let mut img_v2: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join("images/registry.json")).unwrap(),
+        )
+        .unwrap();
+        img_v2["schema_version"] = serde_json::json!(2);
+        img_v2["policy_revision"] = serde_json::json!(7);
+        fs::write(
+            dir.path().join("images/registry.json"),
+            serde_json::to_string_pretty(&img_v2).unwrap(),
+        )
+        .unwrap();
+        let mut vol_v2: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join("volumes/vol-01.json")).unwrap(),
+        )
+        .unwrap();
+        vol_v2["schema_version"] = serde_json::json!(2);
+        vol_v2["migration_notes"] = serde_json::json!("slot-b-canary");
+        fs::write(
+            dir.path().join("volumes/vol-01.json"),
+            serde_json::to_string_pretty(&vol_v2).unwrap(),
+        )
+        .unwrap();
+
+        // Capture pre-upgrade snapshot and commit Slot B for next boot.
+        let snap_id = state
+            .capture_pre_upgrade_snapshot(SlotId::B as i32)
+            .unwrap();
+        {
+            let mut guard = state.slots.lock().unwrap();
+            guard.slots[1].bootable = true;
+            guard.slots[1].os_version = "0.2.0".to_owned();
+            guard.slots[1].verity_root_hash = "c".repeat(64);
+            guard.slots[1].boot_attempts_remaining = 3;
+            guard.next_boot_slot = Some(SlotId::B as i32);
+            guard.state_snapshot_id = Some(snap_id.clone());
+            guard.rollback_schema_target = Some(1);
+            atomic_write_json(&state.slots_path(), &*guard).unwrap();
+        }
+
+        // Simulate 3 failed boots returning to Slot A.
+        let report = state
+            .reconcile_booted_slot(SlotId::A as i32)
+            .unwrap()
+            .expect("rollback report expected");
+        assert_eq!(report.snapshot_id, snap_id);
+        assert_eq!(report.target_schema_version, 1);
+        assert!(
+            report
+                .downgraded_files
+                .contains(&"pisasu/slots.json".to_owned())
+        );
+        assert!(
+            report
+                .downgraded_files
+                .contains(&"images/registry.json".to_owned())
+        );
+        assert!(
+            report
+                .downgraded_files
+                .contains(&"volumes/vol-01.json".to_owned())
+        );
+
+        let on_disk_slots: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(state.slots_path()).unwrap()).unwrap();
+        assert_eq!(on_disk_slots["schema_version"], 1);
+        assert_eq!(on_disk_slots["active_slot"], SlotId::A as i32);
+        assert_eq!(on_disk_slots["slots"][1]["boot_attempts_remaining"], 0);
+
+        let on_disk_images: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join("images/registry.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk_images["schema_version"], 1);
+        assert!(on_disk_images.get("policy_revision").is_none());
+        assert_eq!(
+            on_disk_images[tecus::FORWARD_EXTENSIONS_KEY]["policy_revision"],
+            7
+        );
+
+        let on_disk_vol: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join("volumes/vol-01.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk_vol["schema_version"], 1);
+        assert!(on_disk_vol.get("migration_notes").is_none());
+        assert_eq!(
+            on_disk_vol[tecus::FORWARD_EXTENSIONS_KEY]["migration_notes"],
+            "slot-b-canary"
+        );
+
+        // Re-opening upgrades all downgraded files cleanly back to v2 without data loss.
+        let reopened = PisasuState::open(
+            dir.path(),
+            SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+            "0.1.0",
+            &"a".repeat(64),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.slots.lock().unwrap().schema_version,
+            SLOTS_SCHEMA_VERSION
+        );
+        assert_eq!(
+            reopened.list_images().unwrap()[0].image_ref,
+            "oci://local/app:1"
+        );
+        assert_eq!(reopened.list_volumes().unwrap()[0].volume_id, "vol-01");
+    }
+
+    #[test]
+    fn recovers_incomplete_snapshot_staging_saga_and_removes_orphan() {
+        use tecus::{SagaEvent, SagaEventKind, SagaId, SagaStore};
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(InMemorySagaStore::new());
+        let state = PisasuState::open(
+            dir.path(),
+            SagaRunner::new(store.clone()),
+            "0.1.0",
+            &"1".repeat(64),
+        )
+        .unwrap();
+        let snap_id = state
+            .capture_pre_upgrade_snapshot(SlotId::B as i32)
+            .unwrap();
+        let snap_path = state.snapshots_dir().join(format!("{snap_id}.json"));
+        assert!(snap_path.exists());
+
+        let saga_id = SagaId::from_string("PISASU-SNAP-CRASH-1");
+        store
+            .append(SagaEvent::new(
+                saga_id.clone(),
+                1,
+                SagaEventKind::Started {
+                    saga_name: "commit_update".to_owned(),
+                },
+            ))
+            .unwrap();
+        store
+            .append(SagaEvent::new(
+                saga_id.clone(),
+                2,
+                SagaEventKind::StepStarted {
+                    step: "stage_pre_upgrade_state_snapshot".to_owned(),
+                    context: Some(serde_json::json!({ "snapshot_id": snap_id })),
+                },
+            ))
+            .unwrap();
+
+        let report = state.recover_incomplete_sagas().unwrap();
+        assert_eq!(report.recovered, vec![saga_id]);
+        assert!(report.failed.is_empty());
+        assert!(!snap_path.exists());
     }
 }
