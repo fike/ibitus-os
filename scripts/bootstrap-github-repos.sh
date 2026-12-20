@@ -14,7 +14,7 @@ PROTOCOL="ssh"
 MODE="dry-run"
 ALLOW_DIRTY=0
 ENFORCE_ADMINS=0
-CI_PLANE="gha"
+CI_PLANE="sumex"
 
 # Ordered strictly so downstream repositories exist before dependent builds/mirrors.
 REPOS=("quatiara" "ibitus-os" "monangar" "boasaba")
@@ -29,7 +29,7 @@ Options:
   --owner OWNER         GitHub user or organization owner (default: ${OWNER}).
   --workspace-root DIR  Directory containing quatiara, ibitus-os, monangar, boasaba (default: ${WORKSPACE_ROOT}).
   --protocol PROTO      Git remote protocol: ssh or https (default: ${PROTOCOL}).
-  --ci-plane PLANE      Required CI check plane: gha (default) or sumex (Sumex CI + gh-pages branch).
+  --ci-plane PLANE      Required CI check plane: sumex (default: Sumex CI + gh-pages branch) or gha.
   --allow-dirty         Allow dirty working trees during --dry-run inspection (rejected with --execute).
   --enforce-admins      Also enforce branch protection rules on repository administrators.
   -h, --help            Show this help message.
