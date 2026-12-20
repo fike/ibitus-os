@@ -491,7 +491,7 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     let mut aud_storage = StorageServiceClient::new(aud_ch.clone());
     let mut aud_cotis = CotisServiceClient::new(aud_ch.clone());
     let mut aud_aron = AronServiceClient::new(aud_ch.clone());
-    let mut aud_inspect = InspectServiceClient::new(aud_ch);
+    let mut aud_inspect = InspectServiceClient::new(aud_ch.clone());
 
     assert!(
         aud_pisan
@@ -662,7 +662,7 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
 
     // Confused deputy check: updater cannot trigger CommitUpdate { reboot_immediately: true }
     // even when pisasud is wired and allow_host_reboot is enabled; operator passes Cedar PEP.
-    let mut upd_pisasu = PisasuServiceClient::new(upd_ch);
+    let mut upd_pisasu = PisasuServiceClient::new(upd_ch.clone());
     assert_eq!(
         upd_pisasu
             .commit_update(CommitUpdateRequest {
@@ -760,6 +760,51 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     assert_eq!(health_resp.watchdog_last_pet_unix_ms, 0);
 
     // Verify controlled Reboot RPC writes power.request AND GetSagaStatus resolves oquenad's local saga even with pisasud wired.
+    // StorageService.EscrowRecoveryKey Cedar enforcement: operator allowed, auditor/updater denied, empty PEM rejected.
+    let wrap_pub_pem = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .unwrap()
+        .public_key_pem()
+        .into_bytes();
+    let esc_resp = storage
+        .escrow_recovery_key(quatiara::v0::EscrowRecoveryKeyRequest {
+            wrapping_public_key_pem: wrap_pub_pem.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(esc_resp.key_fingerprint_sha256.len(), 64);
+    assert_eq!(
+        storage
+            .escrow_recovery_key(quatiara::v0::EscrowRecoveryKeyRequest {
+                wrapping_public_key_pem: Vec::new(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    let mut aud_storage = StorageServiceClient::new(aud_ch.clone());
+    assert_eq!(
+        aud_storage
+            .escrow_recovery_key(quatiara::v0::EscrowRecoveryKeyRequest {
+                wrapping_public_key_pem: wrap_pub_pem.clone(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let mut upd_storage = StorageServiceClient::new(upd_ch.clone());
+    assert_eq!(
+        upd_storage
+            .escrow_recovery_key(quatiara::v0::EscrowRecoveryKeyRequest {
+                wrapping_public_key_pem: wrap_pub_pem,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
     let reboot_resp = node
         .reboot(RebootRequest {
             reason: "e2e".to_owned(),

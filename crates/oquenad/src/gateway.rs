@@ -224,11 +224,20 @@ impl StorageService for OquenadStorageService {
 
     async fn escrow_recovery_key(
         &self,
-        _request: Request<EscrowRecoveryKeyRequest>,
+        request: Request<EscrowRecoveryKeyRequest>,
     ) -> Result<Response<EscrowRecoveryKeyResponse>, Status> {
-        Err(Status::unimplemented(
-            "EscrowRecoveryKey is not yet implemented",
-        ))
+        authz_node(
+            &self.state,
+            request.extensions(),
+            Action::StorageRecoveryEscrow,
+        )?;
+        let req = request.into_inner();
+        if req.wrapping_public_key_pem.is_empty() || req.wrapping_public_key_pem.len() > 16_384 {
+            return Err(Status::invalid_argument(
+                "wrapping_public_key_pem must be 1..=16384 bytes",
+            ));
+        }
+        self.client().await?.escrow_recovery_key(req).await
     }
 }
 

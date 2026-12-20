@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Storage and Pisan networking command handlers (`ibctl`).
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use quatiara::v0::ConfigureWireGuardPeerRequest;
 use serde::Serialize;
 
@@ -9,6 +15,8 @@ use crate::client::IbitusClient;
 use crate::error::IbctlError;
 use crate::format::{OutputFormat, format_output, render_table};
 
+const MAX_WRAPPING_PUBKEY_BYTES: u64 = 16_384;
+
 #[derive(Serialize)]
 struct StorageStatusView {
     encrypted: bool,
@@ -16,6 +24,9 @@ struct StorageStatusView {
     total_bytes: u64,
     free_bytes: u64,
     filesystem: String,
+    tpm_pcr_indices: Vec<u32>,
+    recovery_key_escrowed: bool,
+    luks_uuid: String,
 }
 
 #[derive(Serialize)]
@@ -57,6 +68,9 @@ pub(super) async fn exec_storage(
                 total_bytes: r.total_bytes,
                 free_bytes: r.free_bytes,
                 filesystem: r.filesystem,
+                tpm_pcr_indices: r.tpm_pcr_indices,
+                recovery_key_escrowed: r.recovery_key_escrowed,
+                luks_uuid: r.luks_uuid,
             };
             format_output(out, &view, || {
                 render_table(
@@ -64,6 +78,8 @@ pub(super) async fn exec_storage(
                         "FILESYSTEM",
                         "ENCRYPTED",
                         "TPM_SEALED",
+                        "ESCROWED",
+                        "LUKS_UUID",
                         "TOTAL_BYTES",
                         "FREE_BYTES",
                     ],
@@ -71,6 +87,12 @@ pub(super) async fn exec_storage(
                         view.filesystem.clone(),
                         view.encrypted.to_string(),
                         view.tpm_pcr_sealed.to_string(),
+                        view.recovery_key_escrowed.to_string(),
+                        if view.luks_uuid.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            view.luks_uuid.clone()
+                        },
                         view.total_bytes.to_string(),
                         view.free_bytes.to_string(),
                     ]],
@@ -197,6 +219,85 @@ pub(super) async fn exec_storage(
                     &[vec![
                         r.removed_count.to_string(),
                         r.reclaimed_bytes.to_string(),
+                    ]],
+                )
+            })
+        }
+        StorageSubcommand::EscrowKey {
+            wrapping_pubkey,
+            out: out_path,
+        } => {
+            let meta = fs::symlink_metadata(&wrapping_pubkey).map_err(|e| {
+                IbctlError::InvalidArgument(format!(
+                    "read wrapping pubkey '{}': {e}",
+                    wrapping_pubkey.display()
+                ))
+            })?;
+            if !meta.file_type().is_file()
+                || meta.len() == 0
+                || meta.len() > MAX_WRAPPING_PUBKEY_BYTES
+            {
+                return Err(IbctlError::InvalidArgument(format!(
+                    "wrapping pubkey '{}' must be a regular file of 1..={MAX_WRAPPING_PUBKEY_BYTES} bytes",
+                    wrapping_pubkey.display()
+                )));
+            }
+            let pem_bytes = fs::read(&wrapping_pubkey).map_err(|e| {
+                IbctlError::InvalidArgument(format!(
+                    "read wrapping pubkey '{}': {e}",
+                    wrapping_pubkey.display()
+                ))
+            })?;
+            let r = client.escrow_recovery_key(pem_bytes).await?;
+            let wrapped_len = r.wrapped_recovery_key.len();
+            let written_path = if let Some(ref dest) = out_path {
+                if let Some(parent) = dest.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(dest)?;
+                f.write_all(&r.wrapped_recovery_key)?;
+                f.sync_all()?;
+                Some(dest.display().to_string())
+            } else {
+                None
+            };
+            let view = if let Some(ref path_str) = written_path {
+                serde_json::json!({
+                    "key_fingerprint_sha256": r.key_fingerprint_sha256,
+                    "luks_keyslot": r.luks_keyslot,
+                    "created_unix_ms": r.created_unix_ms,
+                    "wrapped_bytes_len": wrapped_len,
+                    "out_path": path_str,
+                })
+            } else {
+                serde_json::json!({
+                    "key_fingerprint_sha256": r.key_fingerprint_sha256,
+                    "luks_keyslot": r.luks_keyslot,
+                    "created_unix_ms": r.created_unix_ms,
+                    "wrapped_bytes_len": wrapped_len,
+                    "wrapped_recovery_key_b64": STANDARD.encode(&r.wrapped_recovery_key),
+                })
+            };
+            format_output(out, &view, || {
+                render_table(
+                    &[
+                        "FINGERPRINT_SHA256",
+                        "KEYSLOT",
+                        "WRAPPED_BYTES",
+                        "CREATED_MS",
+                    ],
+                    &[vec![
+                        r.key_fingerprint_sha256,
+                        r.luks_keyslot.to_string(),
+                        wrapped_len.to_string(),
+                        r.created_unix_ms.to_string(),
                     ]],
                 )
             })

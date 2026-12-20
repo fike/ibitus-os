@@ -631,9 +631,9 @@ impl StorageService for PisasudStorageService {
             total_bytes: info.total_bytes,
             free_bytes: info.free_bytes,
             filesystem: info.filesystem,
-            tpm_pcr_indices: Vec::new(),
-            recovery_key_escrowed: false,
-            luks_uuid: String::new(),
+            tpm_pcr_indices: info.tpm_pcr_indices,
+            recovery_key_escrowed: info.recovery_key_escrowed,
+            luks_uuid: info.luks_uuid,
         }))
     }
 
@@ -713,11 +713,17 @@ impl StorageService for PisasudStorageService {
 
     async fn escrow_recovery_key(
         &self,
-        _request: Request<EscrowRecoveryKeyRequest>,
+        request: Request<EscrowRecoveryKeyRequest>,
     ) -> Result<Response<EscrowRecoveryKeyResponse>, Status> {
-        Err(Status::unimplemented(
-            "EscrowRecoveryKey is not yet implemented",
-        ))
+        let wrapping_pem = request.into_inner().wrapping_public_key_pem;
+        let st = Arc::clone(&self.state);
+        let outcome = run_storage_blocking(move || st.escrow_recovery_key(&wrapping_pem)).await?;
+        Ok(Response::new(EscrowRecoveryKeyResponse {
+            wrapped_recovery_key: outcome.wrapped_recovery_key,
+            key_fingerprint_sha256: outcome.key_fingerprint_sha256,
+            luks_keyslot: outcome.luks_keyslot,
+            created_unix_ms: outcome.created_unix_ms,
+        }))
     }
 }
 

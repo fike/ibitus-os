@@ -546,6 +546,52 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     )
     .unwrap();
     assert!(!st_status["filesystem"].as_str().unwrap().is_empty());
+    assert_eq!(st_status["recovery_key_escrowed"], false);
+
+    let escrow_pub_path = dir.path().join("escrow-wrap.pub.pem");
+    let escrow_out_path = dir.path().join("escrow.bin");
+    fs::write(
+        &escrow_pub_path,
+        KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .public_key_pem(),
+    )
+    .unwrap();
+    let escrow_json: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "storage",
+            "escrow-key",
+            "--wrapping-pubkey",
+            escrow_pub_path.to_str().unwrap(),
+            "--out",
+            escrow_out_path.to_str().unwrap(),
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(escrow_json["luks_keyslot"], 1);
+    assert_eq!(
+        escrow_json["key_fingerprint_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(
+        fs::metadata(&escrow_out_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(fs::read(&escrow_out_path).unwrap().starts_with(b"IBESC1\0"));
+    let st_after_escrow: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "storage", "status"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_after_escrow["recovery_key_escrowed"], true);
 
     let created_vol: serde_json::Value = serde_json::from_str(
         &run(&[

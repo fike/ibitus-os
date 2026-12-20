@@ -191,6 +191,57 @@ impl From<&StoredVolume> for VolumeRecord {
     }
 }
 
+/// Non-secret LUKS2 TPM token metadata persisted at `<state_dir>/pisasu/luks-tpm2.token`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LuksTpm2TokenMetadata {
+    /// Metadata schema version.
+    #[serde(default)]
+    pub version: u32,
+    /// LUKS2 container UUID.
+    #[serde(default)]
+    pub luks_uuid: String,
+    /// TPM 2.0 PCR indices bound to the sealed state key.
+    #[serde(default)]
+    pub tpm_pcr_indices: Vec<u32>,
+    /// Device-mapper name (`ibitus-state`).
+    #[serde(default)]
+    pub mapper_name: String,
+}
+
+/// Non-secret recovery escrow audit record persisted at `<state_dir>/pisasu/recovery-escrow.json` (`0o600`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryEscrowRecord {
+    /// Lowercase hex SHA-256 fingerprint of the recovery key material (never stores key bytes).
+    pub key_fingerprint_sha256: String,
+    /// LUKS2 keyslot assigned to recovery escrow.
+    pub luks_keyslot: u32,
+    /// Unix epoch timestamp in milliseconds when the escrow envelope was created.
+    pub created_unix_ms: u64,
+}
+
+/// Result returned by [`PisasuState::escrow_recovery_key`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscrowOutcome {
+    /// ECIES-P256 wrapped recovery key envelope (`IBESC1\0`).
+    pub wrapped_recovery_key: Vec<u8>,
+    /// Lowercase hex SHA-256 fingerprint of the recovery key material.
+    pub key_fingerprint_sha256: String,
+    /// LUKS2 keyslot index assigned to recovery escrow.
+    pub luks_keyslot: u32,
+    /// Unix epoch timestamp in milliseconds when the envelope was created.
+    pub created_unix_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DiskLuksStatus {
+    #[serde(default)]
+    encrypted: bool,
+    #[serde(default)]
+    luks_uuid: String,
+    #[serde(default)]
+    tpm_pcr_indices: Vec<u32>,
+}
+
 /// Observed state partition mount and block properties.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatePartitionInfo {
@@ -204,12 +255,20 @@ pub struct StatePartitionInfo {
     pub free_bytes: u64,
     /// Linux filesystem type (`ext4`, `tmpfs`, etc.).
     pub filesystem: String,
+    /// PCR indices sealing the LUKS2 state key when available.
+    pub tpm_pcr_indices: Vec<u32>,
+    /// Whether a non-secret recovery escrow record has been recorded.
+    pub recovery_key_escrowed: bool,
+    /// Verified LUKS2 UUID when available.
+    pub luks_uuid: String,
 }
 
 /// Shared state store backing both `PisasuService` and `StorageService`.
 pub struct PisasuState {
     /// Base state directory (typically `/var/lib/ibitus`).
     pub state_dir: PathBuf,
+    /// Runtime status directory (typically `/run/ibitus`, overridable in tests).
+    pub run_dir: PathBuf,
     /// Path to `/proc/self/mountinfo` (overridable in unit tests).
     pub mountinfo_path: PathBuf,
     /// Path to `/sys/block` (overridable in unit tests).
@@ -303,6 +362,7 @@ impl PisasuState {
 
         Ok(Self {
             state_dir,
+            run_dir: PathBuf::from("/run/ibitus"),
             mountinfo_path: PathBuf::from("/proc/self/mountinfo"),
             sys_block_root: PathBuf::from("/sys/block"),
             tpm_device_path: PathBuf::from("/dev/tpmrm0"),
@@ -707,9 +767,32 @@ impl PisasuState {
         let mountinfo = fs::read_to_string(&self.mountinfo_path).unwrap_or_default();
         let (filesystem, encrypted) =
             detect_mount_for_path_with_sysfs(&mountinfo, &self.state_dir, &self.sys_block_root);
-        let tpm_pcr_sealed = encrypted
-            && self.tpm_device_path.exists()
-            && self.state_dir.join("pisasu/luks-tpm2.token").exists();
+        let token_path = self.state_dir.join("pisasu/luks-tpm2.token");
+        let tpm_pcr_sealed = encrypted && self.tpm_device_path.exists() && token_path.exists();
+
+        let (mut tpm_pcr_indices, mut luks_uuid) = (Vec::new(), String::new());
+        if encrypted {
+            if let Some(status) =
+                read_bounded_json::<DiskLuksStatus>(&self.run_dir.join("state-luks-status.json"))
+                && status.encrypted
+            {
+                tpm_pcr_indices = status.tpm_pcr_indices;
+                luks_uuid = status.luks_uuid;
+            }
+            if let Some(token) = read_bounded_json::<LuksTpm2TokenMetadata>(&token_path) {
+                if tpm_pcr_indices.is_empty() {
+                    tpm_pcr_indices = token.tpm_pcr_indices;
+                }
+                if luks_uuid.is_empty() {
+                    luks_uuid = token.luks_uuid;
+                }
+            }
+        }
+
+        let recovery_key_escrowed = read_bounded_json::<RecoveryEscrowRecord>(
+            &self.state_dir.join("pisasu/recovery-escrow.json"),
+        )
+        .is_some_and(|rec| !rec.key_fingerprint_sha256.is_empty());
 
         Ok(StatePartitionInfo {
             encrypted,
@@ -717,6 +800,53 @@ impl PisasuState {
             total_bytes,
             free_bytes,
             filesystem,
+            tpm_pcr_indices,
+            recovery_key_escrowed,
+            luks_uuid,
+        })
+    }
+
+    /// Generates a fresh 32-byte recovery key, wraps it to the caller's EC P-256 SPKI PEM
+    /// via ECIES-P256 + HKDF-SHA256 + AES-256-GCM, and records ONLY non-secret audit metadata
+    /// (`pisasu/recovery-escrow.json`, `0o600`).
+    pub fn escrow_recovery_key(
+        &self,
+        wrapping_public_key_pem: &[u8],
+    ) -> Result<EscrowOutcome, StateError> {
+        use aws_lc_rs::rand::SystemRandom;
+        use zeroize::Zeroizing;
+
+        if wrapping_public_key_pem.is_empty()
+            || wrapping_public_key_pem.len() > crate::escrow::MAX_WRAPPING_PEM_BYTES
+        {
+            return Err(StateError::InvalidIdentifier(format!(
+                "wrapping_public_key_pem length must be 1..={} bytes",
+                crate::escrow::MAX_WRAPPING_PEM_BYTES
+            )));
+        }
+
+        let generated = aws_lc_rs::rand::generate::<[u8; 32]>(&SystemRandom::new())
+            .map_err(|_| StateError::Io("CSPRNG failed generating recovery key".to_owned()))?;
+        let recovery_material = Zeroizing::new(generated.expose());
+        let wrapped = crate::escrow::wrap_recovery_key_for_escrow(
+            recovery_material.as_slice(),
+            wrapping_public_key_pem,
+        )
+        .map_err(|e| StateError::InvalidIdentifier(e.to_string()))?;
+
+        let created_unix_ms = now_unix_ms();
+        let luks_keyslot = 1u32;
+        let record = RecoveryEscrowRecord {
+            key_fingerprint_sha256: wrapped.key_fingerprint_sha256.clone(),
+            luks_keyslot,
+            created_unix_ms,
+        };
+        atomic_write_json(&self.state_dir.join("pisasu/recovery-escrow.json"), &record)?;
+        Ok(EscrowOutcome {
+            wrapped_recovery_key: wrapped.wrapped_bytes,
+            key_fingerprint_sha256: wrapped.key_fingerprint_sha256,
+            luks_keyslot,
+            created_unix_ms,
         })
     }
 
@@ -1196,6 +1326,31 @@ pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Sta
         serde_json::to_vec_pretty(value).map_err(|e| StateError::Io(e.to_string()))?;
     encoded.push(b'\n');
     atomic_write_bytes(path, &encoded)
+}
+
+fn read_bounded_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    use std::io::Read as _;
+
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let mut file = File::from(fd);
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > 65_536 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(65_537)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() || buf.len() > 65_536 {
+        return None;
+    }
+    serde_json::from_slice(&buf).ok()
 }
 
 /// Parses `/proc/self/mountinfo` + `/sys/block` returning `(filesystem, luks_dm_crypt_encrypted)`.

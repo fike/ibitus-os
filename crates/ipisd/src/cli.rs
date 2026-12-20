@@ -19,14 +19,16 @@ use rustix::thread::{
 };
 
 use crate::bootstrap::{
-    EfivarMountOutcome, PowerAction, StateMountOutcome, apply_sysctls_to_root,
+    EfivarMountOutcome, LuksMountOptions, PowerAction, StateMountOutcome, apply_sysctls_to_root,
     check_power_request_owned, ensure_runtime_dirs, execute_host_power_action, execute_mounts,
-    is_pid_one, mount_efivarfs_readonly, mount_state_partition, prepare_cotis_runtime_ownership,
+    is_pid_one, mount_efivarfs_readonly, mount_state_partition_with_luks,
+    prepare_cotis_runtime_ownership,
 };
 use crate::day0::{
     DEFAULT_DAY0_BOOTSTRAP_PATH, DEFAULT_DAY0_STATUS_PATH, DEFAULT_DAY0_TRUST_ANCHORS_PATH,
     DEFAULT_EFI_DAY0_SEED_PATH, DEFAULT_SMBIOS_OEM_DIR, discover_and_verify_day0_seed, now_unix_ms,
 };
+use crate::luks::DEFAULT_LUKS_SEALED_BLOB_PATH;
 use crate::manifest::validate_exec_path;
 use crate::watchdog::{
     DEFAULT_WATCHDOG_DEVICE, DEFAULT_WATCHDOG_PET_INTERVAL_MS, DEFAULT_WATCHDOG_STATUS_PATH,
@@ -50,6 +52,8 @@ struct CliConfig {
     day0_anchors: PathBuf,
     watchdog_device: PathBuf,
     require_watchdog: bool,
+    require_luks2: bool,
+    luks_sealed_blob: PathBuf,
     dry_run: bool,
     allow_ephemeral_state: bool,
 }
@@ -79,6 +83,8 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
     let mut day0_anchors = PathBuf::from(DEFAULT_DAY0_TRUST_ANCHORS_PATH);
     let mut watchdog_device = PathBuf::from(DEFAULT_WATCHDOG_DEVICE);
     let mut require_watchdog = false;
+    let mut require_luks2 = false;
+    let mut luks_sealed_blob = PathBuf::from(DEFAULT_LUKS_SEALED_BLOB_PATH);
     let mut dry_run = false;
     let mut allow_ephemeral_state = false;
 
@@ -88,6 +94,13 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
             "--dry-run" | "--validate-manifest" => dry_run = true,
             "--allow-ephemeral-state" => allow_ephemeral_state = true,
             "--require-watchdog" => require_watchdog = true,
+            "--require-luks2" => require_luks2 = true,
+            "--luks-sealed-blob" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--luks-sealed-blob requires a file path".to_owned())?;
+                luks_sealed_blob = PathBuf::from(raw);
+            }
             "--manifest" => {
                 let raw = iter
                     .next()
@@ -130,6 +143,8 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
         day0_anchors,
         watchdog_device,
         require_watchdog,
+        require_luks2,
+        luks_sealed_blob,
         dry_run,
         allow_ephemeral_state,
     })
@@ -178,10 +193,17 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     }
 
     let state_path = Path::new("/var/lib/ibitus");
-    match mount_state_partition(&cfg.state_device, state_path, cfg.allow_ephemeral_state)
-        .map_err(|e| e.to_string())?
+    let luks_opts = LuksMountOptions::with_defaults(cfg.require_luks2, &cfg.luks_sealed_blob);
+    match mount_state_partition_with_luks(
+        &cfg.state_device,
+        state_path,
+        cfg.allow_ephemeral_state,
+        &luks_opts,
+    )
+    .map_err(|e| e.to_string())?
     {
         StateMountOutcome::Ext4 => println!("ipisd: state partition mounted (ext4)"),
+        StateMountOutcome::Luks2Ext4 => println!("ipisd: state partition mounted (luks2+ext4)"),
         StateMountOutcome::TmpfsFallback => println!("ipisd: state partition mounted (tmpfs)"),
         StateMountOutcome::Skipped => {}
     }
@@ -616,6 +638,9 @@ mod tests {
         assert!(
             parse_cli_args(&[s("ipisd"), s("--watchdog-device")], &primary, &fallback).is_err()
         );
+        assert!(
+            parse_cli_args(&[s("ipisd"), s("--luks-sealed-blob")], &primary, &fallback).is_err()
+        );
         assert!(parse_cli_args(&[s("ipisd"), s("--unknown")], &primary, &fallback).is_err());
 
         let w2c3 = parse_cli_args(
@@ -628,6 +653,9 @@ mod tests {
                 s("--watchdog-device"),
                 s("/dev/watchdog0"),
                 s("--require-watchdog"),
+                s("--require-luks2"),
+                s("--luks-sealed-blob"),
+                s("/boot/efi/EFI/ibitus/custom.sealed"),
             ],
             &primary,
             &fallback,
@@ -637,6 +665,11 @@ mod tests {
         assert_eq!(w2c3.day0_anchors, PathBuf::from("/tmp/anchors.json"));
         assert_eq!(w2c3.watchdog_device, PathBuf::from("/dev/watchdog0"));
         assert!(w2c3.require_watchdog);
+        assert!(w2c3.require_luks2);
+        assert_eq!(
+            w2c3.luks_sealed_blob,
+            PathBuf::from("/boot/efi/EFI/ibitus/custom.sealed")
+        );
     }
 
     #[test]
