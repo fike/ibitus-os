@@ -12,15 +12,21 @@ use ibitus_cotis_rt::{
     CotisServerHandle, PeerAuthPolicy, bind_secure_uds, grpc_server_builder, parse_socket_mode,
     serve_router_with_shutdown, shutdown_signal,
 };
+use quatiara::spiffe::SpiffeId;
 use quatiara::v0::aron_service_server::AronServiceServer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::clock::SystemClockProbe;
+use crate::clock::{ClockProbe, SystemClockProbe};
 use crate::jwt::KeyCustodyPolicy;
 use crate::service::{AronState, ArondServiceImpl};
+use crate::svid::{
+    AcmeEndpoint, AcmeMtlsAuthority, AcmeTlsMaterials, DEFAULT_RENEW_BEFORE_SECS,
+    DEFAULT_SVID_STATUS_PATH, SvidRotator, SvidRotatorConfig, SvidRuntimeStatus,
+    inspect_leaf_validity, read_regular_bounded, write_svid_status,
+};
 use crate::tpm::LinuxTpmrmDevice;
 
 const MAX_JWKS_CONNECTIONS: usize = 32;
@@ -46,9 +52,36 @@ pub struct ArondArgs {
     #[arg(long, default_value = "/usr/lib/ibitus/certs/ca.pem")]
     pub ca_cert: PathBuf,
 
-    /// Optional PEM certificate file used to report real active X.509 SVID `notAfter`.
+    /// Optional PEM certificate file used to report real active X.509 SVID `notAfter`
+    /// and serve as the target leaf certificate for automatic rotation.
     #[arg(long)]
     pub svid_cert: Option<PathBuf>,
+
+    /// Optional PEM private key file rotated alongside `--svid-cert` (`0600`).
+    #[arg(long)]
+    pub svid_key: Option<PathBuf>,
+
+    /// Standardized runtime SVID status JSON path (`0644`).
+    #[arg(long, default_value = DEFAULT_SVID_STATUS_PATH)]
+    pub svid_status_path: PathBuf,
+
+    /// Optional ACME-mTLS authority endpoint (`https://host:port[/base]` or `unix:///path.sock`)
+    /// enabling automatic X.509-SVID rotation.
+    #[arg(long)]
+    pub acme_endpoint: Option<String>,
+
+    /// Optional SPIFFE ID requested during automatic X.509-SVID rotation
+    /// (defaults to `spiffe://<trust_domain>/system/oquenad`).
+    #[arg(long)]
+    pub svid_spiffe_id: Option<String>,
+
+    /// Minimum lead time in seconds prior to leaf `notAfter` before triggering SVID renewal.
+    #[arg(long, default_value_t = DEFAULT_RENEW_BEFORE_SECS)]
+    pub svid_renew_before_secs: u64,
+
+    /// SVID expiration check interval in seconds.
+    #[arg(long, default_value_t = 30)]
+    pub svid_poll_interval_secs: u64,
 
     /// Persistent state directory storing confined Factotum keys.
     #[arg(long, default_value = "/var/lib/ibitus")]
@@ -234,8 +267,16 @@ async fn handle_jwks_conn(mut stream: TcpStream, state: &AronState) {
     let _ = stream.shutdown().await;
 }
 
-/// Starts `arond` UDS listener (and optional JWKS HTTP server) until `SIGTERM` or `SIGINT`.
+/// Starts `arond` UDS listener (and optional JWKS HTTP server + SVID rotator) until `SIGTERM` or `SIGINT`.
 pub async fn run_cli(args: ArondArgs) -> Result<(), String> {
+    run_cli_with_shutdown(args, shutdown_signal()).await
+}
+
+/// Starts `arond` UDS listener (and optional JWKS HTTP server + SVID rotator) until `shutdown` resolves.
+pub async fn run_cli_with_shutdown<F>(args: ArondArgs, shutdown: F) -> Result<(), String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let (sock_mode, parent_mode) =
         parse_socket_mode(&args.socket_mode).map_err(|e| e.to_string())?;
     let mut policy = PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids);
@@ -264,7 +305,7 @@ pub async fn run_cli(args: ArondArgs) -> Result<(), String> {
     let tpm = Arc::new(
         LinuxTpmrmDevice::new(&args.tpmrm).with_ak_blob_path(args.state_dir.join("aron/ak.blob")),
     );
-    let clock = Arc::new(SystemClockProbe {
+    let clock: Arc<dyn ClockProbe> = Arc::new(SystemClockProbe {
         simulated_offset_micros,
         require_kernel_sync: !args.allow_unsynced_rtc,
         ntpd_status_path: args.ntpd_status_path,
@@ -278,14 +319,81 @@ pub async fn run_cli(args: ArondArgs) -> Result<(), String> {
         &args.state_dir,
         args.spire_endpoint,
         tpm,
-        clock,
+        Arc::clone(&clock),
         custody_policy,
     )?
-    .with_attested_gateway_uids(args.gateway_peer_uids);
-    if let Some(svid_cert) = args.svid_cert {
+    .with_attested_gateway_uids(args.gateway_peer_uids)
+    .with_svid_status_path(&args.svid_status_path);
+    if let Some(svid_cert) = &args.svid_cert {
         state = state.with_svid_cert_path(svid_cert);
     }
     let state = Arc::new(state);
+
+    let svid_spiffe = match &args.svid_spiffe_id {
+        Some(raw) => SpiffeId::parse(raw).map_err(|e| format!("invalid --svid-spiffe-id: {e}"))?,
+        None => SpiffeId::parse(&format!("spiffe://{}/system/oquenad", args.trust_domain))
+            .map_err(|e| format!("invalid default SVID SPIFFE ID: {e}"))?,
+    };
+
+    let mut svid_guard: Option<(oneshot::Sender<()>, JoinHandle<()>)> = None;
+    if let Some(endpoint_raw) = &args.acme_endpoint {
+        let cert_path = args.svid_cert.clone().ok_or_else(|| {
+            "--acme-endpoint requires --svid-cert to store rotated SVID certificates".to_owned()
+        })?;
+        let key_path = args.svid_key.clone().ok_or_else(|| {
+            "--acme-endpoint requires --svid-key to store rotated SVID private keys".to_owned()
+        })?;
+        let endpoint = AcmeEndpoint::parse(endpoint_raw).map_err(|e| e.to_string())?;
+        let tls = match &endpoint {
+            AcmeEndpoint::Https { .. } => Some(AcmeTlsMaterials::Paths {
+                ca_path: args.ca_cert.clone(),
+                cert_path: cert_path.clone(),
+                key_path: key_path.clone(),
+            }),
+            AcmeEndpoint::Unix { .. } => None,
+        };
+        let authority = Arc::new(AcmeMtlsAuthority::new(endpoint, tls).map_err(|e| e.to_string())?);
+        let poll_secs = args.svid_poll_interval_secs.max(1);
+        let rot_cfg = SvidRotatorConfig {
+            renew_before_secs: args.svid_renew_before_secs,
+            poll_interval: Duration::from_secs(poll_secs),
+            ..SvidRotatorConfig::new(
+                svid_spiffe,
+                cert_path,
+                key_path,
+                &args.ca_cert,
+                &args.svid_status_path,
+            )
+        };
+        let rotator = Arc::new(SvidRotator::new(rot_cfg, authority, clock));
+        let (tx, rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            rotator
+                .run(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        svid_guard = Some((tx, task));
+    } else if let Some(cert_path) = &args.svid_cert {
+        let not_after_unix_ms = read_regular_bounded(cert_path, 512 * 1024)
+            .ok()
+            .and_then(|pem| inspect_leaf_validity(&pem).ok())
+            .map_or(0, |(_, na)| na.saturating_mul(1000));
+        let init_status = SvidRuntimeStatus {
+            spiffe_id: svid_spiffe.to_string(),
+            not_after_unix_ms,
+            last_rotated_unix_ms: None,
+            renewal_error: None,
+        };
+        if let Err(err) = write_svid_status(&args.svid_status_path, &init_status) {
+            tracing::warn!(
+                error = %err,
+                path = %args.svid_status_path.display(),
+                "failed writing initial arond SVID status snapshot"
+            );
+        }
+    }
 
     let mut jwks_guard: Option<(oneshot::Sender<()>, JoinHandle<()>)> = None;
     if let Some(jwks_addr) = args.jwks_listen {
@@ -299,7 +407,7 @@ pub async fn run_cli(args: ArondArgs) -> Result<(), String> {
         jwks_guard = Some((tx, task));
     }
 
-    let handle = serve_uds_with_policy(listener, state, policy, shutdown_signal());
+    let handle = serve_uds_with_policy(listener, state, policy, shutdown);
     tracing::info!(
         uds = %args.uds.display(),
         tpmrm = %args.tpmrm.display(),
@@ -312,6 +420,10 @@ pub async fn run_cli(args: ArondArgs) -> Result<(), String> {
         args.tpmrm.display()
     );
     let res = handle.wait().await.map_err(|e| e.to_string());
+    if let Some((tx, task)) = svid_guard {
+        let _ = tx.send(());
+        let _ = task.await;
+    }
     if let Some((tx, task)) = jwks_guard {
         let _ = tx.send(());
         let _ = task.await;
@@ -340,6 +452,11 @@ mod tests {
                 .unwrap();
         assert_eq!(parsed.uds, PathBuf::from("/run/ibitus/arond.sock"));
         assert_eq!(parsed.socket_mode, "0600");
+        assert_eq!(
+            parsed.svid_status_path,
+            PathBuf::from(DEFAULT_SVID_STATUS_PATH)
+        );
+        assert_eq!(parsed.svid_renew_before_secs, DEFAULT_RENEW_BEFORE_SECS);
         assert!(!parsed.allow_unsynced_rtc);
         assert!(!parsed.require_nts);
         assert!(!parsed.allow_software_key_custody);
@@ -366,6 +483,12 @@ mod tests {
             tpmrm: PathBuf::from("/dev/tpmrm0"),
             ca_cert: dir.path().join("ca.pem"),
             svid_cert: None,
+            svid_key: None,
+            svid_status_path: dir.path().join("arond-svid-status.json"),
+            acme_endpoint: None,
+            svid_spiffe_id: None,
+            svid_renew_before_secs: DEFAULT_RENEW_BEFORE_SECS,
+            svid_poll_interval_secs: 30,
             state_dir: dir.path().to_path_buf(),
             trust_domain: "ibitus.internal".to_owned(),
             node_id: "node-01".to_owned(),
@@ -422,5 +545,90 @@ mod tests {
             );
         }
         handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_cli_with_shutdown_initializes_svid_status_and_rotator() {
+        let dir = tempdir().unwrap();
+        let ca = rcgen::generate_simple_self_signed(["ca.ibitus.internal".to_owned()]).unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca.cert.pem()).unwrap();
+
+        let svid =
+            rcgen::generate_simple_self_signed(["oquenad.ibitus.internal".to_owned()]).unwrap();
+        let cert_path = dir.path().join("server.pem");
+        let key_path = dir.path().join("server.key");
+        std::fs::write(&cert_path, svid.cert.pem()).unwrap();
+        std::fs::write(&key_path, svid.signing_key.serialize_pem()).unwrap();
+
+        let status_path = dir.path().join("run/arond-svid-status.json");
+        let uds1 = dir.path().join("run/arond1.sock");
+        let args1 = ArondArgs::try_parse_from([
+            "arond",
+            "--uds",
+            uds1.to_str().unwrap(),
+            "--tpmrm",
+            dir.path().join("no-tpmrm").to_str().unwrap(),
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+            "--svid-cert",
+            cert_path.to_str().unwrap(),
+            "--svid-status-path",
+            status_path.to_str().unwrap(),
+            "--state-dir",
+            dir.path().join("state1").to_str().unwrap(),
+            "--allow-unsynced-rtc",
+            "--allow-software-key-custody",
+            "--jwks-listen",
+            "127.0.0.1:0",
+        ])
+        .unwrap();
+
+        run_cli_with_shutdown(args1, async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        })
+        .await
+        .unwrap();
+
+        let st = crate::svid::read_svid_status(&status_path).unwrap();
+        assert_eq!(st.spiffe_id, "spiffe://ibitus.internal/system/oquenad");
+        assert!(st.not_after_unix_ms > 0);
+        assert_eq!(st.last_rotated_unix_ms, None);
+
+        // Also test --acme-endpoint + --svid-key + --svid-spiffe-id startup and clean shutdown.
+        let uds2 = dir.path().join("run/arond2.sock");
+        let acme_sock = dir.path().join("run/acme.sock");
+        let args2 = ArondArgs::try_parse_from([
+            "arond",
+            "--uds",
+            uds2.to_str().unwrap(),
+            "--tpmrm",
+            dir.path().join("no-tpmrm").to_str().unwrap(),
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+            "--svid-cert",
+            cert_path.to_str().unwrap(),
+            "--svid-key",
+            key_path.to_str().unwrap(),
+            "--svid-status-path",
+            status_path.to_str().unwrap(),
+            "--svid-spiffe-id",
+            "spiffe://ibitus.internal/node/node-01",
+            "--acme-endpoint",
+            &format!("unix://{}", acme_sock.display()),
+            "--svid-poll-interval-secs",
+            "1",
+            "--state-dir",
+            dir.path().join("state2").to_str().unwrap(),
+            "--allow-unsynced-rtc",
+            "--allow-software-key-custody",
+        ])
+        .unwrap();
+
+        run_cli_with_shutdown(args2, async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        })
+        .await
+        .unwrap();
     }
 }

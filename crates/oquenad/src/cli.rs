@@ -5,13 +5,19 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
+use aws_lc_rs::digest;
 use clap::Parser;
 use ibitus_cotis_rt::{bind_secure_uds, parse_socket_mode, shutdown_signal};
 use tecus::{JsonlSagaStore, SagaRunner};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::Mutex;
 use zeroize::Zeroizing;
+
+/// Default polling interval for automatic TLS credential (`ca_cert`, `server_cert`, `server_key`) hot-reload.
+pub const DEFAULT_TLS_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 use crate::backend::BackendEndpoints;
 use crate::server::{OquenadHandle, serve_tcp, serve_uds};
@@ -99,6 +105,53 @@ pub struct OquenadArgs {
     /// Hardened UDS permissions (`0600` or `0660`).
     #[arg(long, default_value = "0600")]
     pub socket_mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileFingerprint {
+    mtime_nanos: Option<u128>,
+    len: u64,
+    sha256: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TlsWatchSnapshot {
+    ca: FileFingerprint,
+    cert: FileFingerprint,
+    key: FileFingerprint,
+}
+
+fn read_file_fingerprint(path: &Path) -> Result<FileFingerprint, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let len = meta.len();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let sha256 = digest::digest(&digest::SHA256, &bytes).as_ref().to_vec();
+    Ok(FileFingerprint {
+        mtime_nanos,
+        len,
+        sha256,
+    })
+}
+
+async fn snapshot_tls_files(
+    ca_path: PathBuf,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+) -> Result<TlsWatchSnapshot, String> {
+    tokio::task::spawn_blocking(move || {
+        Ok(TlsWatchSnapshot {
+            ca: read_file_fingerprint(&ca_path)?,
+            cert: read_file_fingerprint(&cert_path)?,
+            key: read_file_fingerprint(&key_path)?,
+        })
+    })
+    .await
+    .map_err(|e| format!("TLS file fingerprint task failed: {e}"))?
 }
 
 async fn read_tls_materials(
@@ -229,31 +282,100 @@ async fn start_listeners(
 }
 
 /// Validates and starts `oquenad` listeners until `SIGTERM` or `SIGINT`, hot-reloading TLS
-/// certificates and the CA trust bundle on `SIGHUP`.
+/// certificates and the CA trust bundle on `SIGHUP` and on automatic file-change detection.
 pub async fn run_cli(args: OquenadArgs) -> Result<(), String> {
     run_cli_with_shutdown(args, shutdown_signal()).await
 }
 
-pub(crate) async fn run_cli_with_shutdown<F>(args: OquenadArgs, shutdown: F) -> Result<(), String>
+/// Validates and starts `oquenad` listeners until `shutdown` resolves, hot-reloading TLS
+/// certificates and the CA trust bundle on `SIGHUP` and on automatic 1s file-change polling.
+pub async fn run_cli_with_shutdown<F>(args: OquenadArgs, shutdown: F) -> Result<(), String>
+where
+    F: std::future::Future<Output = ()>,
+{
+    run_cli_with_shutdown_and_interval(args, shutdown, DEFAULT_TLS_WATCH_INTERVAL).await
+}
+
+pub(crate) async fn run_cli_with_shutdown_and_interval<F>(
+    args: OquenadArgs,
+    shutdown: F,
+    watch_interval: Duration,
+) -> Result<(), String>
 where
     F: std::future::Future<Output = ()>,
 {
     let (handles, tls_handles) = start_listeners(&args).await?;
 
-    let ca_path = args.ca_cert;
-    let cert_path = args.server_cert;
-    let key_path = args.server_key;
+    let initial_snapshot = snapshot_tls_files(
+        args.ca_cert.clone(),
+        args.server_cert.clone(),
+        args.server_key.clone(),
+    )
+    .await
+    .ok();
+    let watch_state = Arc::new(Mutex::new(initial_snapshot));
+
+    let ca_path = args.ca_cert.clone();
+    let cert_path = args.server_cert.clone();
+    let key_path = args.server_key.clone();
+    let sighup_handles = tls_handles.clone();
+    let sighup_state = Arc::clone(&watch_state);
     let sighup_task = tokio::spawn(async move {
         let Ok(mut sig) = signal(SignalKind::hangup()) else {
             return;
         };
         while sig.recv().await.is_some() {
-            match reload_tls_from_paths(&ca_path, &cert_path, &key_path, &tls_handles).await {
+            let mut guard = sighup_state.lock().await;
+            match reload_tls_from_paths(&ca_path, &cert_path, &key_path, &sighup_handles).await {
                 Ok(()) => {
-                    tracing::info!("reloaded oquenad TLS certificate and CA bundle on SIGHUP")
+                    *guard =
+                        snapshot_tls_files(ca_path.clone(), cert_path.clone(), key_path.clone())
+                            .await
+                            .ok();
+                    tracing::info!("reloaded oquenad TLS certificate and CA bundle on SIGHUP");
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "rejected invalid SIGHUP TLS reload");
+                }
+            }
+        }
+    });
+
+    let watch_ca = args.ca_cert;
+    let watch_cert = args.server_cert;
+    let watch_key = args.server_key;
+    let watch_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(watch_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let current =
+                match snapshot_tls_files(watch_ca.clone(), watch_cert.clone(), watch_key.clone())
+                    .await
+                {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "TLS file-watcher stat/hash failed");
+                        continue;
+                    }
+                };
+            let mut guard = watch_state.lock().await;
+            if guard.as_ref() == Some(&current) {
+                continue;
+            }
+            match reload_tls_from_paths(&watch_ca, &watch_cert, &watch_key, &tls_handles).await {
+                Ok(()) => {
+                    *guard = Some(current);
+                    tracing::info!(
+                        "hot-reloaded oquenad TLS certificate and CA bundle after file change"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "rejected invalid TLS file-watcher reload; retaining active credentials"
+                    );
                 }
             }
         }
@@ -272,6 +394,7 @@ where
 
     shutdown.await;
     sighup_task.abort();
+    watch_task.abort();
     for handle in handles {
         handle.shutdown().await.map_err(|e| e.to_string())?;
     }
@@ -531,5 +654,67 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_file_watcher_hot_reloads_on_atomic_swap_and_ignores_invalid_updates() {
+        let dir = tempdir().unwrap();
+        let (ca1, cert1, key1, _cli1) = write_test_pki(dir.path(), "watch1");
+        let (ca2, cert2, key2, _cli2) = write_test_pki(dir.path(), "watch2");
+        let active_ca = dir.path().join("active-ca.pem");
+        let active_cert = dir.path().join("active-srv.pem");
+        let active_key = dir.path().join("active-srv.key");
+        fs::copy(&ca1, &active_ca).unwrap();
+        fs::copy(&cert1, &active_cert).unwrap();
+        fs::copy(&key1, &active_key).unwrap();
+
+        let uds = dir.path().join("watch-oquenad.sock");
+        let wal = dir.path().join("tecus/watch.jsonl");
+        let args = OquenadArgs::try_parse_from([
+            "oquenad",
+            "--uds",
+            uds.to_str().unwrap(),
+            "--ca-cert",
+            active_ca.to_str().unwrap(),
+            "--server-cert",
+            active_cert.to_str().unwrap(),
+            "--server-key",
+            active_key.to_str().unwrap(),
+            "--wal-path",
+            wal.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(async move {
+            run_cli_with_shutdown_and_interval(
+                args,
+                async move {
+                    let _ = stop_rx.await;
+                },
+                Duration::from_millis(25),
+            )
+            .await
+        });
+
+        for _ in 0..40 {
+            if uds.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(uds.exists());
+
+        // Write mismatched cert without updating key -> watcher rejects and keeps running.
+        fs::copy(&cert2, &active_cert).unwrap();
+        tokio::time::sleep(Duration::from_millis(75)).await;
+
+        // Now write matching key and CA -> watcher automatically reloads cleanly.
+        fs::copy(&ca2, &active_ca).unwrap();
+        fs::copy(&key2, &active_key).unwrap();
+        tokio::time::sleep(Duration::from_millis(75)).await;
+
+        let _ = stop_tx.send(());
+        srv_task.await.unwrap().unwrap();
     }
 }

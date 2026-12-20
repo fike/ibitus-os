@@ -12,6 +12,10 @@ use arond::clock::{ClockProbe, FixedClockProbe, SystemClockProbe};
 use arond::jwt::{JwtValidationParams, KeyCustodyPolicy, verify_es256_jwt};
 use arond::server::{serve_jwks_http, serve_uds_with_shutdown};
 use arond::service::{ATTESTED_CALLER_HEADER, AronState, current_euid};
+use arond::svid::{
+    RenewedSvidBundle, SvidAuthority, SvidError, SvidRotator, SvidRotatorConfig,
+    atomic_write_file_nofollow, inspect_leaf_validity, read_svid_status,
+};
 use arond::tpm::{
     ATTESTATION_SIG_ALG, AttestationQuote, DEFAULT_ATTESTATION_PCR_MASK, TpmBackend, TpmError,
     build_tpms_attest_quote, compute_ak_key_id, pcr_mask_to_indices, verify_attestation_quote,
@@ -697,4 +701,197 @@ async fn unattested_peer_tpm_failure_and_clock_skew_block_jwt_minting_fail_close
         Code::FailedPrecondition
     );
     h4.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn svid_rotator_updates_live_attestation_expiry_and_status_json() {
+    struct E2eCaAuthority {
+        ca_key: rcgen::KeyPair,
+        ca_params: rcgen::CertificateParams,
+        ca_pem: Vec<u8>,
+        now_secs: u64,
+    }
+
+    #[tonic::async_trait]
+    impl SvidAuthority for E2eCaAuthority {
+        async fn renew_svid(
+            &self,
+            csr_der: &[u8],
+            _node_spiffe: &quatiara::spiffe::SpiffeId,
+            _current_cert_pem: Option<&[u8]>,
+        ) -> Result<RenewedSvidBundle, SvidError> {
+            use x509_parser::prelude::FromDer as _;
+            struct CsrPubKey(Vec<u8>);
+            impl rcgen::PublicKeyData for CsrPubKey {
+                fn der_bytes(&self) -> &[u8] {
+                    &self.0
+                }
+                fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+                    &rcgen::PKCS_ECDSA_P256_SHA256
+                }
+            }
+            let issuer = rcgen::Issuer::from_params(&self.ca_params, &self.ca_key);
+            let (_, csr) =
+                x509_parser::certification_request::X509CertificationRequest::from_der(csr_der)
+                    .unwrap();
+            let raw_pub = csr
+                .certification_request_info
+                .subject_pki
+                .subject_public_key
+                .data
+                .as_ref()
+                .to_vec();
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            let epoch = rcgen::date_time_ymd(1970, 1, 1);
+            params.not_before = epoch + Duration::from_secs(self.now_secs - 10);
+            params.not_after = epoch + Duration::from_secs(self.now_secs + 7200);
+            params.extended_key_usages = vec![
+                rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+                rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            ];
+            if let Some(exts) = csr.requested_extensions() {
+                for ext in exts {
+                    if let x509_parser::extensions::ParsedExtension::SubjectAlternativeName(san) =
+                        ext
+                    {
+                        for gn in &san.general_names {
+                            if let x509_parser::extensions::GeneralName::URI(uri) = gn {
+                                params
+                                    .subject_alt_names
+                                    .push(rcgen::SanType::URI((*uri).try_into().unwrap()));
+                            }
+                        }
+                    }
+                }
+            }
+            let cert = params.signed_by(&CsrPubKey(raw_pub), &issuer).unwrap();
+            let cert_pem = cert.pem().into_bytes();
+            let (_, not_after) = inspect_leaf_validity(&cert_pem)?;
+            Ok(RenewedSvidBundle {
+                cert_pem,
+                ca_pem: self.ca_pem.clone(),
+                expires_unix_ms: not_after.saturating_mul(1000),
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "e2e-svid-ca");
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_pem = ca_cert.pem().into_bytes();
+
+    let now_secs = SystemClockProbe::default().now_unix_secs();
+    let epoch = rcgen::date_time_ymd(1970, 1, 1);
+    let spiffe_str = "spiffe://ibitus.internal/system/oquenad";
+    let spiffe = quatiara::spiffe::SpiffeId::parse(spiffe_str).unwrap();
+
+    // Seed initial short-lived SVID expiring in 120s.
+    let init_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut init_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    init_params.not_before = epoch + Duration::from_secs(now_secs - 600);
+    init_params.not_after = epoch + Duration::from_secs(now_secs + 120);
+    init_params
+        .subject_alt_names
+        .push(rcgen::SanType::URI(spiffe_str.try_into().unwrap()));
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+    let init_cert = init_params.signed_by(&init_key, &issuer).unwrap();
+
+    let cert_path = dir.path().join("certs/server.pem");
+    let key_path = dir.path().join("certs/server.key");
+    let ca_path = dir.path().join("certs/ca.pem");
+    let status_path = dir.path().join("run/arond-svid-status.json");
+    atomic_write_file_nofollow(&cert_path, init_cert.pem().as_bytes(), 0o644).unwrap();
+    atomic_write_file_nofollow(&key_path, init_key.serialize_pem().as_bytes(), 0o600).unwrap();
+    atomic_write_file_nofollow(&ca_path, &ca_pem, 0o644).unwrap();
+
+    let clock = Arc::new(FixedClockProbe {
+        now: now_secs,
+        offset_micros: 0,
+        max_micros: 500_000,
+    });
+    let state = Arc::new(
+        AronState::new(
+            "svid-node-01",
+            "ibitus.internal",
+            &ca_path,
+            dir.path(),
+            vec![],
+            Arc::new(TestTpm { healthy: true }),
+            clock.clone(),
+        )
+        .unwrap()
+        .with_svid_cert_path(&cert_path)
+        .with_svid_status_path(&status_path),
+    );
+
+    let uds = dir.path().join("arond-svid.sock");
+    let handle = serve_uds_with_shutdown(
+        UnixListener::bind(&uds).unwrap(),
+        state,
+        std::future::pending(),
+    );
+    let mut client = AronServiceClient::new(connect_uds(uds).await);
+
+    let before = client
+        .get_attestation_status(GetAttestationStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(before.svid_expires_unix_ms, (now_secs + 120) * 1000);
+
+    let authority = Arc::new(E2eCaAuthority {
+        ca_key,
+        ca_params,
+        ca_pem,
+        now_secs,
+    });
+    let rotator = Arc::new(SvidRotator::new(
+        SvidRotatorConfig {
+            renew_before_secs: 300,
+            poll_interval: Duration::from_millis(25),
+            ..SvidRotatorConfig::new(spiffe, &cert_path, &key_path, &ca_path, &status_path)
+        },
+        authority,
+        clock,
+    ));
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rot_task = tokio::spawn({
+        let r = Arc::clone(&rotator);
+        async move {
+            r.run(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+        }
+    });
+
+    // Wait briefly for initial background rotation to complete.
+    let mut rotated_ok = false;
+    for _ in 0..40 {
+        if let Some(st) = read_svid_status(&status_path)
+            && st.last_rotated_unix_ms.is_some()
+        {
+            rotated_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(rotated_ok, "SvidRotator background loop should rotate SVID");
+
+    let after = client
+        .get_attestation_status(GetAttestationStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(after.svid_expires_unix_ms, (now_secs + 7200) * 1000);
+
+    let _ = stop_tx.send(());
+    rot_task.await.unwrap();
+    handle.shutdown().await.unwrap();
 }

@@ -30,13 +30,13 @@ use quatiara::v0::{
     ListInterfacesResponse, ListProcessesRequest, ListProcessesResponse, ListSystemCotesRequest,
     ListSystemCotesResponse, ListVolumesRequest, ListVolumesResponse, LogEntry, LsmEvent,
     MintJwtSvidRequest, MintJwtSvidResponse, PacketFrame, PruneImagesRequest, PruneImagesResponse,
-    PullImageRequest, PullImageResponse, RebootRequest, RebootResponse, ResetNodeRequest,
-    ResetNodeResponse, ResourceLimits, RestoreCotisRequest, RestoreCotisResponse,
-    RollbackUpdateRequest, RollbackUpdateResponse, ShutdownRequest, ShutdownResponse,
-    SnapshotCotisRequest, SnapshotCotisResponse, StageUpdateRequest, StageUpdateResponse,
-    StartCotisRequest, StartCotisResponse, StartPacketCaptureRequest, StopCotisRequest,
-    StopCotisResponse, StreamKernelLogsRequest, StreamLsmEventsRequest, ThawCotisRequest,
-    ThawCotisResponse,
+    PullImageRequest, PullImageResponse, RebootRequest, RebootResponse, RemoveWireGuardPeerRequest,
+    RemoveWireGuardPeerResponse, ResetNodeRequest, ResetNodeResponse, ResourceLimits,
+    RestoreCotisRequest, RestoreCotisResponse, RollbackUpdateRequest, RollbackUpdateResponse,
+    ShutdownRequest, ShutdownResponse, SnapshotCotisRequest, SnapshotCotisResponse,
+    StageUpdateRequest, StageUpdateResponse, StartCotisRequest, StartCotisResponse,
+    StartPacketCaptureRequest, StopCotisRequest, StopCotisResponse, StreamKernelLogsRequest,
+    StreamLsmEventsRequest, ThawCotisRequest, ThawCotisResponse,
 };
 use rustls::ClientConfig;
 use thiserror::Error;
@@ -469,17 +469,27 @@ impl IbitusClient {
         cidr_addrs: Vec<String>,
         vlan_id: u32,
     ) -> Result<ConfigureInterfaceResponse, ClientError> {
+        self.configure_interface_full(ConfigureInterfaceRequest {
+            name,
+            mtu,
+            cidr_addrs,
+            vlan_id,
+            dhcp_v4: false,
+            slaac_v6: false,
+            dns_servers: Vec::new(),
+            static_routes: Vec::new(),
+        })
+        .await
+    }
+
+    /// Invokes `PisanService.ConfigureInterface` with full DHCPv4, SLAACv6, DNS, and static route
+    /// fields.
+    pub async fn configure_interface_full(
+        &self,
+        req: ConfigureInterfaceRequest,
+    ) -> Result<ConfigureInterfaceResponse, ClientError> {
         Ok(PisanServiceClient::new(self.channel.clone())
-            .configure_interface(ConfigureInterfaceRequest {
-                name,
-                mtu,
-                cidr_addrs,
-                vlan_id,
-                dhcp_v4: false,
-                slaac_v6: false,
-                dns_servers: Vec::new(),
-                static_routes: Vec::new(),
-            })
+            .configure_interface(req)
             .await?
             .into_inner())
     }
@@ -491,6 +501,21 @@ impl IbitusClient {
     ) -> Result<ConfigureWireGuardPeerResponse, ClientError> {
         Ok(PisanServiceClient::new(self.channel.clone())
             .configure_wire_guard_peer(req)
+            .await?
+            .into_inner())
+    }
+
+    /// Invokes `PisanService.RemoveWireGuardPeer`.
+    pub async fn remove_wireguard_peer(
+        &self,
+        interface_name: String,
+        peer_public_key_b64: String,
+    ) -> Result<RemoveWireGuardPeerResponse, ClientError> {
+        Ok(PisanServiceClient::new(self.channel.clone())
+            .remove_wire_guard_peer(RemoveWireGuardPeerRequest {
+                interface_name,
+                peer_public_key_b64,
+            })
             .await?
             .into_inner())
     }

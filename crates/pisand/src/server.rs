@@ -96,10 +96,12 @@ pub async fn run_cli(args: PisandArgs) -> Result<(), String> {
     let netlink = Arc::new(LinuxNetlinkDriver);
     let state = Arc::new(PisanState::new(&args.state_dir, netlink)?);
 
-    let handle = serve_uds_with_policy(listener, state, policy, shutdown_signal());
+    let handle = serve_uds_with_policy(listener, Arc::clone(&state), policy, shutdown_signal());
     tracing::info!(uds = %args.uds.display(), socket_mode = %args.socket_mode, "pisand ready");
     println!("pisand: ready (uds={})", args.uds.display());
-    handle.wait().await.map_err(|e| e.to_string())
+    let res = handle.wait().await.map_err(|e| e.to_string());
+    state.shutdown_background_tasks().await;
+    res
 }
 
 #[cfg(test)]

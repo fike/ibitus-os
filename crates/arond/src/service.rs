@@ -24,7 +24,6 @@ use rustls_pki_types::pem::PemObject;
 use std::io::Read as _;
 use tokio::net::{TcpStream, UnixStream};
 use tonic::{Request, Response, Status};
-use x509_parser::parse_x509_certificate;
 
 use crate::clock::ClockProbe;
 use crate::jwt::{DEFAULT_JWT_TTL_SECS, FactotumSigner, KeyCustodyPolicy};
@@ -57,6 +56,8 @@ pub struct AronState {
     pub ca_cert_path: PathBuf,
     /// Optional path to this node's active X.509 SVID PEM used for `svid_expires_unix_ms`.
     pub svid_cert_path: Option<PathBuf>,
+    /// Optional path to the standardized SVID runtime status JSON (`arond-svid-status.json`).
+    pub svid_status_path: Option<PathBuf>,
     /// Path to the kernel TCG measured-boot binary event log (bounded to 4 MiB).
     pub tcg_event_log_path: PathBuf,
     /// Public JWKS JSON output path (`<state_dir>/aron/jwks.json`).
@@ -127,6 +128,7 @@ impl AronState {
             trust_domain: trust_domain.into(),
             ca_cert_path: ca_cert_path.into(),
             svid_cert_path: None,
+            svid_status_path: None,
             tcg_event_log_path: PathBuf::from(DEFAULT_TCG_EVENT_LOG_PATH),
             jwks_path,
             attested_gateway_uids: Vec::new(),
@@ -157,6 +159,13 @@ impl AronState {
     #[must_use]
     pub fn with_svid_cert_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.svid_cert_path = Some(path.into());
+        self
+    }
+
+    /// Configures the standardized SVID runtime status JSON path used as fallback/sync target.
+    #[must_use]
+    pub fn with_svid_status_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.svid_status_path = Some(path.into());
         self
     }
 
@@ -292,21 +301,19 @@ fn extract_workload_cgroup_id(cg: &str) -> Option<&str> {
     }
 }
 
-fn read_svid_not_after_unix_ms(path: Option<&Path>) -> u64 {
-    let Some(cert_path) = path else {
-        return 0;
-    };
-    let Ok(pem) = fs::read(cert_path) else {
-        return 0;
-    };
-    let Some(Ok(der)) = CertificateDer::pem_slice_iter(&pem).next() else {
-        return 0;
-    };
-    let Ok((_, cert)) = parse_x509_certificate(der.as_ref()) else {
-        return 0;
-    };
-    let secs = cert.validity().not_after.timestamp();
-    u64::try_from(secs).unwrap_or(0).saturating_mul(1000)
+fn read_svid_not_after_unix_ms(cert_path: Option<&Path>, status_path: Option<&Path>) -> u64 {
+    if let Some(p) = cert_path
+        && let Ok(pem) = crate::svid::read_regular_bounded(p, 512 * 1024)
+        && let Ok((_, not_after_secs)) = crate::svid::inspect_leaf_validity(&pem)
+    {
+        return not_after_secs.saturating_mul(1000);
+    }
+    if let Some(sp) = status_path
+        && let Some(status) = crate::svid::read_svid_status(sp)
+    {
+        return status.not_after_unix_ms;
+    }
+    0
 }
 
 async fn probe_spire_endpoint(ep: &str, now_ms: u64) -> SpireEndpointHealth {
@@ -401,9 +408,11 @@ impl AronService for ArondServiceImpl {
     ) -> Result<Response<GetAttestationStatusResponse>, Status> {
         let tpm = Arc::clone(&self.state.tpm);
         let svid_path = self.state.svid_cert_path.clone();
+        let svid_status_path = self.state.svid_status_path.clone();
         let (tpm_ok, svid_expires_unix_ms) = tokio::task::spawn_blocking(move || {
             let tpm_ok = tpm.probe_manufacturer().is_ok();
-            let expires = read_svid_not_after_unix_ms(svid_path.as_deref());
+            let expires =
+                read_svid_not_after_unix_ms(svid_path.as_deref(), svid_status_path.as_deref());
             (tpm_ok, expires)
         })
         .await
