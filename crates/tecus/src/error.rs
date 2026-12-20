@@ -35,4 +35,16 @@ pub enum SagaError {
     /// A step referenced in an incomplete WAL is missing from the recovery step map.
     #[error("recovery step '{0}' missing from registered compensation handlers")]
     MissingRecoveryStep(String),
+    /// A bidirectional state schema migration or snapshot integrity check failed.
+    #[error("state migration error for store '{store}' ({from} -> {to}): {message}")]
+    Migration {
+        /// Logical store name (for example `slots`, `images`, `volume`, `node_config`).
+        store: String,
+        /// Source schema version observed or expected.
+        from: u32,
+        /// Target schema version requested or validated.
+        to: u32,
+        /// Diagnostic explaining why the migration or snapshot failed.
+        message: String,
+    },
 }
