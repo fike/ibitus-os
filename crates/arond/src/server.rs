@@ -253,7 +253,9 @@ pub async fn run_cli(args: ArondArgs) -> Result<(), String> {
     #[cfg(not(any(test, feature = "test-hooks")))]
     let simulated_offset_micros = 0;
 
-    let tpm = Arc::new(LinuxTpmrmDevice::new(&args.tpmrm));
+    let tpm = Arc::new(
+        LinuxTpmrmDevice::new(&args.tpmrm).with_ak_blob_path(args.state_dir.join("aron/ak.blob")),
+    );
     let clock = Arc::new(SystemClockProbe {
         simulated_offset_micros,
         require_kernel_sync: !args.allow_unsynced_rtc,

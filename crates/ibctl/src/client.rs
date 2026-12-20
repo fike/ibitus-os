@@ -480,6 +480,23 @@ impl IbitusClient {
             .into_inner())
     }
 
+    /// Invokes `AronService.GetAttestationQuote`.
+    pub async fn attestation_quote(
+        &self,
+        nonce: Vec<u8>,
+        pcr_mask: u32,
+        pcr_hash_alg: String,
+    ) -> Result<quatiara::v0::GetAttestationQuoteResponse, ClientError> {
+        Ok(AronServiceClient::new(self.channel.clone())
+            .get_attestation_quote(quatiara::v0::GetAttestationQuoteRequest {
+                nonce,
+                pcr_mask,
+                pcr_hash_alg,
+            })
+            .await?
+            .into_inner())
+    }
+
     // ---- CotisService ----
 
     /// Invokes `CotisService.AllocateCotis`.

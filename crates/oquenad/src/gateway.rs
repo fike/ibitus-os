@@ -438,11 +438,23 @@ impl AronService for OquenadAronService {
 
     async fn get_attestation_quote(
         &self,
-        _request: Request<GetAttestationQuoteRequest>,
+        request: Request<GetAttestationQuoteRequest>,
     ) -> Result<Response<GetAttestationQuoteResponse>, Status> {
-        Err(Status::unimplemented(
-            "GetAttestationQuote is not yet implemented",
-        ))
+        authz_node(&self.state, request.extensions(), Action::AronAttest)?;
+        let req = request.into_inner();
+        quatiara::validation::validate_attestation_nonce(&req.nonce)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if req.pcr_mask != 0 {
+            let _ = quatiara::validation::validate_pcr_mask(req.pcr_mask)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        }
+        if !req.pcr_hash_alg.is_empty() && !req.pcr_hash_alg.eq_ignore_ascii_case("sha256") {
+            return Err(Status::invalid_argument(format!(
+                "unsupported pcr_hash_alg '{}' (only 'sha256' is supported)",
+                req.pcr_hash_alg
+            )));
+        }
+        self.client().await?.get_attestation_quote(req).await
     }
 }
 
