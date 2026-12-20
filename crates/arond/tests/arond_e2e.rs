@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! End-to-end UDS & JWKS HTTP integration tests for `arond` (`AronService`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
@@ -11,12 +12,18 @@ use arond::clock::{ClockProbe, FixedClockProbe, SystemClockProbe};
 use arond::jwt::{JwtValidationParams, KeyCustodyPolicy, verify_es256_jwt};
 use arond::server::{serve_jwks_http, serve_uds_with_shutdown};
 use arond::service::{ATTESTED_CALLER_HEADER, AronState, current_euid};
-use arond::tpm::{TpmBackend, TpmError};
+use arond::tpm::{
+    ATTESTATION_SIG_ALG, AttestationQuote, DEFAULT_ATTESTATION_PCR_MASK, TpmBackend, TpmError,
+    build_tpms_attest_quote, compute_ak_key_id, pcr_mask_to_indices, verify_attestation_quote,
+};
+use aws_lc_rs::digest;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 use hyper_util::rt::TokioIo;
 use quatiara::v0::aron_service_client::AronServiceClient;
 use quatiara::v0::{
-    GetAttestationStatusRequest, GetClockReadinessRequest, GetTrustBundleRequest,
-    MintJwtSvidRequest,
+    GetAttestationQuoteRequest, GetAttestationStatusRequest, GetClockReadinessRequest,
+    GetTrustBundleRequest, MintJwtSvidRequest,
 };
 use rcgen::generate_simple_self_signed;
 use rustls_pki_types::CertificateDer;
@@ -67,6 +74,52 @@ impl TpmBackend for TestTpm {
         } else {
             Err(TpmError::Io("no tpm".to_owned()))
         }
+    }
+
+    fn generate_quote(&self, nonce: &[u8], pcr_mask: u32) -> Result<AttestationQuote, TpmError> {
+        if !self.healthy {
+            return Err(TpmError::Io("no tpm".to_owned()));
+        }
+        const P256_SPKI_PREFIX: [u8; 26] = [
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+        ];
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .map_err(|e| TpmError::MalformedResponse(e.to_string()))?;
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref())
+            .map_err(|e| TpmError::MalformedResponse(e.to_string()))?;
+        let mut ak_public_der = Vec::with_capacity(91);
+        ak_public_der.extend_from_slice(&P256_SPKI_PREFIX);
+        ak_public_der.extend_from_slice(kp.public_key().as_ref());
+        let ak_key_id = compute_ak_key_id(&ak_public_der);
+
+        let indices = pcr_mask_to_indices(pcr_mask)?;
+        let mut pcr_values = BTreeMap::new();
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        for &idx in &indices {
+            let pcr = digest::digest(&digest::SHA256, format!("e2e-pcr-{idx}").as_bytes());
+            ctx.update(pcr.as_ref());
+            pcr_values.insert(u32::from(idx), pcr.as_ref().to_vec());
+        }
+        let pcr_digest: [u8; 32] = ctx
+            .finish()
+            .as_ref()
+            .try_into()
+            .map_err(|_| TpmError::MalformedResponse("unexpected SHA-256 length".to_owned()))?;
+        let tpms_attest = build_tpms_attest_quote(nonce, &indices, &pcr_digest)?;
+        let sig = kp
+            .sign(&rng, &tpms_attest)
+            .map_err(|e| TpmError::MalformedResponse(e.to_string()))?;
+        Ok(AttestationQuote {
+            ak_public_der,
+            ak_key_id,
+            tpms_attest,
+            signature: sig.as_ref().to_vec(),
+            signature_algorithm: ATTESTATION_SIG_ALG.to_owned(),
+            pcr_mask,
+            pcr_values,
+        })
     }
 }
 
@@ -121,6 +174,11 @@ async fn arond_serves_bundle_tpm_status_jwks_spire_and_attested_jwt_svid() {
     let clock = SystemClockProbe::default();
     let now_secs = clock.now_unix_secs();
 
+    let mut synthetic_tcg_log = vec![0u8; 64];
+    synthetic_tcg_log[32..48].copy_from_slice(b"Spec ID Event03\0");
+    let tcg_log_path = dir.path().join("binary_bios_measurements");
+    fs::write(&tcg_log_path, &synthetic_tcg_log).unwrap();
+
     let state = Arc::new(
         AronState::new(
             "dogfood-node",
@@ -133,6 +191,7 @@ async fn arond_serves_bundle_tpm_status_jwks_spire_and_attested_jwt_svid() {
         )
         .unwrap()
         .with_svid_cert_path(&svid_path)
+        .with_tcg_event_log_path(&tcg_log_path)
         .with_attested_gateway_uids(vec![current_euid()]),
     );
     let pubkey = state.signer.public_key_bytes().to_vec();
@@ -243,6 +302,46 @@ async fn arond_serves_bundle_tpm_status_jwks_spire_and_attested_jwt_svid() {
             .unwrap_err()
             .code(),
         Code::NotFound
+    );
+
+    let mut quote_nonce = vec![0u8; 32];
+    SystemRandom::new().fill(&mut quote_nonce).unwrap();
+    let quote_resp = client
+        .get_attestation_quote(GetAttestationQuoteRequest {
+            nonce: quote_nonce.clone(),
+            pcr_mask: 0,
+            pcr_hash_alg: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(quote_resp.tcg_event_log, synthetic_tcg_log);
+    assert_eq!(quote_resp.pcr_mask, DEFAULT_ATTESTATION_PCR_MASK);
+    let pcr_map: BTreeMap<u32, Vec<u8>> = quote_resp.pcr_values.into_iter().collect();
+    verify_attestation_quote(
+        &quote_resp.ak_public_der,
+        &quote_resp.ak_key_id,
+        &quote_resp.tpms_attest,
+        &quote_resp.signature,
+        &quote_resp.signature_algorithm,
+        &quote_nonce,
+        DEFAULT_ATTESTATION_PCR_MASK,
+        &pcr_map,
+        Some(&pcr_map),
+    )
+    .unwrap();
+
+    assert_eq!(
+        client
+            .get_attestation_quote(GetAttestationQuoteRequest {
+                nonce: b"short".to_vec(),
+                pcr_mask: 0,
+                pcr_hash_alg: "sha256".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
     );
 
     let att = client
@@ -491,6 +590,30 @@ async fn unattested_peer_tpm_failure_and_clock_skew_block_jwt_minting_fail_close
         .unwrap_err()
         .code(),
         Code::FailedPrecondition
+    );
+    let mut bad_nonce = vec![0u8; 16];
+    SystemRandom::new().fill(&mut bad_nonce).unwrap();
+    assert_eq!(
+        c2.get_attestation_quote(GetAttestationQuoteRequest {
+            nonce: bad_nonce,
+            pcr_mask: 0,
+            pcr_hash_alg: "sha256".to_owned(),
+        })
+        .await
+        .unwrap_err()
+        .code(),
+        Code::Unavailable
+    );
+    assert_eq!(
+        c2.get_attestation_quote(GetAttestationQuoteRequest {
+            nonce: b"tiny".to_vec(),
+            pcr_mask: 0,
+            pcr_hash_alg: "sha256".to_owned(),
+        })
+        .await
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
     );
     h2.shutdown().await.unwrap();
 

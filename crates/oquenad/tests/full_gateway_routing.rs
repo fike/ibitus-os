@@ -569,6 +569,84 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
             .code(),
         Code::PermissionDenied
     );
+    // Cedar Action::AronAttest permits operator and auditor, denies updater, and validates nonce at gateway edge.
+    let pid_seed = u8::try_from(std::process::id() & 0xFF).unwrap_or(1);
+    let op_nonce: Vec<u8> = (0u8..32)
+        .map(|i| i.wrapping_mul(11).wrapping_add(pid_seed))
+        .collect();
+    let op_quote = aron
+        .get_attestation_quote(quatiara::v0::GetAttestationQuoteRequest {
+            nonce: op_nonce.clone(),
+            pcr_mask: 0,
+            pcr_hash_alg: "sha256".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let op_pcrs: std::collections::BTreeMap<u32, Vec<u8>> =
+        op_quote.pcr_values.into_iter().collect();
+    arond::tpm::verify_attestation_quote(
+        &op_quote.ak_public_der,
+        &op_quote.ak_key_id,
+        &op_quote.tpms_attest,
+        &op_quote.signature,
+        &op_quote.signature_algorithm,
+        &op_nonce,
+        arond::tpm::DEFAULT_ATTESTATION_PCR_MASK,
+        &op_pcrs,
+        Some(&op_pcrs),
+    )
+    .unwrap();
+    let aud_nonce: Vec<u8> = (0u8..32)
+        .map(|i| i.wrapping_mul(13).wrapping_add(pid_seed))
+        .collect();
+    let aud_quote = aud_aron
+        .get_attestation_quote(quatiara::v0::GetAttestationQuoteRequest {
+            nonce: aud_nonce.clone(),
+            pcr_mask: 0,
+            pcr_hash_alg: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let aud_pcrs: std::collections::BTreeMap<u32, Vec<u8>> =
+        aud_quote.pcr_values.into_iter().collect();
+    arond::tpm::verify_attestation_quote(
+        &aud_quote.ak_public_der,
+        &aud_quote.ak_key_id,
+        &aud_quote.tpms_attest,
+        &aud_quote.signature,
+        &aud_quote.signature_algorithm,
+        &aud_nonce,
+        arond::tpm::DEFAULT_ATTESTATION_PCR_MASK,
+        &aud_pcrs,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        aron.get_attestation_quote(quatiara::v0::GetAttestationQuoteRequest {
+            nonce: b"bad".to_vec(),
+            pcr_mask: 0,
+            pcr_hash_alg: "sha256".to_owned(),
+        })
+        .await
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+    let mut upd_aron = AronServiceClient::new(upd_ch.clone());
+    assert_eq!(
+        upd_aron
+            .get_attestation_quote(quatiara::v0::GetAttestationQuoteRequest {
+                nonce: op_nonce,
+                pcr_mask: 0,
+                pcr_hash_alg: "sha256".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
     assert_eq!(
         aud_inspect
             .start_packet_capture(StartPacketCaptureRequest {

@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Node, Pisasu A/B update, and Aron identity/clock command handlers (`ibctl`).
 
+use std::collections::BTreeMap;
+
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 
 use super::{AronSubcommand, NodeSubcommand, PisasuSubcommand};
+use crate::attest::{
+    classify_tcg_event_log, encode_hex, parse_expected_pcr_arg, parse_hex_bytes, parse_pcr_mask,
+    verify_quote_response,
+};
 use crate::client::IbitusClient;
 use crate::error::IbctlError;
 use crate::format::{
@@ -452,6 +459,90 @@ pub(super) async fn exec_aron(
                 render_table(
                     &["SPIFFE_PATH", "EXPIRES_MS", "TOKEN"],
                     &[vec![spiffe_path, r.expires_unix_ms.to_string(), r.token]],
+                )
+            })
+        }
+        AronSubcommand::Quote {
+            nonce,
+            pcr_mask,
+            no_verify,
+            expected_pcr,
+        } => {
+            let nonce_bytes = match nonce {
+                Some(hex) => {
+                    parse_hex_bytes(&hex).map_err(|e| IbctlError::InvalidArgument(e.to_string()))?
+                }
+                None => {
+                    let mut buf = [0u8; 32];
+                    SystemRandom::new().fill(&mut buf).map_err(|e| {
+                        IbctlError::InvalidArgument(format!("failed generating nonce: {e}"))
+                    })?;
+                    buf.to_vec()
+                }
+            };
+            let mask = parse_pcr_mask(pcr_mask.as_deref())
+                .map_err(|e| IbctlError::InvalidArgument(e.to_string()))?;
+            let mut pinned = BTreeMap::new();
+            for spec in &expected_pcr {
+                let (idx, digest) = parse_expected_pcr_arg(spec)
+                    .map_err(|e| IbctlError::InvalidArgument(e.to_string()))?;
+                pinned.insert(idx, digest);
+            }
+            let r = client
+                .attestation_quote(nonce_bytes.clone(), mask, "sha256".to_owned())
+                .await?;
+            let (verified, event_log_format, pcr_digest_hex) = if no_verify {
+                (
+                    false,
+                    classify_tcg_event_log(&r.tcg_event_log),
+                    String::new(),
+                )
+            } else {
+                let summary = verify_quote_response(
+                    &r,
+                    &nonce_bytes,
+                    mask,
+                    (!pinned.is_empty()).then_some(&pinned),
+                )
+                .map_err(|e| {
+                    IbctlError::InvalidArgument(format!("quote verification failed: {e}"))
+                })?;
+                (true, summary.event_log_format, summary.pcr_digest_hex)
+            };
+            let pcr_hex_map: BTreeMap<String, String> = r
+                .pcr_values
+                .iter()
+                .map(|(k, v)| (k.to_string(), encode_hex(v)))
+                .collect();
+            let view = serde_json::json!({
+                "verified": verified,
+                "ak_key_id": r.ak_key_id,
+                "signature_algorithm": r.signature_algorithm,
+                "pcr_mask": format!("0x{:06x}", r.pcr_mask),
+                "pcr_digest": pcr_digest_hex,
+                "pcr_values": pcr_hex_map,
+                "tcg_event_log_bytes": r.tcg_event_log.len(),
+                "tcg_event_log_format": event_log_format,
+                "quoted_unix_ms": r.quoted_unix_ms,
+            });
+            format_output(out, &view, || {
+                render_table(
+                    &[
+                        "VERIFIED",
+                        "AK_KEY_ID",
+                        "PCR_MASK",
+                        "PCR_COUNT",
+                        "LOG_BYTES",
+                        "QUOTED_MS",
+                    ],
+                    &[vec![
+                        verified.to_string(),
+                        r.ak_key_id,
+                        format!("0x{:06x}", r.pcr_mask),
+                        r.pcr_values.len().to_string(),
+                        r.tcg_event_log.len().to_string(),
+                        r.quoted_unix_ms.to_string(),
+                    ]],
                 )
             })
         }

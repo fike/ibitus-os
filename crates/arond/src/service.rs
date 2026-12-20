@@ -16,16 +16,24 @@ use quatiara::v0::{
     GetTrustBundleRequest, GetTrustBundleResponse, MintJwtSvidRequest, MintJwtSvidResponse,
     SpireEndpointHealth,
 };
+use quatiara::validation::{validate_attestation_nonce, validate_pcr_mask};
+use rustix::fs::{Mode, OFlags, open};
 use rustix::process::geteuid;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
+use std::io::Read as _;
 use tokio::net::{TcpStream, UnixStream};
 use tonic::{Request, Response, Status};
 use x509_parser::parse_x509_certificate;
 
 use crate::clock::ClockProbe;
 use crate::jwt::{DEFAULT_JWT_TTL_SECS, FactotumSigner, KeyCustodyPolicy};
-use crate::tpm::TpmBackend;
+use crate::tpm::{DEFAULT_ATTESTATION_PCR_MASK, TpmBackend, TpmError};
+
+/// Default sysfs path exposing the TCG measured-boot binary event log.
+pub const DEFAULT_TCG_EVENT_LOG_PATH: &str = "/sys/kernel/security/tpm0/binary_bios_measurements";
+/// Hard upper bound on bytes read from the TCG event log (`4 MiB`).
+pub const MAX_TCG_EVENT_LOG_BYTES: usize = 4 * 1024 * 1024;
 
 /// Metadata header propagated by an attested `oquenad` gateway identifying the mTLS caller SPIFFE ID.
 pub const ATTESTED_CALLER_HEADER: &str = "x-ibitus-attested-caller";
@@ -49,6 +57,8 @@ pub struct AronState {
     pub ca_cert_path: PathBuf,
     /// Optional path to this node's active X.509 SVID PEM used for `svid_expires_unix_ms`.
     pub svid_cert_path: Option<PathBuf>,
+    /// Path to the kernel TCG measured-boot binary event log (bounded to 4 MiB).
+    pub tcg_event_log_path: PathBuf,
     /// Public JWKS JSON output path (`<state_dir>/aron/jwks.json`).
     pub jwks_path: PathBuf,
     /// UDS UIDs authorized as attested gateways (`oquenad`) for `MintJwtSvid` forwarding.
@@ -117,6 +127,7 @@ impl AronState {
             trust_domain: trust_domain.into(),
             ca_cert_path: ca_cert_path.into(),
             svid_cert_path: None,
+            tcg_event_log_path: PathBuf::from(DEFAULT_TCG_EVENT_LOG_PATH),
             jwks_path,
             attested_gateway_uids: Vec::new(),
             attested_gateway_cgroup: None,
@@ -146,6 +157,13 @@ impl AronState {
     #[must_use]
     pub fn with_svid_cert_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.svid_cert_path = Some(path.into());
+        self
+    }
+
+    /// Overrides the kernel TCG measured-boot event log path returned in `GetAttestationQuote`.
+    #[must_use]
+    pub fn with_tcg_event_log_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.tcg_event_log_path = path.into();
         self
     }
 
@@ -513,12 +531,70 @@ impl AronService for ArondServiceImpl {
 
     async fn get_attestation_quote(
         &self,
-        _request: Request<GetAttestationQuoteRequest>,
+        request: Request<GetAttestationQuoteRequest>,
     ) -> Result<Response<GetAttestationQuoteResponse>, Status> {
-        Err(Status::unimplemented(
-            "GetAttestationQuote is not yet implemented",
-        ))
+        let req = request.into_inner();
+        validate_attestation_nonce(&req.nonce)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let pcr_mask = if req.pcr_mask == 0 {
+            DEFAULT_ATTESTATION_PCR_MASK
+        } else {
+            validate_pcr_mask(req.pcr_mask).map_err(|e| Status::invalid_argument(e.to_string()))?
+        };
+        if !req.pcr_hash_alg.is_empty() && !req.pcr_hash_alg.eq_ignore_ascii_case("sha256") {
+            return Err(Status::invalid_argument(format!(
+                "unsupported pcr_hash_alg '{}' (only 'sha256' is supported)",
+                req.pcr_hash_alg
+            )));
+        }
+
+        let tpm = Arc::clone(&self.state.tpm);
+        let nonce = req.nonce;
+        let event_log_path = self.state.tcg_event_log_path.clone();
+        let (quote, tcg_event_log) = tokio::task::spawn_blocking(move || {
+            let quote = tpm.generate_quote(&nonce, pcr_mask)?;
+            let log = read_tcg_event_log_bounded(&event_log_path);
+            Ok::<_, TpmError>((quote, log))
+        })
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "attestation quote task failed");
+            Status::internal("attestation quote task failed")
+        })?
+        .map_err(|err| match err {
+            TpmError::Io(msg) => Status::unavailable(format!("TPM unavailable: {msg}")),
+            TpmError::ResponseCode(rc) => {
+                Status::failed_precondition(format!("TPM quote failed with code 0x{rc:08x}"))
+            }
+            TpmError::MalformedResponse(msg) => Status::internal(format!("TPM quote error: {msg}")),
+        })?;
+
+        let quoted_unix_ms = self.state.clock.now_unix_secs().saturating_mul(1000);
+        Ok(Response::new(GetAttestationQuoteResponse {
+            ak_public_der: quote.ak_public_der,
+            ak_key_id: quote.ak_key_id,
+            tpms_attest: quote.tpms_attest,
+            signature: quote.signature,
+            signature_algorithm: quote.signature_algorithm,
+            tcg_event_log,
+            pcr_mask: quote.pcr_mask,
+            pcr_values: quote.pcr_values.into_iter().collect(),
+            quoted_unix_ms,
+        }))
     }
+}
+
+fn read_tcg_event_log_bounded(path: &Path) -> Vec<u8> {
+    let Ok(fd) = open(path, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty()) else {
+        return Vec::new();
+    };
+    let mut file = fs::File::from(fd);
+    let mut out = Vec::new();
+    let limit = u64::try_from(MAX_TCG_EVENT_LOG_BYTES).unwrap_or(u64::MAX);
+    if file.by_ref().take(limit).read_to_end(&mut out).is_err() {
+        return Vec::new();
+    }
+    out
 }
 
 fn validate_cotis_segment(segment: &str) -> Result<(), Status> {
