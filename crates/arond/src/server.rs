@@ -76,6 +76,14 @@ pub struct ArondArgs {
     #[arg(long, default_value_t = false)]
     pub allow_unsynced_rtc: bool,
 
+    /// Path to the `ntpd-rs` NTS verification status JSON snapshot.
+    #[arg(long, default_value = crate::clock::DEFAULT_NTPD_STATUS_PATH)]
+    pub ntpd_status_path: PathBuf,
+
+    /// Fail closed unless `ntpd-rs` reports fresh NTS-authenticated clock synchronization.
+    #[arg(long, default_value_t = false)]
+    pub require_nts: bool,
+
     /// Explicit opt-in allowing unencrypted `0600` PKCS#8 Factotum key custody when TPM 2.0 is unavailable.
     #[arg(long, default_value_t = false)]
     pub allow_software_key_custody: bool,
@@ -259,6 +267,8 @@ pub async fn run_cli(args: ArondArgs) -> Result<(), String> {
     let clock = Arc::new(SystemClockProbe {
         simulated_offset_micros,
         require_kernel_sync: !args.allow_unsynced_rtc,
+        ntpd_status_path: args.ntpd_status_path,
+        require_nts: args.require_nts,
         ..SystemClockProbe::default()
     });
     let mut state = AronState::new_with_custody(
@@ -331,8 +341,14 @@ mod tests {
         assert_eq!(parsed.uds, PathBuf::from("/run/ibitus/arond.sock"));
         assert_eq!(parsed.socket_mode, "0600");
         assert!(!parsed.allow_unsynced_rtc);
+        assert!(!parsed.require_nts);
         assert!(!parsed.allow_software_key_custody);
         assert_eq!(parsed.allowed_peer_cgroups, vec!["/system/oquenad"]);
+        assert!(
+            ArondArgs::try_parse_from(["arond", "--require-nts"])
+                .unwrap()
+                .require_nts
+        );
         assert!(
             ArondArgs::try_parse_from(["arond", "--allow-unsynced-rtc"])
                 .unwrap()
@@ -356,6 +372,8 @@ mod tests {
             spire_endpoint: vec![],
             simulated_skew_micros: 0,
             allow_unsynced_rtc: false,
+            ntpd_status_path: PathBuf::from(crate::clock::DEFAULT_NTPD_STATUS_PATH),
+            require_nts: false,
             allow_software_key_custody: false,
             allowed_peer_uids: vec![],
             allowed_peer_cgroups: vec![],

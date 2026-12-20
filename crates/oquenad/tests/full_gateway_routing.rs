@@ -744,6 +744,21 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     }
     assert_eq!(&tar_bytes[257..262], b"ustar");
 
+    let day0_resp = node
+        .get_day0_seed_status(quatiara::v0::GetDay0SeedStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!day0_resp.seed_present);
+    assert!(!day0_resp.signature_verified);
+    let health_resp = node
+        .get_health(GetHealthRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!health_resp.watchdog_healthy);
+    assert_eq!(health_resp.watchdog_last_pet_unix_ms, 0);
+
     // Verify controlled Reboot RPC writes power.request AND GetSagaStatus resolves oquenad's local saga even with pisasud wired.
     let reboot_resp = node
         .reboot(RebootRequest {

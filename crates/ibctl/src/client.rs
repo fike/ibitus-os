@@ -19,22 +19,22 @@ use quatiara::v0::{
     FreeCotisResponse, FreezeCotisRequest, FreezeCotisResponse, GenerateSupportBundleRequest,
     GetAttestationStatusRequest, GetAttestationStatusResponse, GetCgroupStatsRequest,
     GetCgroupStatsResponse, GetClockReadinessRequest, GetClockReadinessResponse, GetCotisRequest,
-    GetCotisResponse, GetDatapathStatsRequest, GetDatapathStatsResponse, GetHealthRequest,
-    GetHealthResponse, GetMeshStatusRequest, GetMeshStatusResponse, GetNodeInfoRequest,
-    GetNodeInfoResponse, GetSagaStatusRequest, GetSagaStatusResponse, GetSlotStatusRequest,
-    GetSlotStatusResponse, GetStatePartitionStatusRequest, GetStatePartitionStatusResponse,
-    GetTrustBundleRequest, GetTrustBundleResponse, HotplugResourcesRequest,
-    HotplugResourcesResponse, ListCotesRequest, ListCotesResponse, ListImagesRequest,
-    ListImagesResponse, ListInterfacesRequest, ListInterfacesResponse, ListProcessesRequest,
-    ListProcessesResponse, ListSystemCotesRequest, ListSystemCotesResponse, ListVolumesRequest,
-    ListVolumesResponse, LogEntry, LsmEvent, MintJwtSvidRequest, MintJwtSvidResponse, PacketFrame,
-    PruneImagesRequest, PruneImagesResponse, PullImageRequest, PullImageResponse, RebootRequest,
-    RebootResponse, ResourceLimits, RestoreCotisRequest, RestoreCotisResponse,
-    RollbackUpdateRequest, RollbackUpdateResponse, ShutdownRequest, ShutdownResponse,
-    SnapshotCotisRequest, SnapshotCotisResponse, StageUpdateRequest, StageUpdateResponse,
-    StartCotisRequest, StartCotisResponse, StartPacketCaptureRequest, StopCotisRequest,
-    StopCotisResponse, StreamKernelLogsRequest, StreamLsmEventsRequest, ThawCotisRequest,
-    ThawCotisResponse,
+    GetCotisResponse, GetDatapathStatsRequest, GetDatapathStatsResponse, GetDay0SeedStatusRequest,
+    GetDay0SeedStatusResponse, GetHealthRequest, GetHealthResponse, GetMeshStatusRequest,
+    GetMeshStatusResponse, GetNodeInfoRequest, GetNodeInfoResponse, GetSagaStatusRequest,
+    GetSagaStatusResponse, GetSlotStatusRequest, GetSlotStatusResponse,
+    GetStatePartitionStatusRequest, GetStatePartitionStatusResponse, GetTrustBundleRequest,
+    GetTrustBundleResponse, HotplugResourcesRequest, HotplugResourcesResponse, ListCotesRequest,
+    ListCotesResponse, ListImagesRequest, ListImagesResponse, ListInterfacesRequest,
+    ListInterfacesResponse, ListProcessesRequest, ListProcessesResponse, ListSystemCotesRequest,
+    ListSystemCotesResponse, ListVolumesRequest, ListVolumesResponse, LogEntry, LsmEvent,
+    MintJwtSvidRequest, MintJwtSvidResponse, PacketFrame, PruneImagesRequest, PruneImagesResponse,
+    PullImageRequest, PullImageResponse, RebootRequest, RebootResponse, ResourceLimits,
+    RestoreCotisRequest, RestoreCotisResponse, RollbackUpdateRequest, RollbackUpdateResponse,
+    ShutdownRequest, ShutdownResponse, SnapshotCotisRequest, SnapshotCotisResponse,
+    StageUpdateRequest, StageUpdateResponse, StartCotisRequest, StartCotisResponse,
+    StartPacketCaptureRequest, StopCotisRequest, StopCotisResponse, StreamKernelLogsRequest,
+    StreamLsmEventsRequest, ThawCotisRequest, ThawCotisResponse,
 };
 use rustls::ClientConfig;
 use thiserror::Error;
@@ -193,6 +193,14 @@ impl IbitusClient {
     pub async fn node_health(&self) -> Result<GetHealthResponse, ClientError> {
         Ok(NodeServiceClient::new(self.channel.clone())
             .get_health(GetHealthRequest {})
+            .await?
+            .into_inner())
+    }
+
+    /// Queries `NodeService.GetDay0SeedStatus`.
+    pub async fn day0_seed_status(&self) -> Result<GetDay0SeedStatusResponse, ClientError> {
+        Ok(NodeServiceClient::new(self.channel.clone())
+            .get_day0_seed_status(GetDay0SeedStatusRequest {})
             .await?
             .into_inner())
     }

@@ -2,12 +2,12 @@
 //! `NodeService` and `PisasuService` gRPC implementations backed by Cedar PEP and `tecus`.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use quatiara::policy::{Action, PolicyEvaluator, RequestContext, TargetResource};
 use quatiara::v0::aron_service_client::AronServiceClient;
@@ -16,7 +16,7 @@ use quatiara::v0::pisasu_service_client::PisasuServiceClient;
 use quatiara::v0::pisasu_service_server::PisasuService;
 use quatiara::v0::{
     ApplyNodeConfigRequest, ApplyNodeConfigResponse, CommitUpdateRequest, CommitUpdateResponse,
-    ConfirmBootHealthRequest, ConfirmBootHealthResponse, DiffNodeConfigRequest,
+    ConfirmBootHealthRequest, ConfirmBootHealthResponse, Day0SeedSource, DiffNodeConfigRequest,
     DiffNodeConfigResponse, GetClockReadinessRequest, GetDay0SeedStatusRequest,
     GetDay0SeedStatusResponse, GetHealthRequest, GetHealthResponse, GetNodeInfoRequest,
     GetNodeInfoResponse, GetSagaStatusRequest, GetSagaStatusResponse, GetSlotStatusRequest,
@@ -47,6 +47,120 @@ pub enum TelemetryMode {
     Live,
 }
 
+const MAX_WATCHDOG_STATUS_BYTES: usize = 16 * 1024;
+const MAX_WATCHDOG_STALENESS_MS: u64 = 30_000;
+const MAX_DAY0_STATUS_BYTES: usize = 64 * 1024;
+
+#[derive(serde::Deserialize)]
+struct DiskWatchdogStatus {
+    healthy: bool,
+    last_pet_unix_ms: u64,
+    #[serde(default)]
+    disarmed: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct DiskDay0SeedStatus {
+    seed_present: bool,
+    signature_verified: bool,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    signer_key_id: String,
+    #[serde(default)]
+    trust_domain: String,
+    #[serde(default)]
+    verified_unix_ms: u64,
+    #[serde(default)]
+    detail: String,
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > max_u64 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    Read::by_ref(&mut file)
+        .take(max_u64.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+fn probe_watchdog_status(root: &Path) -> (bool, u64) {
+    let Some(bytes) = read_regular_file_bounded(
+        &root.join("run/ibitus/watchdog-status.json"),
+        MAX_WATCHDOG_STATUS_BYTES,
+    ) else {
+        return (false, 0);
+    };
+    let Ok(st) = serde_json::from_slice::<DiskWatchdogStatus>(&bytes) else {
+        return (false, 0);
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let fresh = st.last_pet_unix_ms > 0
+        && st.last_pet_unix_ms <= now_ms.saturating_add(5_000)
+        && now_ms.saturating_sub(st.last_pet_unix_ms) <= MAX_WATCHDOG_STALENESS_MS;
+    (st.healthy && !st.disarmed && fresh, st.last_pet_unix_ms)
+}
+
+fn read_day0_seed_status_from_sysroot(root: &Path) -> GetDay0SeedStatusResponse {
+    let path = root.join("run/ibitus/day0-seed-status.json");
+    let Some(bytes) = read_regular_file_bounded(&path, MAX_DAY0_STATUS_BYTES) else {
+        return GetDay0SeedStatusResponse {
+            seed_present: false,
+            signature_verified: false,
+            source: Day0SeedSource::Unspecified as i32,
+            signer_key_id: String::new(),
+            trust_domain: String::new(),
+            verified_unix_ms: 0,
+            detail: "day-0 seed status unavailable".to_owned(),
+        };
+    };
+    let Ok(st) = serde_json::from_slice::<DiskDay0SeedStatus>(&bytes) else {
+        return GetDay0SeedStatusResponse {
+            seed_present: true,
+            signature_verified: false,
+            source: Day0SeedSource::Unspecified as i32,
+            signer_key_id: String::new(),
+            trust_domain: String::new(),
+            verified_unix_ms: 0,
+            detail: "malformed day-0 seed status JSON".to_owned(),
+        };
+    };
+    let source = match st.source.as_str() {
+        "smbios_oem" => Day0SeedSource::SmbiosOem,
+        "efi_companion" => Day0SeedSource::EfiCompanion,
+        "nocloud_verified" => Day0SeedSource::NocloudVerified,
+        _ => Day0SeedSource::Unspecified,
+    };
+    GetDay0SeedStatusResponse {
+        seed_present: st.seed_present,
+        signature_verified: st.signature_verified,
+        source: source as i32,
+        signer_key_id: st.signer_key_id,
+        trust_domain: st.trust_domain,
+        verified_unix_ms: st.verified_unix_ms,
+        detail: st.detail,
+    }
+}
+
 /// Snapshot of node kernel, Root-of-Trust, `dm-verity`, and `ipisd` memory metrics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeTelemetry {
@@ -60,6 +174,10 @@ pub struct RuntimeTelemetry {
     pub dm_verity_enforced: bool,
     /// Resident Set Size (`VmRSS`) in bytes of PID 1 (`ipisd`).
     pub ipisd_rss_bytes: u64,
+    /// Whether PID 1 watchdog keepalive is active and fresh.
+    pub watchdog_healthy: bool,
+    /// Unix epoch timestamp in milliseconds of the last successful watchdog pet.
+    pub watchdog_last_pet_unix_ms: u64,
 }
 
 impl RuntimeTelemetry {
@@ -73,6 +191,8 @@ impl RuntimeTelemetry {
             tpm_ready: true,
             dm_verity_enforced: true,
             ipisd_rss_bytes: 0,
+            watchdog_healthy: true,
+            watchdog_last_pet_unix_ms: 0,
         }
     }
 
@@ -126,12 +246,16 @@ impl RuntimeTelemetry {
             })
             .unwrap_or(0);
 
+        let (watchdog_healthy, watchdog_last_pet_unix_ms) = probe_watchdog_status(root);
+
         Self {
             kernel_release,
             secure_boot_enabled,
             tpm_ready,
             dm_verity_enforced,
             ipisd_rss_bytes,
+            watchdog_healthy,
+            watchdog_last_pet_unix_ms,
         }
     }
 }
@@ -444,6 +568,8 @@ impl NodeState {
                             tpm_ready: false,
                             dm_verity_enforced: false,
                             ipisd_rss_bytes: 0,
+                            watchdog_healthy: false,
+                            watchdog_last_pet_unix_ms: 0,
                         }
                     }
                 }
@@ -678,8 +804,8 @@ impl NodeService for OquenadNodeService {
             clock_synchronized,
             dm_verity_enforced: telemetry.dm_verity_enforced,
             ipisd_rss_bytes: telemetry.ipisd_rss_bytes,
-            watchdog_healthy: false,
-            watchdog_last_pet_unix_ms: 0,
+            watchdog_healthy: telemetry.watchdog_healthy,
+            watchdog_last_pet_unix_ms: telemetry.watchdog_last_pet_unix_ms,
         }))
     }
 
@@ -743,11 +869,18 @@ impl NodeService for OquenadNodeService {
 
     async fn get_day0_seed_status(
         &self,
-        _request: Request<GetDay0SeedStatusRequest>,
+        request: Request<GetDay0SeedStatusRequest>,
     ) -> Result<Response<GetDay0SeedStatusResponse>, Status> {
-        Err(Status::unimplemented(
-            "GetDay0SeedStatus is not yet implemented",
-        ))
+        self.state
+            .authorize_node(request.extensions(), Action::NodeRead)?;
+        let root = self.state.telemetry_sysroot.clone();
+        let resp = tokio::task::spawn_blocking(move || read_day0_seed_status_from_sysroot(&root))
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "day-0 status read task failed");
+                Status::internal("failed reading day-0 seed status")
+            })?;
+        Ok(Response::new(resp))
     }
 
     async fn diff_node_config(
@@ -1408,5 +1541,78 @@ tmpfs /run tmpfs rw,nosuid,nodev,mode=0755 0 0\n";
         assert_eq!(report.recovered, vec![saga_id]);
         assert!(report.failed.is_empty());
         assert!(!state.boot_confirmed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn probes_watchdog_freshness_and_day0_seed_status_safely() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("run/ibitus")).unwrap();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+
+        let wd_path = root.join("run/ibitus/watchdog-status.json");
+        fs::write(
+            &wd_path,
+            serde_json::json!({
+                "healthy": true,
+                "last_pet_unix_ms": now_ms,
+                "disarmed": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let probed = RuntimeTelemetry::probe_from_sysroot(root);
+        assert!(probed.watchdog_healthy);
+        assert_eq!(probed.watchdog_last_pet_unix_ms, now_ms);
+
+        // Stale watchdog timestamp fails closed.
+        fs::write(
+            &wd_path,
+            serde_json::json!({
+                "healthy": true,
+                "last_pet_unix_ms": now_ms.saturating_sub(MAX_WATCHDOG_STALENESS_MS + 1),
+                "disarmed": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!RuntimeTelemetry::probe_from_sysroot(root).watchdog_healthy);
+
+        // Day-0 seed status absent -> unspecified/false.
+        let absent = read_day0_seed_status_from_sysroot(root);
+        assert!(!absent.seed_present);
+        assert!(!absent.signature_verified);
+
+        let day0_path = root.join("run/ibitus/day0-seed-status.json");
+        fs::write(
+            &day0_path,
+            serde_json::json!({
+                "seed_present": true,
+                "signature_verified": true,
+                "source": "efi_companion",
+                "signer_key_id": "root-2026",
+                "trust_domain": "ibitus.internal",
+                "verified_unix_ms": now_ms,
+                "detail": "verified"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let verified = read_day0_seed_status_from_sysroot(root);
+        assert!(verified.seed_present);
+        assert!(verified.signature_verified);
+        assert_eq!(verified.source, Day0SeedSource::EfiCompanion as i32);
+        assert_eq!(verified.signer_key_id, "root-2026");
+
+        // Symlinked day-0 status file must be rejected (O_NOFOLLOW).
+        fs::remove_file(&day0_path).unwrap();
+        let target = root.join("real-day0.json");
+        fs::write(&target, b"{}").unwrap();
+        std::os::unix::fs::symlink(&target, &day0_path).unwrap();
+        let sym = read_day0_seed_status_from_sysroot(root);
+        assert!(!sym.seed_present);
     }
 }

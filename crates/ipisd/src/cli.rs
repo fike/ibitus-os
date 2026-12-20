@@ -23,7 +23,15 @@ use crate::bootstrap::{
     check_power_request_owned, ensure_runtime_dirs, execute_host_power_action, execute_mounts,
     is_pid_one, mount_efivarfs_readonly, mount_state_partition, prepare_cotis_runtime_ownership,
 };
+use crate::day0::{
+    DEFAULT_DAY0_BOOTSTRAP_PATH, DEFAULT_DAY0_STATUS_PATH, DEFAULT_DAY0_TRUST_ANCHORS_PATH,
+    DEFAULT_EFI_DAY0_SEED_PATH, DEFAULT_SMBIOS_OEM_DIR, discover_and_verify_day0_seed, now_unix_ms,
+};
 use crate::manifest::validate_exec_path;
+use crate::watchdog::{
+    DEFAULT_WATCHDOG_DEVICE, DEFAULT_WATCHDOG_PET_INTERVAL_MS, DEFAULT_WATCHDOG_STATUS_PATH,
+    LinuxWatchdog, WatchdogFeeder, write_unavailable_watchdog_status,
+};
 use crate::{
     BootPlan, CgroupV2Manager, RustixProcessDriver, Supervisor, SupervisorConfig, SystemManifest,
 };
@@ -38,6 +46,10 @@ const MAX_CAP_BIT: u32 = 63;
 struct CliConfig {
     manifest_path: PathBuf,
     state_device: PathBuf,
+    day0_seed: PathBuf,
+    day0_anchors: PathBuf,
+    watchdog_device: PathBuf,
+    require_watchdog: bool,
     dry_run: bool,
     allow_ephemeral_state: bool,
 }
@@ -63,6 +75,10 @@ fn resolve_default_manifest_path(primary: &Path, fallback: &Path) -> PathBuf {
 fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<CliConfig, String> {
     let mut manifest_path: Option<PathBuf> = None;
     let mut state_device = PathBuf::from(DEFAULT_STATE_DEVICE);
+    let mut day0_seed = PathBuf::from(DEFAULT_EFI_DAY0_SEED_PATH);
+    let mut day0_anchors = PathBuf::from(DEFAULT_DAY0_TRUST_ANCHORS_PATH);
+    let mut watchdog_device = PathBuf::from(DEFAULT_WATCHDOG_DEVICE);
+    let mut require_watchdog = false;
     let mut dry_run = false;
     let mut allow_ephemeral_state = false;
 
@@ -71,6 +87,7 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
         match arg.as_str() {
             "--dry-run" | "--validate-manifest" => dry_run = true,
             "--allow-ephemeral-state" => allow_ephemeral_state = true,
+            "--require-watchdog" => require_watchdog = true,
             "--manifest" => {
                 let raw = iter
                     .next()
@@ -83,6 +100,24 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
                     .ok_or_else(|| "--state-device requires a block device path".to_owned())?;
                 state_device = PathBuf::from(raw);
             }
+            "--day0-seed" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--day0-seed requires a file path".to_owned())?;
+                day0_seed = PathBuf::from(raw);
+            }
+            "--day0-anchors" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--day0-anchors requires a file path".to_owned())?;
+                day0_anchors = PathBuf::from(raw);
+            }
+            "--watchdog-device" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--watchdog-device requires a device path".to_owned())?;
+                watchdog_device = PathBuf::from(raw);
+            }
             other => return Err(format!("unknown flag '{other}'")),
         }
     }
@@ -91,6 +126,10 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
         manifest_path: manifest_path
             .unwrap_or_else(|| resolve_default_manifest_path(primary, fallback)),
         state_device,
+        day0_seed,
+        day0_anchors,
+        watchdog_device,
+        require_watchdog,
         dry_run,
         allow_ephemeral_state,
     })
@@ -148,6 +187,65 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     }
 
     ensure_runtime_dirs(Path::new("/run"), state_path).map_err(|e| e.to_string())?;
+    let day0_status = discover_and_verify_day0_seed(
+        &cfg.day0_seed,
+        Path::new(DEFAULT_SMBIOS_OEM_DIR),
+        &cfg.day0_anchors,
+        Path::new(DEFAULT_DAY0_STATUS_PATH),
+        Path::new(DEFAULT_DAY0_BOOTSTRAP_PATH),
+        now_unix_ms(),
+    );
+    if day0_status.signature_verified {
+        println!(
+            "ipisd: day-0 seed verified (key_id={}, trust_domain={})",
+            day0_status.signer_key_id, day0_status.trust_domain
+        );
+    } else if day0_status.seed_present {
+        eprintln!(
+            "ipisd warning: day-0 seed rejected ({})",
+            day0_status.detail
+        );
+    }
+
+    let mut watchdog = match LinuxWatchdog::open(&cfg.watchdog_device) {
+        Ok(wd) => {
+            let mut feeder = WatchdogFeeder::new(
+                wd,
+                PathBuf::from(DEFAULT_WATCHDOG_STATUS_PATH),
+                std::time::Duration::from_millis(DEFAULT_WATCHDOG_PET_INTERVAL_MS),
+            );
+            if let Err(err) = feeder.pet_if_due(std::time::Instant::now(), now_unix_ms()) {
+                if cfg.require_watchdog {
+                    return Err(format!(
+                        "required watchdog '{}' initial pet failed: {err}",
+                        cfg.watchdog_device.display()
+                    ));
+                }
+                eprintln!("ipisd warning: initial watchdog pet failed: {err}");
+            }
+            println!("ipisd: watchdog active ({})", cfg.watchdog_device.display());
+            Some(feeder)
+        }
+        Err(err) if cfg.require_watchdog => {
+            return Err(format!(
+                "required watchdog '{}' unavailable: {err}",
+                cfg.watchdog_device.display()
+            ));
+        }
+        Err(err) => {
+            write_unavailable_watchdog_status(
+                Path::new(DEFAULT_WATCHDOG_STATUS_PATH),
+                &cfg.watchdog_device,
+                &err.to_string(),
+            );
+            eprintln!(
+                "ipisd warning: watchdog '{}' unavailable: {err}",
+                cfg.watchdog_device.display()
+            );
+            None
+        }
+    };
+
     apply_sysctls_to_root(Path::new("/proc/sys"), &boot_plan.sysctls).map_err(|e| e.to_string())?;
     println!("ipisd: sysctls enforced");
 
@@ -201,10 +299,20 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
             if let Err(err) = supervisor.shutdown_all() {
                 eprintln!("ipisd warning: shutdown_all error: {err}");
             }
+            if let Some(ref mut feeder) = watchdog
+                && let Err(err) = feeder.disarm_for_shutdown()
+            {
+                eprintln!("ipisd warning: watchdog magic-close failed: {err}");
+            }
             if let Err(err) = execute_host_power_action(action, state_path) {
                 eprintln!("ipisd error: host {label} failed ({err}); restarting System Cotes");
                 let _ = supervisor.start_all();
             }
+        }
+        if let Some(ref mut feeder) = watchdog
+            && let Err(err) = feeder.pet_if_due(std::time::Instant::now(), now_unix_ms())
+        {
+            eprintln!("ipisd warning: watchdog pet failed: {err}");
         }
         if let Err(err) = supervisor.tick() {
             eprintln!("ipisd supervisor tick warning: {err}");
@@ -503,7 +611,32 @@ mod tests {
 
         assert!(parse_cli_args(&[s("ipisd"), s("--manifest")], &primary, &fallback).is_err());
         assert!(parse_cli_args(&[s("ipisd"), s("--state-device")], &primary, &fallback).is_err());
+        assert!(parse_cli_args(&[s("ipisd"), s("--day0-seed")], &primary, &fallback).is_err());
+        assert!(parse_cli_args(&[s("ipisd"), s("--day0-anchors")], &primary, &fallback).is_err());
+        assert!(
+            parse_cli_args(&[s("ipisd"), s("--watchdog-device")], &primary, &fallback).is_err()
+        );
         assert!(parse_cli_args(&[s("ipisd"), s("--unknown")], &primary, &fallback).is_err());
+
+        let w2c3 = parse_cli_args(
+            &[
+                s("ipisd"),
+                s("--day0-seed"),
+                s("/tmp/seed.json"),
+                s("--day0-anchors"),
+                s("/tmp/anchors.json"),
+                s("--watchdog-device"),
+                s("/dev/watchdog0"),
+                s("--require-watchdog"),
+            ],
+            &primary,
+            &fallback,
+        )
+        .unwrap();
+        assert_eq!(w2c3.day0_seed, PathBuf::from("/tmp/seed.json"));
+        assert_eq!(w2c3.day0_anchors, PathBuf::from("/tmp/anchors.json"));
+        assert_eq!(w2c3.watchdog_device, PathBuf::from("/dev/watchdog0"));
+        assert!(w2c3.require_watchdog);
     }
 
     #[test]

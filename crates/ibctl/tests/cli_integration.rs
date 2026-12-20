@@ -754,6 +754,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     let clock: serde_json::Value =
         serde_json::from_str(&run(&["--output", "json", "aron", "clock"]).await.unwrap()).unwrap();
     assert_eq!(clock["synchronized"], true);
+    assert_eq!(clock["nts_verified"], false);
 
     let quote_json: serde_json::Value =
         serde_json::from_str(&run(&["--output", "json", "aron", "quote"]).await.unwrap()).unwrap();
@@ -804,6 +805,17 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
         serde_json::from_str(&run(&["--output", "json", "node", "health"]).await.unwrap()).unwrap();
     assert_eq!(health_all7["clock_synchronized"], true);
     assert_eq!(health_all7["state"], "HEALTHY");
+    assert_eq!(health_all7["watchdog_healthy"], true);
+
+    let day0_all7: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "node", "day0-status"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(day0_all7["seed_present"], false);
+    assert_eq!(day0_all7["signature_verified"], false);
+    assert_eq!(day0_all7["source"], "unspecified");
 
     let jwt_out: serde_json::Value = serde_json::from_str(
         &run(&["--output", "json", "aron", "mint-jwt", "--audience", "aud1"])

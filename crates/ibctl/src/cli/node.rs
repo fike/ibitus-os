@@ -39,6 +39,8 @@ struct NodeHealthView {
     clock_synchronized: bool,
     dm_verity_enforced: bool,
     ipisd_rss_bytes: u64,
+    watchdog_healthy: bool,
+    watchdog_last_pet_unix_ms: u64,
 }
 
 #[derive(Serialize)]
@@ -127,6 +129,8 @@ pub(super) async fn exec_node(
                 clock_synchronized: r.clock_synchronized,
                 dm_verity_enforced: r.dm_verity_enforced,
                 ipisd_rss_bytes: r.ipisd_rss_bytes,
+                watchdog_healthy: r.watchdog_healthy,
+                watchdog_last_pet_unix_ms: r.watchdog_last_pet_unix_ms,
             };
             format_output(out, &view, || {
                 render_table(
@@ -134,6 +138,7 @@ pub(super) async fn exec_node(
                         "STATE",
                         "CLOCK_SYNC",
                         "DM_VERITY",
+                        "WATCHDOG",
                         "IPISD_RSS_BYTES",
                         "MESSAGE",
                     ],
@@ -141,8 +146,47 @@ pub(super) async fn exec_node(
                         view.state.to_owned(),
                         view.clock_synchronized.to_string(),
                         view.dm_verity_enforced.to_string(),
+                        view.watchdog_healthy.to_string(),
                         view.ipisd_rss_bytes.to_string(),
                         view.message.clone(),
+                    ]],
+                )
+            })
+        }
+        NodeSubcommand::Day0Status => {
+            let r = client.day0_seed_status().await?;
+            let source = match quatiara::v0::Day0SeedSource::try_from(r.source) {
+                Ok(quatiara::v0::Day0SeedSource::SmbiosOem) => "smbios_oem",
+                Ok(quatiara::v0::Day0SeedSource::EfiCompanion) => "efi_companion",
+                Ok(quatiara::v0::Day0SeedSource::NocloudVerified) => "nocloud_verified",
+                _ => "unspecified",
+            };
+            let view = serde_json::json!({
+                "seed_present": r.seed_present,
+                "signature_verified": r.signature_verified,
+                "source": source,
+                "signer_key_id": r.signer_key_id,
+                "trust_domain": r.trust_domain,
+                "verified_unix_ms": r.verified_unix_ms,
+                "detail": r.detail,
+            });
+            format_output(out, &view, || {
+                render_table(
+                    &[
+                        "PRESENT",
+                        "VERIFIED",
+                        "SOURCE",
+                        "KEY_ID",
+                        "TRUST_DOMAIN",
+                        "DETAIL",
+                    ],
+                    &[vec![
+                        r.seed_present.to_string(),
+                        r.signature_verified.to_string(),
+                        source.to_owned(),
+                        r.signer_key_id,
+                        r.trust_domain,
+                        r.detail,
                     ]],
                 )
             })
@@ -431,13 +475,21 @@ pub(super) async fn exec_aron(
                 "rtc_synced": r.rtc_synced,
                 "estimated_offset_micros": r.estimated_offset_micros,
                 "source_daemon": r.source_daemon,
+                "nts_verified": r.nts_verified,
             });
             format_output(out, &view, || {
                 render_table(
-                    &["SYNCHRONIZED", "RTC_SYNCED", "OFFSET_MICROS", "SOURCE"],
+                    &[
+                        "SYNCHRONIZED",
+                        "RTC_SYNCED",
+                        "NTS_VERIFIED",
+                        "OFFSET_MICROS",
+                        "SOURCE",
+                    ],
                     &[vec![
                         r.synchronized.to_string(),
                         r.rtc_synced.to_string(),
+                        r.nts_verified.to_string(),
                         r.estimated_offset_micros.to_string(),
                         r.source_daemon,
                     ]],

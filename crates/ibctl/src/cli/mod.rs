@@ -162,6 +162,8 @@ pub enum NodeSubcommand {
     Info,
     /// Show node health, clock sync, and dm-verity enforcement.
     Health,
+    /// Show Day-0 bootstrap seed discovery and Ed25519 verification status.
+    Day0Status,
     /// List compartmentalized System Cotes supervised by `ipisd`.
     SystemCotes,
     /// Trigger a controlled host reboot via Cedar `NodeAdmin`.

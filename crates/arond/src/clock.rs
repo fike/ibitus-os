@@ -1,15 +1,92 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed clock synchronization probe preventing stale SVID issuance (ADR-0004).
 
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rtime_clock::adjtime::{Timex, adjtimex};
+use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+use serde::{Deserialize, Serialize};
 
 /// Minimum valid wall-clock timestamp (2024-01-01T00:00:00Z).
 pub const MIN_VALID_UNIX_SECS: u64 = 1_704_067_200;
 
 /// Default upper bound on kernel `adjtimex(2)` `maxerror` in microseconds (2 seconds).
 pub const DEFAULT_MAX_ERROR_MICROS: i64 = 2_000_000;
+
+/// Default status snapshot written by the `ntpd-rs` System Cotis observer/supervisor.
+pub const DEFAULT_NTPD_STATUS_PATH: &str = "/run/ibitus/ntpd-rs/status.json";
+
+/// Hard upper bound on bytes read from the `ntpd-rs` status JSON (`64 KiB`).
+pub const MAX_NTPD_STATUS_BYTES: usize = 65_536;
+
+/// Maximum permitted staleness of the `ntpd-rs` status snapshot in seconds.
+pub const MAX_NTPD_STATUS_STALENESS_SECS: u64 = 120;
+
+/// Clock status snapshot emitted for `ntpd-rs` NTS verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NtpdStatusSnapshot {
+    /// Unix epoch timestamp in seconds when the snapshot was written.
+    pub updated_unix_secs: u64,
+    /// Number of active NTS-authenticated upstream peers.
+    pub nts_peers_active: u32,
+    /// Reported NTP stratum (`1..=15` synchronized, `16` unsynchronized).
+    pub stratum: u8,
+    /// Estimated clock offset relative to NTS peers in microseconds.
+    pub offset_micros: i64,
+    /// Whether `ntpd-rs` considers the system clock synchronized.
+    pub synchronized: bool,
+}
+
+/// Safely reads and parses an `ntpd-rs` status snapshot using `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
+#[must_use]
+pub fn read_ntpd_status(path: &Path) -> Option<NtpdStatusSnapshot> {
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let st = fstat(&fd).ok()?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return None;
+    }
+    let max_u64 = u64::try_from(MAX_NTPD_STATUS_BYTES).unwrap_or(u64::MAX);
+    if st.st_size < 0 || u64::try_from(st.st_size).unwrap_or(u64::MAX) > max_u64 {
+        return None;
+    }
+    let mut file = File::from(fd);
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(max_u64.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() || buf.len() > MAX_NTPD_STATUS_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
+/// Evaluates whether `snapshot` represents a fresh, NTS-authenticated sync within `max_skew_micros`.
+#[must_use]
+pub fn is_ntpd_snapshot_verified(
+    snapshot: &NtpdStatusSnapshot,
+    now_unix_secs: u64,
+    max_skew_micros: i64,
+) -> bool {
+    let age_ok = snapshot.updated_unix_secs > 0
+        && snapshot.updated_unix_secs <= now_unix_secs.saturating_add(5)
+        && now_unix_secs.saturating_sub(snapshot.updated_unix_secs)
+            <= MAX_NTPD_STATUS_STALENESS_SECS;
+    snapshot.synchronized
+        && snapshot.nts_peers_active >= 1
+        && snapshot.stratum > 0
+        && snapshot.stratum < 16
+        && snapshot.offset_micros.saturating_abs() <= max_skew_micros
+        && age_ok
+}
 
 /// Clock health report evaluated before signing or accepting SPIFFE identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +101,8 @@ pub struct ClockReport {
     pub source_daemon: String,
     /// True when fail-closed clock skew gate forbids SVID issuance.
     pub clock_skew_blocked: bool,
+    /// True when a fresh `ntpd-rs` NTS-authenticated status snapshot verified synchronization.
+    pub nts_verified: bool,
 }
 
 /// Abstract time/skew probe allowing simulated clock-skew tests.
@@ -69,6 +148,10 @@ pub struct SystemClockProbe {
     /// `STA_UNSYNC` clear, bounded `esterror`). When `false` (explicit pre-`ntpd-rs` / offline VM
     /// opt-in), still enforce `MIN_VALID_UNIX_SECS` and `simulated_offset_micros` / `max_skew_micros`.
     pub require_kernel_sync: bool,
+    /// Path to the `ntpd-rs` NTS status snapshot JSON.
+    pub ntpd_status_path: PathBuf,
+    /// When `true`, fail closed unless `ntpd_status_path` proves fresh NTS synchronization.
+    pub require_nts: bool,
 }
 
 impl Default for SystemClockProbe {
@@ -78,6 +161,8 @@ impl Default for SystemClockProbe {
             simulated_offset_micros: 0,
             source_daemon: "ibitus-kernel-adjtimex".to_owned(),
             require_kernel_sync: true,
+            ntpd_status_path: PathBuf::from(DEFAULT_NTPD_STATUS_PATH),
+            require_nts: false,
         }
     }
 }
@@ -124,6 +209,7 @@ pub fn evaluate_kernel_clock_with_maxerror(
             source_daemon.to_owned()
         },
         clock_skew_blocked: blocked,
+        nts_verified: false,
     }
 }
 
@@ -176,38 +262,56 @@ pub fn evaluate_clock(
 impl ClockProbe for SystemClockProbe {
     fn check(&self) -> ClockReport {
         let now_secs = self.now_unix_secs();
-        if !self.require_kernel_sync {
-            return evaluate_clock(
+        let mut report = if !self.require_kernel_sync {
+            evaluate_clock(
                 now_secs,
                 self.simulated_offset_micros,
                 self.max_skew_micros,
                 "ibitus-rtc-clock",
-            );
+            )
+        } else {
+            let mut tx = Timex::new();
+            match adjtimex(&mut tx) {
+                Ok(state) => evaluate_kernel_clock_with_maxerror(
+                    now_secs,
+                    state,
+                    tx.0.status,
+                    tx.0.offset,
+                    tx.0.esterror,
+                    tx.0.maxerror,
+                    self.simulated_offset_micros,
+                    self.max_skew_micros,
+                    &self.source_daemon,
+                ),
+                Err(_) => evaluate_kernel_clock(
+                    now_secs,
+                    libc::TIME_ERROR,
+                    libc::STA_UNSYNC,
+                    0,
+                    i64::MAX,
+                    self.simulated_offset_micros,
+                    self.max_skew_micros,
+                    &self.source_daemon,
+                ),
+            }
+        };
+
+        let nts_fresh = fs::symlink_metadata(&self.ntpd_status_path)
+            .is_ok()
+            .then(|| read_ntpd_status(&self.ntpd_status_path))
+            .flatten()
+            .is_some_and(|snap| is_ntpd_snapshot_verified(&snap, now_secs, self.max_skew_micros));
+
+        if report.synchronized && nts_fresh {
+            report.nts_verified = true;
+            report.source_daemon = "ntpd-rs".to_owned();
+        } else if self.require_nts && !nts_fresh {
+            report.synchronized = false;
+            report.clock_skew_blocked = true;
+            report.nts_verified = false;
+            report.source_daemon = "nts-unverified-blocked".to_owned();
         }
-        let mut tx = Timex::new();
-        match adjtimex(&mut tx) {
-            Ok(state) => evaluate_kernel_clock_with_maxerror(
-                now_secs,
-                state,
-                tx.0.status,
-                tx.0.offset,
-                tx.0.esterror,
-                tx.0.maxerror,
-                self.simulated_offset_micros,
-                self.max_skew_micros,
-                &self.source_daemon,
-            ),
-            Err(_) => evaluate_kernel_clock(
-                now_secs,
-                libc::TIME_ERROR,
-                libc::STA_UNSYNC,
-                0,
-                i64::MAX,
-                self.simulated_offset_micros,
-                self.max_skew_micros,
-                &self.source_daemon,
-            ),
-        }
+        report
     }
 
     fn now_unix_secs(&self) -> u64 {
@@ -397,5 +501,77 @@ mod tests {
         fn now_gt_or_ok_with_host(&self, now: u64) -> bool {
             now >= MIN_VALID_UNIX_SECS && !self.source_daemon.is_empty()
         }
+    }
+
+    #[test]
+    fn enforces_ntpd_rs_nts_snapshot_freshness_stratum_and_fail_closed_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let status_path = dir.path().join("status.json");
+        let now = SystemClockProbe::default().now_unix_secs();
+
+        let good = NtpdStatusSnapshot {
+            updated_unix_secs: now,
+            nts_peers_active: 2,
+            stratum: 2,
+            offset_micros: 1_500,
+            synchronized: true,
+        };
+        assert!(is_ntpd_snapshot_verified(&good, now, 500_000));
+        fs::write(&status_path, serde_json::to_vec(&good).unwrap()).unwrap();
+
+        let probe_ok = SystemClockProbe {
+            require_kernel_sync: false,
+            ntpd_status_path: status_path.clone(),
+            require_nts: true,
+            ..SystemClockProbe::default()
+        };
+        let r_ok = probe_ok.check();
+        assert!(r_ok.synchronized);
+        assert!(r_ok.nts_verified);
+        assert_eq!(r_ok.source_daemon, "ntpd-rs");
+
+        // Stale snapshot fails closed when require_nts=true.
+        let stale = NtpdStatusSnapshot {
+            updated_unix_secs: now.saturating_sub(MAX_NTPD_STATUS_STALENESS_SECS + 1),
+            ..good.clone()
+        };
+        assert!(!is_ntpd_snapshot_verified(&stale, now, 500_000));
+        fs::write(&status_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+        let r_stale = probe_ok.check();
+        assert!(!r_stale.synchronized);
+        assert!(!r_stale.nts_verified);
+        assert!(r_stale.clock_skew_blocked);
+        assert_eq!(r_stale.source_daemon, "nts-unverified-blocked");
+
+        // Zero NTS peers, stratum 16, or excessive offset rejected.
+        assert!(!is_ntpd_snapshot_verified(
+            &NtpdStatusSnapshot {
+                nts_peers_active: 0,
+                ..good.clone()
+            },
+            now,
+            500_000
+        ));
+        assert!(!is_ntpd_snapshot_verified(
+            &NtpdStatusSnapshot {
+                stratum: 16,
+                ..good.clone()
+            },
+            now,
+            500_000
+        ));
+        assert!(!is_ntpd_snapshot_verified(
+            &NtpdStatusSnapshot {
+                offset_micros: 600_000,
+                ..good
+            },
+            now,
+            500_000
+        ));
+
+        // Symlink must be rejected by read_ntpd_status (O_NOFOLLOW).
+        let link = dir.path().join("status.link");
+        std::os::unix::fs::symlink(&status_path, &link).unwrap();
+        assert!(read_ntpd_status(&link).is_none());
     }
 }
