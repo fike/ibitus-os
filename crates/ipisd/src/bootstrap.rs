@@ -14,6 +14,11 @@ use rustix::process::{Gid, Uid, geteuid};
 use rustix::system::{RebootCommand, reboot};
 use thiserror::Error;
 
+use crate::luks::{
+    CryptsetupActivator, DEFAULT_LUKS_PCRS, DEFAULT_LUKS_STATUS_PATH, DEFAULT_STATE_MAPPER_NAME,
+    DEFAULT_TPM_DEVICE, LinuxTpmrmUnsealer, LuksUnlockConfig, is_luks2_device,
+    unlock_luks2_state_device, write_luks_token_metadata,
+};
 use crate::manifest::SystemCotisSpec;
 
 /// Declarative mount entry executed by `ipisd` during early PID 1 bootstrap.
@@ -289,10 +294,131 @@ pub fn execute_mounts(plan: &BootPlan) -> Result<(), BootError> {
 pub enum StateMountOutcome {
     /// Mounted persistent block device formatted as `ext4`.
     Ext4,
+    /// Unlocked LUKS2 state device via TPM 2.0 PCR policy and mounted `ext4`.
+    Luks2Ext4,
     /// Mounted ephemeral `tmpfs` fallback because no writable block device was attached.
     TmpfsFallback,
     /// Target directory does not exist in the immutable rootfs (PoC-1 stateless compatibility).
     Skipped,
+}
+
+/// LUKS2 activation options passed to [`mount_state_partition_with_luks`].
+#[derive(Debug, Clone)]
+pub struct LuksMountOptions<'a> {
+    /// Require LUKS2 encryption (reject plaintext ext4 or tmpfs fallback when enabled).
+    pub require_luks2: bool,
+    /// Path to the TPM 2.0 PCR-bound `IBTPMv2\0` sealed key blob.
+    pub sealed_blob_path: &'a Path,
+    /// Path to `/dev/tpmrm0`.
+    pub tpm_device_path: &'a Path,
+    /// Path to `/run/ibitus/state-luks-status.json`.
+    pub status_path: &'a Path,
+}
+
+/// Mounts the persistent state partition, unlocking LUKS2 via TPM 2.0 PCR policy when the
+/// device header starts with `LUKS\xba\xbe` v2, failing closed on plaintext when
+/// `luks_opts.require_luks2` is enabled.
+pub fn mount_state_partition_with_luks(
+    device: &Path,
+    target: &Path,
+    allow_ephemeral_state: bool,
+    luks_opts: &LuksMountOptions<'_>,
+) -> Result<StateMountOutcome, BootError> {
+    if !target.exists() {
+        return Ok(StateMountOutcome::Skipped);
+    }
+
+    if is_pid_one() && device.starts_with("/dev") {
+        for _ in 0..20u8 {
+            if fs::symlink_metadata(device).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    if fs::symlink_metadata(device).is_ok() {
+        let is_luks = is_luks2_device(device).map_err(|e| BootError::Mount {
+            target: target.display().to_string(),
+            fstype: "luks2".to_owned(),
+            message: e.to_string(),
+        })?;
+        if is_luks {
+            let unlock_cfg = LuksUnlockConfig {
+                device: device.to_path_buf(),
+                sealed_blob_path: luks_opts.sealed_blob_path.to_path_buf(),
+                mapper_name: DEFAULT_STATE_MAPPER_NAME.to_owned(),
+                expected_pcrs: DEFAULT_LUKS_PCRS.to_vec(),
+                status_path: luks_opts.status_path.to_path_buf(),
+            };
+            let unsealer = LinuxTpmrmUnsealer::new(luks_opts.tpm_device_path);
+            let activator = CryptsetupActivator::default();
+            let (mapper_dev, header) =
+                unlock_luks2_state_device(&unlock_cfg, &unsealer, &activator).map_err(|e| {
+                    BootError::Mount {
+                        target: target.display().to_string(),
+                        fstype: "luks2".to_owned(),
+                        message: e.to_string(),
+                    }
+                })?;
+            let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+            match mount(&mapper_dev, target, "ext4", flags, None) {
+                Ok(()) | Err(rustix::io::Errno::BUSY) => {
+                    if let Err(err) = write_luks_token_metadata(
+                        target,
+                        &header,
+                        DEFAULT_LUKS_PCRS,
+                        DEFAULT_STATE_MAPPER_NAME,
+                    ) {
+                        return Err(BootError::DirIo {
+                            path: target.join("pisasu/luks-tpm2.token"),
+                            source: err,
+                        });
+                    }
+                    return Ok(StateMountOutcome::Luks2Ext4);
+                }
+                Err(err) => {
+                    return Err(BootError::Mount {
+                        target: target.display().to_string(),
+                        fstype: "ext4".to_owned(),
+                        message: err.to_string(),
+                    });
+                }
+            }
+        }
+        if luks_opts.require_luks2 {
+            return Err(BootError::Mount {
+                target: target.display().to_string(),
+                fstype: "luks2".to_owned(),
+                message: "plaintext state device rejected because --require-luks2 is enabled"
+                    .to_owned(),
+            });
+        }
+    } else if luks_opts.require_luks2 {
+        return Err(BootError::Mount {
+            target: target.display().to_string(),
+            fstype: "luks2".to_owned(),
+            message: format!(
+                "state device '{}' not found and --require-luks2 is enabled",
+                device.display()
+            ),
+        });
+    }
+
+    mount_state_partition(device, target, allow_ephemeral_state)
+}
+
+impl<'a> LuksMountOptions<'a> {
+    /// Returns default production paths for TPM 2.0 and LUKS2 status metadata.
+    #[must_use]
+    pub fn with_defaults(require_luks2: bool, sealed_blob_path: &'a Path) -> Self {
+        Self {
+            require_luks2,
+            sealed_blob_path,
+            tpm_device_path: Path::new(DEFAULT_TPM_DEVICE),
+            status_path: Path::new(DEFAULT_LUKS_STATUS_PATH),
+        }
+    }
 }
 
 /// Outcome recorded when mounting the read-only UEFI variable filesystem (`efivarfs`).
@@ -855,6 +981,27 @@ mod tests {
         match mount_state_partition(Path::new("/dev/nonexistent"), &state_root, true) {
             Err(BootError::Mount { fstype, .. }) => assert_eq!(fstype, "tmpfs"),
             other => panic!("expected tmpfs BootError::Mount, got {other:?}"),
+        }
+
+        // --require-luks2 rejects plaintext files and absent devices fail-closed.
+        let req_opts = LuksMountOptions::with_defaults(true, Path::new("/tmp/missing.sealed"));
+        match mount_state_partition_with_luks(&fake_device, &state_root, true, &req_opts) {
+            Err(BootError::Mount {
+                fstype, message, ..
+            }) => {
+                assert_eq!(fstype, "luks2");
+                assert!(message.contains("--require-luks2"));
+            }
+            other => panic!("expected luks2 rejection, got {other:?}"),
+        }
+        match mount_state_partition_with_luks(
+            Path::new("/dev/nonexistent"),
+            &state_root,
+            true,
+            &req_opts,
+        ) {
+            Err(BootError::Mount { fstype, .. }) => assert_eq!(fstype, "luks2"),
+            other => panic!("expected luks2 rejection for absent device, got {other:?}"),
         }
     }
 

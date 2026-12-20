@@ -15,11 +15,12 @@ use quatiara::v0::{
     BundleChunk, CommitUpdateRequest, CommitUpdateResponse, ConfigureInterfaceRequest,
     ConfigureInterfaceResponse, ConfigureWireGuardPeerRequest, ConfigureWireGuardPeerResponse,
     ConfirmBootHealthRequest, ConfirmBootHealthResponse, CotisSpec, CreateVolumeRequest,
-    CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse, FreeCotisRequest,
-    FreeCotisResponse, FreezeCotisRequest, FreezeCotisResponse, GenerateSupportBundleRequest,
-    GetAttestationStatusRequest, GetAttestationStatusResponse, GetCgroupStatsRequest,
-    GetCgroupStatsResponse, GetClockReadinessRequest, GetClockReadinessResponse, GetCotisRequest,
-    GetCotisResponse, GetDatapathStatsRequest, GetDatapathStatsResponse, GetDay0SeedStatusRequest,
+    CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse, EscrowRecoveryKeyRequest,
+    EscrowRecoveryKeyResponse, FreeCotisRequest, FreeCotisResponse, FreezeCotisRequest,
+    FreezeCotisResponse, GenerateSupportBundleRequest, GetAttestationStatusRequest,
+    GetAttestationStatusResponse, GetCgroupStatsRequest, GetCgroupStatsResponse,
+    GetClockReadinessRequest, GetClockReadinessResponse, GetCotisRequest, GetCotisResponse,
+    GetDatapathStatsRequest, GetDatapathStatsResponse, GetDay0SeedStatusRequest,
     GetDay0SeedStatusResponse, GetHealthRequest, GetHealthResponse, GetMeshStatusRequest,
     GetMeshStatusResponse, GetNodeInfoRequest, GetNodeInfoResponse, GetSagaStatusRequest,
     GetSagaStatusResponse, GetSlotStatusRequest, GetSlotStatusResponse,
@@ -380,6 +381,19 @@ impl IbitusClient {
     ) -> Result<PruneImagesResponse, ClientError> {
         Ok(StorageServiceClient::new(self.channel.clone())
             .prune_images(PruneImagesRequest { unused_only })
+            .await?
+            .into_inner())
+    }
+
+    /// Invokes `StorageService.EscrowRecoveryKey`.
+    pub async fn escrow_recovery_key(
+        &self,
+        wrapping_public_key_pem: Vec<u8>,
+    ) -> Result<EscrowRecoveryKeyResponse, ClientError> {
+        Ok(StorageServiceClient::new(self.channel.clone())
+            .escrow_recovery_key(EscrowRecoveryKeyRequest {
+                wrapping_public_key_pem,
+            })
             .await?
             .into_inner())
     }

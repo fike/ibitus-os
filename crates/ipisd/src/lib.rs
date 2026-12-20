@@ -10,12 +10,14 @@ pub mod bootstrap;
 pub mod cgroup;
 pub mod cli;
 pub mod day0;
+pub mod luks;
 pub mod manifest;
 pub mod supervisor;
 pub mod watchdog;
 
 pub use bootstrap::{
-    BootPlan, EfivarMountOutcome, MountSpec, SysctlEntry, SysctlPlan, mount_efivarfs_readonly,
+    BootPlan, EfivarMountOutcome, LuksMountOptions, MountSpec, StateMountOutcome, SysctlEntry,
+    SysctlPlan, mount_efivarfs_readonly, mount_state_partition_with_luks,
 };
 pub use cgroup::{CgroupError, CgroupV2Manager};
 pub use day0::{
@@ -24,6 +26,14 @@ pub use day0::{
     Day0NetworkDefaults, Day0OperatorBinding, Day0SeedPayload, Day0SeedSource, Day0SeedStatus,
     Day0TrustAnchors, MAX_DAY0_SEED_BYTES, SignedDay0SeedEnvelope, discover_and_verify_day0_seed,
     verify_signed_day0_seed,
+};
+pub use luks::{
+    CryptsetupActivator, DEFAULT_CRYPTSETUP_BIN, DEFAULT_LUKS_PCRS, DEFAULT_LUKS_SEALED_BLOB_PATH,
+    DEFAULT_LUKS_STATUS_PATH, DEFAULT_STATE_MAPPER_NAME, DEFAULT_TPM_DEVICE, EXPECTED_LUKS2_CIPHER,
+    LUKS2_BINARY_HEADER_LEN, LUKS2_MAGIC, LinuxTpmrmUnsealer, Luks2HeaderInfo, Luks2TokenMetadata,
+    LuksActivator, LuksError, LuksUnlockConfig, StateLuksStatus, TpmUnsealBackend,
+    TpmWireTransport, decode_sealed_blob_v2, is_luks2_device, parse_luks2_header,
+    read_luks2_header_from_path, unlock_luks2_state_device, write_luks_token_metadata,
 };
 pub use manifest::{ManifestError, SystemCotisSpec, SystemManifest};
 pub use supervisor::{

@@ -1712,10 +1712,12 @@ name = "pisasud"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "base64 0.22.1",
  "clap",
  "hyper-util",
  "ibitus-cotis-rt",
  "quatiara",
+ "rcgen",
  "rustix",
  "serde",
  "serde_json",
@@ -1728,6 +1730,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid",
+ "zeroize",
 ]
 
 [[package]]

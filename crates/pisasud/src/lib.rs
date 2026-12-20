@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod escrow;
 pub mod migrations;
 pub mod server;
 pub mod service;

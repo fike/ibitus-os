@@ -287,6 +287,15 @@ pub enum StorageSubcommand {
         #[arg(long, default_value_t = false)]
         all: bool,
     },
+    /// Wrap and export a LUKS2 recovery key escrow envelope using an EC P-256 public key PEM.
+    EscrowKey {
+        /// Path to PEM-encoded EC P-256 SubjectPublicKeyInfo (`BEGIN PUBLIC KEY`).
+        #[arg(long)]
+        wrapping_pubkey: PathBuf,
+        /// Optional output path for raw `IBESC1\0` wrapped bytes (written with mode `0600`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 /// Arguments for `ibctl pisan`.

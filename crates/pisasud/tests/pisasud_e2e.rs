@@ -335,6 +335,37 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         .into_inner();
     assert!(part.total_bytes > 0);
     assert!(!part.filesystem.is_empty());
+    assert!(!part.recovery_key_escrowed);
+
+    // EscrowRecoveryKey round-trip unwrap + status flag + non-secret record check.
+    let (wrap_pub_pem, wrap_priv_pem) = {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        (
+            kp.public_key_pem().into_bytes(),
+            kp.serialize_pem().into_bytes(),
+        )
+    };
+    let escrowed = storage
+        .escrow_recovery_key(quatiara::v0::EscrowRecoveryKeyRequest {
+            wrapping_public_key_pem: wrap_pub_pem,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(escrowed.luks_keyslot, 1);
+    assert_eq!(escrowed.key_fingerprint_sha256.len(), 64);
+    let unwrapped = pisasud::escrow::unwrap_recovery_key_from_escrow(
+        &escrowed.wrapped_recovery_key,
+        &wrap_priv_pem,
+    )
+    .unwrap();
+    assert_eq!(unwrapped.len(), 32);
+    let part_after = storage
+        .get_state_partition_status(GetStatePartitionStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(part_after.recovery_key_escrowed);
 
     let vol = storage
         .create_volume(CreateVolumeRequest {
