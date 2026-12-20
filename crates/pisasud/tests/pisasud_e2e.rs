@@ -490,3 +490,381 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
 
     handle.shutdown().await.unwrap();
 }
+
+struct MockSysextMounter {
+    mounted: std::sync::Mutex<Vec<std::path::PathBuf>>,
+    unmounted: std::sync::Mutex<Vec<std::path::PathBuf>>,
+}
+
+impl pisasud::sysext::SysextMounter for MockSysextMounter {
+    fn mount_erofs_ro(
+        &self,
+        _image_path: &std::path::Path,
+        mount_path: &std::path::Path,
+    ) -> Result<(), pisasud::state::StateError> {
+        fs::create_dir_all(mount_path)
+            .map_err(|e| pisasud::state::StateError::Io(e.to_string()))?;
+        self.mounted.lock().unwrap().push(mount_path.to_path_buf());
+        Ok(())
+    }
+
+    fn unmount(&self, mount_path: &std::path::Path) -> Result<(), pisasud::state::StateError> {
+        self.unmounted
+            .lock()
+            .unwrap()
+            .push(mount_path.to_path_buf());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn pisasud_e2e_signed_ota_oci_cosign_and_sysext() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use pisasud::ota::{
+        OtaConfig, OtaSlotTargets, OtaTargetManifest, OtaTrustAnchors, SignedOtaManifest,
+        canonical_ota_signing_message, sha256_hex_lower,
+    };
+    use pisasud::sysext::{
+        EROFS_SUPER_MAGIC_LE, EROFS_SUPER_OFFSET, canonical_sysext_signing_message,
+    };
+    use quatiara::v0::{
+        CosignVerificationPolicy, ListSysextsRequest, MountSysextRequest, UnmountSysextRequest,
+    };
+    use rcgen::SigningKey as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = tempdir().unwrap();
+    let wal = dir.path().join("tecus/pisasud.jsonl");
+    let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
+    let mut state =
+        PisasuState::open(dir.path(), SagaRunner::new(store), "0.1.0", &"1".repeat(64)).unwrap();
+
+    // Configure signed OTA trust anchors + temp slot targets + ESP Linux dir.
+    let ota_pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let ota_kp = Ed25519KeyPair::from_pkcs8(ota_pkcs8.as_ref()).unwrap();
+    let mut ota_signers = BTreeMap::new();
+    ota_signers.insert(
+        "ota-e2e".to_owned(),
+        STANDARD.encode(ota_kp.public_key().as_ref()),
+    );
+    let anchors_path = dir.path().join("ota-anchors.json");
+    fs::write(
+        &anchors_path,
+        serde_json::to_vec(&OtaTrustAnchors {
+            signers: ota_signers.clone(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let ota_src = dir.path().join("ota-src");
+    fs::create_dir_all(&ota_src).unwrap();
+    let esp_linux = dir.path().join("esp/EFI/Linux");
+    fs::create_dir_all(&esp_linux).unwrap();
+    state.ota_config = OtaConfig {
+        trust_anchors_path: Some(anchors_path),
+        slot_targets: OtaSlotTargets {
+            root_a: dir.path().join("slot-a.erofs"),
+            verity_a: dir.path().join("slot-a.verity"),
+            root_b: dir.path().join("slot-b.erofs"),
+            verity_b: dir.path().join("slot-b.verity"),
+            esp_linux_dir: esp_linux.clone(),
+        },
+        allowed_file_root: Some(ota_src.clone()),
+    };
+
+    // Configure sysext anchors + mock mounter.
+    let mounter = Arc::new(MockSysextMounter {
+        mounted: Mutex::new(Vec::new()),
+        unmounted: Mutex::new(Vec::new()),
+    });
+    state.sysext_anchors = OtaTrustAnchors {
+        signers: ota_signers,
+    };
+    state.sysext_mounter = Arc::clone(&mounter) as Arc<dyn pisasud::sysext::SysextMounter>;
+
+    let state = Arc::new(state);
+    let uds = dir.path().join("pisasud-w2c6.sock");
+    let listener = UnixListener::bind(&uds).unwrap();
+    let handle = serve_uds_with_shutdown(listener, state, std::future::pending());
+    let channel = connect_uds(uds).await;
+    let mut pisasu = PisasuServiceClient::new(channel.clone());
+    let mut storage = StorageServiceClient::new(channel);
+
+    // 1. Signed file:// OTA stage + systemd-boot +3 counter + ConfirmBootHealth promotion.
+    let root_src = ota_src.join("root-b.erofs");
+    let verity_src = ota_src.join("verity-b.img");
+    let uki_src = ota_src.join("ibitus-slot-b.efi");
+    fs::write(&root_src, b"slot-b-rootfs").unwrap();
+    fs::write(&verity_src, b"slot-b-verity").unwrap();
+    fs::write(&uki_src, b"slot-b-uki").unwrap();
+    let verity_hash = "b".repeat(64);
+    let manifest = OtaTargetManifest {
+        schema_version: 1,
+        target_version: "0.2.0".to_owned(),
+        expires_unix_ms: 0,
+        rootfs_sha256: sha256_hex_lower(b"slot-b-rootfs"),
+        verity_sha256: sha256_hex_lower(b"slot-b-verity"),
+        uki_sha256: sha256_hex_lower(b"slot-b-uki"),
+        verity_root_hash: verity_hash.clone(),
+        rootfs_uri: format!("file://{}", root_src.display()),
+        verity_uri: format!("file://{}", verity_src.display()),
+        uki_uri: format!("file://{}", uki_src.display()),
+    };
+    let sig_msg = canonical_ota_signing_message(&manifest).unwrap();
+    let sig = ota_kp.sign(&sig_msg);
+    let signed = SignedOtaManifest {
+        key_id: "ota-e2e".to_owned(),
+        signature_b64: STANDARD.encode(sig.as_ref()),
+        manifest,
+    };
+    let manifest_path = ota_src.join("update.json");
+    fs::write(&manifest_path, serde_json::to_vec(&signed).unwrap()).unwrap();
+
+    // Tampered manifest fails closed.
+    let mut bad_signed = signed;
+    bad_signed.manifest.target_version = "9.9.9".to_owned();
+    let bad_manifest_path = ota_src.join("bad-update.json");
+    fs::write(&bad_manifest_path, serde_json::to_vec(&bad_signed).unwrap()).unwrap();
+    assert_eq!(
+        pisasu
+            .stage_update(StageUpdateRequest {
+                tuf_target: format!("file://{}", bad_manifest_path.display()),
+                expected_verity_root_hash: verity_hash.clone(),
+                dry_run: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+
+    let staged = pisasu
+        .stage_update(StageUpdateRequest {
+            tuf_target: format!("file://{}", manifest_path.display()),
+            expected_verity_root_hash: verity_hash.clone(),
+            dry_run: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(staged.staged);
+    assert_eq!(staged.target_slot, SlotId::B as i32);
+    assert_eq!(
+        fs::read(dir.path().join("slot-b.erofs")).unwrap(),
+        b"slot-b-rootfs"
+    );
+    assert!(esp_linux.join("ibitus-slot-b+3.efi").exists());
+    let slot_status = pisasu
+        .get_slot_status(GetSlotStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(slot_status.slots[1].boot_attempts_remaining, 3);
+
+    // Promote active slot A UKI from +2-1 to healthy on ConfirmBootHealth.
+    fs::write(esp_linux.join("ibitus-slot-a+2-1.efi"), b"slot-a-uki").unwrap();
+    let confirmed = pisasu
+        .confirm_boot_health(ConfirmBootHealthRequest {
+            notes: "e2e-ok".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(confirmed.confirmed);
+    assert!(esp_linux.join("ibitus-slot-a.efi").exists());
+    assert!(!esp_linux.join("ibitus-slot-a+2-1.efi").exists());
+
+    // 2. Loopback OCI Distribution v2 + Cosign verified pull and wrong-key rejection.
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cfg_bytes = br#"{"architecture":"amd64"}"#.to_vec();
+    let layer_bytes = b"e2e-layer-payload".to_vec();
+    let cfg_hex = sha256_hex_lower(&cfg_bytes);
+    let layer_hex = sha256_hex_lower(&layer_bytes);
+    let oci_manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": { "digest": format!("sha256:{cfg_hex}"), "size": cfg_bytes.len() },
+        "layers": [{ "digest": format!("sha256:{layer_hex}"), "size": layer_bytes.len() }]
+    }))
+    .unwrap();
+    let manifest_hex = sha256_hex_lower(&oci_manifest);
+    let manifest_digest = format!("sha256:{manifest_hex}");
+    let simple_signing = serde_json::to_vec(&serde_json::json!({
+        "critical": {
+            "identity": { "docker-reference": "127.0.0.1/ibitus/demo" },
+            "image": { "docker-manifest-digest": manifest_digest },
+            "type": "cosign container image signature"
+        }
+    }))
+    .unwrap();
+    let cosign_sig = kp.sign(&simple_signing).unwrap();
+    let ss_hex = sha256_hex_lower(&simple_signing);
+    let sig_manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "layers": [{
+            "digest": format!("sha256:{ss_hex}"),
+            "size": simple_signing.len(),
+            "annotations": {
+                "dev.cosignproject.cosign/signature": STANDARD.encode(&cosign_sig)
+            }
+        }]
+    }))
+    .unwrap();
+
+    let oci_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oci_addr = oci_listener.local_addr().unwrap();
+    let srv_m = oci_manifest;
+    let srv_c = cfg_bytes;
+    let srv_l = layer_bytes;
+    let srv_sm = sig_manifest;
+    let srv_ss = simple_signing;
+    let oci_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = oci_listener.accept().await else {
+                break;
+            };
+            let mut req_buf = [0u8; 2048];
+            let n = sock.read(&mut req_buf).await.unwrap_or(0);
+            let first = String::from_utf8_lossy(&req_buf[..n])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            let path = first.split_whitespace().nth(1).unwrap_or("");
+            let (code, body) = if path == "/v2/ibitus/demo/manifests/v1" {
+                (200, srv_m.as_slice())
+            } else if path == format!("/v2/ibitus/demo/manifests/sha256-{manifest_hex}.sig") {
+                (200, srv_sm.as_slice())
+            } else if path == format!("/v2/ibitus/demo/blobs/sha256:{cfg_hex}") {
+                (200, srv_c.as_slice())
+            } else if path == format!("/v2/ibitus/demo/blobs/sha256:{layer_hex}") {
+                (200, srv_l.as_slice())
+            } else if path == format!("/v2/ibitus/demo/blobs/sha256:{ss_hex}") {
+                (200, srv_ss.as_slice())
+            } else {
+                (404, b"not found".as_slice())
+            };
+            let hdr = format!(
+                "HTTP/1.1 {code} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(hdr.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+        }
+    });
+
+    let img_ref = format!("http://{oci_addr}/ibitus/demo:v1");
+    let pulled = storage
+        .pull_image(PullImageRequest {
+            image_ref: img_ref.clone(),
+            expected_digest_sha256: manifest_digest.clone(),
+            cosign_policy: Some(CosignVerificationPolicy {
+                required: true,
+                trusted_public_key_pem: kp.public_key_pem().into_bytes(),
+                ..CosignVerificationPolicy::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .image
+        .unwrap();
+    assert!(pulled.signature_verified);
+    assert!(pulled.verified_signer.starts_with("key:sha256:"));
+
+    let wrong_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    assert_eq!(
+        storage
+            .pull_image(PullImageRequest {
+                image_ref: img_ref,
+                expected_digest_sha256: manifest_digest,
+                cosign_policy: Some(CosignVerificationPolicy {
+                    required: true,
+                    trusted_public_key_pem: wrong_kp.public_key_pem().into_bytes(),
+                    ..CosignVerificationPolicy::default()
+                }),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    oci_srv.abort();
+
+    // 3. Signed immutable EROFS sysext mount -> list -> unmount + unsigned rejection.
+    let mut erofs = vec![0x01u8; 4_096];
+    erofs[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + 4].copy_from_slice(&EROFS_SUPER_MAGIC_LE);
+    let sysext_img = dir.path().join("gpu-ext.erofs");
+    fs::write(&sysext_img, &erofs).unwrap();
+    let sysext_verity = "f".repeat(64);
+    let img_digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &erofs);
+    let sysext_msg =
+        canonical_sysext_signing_message("gpu-ext", &sysext_verity, img_digest.as_ref());
+    let sysext_sig = ota_kp.sign(&sysext_msg);
+
+    assert_eq!(
+        pisasu
+            .mount_sysext(MountSysextRequest {
+                name: "gpu-ext".to_owned(),
+                image_path: sysext_img.display().to_string(),
+                expected_verity_root_hash: sysext_verity.clone(),
+                signature: Vec::new(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+
+    let mounted = pisasu
+        .mount_sysext(MountSysextRequest {
+            name: "gpu-ext".to_owned(),
+            image_path: sysext_img.display().to_string(),
+            expected_verity_root_hash: sysext_verity,
+            signature: sysext_sig.as_ref().to_vec(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .sysext
+        .unwrap();
+    assert!(mounted.verified);
+    assert!(mounted.mounted);
+    assert_eq!(mounter.mounted.lock().unwrap().len(), 1);
+
+    let listed = pisasu
+        .list_sysexts(ListSysextsRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .sysexts;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "gpu-ext");
+
+    let unmounted = pisasu
+        .unmount_sysext(UnmountSysextRequest {
+            name: "gpu-ext".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(unmounted.unmounted);
+    assert_eq!(mounter.unmounted.lock().unwrap().len(), 1);
+
+    let listed_after = pisasu
+        .list_sysexts(ListSysextsRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .sysexts;
+    assert!(!listed_after[0].mounted);
+
+    handle.shutdown().await.unwrap();
+}

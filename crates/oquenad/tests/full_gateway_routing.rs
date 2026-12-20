@@ -847,6 +847,58 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     tokio::time::sleep(Duration::from_millis(220)).await;
     assert_eq!(fs::read_to_string(&power_req).unwrap(), "reboot\n");
 
+    // PisasuService sysext Cedar enforcement: auditor may list, only operator/updater may mount/unmount.
+    let mut aud_pisasu = PisasuServiceClient::new(aud_ch.clone());
+    assert!(
+        aud_pisasu
+            .list_sysexts(quatiara::v0::ListSysextsRequest {})
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        aud_pisasu
+            .mount_sysext(quatiara::v0::MountSysextRequest {
+                name: "ext-denied".to_owned(),
+                image_path: "/nonexistent.erofs".to_owned(),
+                expected_verity_root_hash: "a".repeat(64),
+                signature: Vec::new(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        aud_pisasu
+            .unmount_sysext(quatiara::v0::UnmountSysextRequest {
+                name: "ext-denied".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let op_mount_err = pisasu
+        .mount_sysext(quatiara::v0::MountSysextRequest {
+            name: "ext-op".to_owned(),
+            image_path: "/nonexistent.erofs".to_owned(),
+            expected_verity_root_hash: "a".repeat(64),
+            signature: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_ne!(op_mount_err.code(), Code::PermissionDenied);
+    let upd_mount_err = upd_pisasu
+        .mount_sysext(quatiara::v0::MountSysextRequest {
+            name: "ext-upd".to_owned(),
+            image_path: "/nonexistent.erofs".to_owned(),
+            expected_verity_root_hash: "a".repeat(64),
+            signature: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_ne!(upd_mount_err.code(), Code::PermissionDenied);
+
     // NodeService.ResetNode Cedar enforcement + crypto wipe verification.
     let mut aud_node = NodeServiceClient::new(aud_ch);
     assert_eq!(

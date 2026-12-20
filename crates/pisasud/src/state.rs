@@ -149,6 +149,12 @@ pub struct ImageEntry {
     pub size_bytes: u64,
     /// Pull timestamp (Unix epoch milliseconds).
     pub pulled_unix_ms: u64,
+    /// True strictly when Cosign/Sigstore signature verification passed.
+    #[serde(default)]
+    pub signature_verified: bool,
+    /// Verified signer identity or static-key fingerprint label.
+    #[serde(default)]
+    pub verified_signer: String,
 }
 
 impl From<&ImageEntry> for ImageRecord {
@@ -158,8 +164,8 @@ impl From<&ImageEntry> for ImageRecord {
             digest_sha256: e.digest_sha256.clone(),
             size_bytes: e.size_bytes,
             pulled_unix_ms: e.pulled_unix_ms,
-            signature_verified: false,
-            verified_signer: String::new(),
+            signature_verified: e.signature_verified,
+            verified_signer: e.verified_signer.clone(),
         }
     }
 }
@@ -285,6 +291,14 @@ pub struct PisasuState {
     pub ab_op_lock: Arc<tokio::sync::Mutex<()>>,
     /// Synchronized volume/image registry mutations.
     pub storage_lock: Mutex<()>,
+    /// Signed A/B OTA manifest verifier and slot target paths.
+    pub ota_config: crate::ota::OtaConfig,
+    /// Bounded HTTP/TLS client for OCI Distribution v2 and OTA downloads.
+    pub http_client: crate::oci::OciHttpClient,
+    /// Trusted Ed25519 keyring verifying signed immutable EROFS `sysext` extensions.
+    pub sysext_anchors: crate::ota::OtaTrustAnchors,
+    /// Read-only `sysext` mounter (real `rustix::mount` or test mock).
+    pub sysext_mounter: Arc<dyn crate::sysext::SysextMounter>,
 }
 
 impl PisasuState {
@@ -371,7 +385,39 @@ impl PisasuState {
             slots: Arc::new(Mutex::new(slot_state)),
             ab_op_lock: Arc::new(tokio::sync::Mutex::new(())),
             storage_lock: Mutex::new(()),
+            ota_config: crate::ota::OtaConfig::default(),
+            http_client: crate::oci::OciHttpClient::default(),
+            sysext_anchors: crate::ota::OtaTrustAnchors::default(),
+            sysext_mounter: Arc::new(crate::sysext::LinuxSysextMounter),
         })
+    }
+
+    /// Configures signed OTA manifest verification and slot/ESP targets.
+    #[must_use]
+    pub fn with_ota_config(mut self, cfg: crate::ota::OtaConfig) -> Self {
+        self.ota_config = cfg;
+        self
+    }
+
+    /// Configures the bounded HTTP/TLS client for OCI Distribution v2 and OTA pulls.
+    #[must_use]
+    pub fn with_http_client(mut self, client: crate::oci::OciHttpClient) -> Self {
+        self.http_client = client;
+        self
+    }
+
+    /// Configures trusted Ed25519 public keys for `sysext` extension verification.
+    #[must_use]
+    pub fn with_sysext_anchors(mut self, anchors: crate::ota::OtaTrustAnchors) -> Self {
+        self.sysext_anchors = anchors;
+        self
+    }
+
+    /// Overrides the `sysext` mount driver (used in unit/E2E tests without `CAP_SYS_ADMIN`).
+    #[must_use]
+    pub fn with_sysext_mounter(mut self, mounter: Arc<dyn crate::sysext::SysextMounter>) -> Self {
+        self.sysext_mounter = mounter;
+        self
     }
 
     /// Returns the filesystem path of `slots.json`.
@@ -1000,6 +1046,17 @@ impl PisasuState {
         image_ref: &str,
         expected_digest_sha256: &str,
     ) -> Result<ImageEntry, StateError> {
+        self.pull_image_with_policy(image_ref, expected_digest_sha256, None)
+    }
+
+    /// Registers/verifies a local `file://` image (with optional `.cosign.json` sidecar) or
+    /// offline metadata image reference under `cosign_policy`.
+    pub fn pull_image_with_policy(
+        &self,
+        image_ref: &str,
+        expected_digest_sha256: &str,
+        cosign_policy: Option<&quatiara::v0::CosignVerificationPolicy>,
+    ) -> Result<ImageEntry, StateError> {
         if image_ref.trim().is_empty() || image_ref.contains("..") {
             return Err(StateError::InvalidIdentifier(image_ref.to_owned()));
         }
@@ -1010,39 +1067,154 @@ impl PisasuState {
         }
         validate_prefixed_digest(expected_digest_sha256)?;
 
-        let (digest, size_bytes) = if let Some(local_path) = image_ref.strip_prefix("file://") {
+        let (digest, size_bytes, signature_verified, verified_signer) = if let Some(local_path) =
+            image_ref.strip_prefix("file://")
+        {
             let allowed_root = fs::canonicalize(self.state_dir.join("images"))
                 .map_err(|e| StateError::Io(e.to_string()))?;
-            pull_local_file_image(
+            let (d, sz) = pull_local_file_image(
                 local_path,
                 &allowed_root,
                 expected_digest_sha256,
                 MAX_LOCAL_IMAGE_BYTES,
-            )?
+            )?;
+            let (sig_ok, signer) = if let Some(policy) = cosign_policy
+                && policy.required
+            {
+                let sidecar = PathBuf::from(format!("{local_path}.cosign.json"));
+                let raw = crate::ota::read_regular_bounded(&sidecar, 256 * 1024)?;
+                let bundle: crate::oci::CosignSignatureBundle = serde_json::from_slice(&raw)
+                    .map_err(|e| {
+                        StateError::PreconditionFailed(format!("invalid Cosign sidecar JSON: {e}"))
+                    })?;
+                let who = crate::oci::verify_cosign_policy(&d, &bundle, policy)?;
+                (true, who)
+            } else {
+                (false, String::new())
+            };
+            (d, sz, sig_ok, signer)
         } else {
+            if cosign_policy.is_some_and(|p| p.required) {
+                return Err(StateError::PreconditionFailed(
+                        "Cosign policy requires a verified remote OCI pull or local .cosign.json bundle"
+                            .to_owned(),
+                    ));
+            }
             // Remote metadata registration does not fetch layer blobs yet; do not fabricate size.
-            (expected_digest_sha256.trim().to_ascii_lowercase(), 0)
+            (
+                expected_digest_sha256.trim().to_ascii_lowercase(),
+                0,
+                false,
+                String::new(),
+            )
         };
 
+        self.record_pulled_image(ImageEntry {
+            image_ref: image_ref.to_owned(),
+            digest_sha256: digest,
+            size_bytes,
+            pulled_unix_ms: now_unix_ms(),
+            signature_verified,
+            verified_signer,
+        })
+    }
+
+    /// Persists an already-verified [`ImageEntry`] atomically inside `images/registry.json`.
+    pub fn record_pulled_image(&self, entry: ImageEntry) -> Result<ImageEntry, StateError> {
         let _guard = self
             .storage_lock
             .lock()
             .map_err(|e| StateError::Io(e.to_string()))?;
         let reg_path = self.state_dir.join("images/registry.json");
         let mut reg = load_image_registry(&reg_path)?;
-        let entry = ImageEntry {
-            image_ref: image_ref.to_owned(),
-            digest_sha256: digest,
-            size_bytes,
-            pulled_unix_ms: now_unix_ms(),
-        };
-        if let Some(existing) = reg.images.iter_mut().find(|i| i.image_ref == image_ref) {
+        if let Some(existing) = reg
+            .images
+            .iter_mut()
+            .find(|i| i.image_ref == entry.image_ref)
+        {
             *existing = entry.clone();
         } else {
             reg.images.push(entry.clone());
         }
         atomic_write_json(&reg_path, &reg)?;
         Ok(entry)
+    }
+
+    /// Lists persisted `sysext` entries from `<state_dir>/pisasu/sysexts.json`.
+    pub fn list_sysexts(&self) -> Result<Vec<crate::sysext::SysextEntry>, StateError> {
+        let _guard = self
+            .storage_lock
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?;
+        Ok(read_bounded_json::<Vec<crate::sysext::SysextEntry>>(
+            &self.state_dir.join("pisasu/sysexts.json"),
+        )
+        .unwrap_or_default())
+    }
+
+    /// Verifies, mounts, and persists a signed immutable EROFS `sysext` extension.
+    pub fn mount_sysext_verified(
+        &self,
+        name: &str,
+        image_path: &Path,
+        expected_verity_root_hash: &str,
+        signature: &[u8],
+    ) -> Result<crate::sysext::SysextEntry, StateError> {
+        let _signer = crate::sysext::verify_sysext_artifact(
+            name,
+            image_path,
+            expected_verity_root_hash,
+            signature,
+            &self.sysext_anchors,
+        )?;
+        let mount_path = crate::sysext::sysext_mount_path(&self.state_dir, name);
+        self.sysext_mounter
+            .mount_erofs_ro(image_path, &mount_path)?;
+
+        let entry = crate::sysext::SysextEntry {
+            name: name.to_owned(),
+            version: "v1".to_owned(),
+            verity_root_hash: expected_verity_root_hash.to_ascii_lowercase(),
+            image_path: image_path.display().to_string(),
+            mount_path: mount_path.display().to_string(),
+            verified: true,
+            mounted: true,
+        };
+        let _guard = self
+            .storage_lock
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?;
+        let reg_path = self.state_dir.join("pisasu/sysexts.json");
+        let mut list =
+            read_bounded_json::<Vec<crate::sysext::SysextEntry>>(&reg_path).unwrap_or_default();
+        if let Some(existing) = list.iter_mut().find(|e| e.name == name) {
+            *existing = entry.clone();
+        } else {
+            list.push(entry.clone());
+        }
+        atomic_write_json(&reg_path, &list)?;
+        Ok(entry)
+    }
+
+    /// Unmounts a previously mounted `sysext` extension and updates persisted state.
+    pub fn unmount_sysext_entry(&self, name: &str) -> Result<bool, StateError> {
+        validate_identifier(name)?;
+        let _guard = self
+            .storage_lock
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?;
+        let reg_path = self.state_dir.join("pisasu/sysexts.json");
+        let mut list =
+            read_bounded_json::<Vec<crate::sysext::SysextEntry>>(&reg_path).unwrap_or_default();
+        let Some(entry) = list.iter_mut().find(|e| e.name == name) else {
+            return Err(StateError::NotFound(name.to_owned()));
+        };
+        if entry.mounted {
+            self.sysext_mounter.unmount(Path::new(&entry.mount_path))?;
+            entry.mounted = false;
+        }
+        atomic_write_json(&reg_path, &list)?;
+        Ok(true)
     }
 
     /// Lists locally indexed OCI/WASI image records.

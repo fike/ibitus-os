@@ -262,6 +262,44 @@ pub enum PisasuSubcommand {
         #[arg(long)]
         id: String,
     },
+    /// Manage signed immutable EROFS `sysext` system extensions.
+    Sysext(SysextArgs),
+}
+
+/// Arguments for `ibctl pisasu sysext`.
+#[derive(Debug, Args)]
+pub struct SysextArgs {
+    /// Sysext subcommand.
+    #[command(subcommand)]
+    pub command: SysextSubcommand,
+}
+
+/// `ibctl pisasu sysext` operations.
+#[derive(Debug, Subcommand)]
+pub enum SysextSubcommand {
+    /// List registered `sysext` extensions.
+    List,
+    /// Verify signature and mount a read-only EROFS `sysext` image.
+    Mount {
+        /// Extension identifier.
+        #[arg(long)]
+        name: String,
+        /// Path to EROFS `sysext` image file on the node.
+        #[arg(long)]
+        image: String,
+        /// Expected 64-hex `dm-verity` root hash.
+        #[arg(long)]
+        verity_hash: String,
+        /// Path to Ed25519 signature file (raw 64-byte or JSON `{key_id,signature_b64}`).
+        #[arg(long)]
+        signature: PathBuf,
+    },
+    /// Unmount a previously mounted `sysext` extension.
+    Unmount {
+        /// Extension identifier.
+        #[arg(long)]
+        name: String,
+    },
 }
 
 /// Arguments for `ibctl storage`.
@@ -304,6 +342,21 @@ pub enum StorageSubcommand {
         /// Optional `sha256:<64 hex>` digest (required for remote OCI/WASI references).
         #[arg(long, default_value = "")]
         digest: String,
+        /// Require Cosign/Sigstore signature verification before admitting the image.
+        #[arg(long, default_value_t = false)]
+        cosign_required: bool,
+        /// Path to trusted Cosign public key PEM (EC P-256 or Ed25519 SPKI).
+        #[arg(long)]
+        cosign_pubkey: Option<PathBuf>,
+        /// Required Fulcio certificate identity pattern for keyless Cosign verification.
+        #[arg(long, default_value = "")]
+        cosign_identity: String,
+        /// Required Fulcio OIDC issuer for keyless Cosign verification.
+        #[arg(long, default_value = "")]
+        cosign_issuer: String,
+        /// Require a Rekor transparency log entry bundle.
+        #[arg(long, default_value_t = false)]
+        cosign_rekor: bool,
     },
     /// Prune unused image records.
     PruneImages {

@@ -5,6 +5,9 @@
 
 pub mod escrow;
 pub mod migrations;
+pub mod oci;
+pub mod ota;
 pub mod server;
 pub mod service;
 pub mod state;
+pub mod sysext;

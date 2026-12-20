@@ -14,13 +14,13 @@ use quatiara::v0::{
     AllocateCotisRequest, AllocateCotisResponse, AttachDebugCotisRequest, AttachDebugCotisResponse,
     BundleChunk, CommitUpdateRequest, CommitUpdateResponse, ConfigureInterfaceRequest,
     ConfigureInterfaceResponse, ConfigureWireGuardPeerRequest, ConfigureWireGuardPeerResponse,
-    ConfirmBootHealthRequest, ConfirmBootHealthResponse, CotisSpec, CreateVolumeRequest,
-    CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse, EscrowRecoveryKeyRequest,
-    EscrowRecoveryKeyResponse, FreeCotisRequest, FreeCotisResponse, FreezeCotisRequest,
-    FreezeCotisResponse, GenerateSupportBundleRequest, GetAttestationStatusRequest,
-    GetAttestationStatusResponse, GetCgroupStatsRequest, GetCgroupStatsResponse,
-    GetClockReadinessRequest, GetClockReadinessResponse, GetCotisRequest, GetCotisResponse,
-    GetDatapathStatsRequest, GetDatapathStatsResponse, GetDay0SeedStatusRequest,
+    ConfirmBootHealthRequest, ConfirmBootHealthResponse, CosignVerificationPolicy, CotisSpec,
+    CreateVolumeRequest, CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse,
+    EscrowRecoveryKeyRequest, EscrowRecoveryKeyResponse, FreeCotisRequest, FreeCotisResponse,
+    FreezeCotisRequest, FreezeCotisResponse, GenerateSupportBundleRequest,
+    GetAttestationStatusRequest, GetAttestationStatusResponse, GetCgroupStatsRequest,
+    GetCgroupStatsResponse, GetClockReadinessRequest, GetClockReadinessResponse, GetCotisRequest,
+    GetCotisResponse, GetDatapathStatsRequest, GetDatapathStatsResponse, GetDay0SeedStatusRequest,
     GetDay0SeedStatusResponse, GetHealthRequest, GetHealthResponse, GetMeshStatusRequest,
     GetMeshStatusResponse, GetNodeInfoRequest, GetNodeInfoResponse, GetSagaStatusRequest,
     GetSagaStatusResponse, GetSlotStatusRequest, GetSlotStatusResponse,
@@ -370,20 +370,61 @@ impl IbitusClient {
             .into_inner())
     }
 
+    /// Invokes `StorageService.PullImage` with optional Cosign verification policy.
+    pub async fn pull_image_with_cosign(
+        &self,
+        image_ref: String,
+        expected_digest_sha256: String,
+        cosign_policy: Option<CosignVerificationPolicy>,
+    ) -> Result<PullImageResponse, ClientError> {
+        Ok(StorageServiceClient::new(self.channel.clone())
+            .pull_image(PullImageRequest {
+                image_ref,
+                expected_digest_sha256,
+                cosign_policy,
+            })
+            .await?
+            .into_inner())
+    }
+
+    /// Queries `PisasuService.ListSysexts`.
+    pub async fn list_sysexts(&self) -> Result<quatiara::v0::ListSysextsResponse, ClientError> {
+        Ok(PisasuServiceClient::new(self.channel.clone())
+            .list_sysexts(quatiara::v0::ListSysextsRequest {})
+            .await?
+            .into_inner())
+    }
+
+    /// Invokes `PisasuService.MountSysext`.
+    pub async fn mount_sysext(
+        &self,
+        req: quatiara::v0::MountSysextRequest,
+    ) -> Result<quatiara::v0::MountSysextResponse, ClientError> {
+        Ok(PisasuServiceClient::new(self.channel.clone())
+            .mount_sysext(req)
+            .await?
+            .into_inner())
+    }
+
+    /// Invokes `PisasuService.UnmountSysext`.
+    pub async fn unmount_sysext(
+        &self,
+        name: String,
+    ) -> Result<quatiara::v0::UnmountSysextResponse, ClientError> {
+        Ok(PisasuServiceClient::new(self.channel.clone())
+            .unmount_sysext(quatiara::v0::UnmountSysextRequest { name })
+            .await?
+            .into_inner())
+    }
+
     /// Invokes `StorageService.PullImage`.
     pub async fn pull_image(
         &self,
         image_ref: String,
         expected_digest_sha256: String,
     ) -> Result<PullImageResponse, ClientError> {
-        Ok(StorageServiceClient::new(self.channel.clone())
-            .pull_image(PullImageRequest {
-                image_ref,
-                expected_digest_sha256,
-                cosign_policy: None,
-            })
-            .await?
-            .into_inner())
+        self.pull_image_with_cosign(image_ref, expected_digest_sha256, None)
+            .await
     }
 
     /// Invokes `StorageService.PruneImages`.

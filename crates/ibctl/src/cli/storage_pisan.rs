@@ -43,6 +43,8 @@ struct ImageView {
     digest_sha256: String,
     size_bytes: u64,
     pulled_unix_ms: u64,
+    signature_verified: bool,
+    verified_signer: String,
 }
 
 #[derive(Serialize)]
@@ -172,6 +174,8 @@ pub(super) async fn exec_storage(
                     digest_sha256: i.digest_sha256,
                     size_bytes: i.size_bytes,
                     pulled_unix_ms: i.pulled_unix_ms,
+                    signature_verified: i.signature_verified,
+                    verified_signer: i.verified_signer,
                 })
                 .collect();
             format_output(out, &views, || {
@@ -188,9 +192,38 @@ pub(super) async fn exec_storage(
                 render_table(&["IMAGE_REF", "DIGEST", "SIZE_BYTES"], &rows)
             })
         }
-        StorageSubcommand::PullImage { image_ref, digest } => {
+        StorageSubcommand::PullImage {
+            image_ref,
+            digest,
+            cosign_required,
+            cosign_pubkey,
+            cosign_identity,
+            cosign_issuer,
+            cosign_rekor,
+        } => {
+            let trusted_public_key_pem = match cosign_pubkey {
+                Some(path) => fs::read(&path).map_err(|e| {
+                    IbctlError::InvalidArgument(format!(
+                        "read cosign pubkey '{}': {e}",
+                        path.display()
+                    ))
+                })?,
+                None => Vec::new(),
+            };
+            let need_policy = cosign_required
+                || !trusted_public_key_pem.is_empty()
+                || !cosign_identity.is_empty()
+                || !cosign_issuer.is_empty()
+                || cosign_rekor;
+            let cosign_policy = need_policy.then_some(quatiara::v0::CosignVerificationPolicy {
+                required: true,
+                certificate_identity_regexp: cosign_identity,
+                certificate_oidc_issuer: cosign_issuer,
+                trusted_public_key_pem,
+                require_rekor_tlog: cosign_rekor,
+            });
             let img = client
-                .pull_image(image_ref, digest)
+                .pull_image_with_cosign(image_ref, digest, cosign_policy)
                 .await?
                 .image
                 .unwrap_or_default();
@@ -199,11 +232,18 @@ pub(super) async fn exec_storage(
                 digest_sha256: img.digest_sha256,
                 size_bytes: img.size_bytes,
                 pulled_unix_ms: img.pulled_unix_ms,
+                signature_verified: img.signature_verified,
+                verified_signer: img.verified_signer,
             };
             format_output(out, &view, || {
                 render_table(
-                    &["IMAGE_REF", "DIGEST"],
-                    &[vec![view.image_ref.clone(), view.digest_sha256.clone()]],
+                    &["IMAGE_REF", "DIGEST", "VERIFIED", "SIGNER"],
+                    &[vec![
+                        view.image_ref.clone(),
+                        view.digest_sha256.clone(),
+                        view.signature_verified.to_string(),
+                        view.verified_signer.clone(),
+                    ]],
                 )
             })
         }
