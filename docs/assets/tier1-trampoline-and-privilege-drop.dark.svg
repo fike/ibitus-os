@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 490" role="img" aria-labelledby="tramp-title tramp-desc">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="tramp-title">Unsafe-Free Isolation: ocad Two-Stage Tier 1 Trampoline and ipisd --cotis-exec</title>
+  <desc id="tramp-desc">Two complementary unsafe-free isolation pipelines in IbitusOS v0.1.0: ocad's two-stage self-re-exec Tier 1 workload trampoline (#![forbid(unsafe_code)]) isolating namespaces, pivot_root, non-zero UID/GID, capability drop, PR_SET_NO_NEW_PRIVS, and a 40-syscall seccomp-BPF filter; and ipisd's --cotis-exec privilege dropper (#![deny(unsafe_code)]) scrubbing bounding/ambient caps against an 11-capability allowlist before launching System Cotes.</desc>
+  <style>
+    :root {
+      --bg: #f4f3ef;
+      --surface: #fcfbf8;
+      --surface-alt: #e8e6df;
+      --ink: #14181f;
+      --ink-muted: #3f4956;
+      --rule: #c8c6bd;
+      --rule-strong: #18202c;
+      --accent: #0d5c75;
+      --accent-tint: #dff1f7;
+      --signal: #a63a14;
+      --signal-tint: #f8e5dc;
+    }
+    
+      :root {
+        --bg: #0c0f14;
+        --surface: #141922;
+        --surface-alt: #1b2230;
+        --ink: #edf0f5;
+        --ink-muted: #9aa7b8;
+        --rule: #273142;
+        --rule-strong: #ced6e2;
+        --accent: #48c6e8;
+        --accent-tint: #0e2a36;
+        --signal: #f59669;
+        --signal-tint: #2e1912;
+      }
+    
+    .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
+    .band { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .box { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .box-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.5; }
+    .box-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.5; }
+    .h1 { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 16px; font-weight: 700; fill: var(--ink); }
+    .h2 { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .h2-sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .label { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 600; fill: var(--ink); }
+    .sub { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 11px; fill: var(--ink-muted); }
+    .mono-sub { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; fill: var(--ink-muted); }
+    .wire-accent { stroke: var(--accent); stroke-width: 1.6; fill: none; }
+  </style>
+
+  <rect x="1" y="1" width="1118" height="488" class="canvas"/>
+
+  <!-- Header -->
+  <rect x="1" y="1" width="1118" height="44" class="band"/>
+  <text x="24" y="28" class="h1">Unsafe-Free Isolation: ocad Two-Stage Tier 1 Trampoline &amp; ipisd --cotis-exec</text>
+  <text x="1096" y="28" text-anchor="end" class="h2">#![FORBID(UNSAFE_CODE)] · #![DENY(UNSAFE_CODE)]</text>
+
+  <!-- Band 1: ocad Two-Stage Tier 1 Workload Trampoline -->
+  <rect x="24" y="62" width="1072" height="206" class="band"/>
+  <text x="44" y="83" class="h2">1. OCAD TWO-STAGE TIER 1 WORKLOAD TRAMPOLINE — #![forbid(unsafe_code)]</text>
+
+  <!-- Stage Box 1 -->
+  <rect x="44" y="96" width="234" height="140" class="box"/>
+  <text x="56" y="117" class="label">1. ocad Runtime</text>
+  <text x="56" y="135" class="sub">policy.rs fail-closed gate:</text>
+  <text x="56" y="152" class="sub">• Rejects shells, UID/GID 0,</text>
+  <text x="56" y="167" class="sub">  and io_uring in Tier 1</text>
+  <text x="56" y="185" class="sub">• Serializes TrampolineConfig</text>
+  <text x="56" y="200" class="sub">  JSON (&lt;= 64 KiB) via stdin</text>
+  <text x="56" y="218" class="sub">• Clears child env completely</text>
+
+  <path d="M278 166h32" class="wire-accent"/>
+  <polygon points="310,166 302,161 302,171" fill="var(--accent)"/>
+
+  <!-- Stage Box 2 -->
+  <rect x="310" y="96" width="234" height="140" class="box-accent"/>
+  <text x="322" y="117" class="label">2. Stage 1 (--cotis-trampoline)</text>
+  <text x="322" y="135" class="sub">Before entering new PID NS:</text>
+  <text x="322" y="152" class="sub">• Asserts empty pre-iso env</text>
+  <text x="322" y="169" class="sub">• Joins /workloads/&lt;id&gt; cgroup</text>
+  <text x="322" y="184" class="sub">  (cgroup.procs fail-closed)</text>
+  <text x="322" y="202" class="sub">• unshare(6 NS [+ NEWUSER])</text>
+  <text x="322" y="218" class="sub">• Re-execs Stage 2 in new PID NS</text>
+
+  <path d="M544 166h32" class="wire-accent"/>
+  <polygon points="576,166 568,161 568,171" fill="var(--accent)"/>
+
+  <!-- Stage Box 3 -->
+  <rect x="576" y="96" width="234" height="140" class="box-accent"/>
+  <text x="588" y="117" class="label">3. Stage 2 (NS PID 1)</text>
+  <text x="588" y="135" class="sub">Inside isolated namespaces:</text>
+  <text x="588" y="152" class="sub">• Allowlisted bind mounts:</text>
+  <text x="588" y="167" class="mono-sub">  /var/lib/ibitus/{vol,img,shr}</text>
+  <text x="588" y="185" class="sub">• pivot_root + unmount old /</text>
+  <text x="588" y="202" class="sub">• Drops to non-zero uid / gid</text>
+  <text x="588" y="218" class="sub">• Clears caps + NO_NEW_PRIVS</text>
+
+  <path d="M810 166h32" class="wire-accent"/>
+  <polygon points="842,166 834,161 834,171" fill="var(--accent)"/>
+
+  <!-- Stage Box 4 -->
+  <rect x="842" y="96" width="234" height="140" class="box-signal"/>
+  <text x="854" y="117" class="label">4. Seccomp-BPF + execve</text>
+  <text x="854" y="135" class="sub">Final lock before workload:</text>
+  <text x="854" y="152" class="sub">• Loads seccompiler BPF filter</text>
+  <text x="854" y="169" class="sub">• 40 syscalls return EPERM:</text>
+  <text x="854" y="184" class="mono-sub">  io_uring, bpf, ptrace, mount,</text>
+  <text x="854" y="199" class="mono-sub">  kexec, reboot, init_module...</text>
+  <text x="854" y="218" class="sub">• Injects workload env -&gt; exec</text>
+
+  <text x="560" y="256" text-anchor="middle" class="mono-sub">6 Namespaces: NEWPID · NEWNET · NEWCGROUP · NEWIPC · NEWUTS · NEWNS (optional CLONE_NEWUSER rootless mapping)</text>
+
+  <!-- Band 2: ipisd System Cotis Privilege Drop -->
+  <rect x="24" y="284" width="1072" height="184" class="band"/>
+  <text x="44" y="305" class="h2-sig">2. IPISD SYSTEM COTIS PRIVILEGE DROP — --cotis-exec (PID 1 -&gt; CONFINED DAEMON)</text>
+
+  <!-- ipisd Box 1 -->
+  <rect x="44" y="318" width="234" height="122" class="box-signal"/>
+  <text x="56" y="339" class="label">1. ipisd (PID 1)</text>
+  <text x="56" y="357" class="sub">• Parses system-cotes.toml</text>
+  <text x="56" y="372" class="sub">  (schema_version = 1)</text>
+  <text x="56" y="390" class="sub">• Rejects forbidden shells</text>
+  <text x="56" y="406" class="sub">  &amp; disallowed capability names</text>
+  <text x="56" y="423" class="sub">• Moves child to /system/&lt;name&gt;</text>
+
+  <path d="M278 379h32" class="wire-accent"/>
+  <polygon points="310,379 302,374 302,384" fill="var(--accent)"/>
+
+  <!-- ipisd Box 2 -->
+  <rect x="310" y="318" width="234" height="122" class="box"/>
+  <text x="322" y="339" class="label">2. Bounding &amp; Ambient Scrub</text>
+  <text x="322" y="357" class="sub">• Clears ambient cap set</text>
+  <text x="322" y="374" class="sub">• Iterates ALL_CAP_BITS (41)</text>
+  <text x="322" y="391" class="sub">• Drops every bounding bit not</text>
+  <text x="322" y="406" class="sub">  listed in --cap flags</text>
+  <text x="322" y="423" class="sub">• Requires CAP_SETPCAP to prune</text>
+
+  <path d="M544 379h32" class="wire-accent"/>
+  <polygon points="576,379 568,374 568,384" fill="var(--accent)"/>
+
+  <!-- ipisd Box 3 -->
+  <rect x="576" y="318" width="234" height="122" class="box-accent"/>
+  <text x="588" y="339" class="label">3. UID / GID Transition</text>
+  <text x="588" y="357" class="sub">• PR_SET_KEEPCAPS = 1 (if caps)</text>
+  <text x="588" y="374" class="sub">• setgroups(--sup-gid)</text>
+  <text x="588" y="391" class="sub">• setresgid(--gid)</text>
+  <text x="588" y="408" class="sub">• setresuid(--uid)</text>
+  <text x="588" y="424" class="sub">• PR_SET_KEEPCAPS = 0</text>
+
+  <path d="M810 379h32" class="wire-accent"/>
+  <polygon points="842,379 834,374 834,384" fill="var(--accent)"/>
+
+  <!-- ipisd Box 4 -->
+  <rect x="842" y="318" width="234" height="122" class="box-accent"/>
+  <text x="854" y="339" class="label">4. Minimal Caps &amp; execve</text>
+  <text x="854" y="357" class="sub">• capset exact eff/perm/inh</text>
+  <text x="854" y="374" class="sub">  equal to desired_caps only</text>
+  <text x="854" y="391" class="sub">• Raises desired ambient caps</text>
+  <text x="854" y="408" class="sub">• PR_SET_NO_NEW_PRIVS = 1</text>
+  <text x="854" y="424" class="sub">• execve System Cotis ELF</text>
+
+  <text x="560" y="456" text-anchor="middle" class="mono-sub">11-cap allowlist: NET_ADMIN · NET_BIND_SERVICE · SYS_ADMIN · DAC_READ_SEARCH · SYSLOG · KILL · SETUID/GID/PCAP · CHOWN · FOWNER</text>
+</svg>

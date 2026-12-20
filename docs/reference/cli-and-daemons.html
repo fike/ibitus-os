@@ -1,0 +1,508 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-8vnQX7+vHcAt3ELB02aOu4MJIM+256eIdW2+xkLr5ac=' 'sha256-BuChz52GVMz8nc76A+SoFZTTc+l8J0PvArPG3PF9GAE=' 'sha256-MOHNm7znyXYvloECsn6ohDlqeTk7ypdUOCcvOiYmQ2Q=' 'sha256-hUieISHgkH9L9TvFL56OaYGRIotlrUT+99yGhnYAXdE=' 'sha256-ibXps1oghJmN9ryreKgE0sW4LqwdziCl0b4QWX4lCLs=' 'sha256-tfEJ/YfqYjU9aZS6UEEgiJaDf5e22x26b18fPaUXGuM='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+        <title>CLI, PID 1 &amp; All 6 System Cotes - IbitusOS Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="IbitusOS Diátaxis documentation: zero-root API-first server OS, Quatiara gRPC/WIT/Cedar contracts, QEMU/KVM PoC-1 bring-up, and security assurance.">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-f6d325d6.svg">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../css/chrome-d279d366.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+<!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../theme/ibitus-book-ee5a457d.css?v=ee5a457d5f06">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "light";
+            const default_dark_theme = "coal";
+            window.path_to_searchindex_js = "../searchindex-0872d890.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-49c1741e.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">IbitusOS Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/ibitus-os" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/ibitus-os/edit/main/docs/reference/cli-and-daemons.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="cli-pid-1--all-6-system-cotes-reference"><a class="header" href="#cli-pid-1--all-6-system-cotes-reference">CLI, PID 1 &amp; All 6 System Cotes Reference</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>This reference documents the exact implemented flags, environment variables, manifest fields, shared runtime constants, and runtime invariants verified directly against <code>ibitus-os/crates/</code> (<code>v0.1.0</code>). For architectural rationale, read <a href="../explanation/components-deep-dive.html">Component Architecture: What Each Component Does</a>.</p>
+<hr>
+<h2 id="1-ibctl--remote-operator-cli"><a class="header" href="#1-ibctl--remote-operator-cli">1. <code>ibctl</code> — Remote Operator CLI</a></h2>
+<p>Replaces interactive SSH sessions and local shells. Connects exclusively over TLS 1.3 post-quantum mTLS to <code>unix:///...</code> or <code>https://host:port</code> endpoints (<code>#![forbid(unsafe_code)]</code>).</p>
+<h3 id="global-flags"><a class="header" href="#global-flags">Global Flags</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Environment Variable</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--endpoint &lt;URL&gt;</code></td><td style="text-align: left"><code>IBITUS_ENDPOINT</code></td><td style="text-align: left"><code>unix:///run/ibitus/oquenad.sock</code></td><td style="text-align: left">Target <code>oquenad</code> endpoint (<code>unix:///abs/path</code> or <code>https://host:port</code>)</td></tr>
+<tr><td style="text-align: left"><code>--ca-cert &lt;PATH&gt;</code></td><td style="text-align: left"><code>IBITUS_CA_CERT</code></td><td style="text-align: left"><em>(required)</em></td><td style="text-align: left">PEM-encoded SPIFFE trust bundle CA certificate(s)</td></tr>
+<tr><td style="text-align: left"><code>--client-cert &lt;PATH&gt;</code></td><td style="text-align: left"><code>IBITUS_CLIENT_CERT</code></td><td style="text-align: left"><em>(required)</em></td><td style="text-align: left">PEM-encoded operator X.509-SVID certificate chain</td></tr>
+<tr><td style="text-align: left"><code>--client-key &lt;PATH&gt;</code></td><td style="text-align: left"><code>IBITUS_CLIENT_KEY</code></td><td style="text-align: left"><em>(required)</em></td><td style="text-align: left">PEM-encoded operator private key</td></tr>
+<tr><td style="text-align: left"><code>--server-name &lt;NAME&gt;</code></td><td style="text-align: left">—</td><td style="text-align: left"><em>(endpoint host, or <code>localhost</code> for UDS)</em></td><td style="text-align: left">Optional TLS SNI override verified against the server leaf</td></tr>
+<tr><td style="text-align: left"><code>--trust-domain &lt;NAME&gt;</code></td><td style="text-align: left"><code>IBITUS_TRUST_DOMAIN</code></td><td style="text-align: left"><code>ibitus.internal</code></td><td style="text-align: left">Expected SPIFFE trust domain verifying <code>spiffe://&lt;trust_domain&gt;/system/oquenad</code></td></tr>
+<tr><td style="text-align: left"><code>-o, --output &lt;FMT&gt;</code></td><td style="text-align: left">—</td><td style="text-align: left"><code>table</code></td><td style="text-align: left">Output formatter: <code>table</code> or <code>json</code></td></tr>
+<tr><td style="text-align: left"><code>--timeout-secs &lt;SECS&gt;</code></td><td style="text-align: left">—</td><td style="text-align: left"><code>30</code></td><td style="text-align: left">Per-RPC deadline in seconds (floor <code>1 s</code>; floor <code>3600 s</code> for <code>inspect kmsg --follow</code> and <code>inspect capture</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="subcommands"><a class="header" href="#subcommands">Subcommands</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Command &amp; Key Flags</th><th style="text-align: left">Underlying RPC</th><th style="text-align: left">Notes / Output</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>ibctl node info</code></td><td style="text-align: left"><code>NodeService/GetNodeInfo</code></td><td style="text-align: left"><code>node_id</code>, <code>trust_domain</code>, <code>architecture</code>, <code>kernel_release</code>, <code>os_version</code>, <code>active_slot</code>, <code>secure_boot_enabled</code>, <code>tpm_ready</code></td></tr>
+<tr><td style="text-align: left"><code>ibctl node health</code></td><td style="text-align: left"><code>NodeService/GetHealth</code></td><td style="text-align: left"><code>state</code>, <code>clock_synchronized</code>, <code>dm_verity_enforced</code>, <code>ipisd_rss_bytes</code>, <code>message</code></td></tr>
+<tr><td style="text-align: left"><code>ibctl node system-cotes</code></td><td style="text-align: left"><code>NodeService/ListSystemCotes</code></td><td style="text-align: left">Per-Cotis <code>name</code>, <code>running</code>, <code>pid</code>, <code>restart_count</code></td></tr>
+<tr><td style="text-align: left"><code>ibctl node reboot [--reason &lt;STR&gt;] [--force]</code></td><td style="text-align: left"><code>NodeService/Reboot</code></td><td style="text-align: left">Writes controlled <code>/run/ibitus/power.request</code> when <code>oquenad --allow-host-reboot</code> is enabled (reason default <code>operator-reboot</code>)</td></tr>
+<tr><td style="text-align: left"><code>ibctl node shutdown [--reason &lt;STR&gt;] [--force]</code></td><td style="text-align: left"><code>NodeService/Shutdown</code></td><td style="text-align: left">Writes controlled poweroff signal (reason default <code>operator-shutdown</code>)</td></tr>
+<tr><td style="text-align: left"><code>ibctl pisasu status</code></td><td style="text-align: left"><code>PisasuService/GetSlotStatus</code></td><td style="text-align: left"><code>active_slot</code>, <code>boot_confirmed</code>, <code>slots</code></td></tr>
+<tr><td style="text-align: left"><code>ibctl pisasu confirm-boot [--notes &lt;TEXT&gt;]</code></td><td style="text-align: left"><code>PisasuService/ConfirmBootHealth</code></td><td style="text-align: left">Marks current slot healthy via <code>tecus</code> saga</td></tr>
+<tr><td style="text-align: left"><code>ibctl pisasu stage --uri &lt;URI&gt; --verity-hash &lt;HEX&gt; [--dry-run]</code></td><td style="text-align: left"><code>PisasuService/StageUpdate</code></td><td style="text-align: left">Stages inactive slot with 64-hex SHA-256 <code>dm-verity</code> root hash</td></tr>
+<tr><td style="text-align: left"><code>ibctl pisasu commit [--saga-id &lt;ID&gt;] [--reboot]</code></td><td style="text-align: left"><code>PisasuService/CommitUpdate</code></td><td style="text-align: left">Commits staged slot for next boot; optionally triggers reboot</td></tr>
+<tr><td style="text-align: left"><code>ibctl pisasu rollback [--reason &lt;STR&gt;]</code></td><td style="text-align: left"><code>PisasuService/RollbackUpdate</code></td><td style="text-align: left">Restores opposite bootable slot (default reason <code>manual-rollback</code>)</td></tr>
+<tr><td style="text-align: left"><code>ibctl pisasu saga --id &lt;ULID&gt;</code></td><td style="text-align: left"><code>PisasuService/GetSagaStatus</code></td><td style="text-align: left">Queries <code>tecus</code> saga state and completed steps</td></tr>
+<tr><td style="text-align: left"><code>ibctl storage status</code></td><td style="text-align: left"><code>StorageService/GetStatePartitionStatus</code></td><td style="text-align: left"><code>/var/lib/ibitus</code> <code>statvfs</code> capacity and encryption posture</td></tr>
+<tr><td style="text-align: left"><code>ibctl storage volumes</code></td><td style="text-align: left"><code>StorageService/ListVolumes</code></td><td style="text-align: left">Lists persistent volumes</td></tr>
+<tr><td style="text-align: left"><code>ibctl storage create-volume --name &lt;ID&gt; --size-bytes &lt;N&gt;</code></td><td style="text-align: left"><code>StorageService/CreateVolume</code></td><td style="text-align: left">Creates volume dir (<code>[a-z0-9_-]</code>) under <code>/var/lib/ibitus/volumes</code></td></tr>
+<tr><td style="text-align: left"><code>ibctl storage delete-volume --name &lt;ID&gt;</code></td><td style="text-align: left"><code>StorageService/DeleteVolume</code></td><td style="text-align: left">Removes persistent volume dir</td></tr>
+<tr><td style="text-align: left"><code>ibctl storage images</code></td><td style="text-align: left"><code>StorageService/ListImages</code></td><td style="text-align: left">Lists locally recorded OCI/WASI images</td></tr>
+<tr><td style="text-align: left"><code>ibctl storage pull-image --image-ref &lt;REF&gt; [--digest &lt;DIGEST&gt;]</code></td><td style="text-align: left"><code>StorageService/PullImage</code></td><td style="text-align: left">Records/pulls image (<code>sha256:&lt;64 hex&gt;</code> required for remote refs)</td></tr>
+<tr><td style="text-align: left"><code>ibctl storage prune-images [--all]</code></td><td style="text-align: left"><code>StorageService/PruneImages</code></td><td style="text-align: left">Prunes unused image records (keeps first pinned unless <code>--all</code>)</td></tr>
+<tr><td style="text-align: left"><code>ibctl pisan interfaces</code></td><td style="text-align: left"><code>PisanService/ListInterfaces</code></td><td style="text-align: left">Sysfs + <code>NETLINK_ROUTE</code> interfaces</td></tr>
+<tr><td style="text-align: left"><code>ibctl pisan configure --name &lt;IF&gt; [--mtu &lt;N&gt;] [--cidr &lt;CIDR&gt;...] [--vlan-id &lt;N&gt;]</code></td><td style="text-align: left"><code>PisanService/ConfigureInterface</code></td><td style="text-align: left">MTU <code>576..=9000</code> (<code>0</code> keeps current), IPv4/IPv6 CIDRs, optional VLAN</td></tr>
+<tr><td style="text-align: left"><code>ibctl pisan wireguard-peer --iface &lt;IF&gt; --pubkey &lt;B64&gt; --peer-endpoint &lt;H:P&gt; [--allowed-ip &lt;CIDR&gt;...] [--keepalive &lt;SECS&gt;]</code></td><td style="text-align: left"><code>PisanService/ConfigureWireGuardPeer</code></td><td style="text-align: left"><code>--peer-endpoint</code> accepts alias <code>--wg-endpoint</code>; keepalive default <code>25 s</code></td></tr>
+<tr><td style="text-align: left"><code>ibctl pisan mesh</code> / <code>stats</code></td><td style="text-align: left"><code>PisanService/GetMeshStatus</code>, <code>GetDatapathStats</code></td><td style="text-align: left">Mesh readiness and <code>/proc/net/dev</code> packet/drop stats</td></tr>
+<tr><td style="text-align: left"><code>ibctl aron status</code></td><td style="text-align: left"><code>AronService/GetAttestationStatus</code></td><td style="text-align: left"><code>/dev/tpmrm0</code> CRB &amp; Bottom Turtle attestation status</td></tr>
+<tr><td style="text-align: left"><code>ibctl aron bundle [--bundle-trust-domain &lt;TD&gt;]</code></td><td style="text-align: left"><code>AronService/GetTrustBundle</code></td><td style="text-align: left">X.509 authority DER bundle metadata</td></tr>
+<tr><td style="text-align: left"><code>ibctl aron clock</code></td><td style="text-align: left"><code>AronService/GetClockReadiness</code></td><td style="text-align: left">Fail-closed <code>adjtimex(2)</code> clock-skew gate report</td></tr>
+<tr><td style="text-align: left"><code>ibctl aron mint-jwt --audience &lt;AUD&gt;... [--subject-cotis-id &lt;ID&gt;]</code></td><td style="text-align: left"><code>AronService/MintJwtSvid</code></td><td style="text-align: left">ES256 Factotum JWT-SVID (<code>subject-cotis-id</code> default <code>default</code>)</td></tr>
+<tr><td style="text-align: left"><code>ibctl cotis allocate --id &lt;ID&gt; --tier &lt;TIER&gt; --image &lt;IMG&gt; --cmd &lt;BIN&gt; [--env K=V]... [--mount SRC:DST[:ro|:rw[:dax]]]... [--disk-cache-mode &lt;M&gt;] [--workload-spiffe-id &lt;URI&gt;] [--trusted] [--io-uring] [--memory-mb &lt;N&gt;] [--cpu-quota-micros &lt;N&gt;] [--cpu-period-micros &lt;N&gt;] [--pids-max &lt;N&gt;] [--io-weight &lt;N&gt;] [-- &lt;ARGS&gt;...]</code></td><td style="text-align: left"><code>CotisService/AllocateCotis</code></td><td style="text-align: left">Tiers: <code>oci</code>, <code>microvm-ephemeral</code>, <code>microvm-stateful</code>, <code>wasi</code>; cache modes: <code>unspecified</code>, <code>writeback</code>, <code>writethrough</code>, <code>direct-sync</code>; defaults: <code>32 MiB</code>, <code>100000/100000 µs</code>, <code>32</code> PIDs, I/O weight <code>100</code> (<code>10..=1000</code>)</td></tr>
+<tr><td style="text-align: left"><code>ibctl cotis {start,stop,freeze,thaw,free,get,list}</code></td><td style="text-align: left"><code>CotisService/*</code></td><td style="text-align: left"><code>stop --grace &lt;SECS&gt;</code> (default <code>2 s</code>)</td></tr>
+<tr><td style="text-align: left"><code>ibctl cotis snapshot --id &lt;ID&gt; --snapshot-id &lt;SID&gt;</code></td><td style="text-align: left"><code>CotisService/SnapshotCotis</code></td><td style="text-align: left">Snapshots MicroVM state (Phase 3 runtime)</td></tr>
+<tr><td style="text-align: left"><code>ibctl cotis restore --id &lt;ID&gt; --snapshot-id &lt;SID&gt; [--allow-dirty-disk-restore]</code></td><td style="text-align: left"><code>CotisService/RestoreCotis</code></td><td style="text-align: left">Dirty-disk guard defaults <code>false</code> per ADR-0006</td></tr>
+<tr><td style="text-align: left"><code>ibctl cotis hotplug --id &lt;ID&gt; [--memory-mb &lt;N&gt;] [--pids-max &lt;N&gt;] [--cpu-quota-micros &lt;N&gt;] [--cpu-period-micros &lt;N&gt;] [--io-weight &lt;N&gt;]</code></td><td style="text-align: left"><code>CotisService/HotplugResources</code></td><td style="text-align: left">Updates only provided limits</td></tr>
+<tr><td style="text-align: left"><code>ibctl cotis debug --target &lt;ID&gt; --image &lt;IMG&gt; --ttl &lt;1..=900&gt; [--ebpf-profile &lt;P&gt;...]</code></td><td style="text-align: left"><code>CotisService/AttachDebugCotis</code></td><td style="text-align: left">Ephemeral Debug Cotis auto-reaped after TTL expiry</td></tr>
+<tr><td style="text-align: left"><code>ibctl inspect processes [--cotis-id &lt;ID&gt;]</code></td><td style="text-align: left"><code>InspectService/ListProcesses</code></td><td style="text-align: left">PID, Cotis, RSS, open FDs from <code>/proc</code></td></tr>
+<tr><td style="text-align: left"><code>ibctl inspect cgroup --cotis-id &lt;ID&gt;</code></td><td style="text-align: left"><code>InspectService/GetCgroupStats</code></td><td style="text-align: left">Cgroup v2 CPU/memory/PID/OOM telemetry</td></tr>
+<tr><td style="text-align: left"><code>ibctl inspect kmsg [--tail &lt;N&gt;] [--follow]</code></td><td style="text-align: left"><code>InspectService/StreamKernelLogs</code></td><td style="text-align: left">Default <code>--tail 25</code>; <code>--follow</code> sets timeout floor <code>3600 s</code></td></tr>
+<tr><td style="text-align: left"><code>ibctl inspect lsm [--cotis-id &lt;ID&gt;] [--denied-only [true|false] | --all]</code></td><td style="text-align: left"><code>InspectService/StreamLsmEvents</code></td><td style="text-align: left">Default <code>--denied-only true</code>; conflicts with <code>--all</code></td></tr>
+<tr><td style="text-align: left"><code>ibctl inspect capture --target &lt;ID&gt; [--max-packets &lt;N&gt;] [--snaplen &lt;N&gt;]</code></td><td style="text-align: left"><code>InspectService/StartPacketCapture</code></td><td style="text-align: left">Defaults <code>100</code> packets, <code>256</code> bytes snaplen (Phase 3 eBPF capture)</td></tr>
+<tr><td style="text-align: left"><code>ibctl inspect bundle --out &lt;PATH&gt; [--cotis-id &lt;ID&gt;] [--no-sanitize]</code></td><td style="text-align: left"><code>InspectService/GenerateSupportBundle</code></td><td style="text-align: left">Writes <code>0600</code> redacted POSIX <code>ustar</code> <code>.tar</code> locally</td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<h2 id="2-oquenad--api-gateway-system-cotis"><a class="header" href="#2-oquenad--api-gateway-system-cotis">2. <code>oquenad</code> — API Gateway System Cotis</a></h2>
+<p>Compartmentalized API gateway enforcing mandatory TLS 1.3 PQ-mTLS (<code>aws-lc-rs</code>), single <code>spiffe://</code> SAN validation, Cedar default-deny PEP, and <code>tecus</code> transactional sagas (<code>#![forbid(unsafe_code)]</code>). Hot-reloads TLS certificates and private keys atomically on <strong><code>SIGHUP</code></strong> and shuts down gracefully on <strong><code>SIGTERM</code>/<code>SIGINT</code></strong>.</p>
+<h3 id="flags-cratesoquenadsrcclirs"><a class="header" href="#flags-cratesoquenadsrcclirs">Flags (<code>crates/oquenad/src/cli.rs</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--uds &lt;PATH&gt;</code></td><td style="text-align: left"><em>(none; <code>--uds</code> or <code>--listen</code> required)</em></td><td style="text-align: left">Unix Domain Socket path for local System/Workload Cotis access</td></tr>
+<tr><td style="text-align: left"><code>--listen &lt;ADDR&gt;</code></td><td style="text-align: left"><em>(none)</em></td><td style="text-align: left">TCP bind address for remote mTLS administration (e.g. <code>0.0.0.0:7443</code>)</td></tr>
+<tr><td style="text-align: left"><code>--ca-cert &lt;PATH&gt;</code></td><td style="text-align: left"><em>(required)</em></td><td style="text-align: left">PEM-encoded SPIFFE trust bundle CA certificate(s)</td></tr>
+<tr><td style="text-align: left"><code>--server-cert &lt;PATH&gt;</code></td><td style="text-align: left"><em>(required)</em></td><td style="text-align: left">PEM-encoded server X.509-SVID certificate chain</td></tr>
+<tr><td style="text-align: left"><code>--server-key &lt;PATH&gt;</code></td><td style="text-align: left"><em>(required)</em></td><td style="text-align: left">PEM-encoded server X.509-SVID private key</td></tr>
+<tr><td style="text-align: left"><code>--trust-domain &lt;NAME&gt;</code></td><td style="text-align: left"><code>ibitus.internal</code></td><td style="text-align: left">Sovereign node SPIFFE trust domain</td></tr>
+<tr><td style="text-align: left"><code>--node-id &lt;ID&gt;</code></td><td style="text-align: left"><code>ibitus-node-01</code></td><td style="text-align: left">Sovereign node identifier</td></tr>
+<tr><td style="text-align: left"><code>--wal-path &lt;PATH&gt;</code></td><td style="text-align: left"><code>/var/lib/ibitus/tecus/oquenad.jsonl</code></td><td style="text-align: left">Persistent <code>tecus</code> JSONL WAL file path</td></tr>
+<tr><td style="text-align: left"><code>--pisasud-uds &lt;PATH&gt;</code></td><td style="text-align: left"><em>(none; local fallback when unset)</em></td><td style="text-align: left">Optional <code>pisasud</code> UDS routing <code>PisasuService</code> &amp; <code>StorageService</code></td></tr>
+<tr><td style="text-align: left"><code>--pisand-uds &lt;PATH&gt;</code></td><td style="text-align: left"><em>(none)</em></td><td style="text-align: left">Optional <code>pisand</code> UDS routing <code>PisanService</code></td></tr>
+<tr><td style="text-align: left"><code>--arond-uds &lt;PATH&gt;</code></td><td style="text-align: left"><em>(none)</em></td><td style="text-align: left">Optional <code>arond</code> UDS routing <code>AronService</code> &amp; clock readiness checks</td></tr>
+<tr><td style="text-align: left"><code>--ocad-uds &lt;PATH&gt;</code></td><td style="text-align: left"><em>(none)</em></td><td style="text-align: left">Optional <code>ocad</code> UDS routing <code>CotisService</code></td></tr>
+<tr><td style="text-align: left"><code>--maiand-uds &lt;PATH&gt;</code></td><td style="text-align: left"><em>(none)</em></td><td style="text-align: left">Optional <code>maiand</code> UDS routing <code>InspectService</code></td></tr>
+<tr><td style="text-align: left"><code>--audit-log &lt;PATH&gt;</code></td><td style="text-align: left"><em>(none)</em></td><td style="text-align: left">Optional 4 MiB rotating JSONL audit log recording Cedar denials for <code>maiand</code></td></tr>
+<tr><td style="text-align: left"><code>--power-request-path &lt;PATH&gt;</code></td><td style="text-align: left"><code>/run/ibitus/power.request</code></td><td style="text-align: left">Signal file polled by <code>ipisd</code> (PID 1) for controlled host reboot/poweroff</td></tr>
+<tr><td style="text-align: left"><code>--allow-host-reboot</code></td><td style="text-align: left"><code>false</code></td><td style="text-align: left">Enables <code>NodeService/Reboot</code> &amp; <code>Shutdown</code> writing <code>power_request_path</code></td></tr>
+<tr><td style="text-align: left"><code>--require-pq</code></td><td style="text-align: left"><code>false</code></td><td style="text-align: left">Restricts TLS 1.3 key exchange strictly to hybrid ML-KEM groups (<code>X25519MLKEM768</code>, <code>SECP256R1MLKEM768</code>)</td></tr>
+<tr><td style="text-align: left"><code>--socket-mode &lt;MODE&gt;</code></td><td style="text-align: left"><code>0600</code></td><td style="text-align: left">Hardened UDS permissions (<code>0600</code> -&gt; parent <code>0700</code>, or <code>0660</code> -&gt; parent <code>0750</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="rpc-routing-matrix"><a class="header" href="#rpc-routing-matrix">RPC Routing Matrix</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Service</th><th style="text-align: left">Status</th><th style="text-align: left">Notes</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>NodeService</code></td><td style="text-align: left"><strong>Implemented (Dogfood MVP)</strong></td><td style="text-align: left">Probes live <code>/proc/sys/kernel/osrelease</code>, <code>/dev/tpmrm0</code>, EFI <code>SecureBoot</code>, <code>/proc/self/mountinfo</code> + <code>/sys/block/dm-*</code>, <code>/proc/1/status</code> (<code>VmRSS</code>), live <code>arond</code> clock check, and <code>/sys/fs/cgroup/system/&lt;name&gt;/cgroup.procs</code> PIDs; writes <code>power_request_path</code> when <code>--allow-host-reboot</code> is set.</td></tr>
+<tr><td style="text-align: left"><code>PisasuService</code></td><td style="text-align: left"><strong>Implemented (Dogfood MVP)</strong></td><td style="text-align: left">Routes to <code>--pisasud-uds</code> when set; falls back locally in minimal PoC-1 mode. Remote TUF &amp; UEFI 3-fail counter remain Phases 1–2.</td></tr>
+<tr><td style="text-align: left"><code>StorageService</code>, <code>PisanService</code>, <code>AronService</code>, <code>CotisService</code>, <code>InspectService</code></td><td style="text-align: left"><strong>Routed to System Cotes</strong></td><td style="text-align: left">Evaluated by Cedar PEP first, then forwarded over <code>ibitus-cotis-rt</code> UDS (returns <code>Code::Unavailable</code> if optional socket flag is unset).</td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<h2 id="3-ipisd--minimalist-synchronous-pid-1-supervisor"><a class="header" href="#3-ipisd--minimalist-synchronous-pid-1-supervisor">3. <code>ipisd</code> — Minimalist Synchronous PID 1 Supervisor</a></h2>
+<p>Runs synchronously on <code>rustix</code> (<code>#![deny(unsafe_code)]</code>) with <strong>zero async runtimes, TLS libraries, or Protobuf parsers</strong> and a bounded 256-event ring buffer (<code>MAX_EVENTS = 256</code>).</p>
+<h3 id="flags-cratesipisdsrcclirs"><a class="header" href="#flags-cratesipisdsrcclirs">Flags (<code>crates/ipisd/src/cli.rs</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--manifest &lt;PATH&gt;</code></td><td style="text-align: left"><code>/etc/ibitus/system-cotes.toml</code></td><td style="text-align: left">TOML <code>SystemManifest</code> defining supervised System Cotes</td></tr>
+<tr><td style="text-align: left"><code>--state-device &lt;DEV&gt;</code></td><td style="text-align: left"><code>/dev/vda6</code></td><td style="text-align: left">Block device mounted read-write as <code>ext4</code> (<code>NOSUID|NODEV</code>) on <code>/var/lib/ibitus</code> (<code>tmpfs</code> fallback if absent)</td></tr>
+<tr><td style="text-align: left"><code>--dry-run</code>, <code>--validate-manifest</code></td><td style="text-align: left"><code>false</code></td><td style="text-align: left">Validates zero-shell paths, caps, and limits, then exits without requiring PID 1</td></tr>
+<tr><td style="text-align: left"><code>--cotis-exec [--uid &lt;N&gt;] [--gid &lt;N&gt;] [--sup-gid &lt;N&gt;]... [--cap &lt;NAME&gt;]... -- &lt;EXEC&gt; [ARGS...]</code></td><td style="text-align: left"><em>(internal submode)</em></td><td style="text-align: left">Drops bounding/ambient caps against the 11-cap allowlist, transitions UID/GID/groups with <code>PR_SET_KEEPCAPS</code>, sets <code>PR_SET_NO_NEW_PRIVS</code>, and <code>exec</code>s the System Cotis</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="system-cotestoml-schema-schema_version--1"><a class="header" href="#system-cotestoml-schema-schema_version--1"><code>system-cotes.toml</code> Schema (<code>schema_version = 1</code>)</a></h3>
+<p>Each <code>[[cotes]]</code> table in <code>crates/ipisd/src/manifest.rs</code> accepts:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Field</th><th style="text-align: left">Type</th><th style="text-align: left">Required / Default</th><th style="text-align: left">Constraints</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>name</code></td><td style="text-align: left"><code>String</code></td><td style="text-align: left">required</td><td style="text-align: left">Unique non-empty compartment identifier</td></tr>
+<tr><td style="text-align: left"><code>exec_path</code></td><td style="text-align: left"><code>String</code></td><td style="text-align: left">required</td><td style="text-align: left">Absolute path; rejects <code>..</code>, forbidden shells (<code>/bin/sh</code>, <code>bash</code>, <code>ash</code>, <code>dash</code>, <code>sshd</code>, <code>ssh</code>, <code>sudo</code>, <code>su</code>), and forbidden basenames (<code>zsh</code>, <code>ksh</code>, <code>csh</code>, <code>tcsh</code>, <code>fish</code>, <code>busybox</code>, <code>toybox</code>, <code>env</code>, <code>doas</code>, <code>python</code>, <code>python3</code>, <code>perl</code>, <code>ruby</code>, <code>nc</code>, <code>ncat</code>, <code>socat</code>)</td></tr>
+<tr><td style="text-align: left"><code>args</code></td><td style="text-align: left"><code>Vec&lt;String&gt;</code></td><td style="text-align: left"><code>[]</code></td><td style="text-align: left">Static command-line arguments</td></tr>
+<tr><td style="text-align: left"><code>memory_max_bytes</code></td><td style="text-align: left"><code>u64</code></td><td style="text-align: left">required</td><td style="text-align: left">Strictly positive cgroup v2 <code>memory.max</code> cap</td></tr>
+<tr><td style="text-align: left"><code>pids_max</code></td><td style="text-align: left"><code>u32</code></td><td style="text-align: left">required</td><td style="text-align: left">Strictly positive cgroup v2 <code>pids.max</code> cap</td></tr>
+<tr><td style="text-align: left"><code>restart_on_failure</code></td><td style="text-align: left"><code>bool</code></td><td style="text-align: left"><code>true</code></td><td style="text-align: left">Auto-restart with capped exponential backoff (<code>50 ms * 2^(n-1)</code>, max <code>5,000 ms</code>)</td></tr>
+<tr><td style="text-align: left"><code>uid</code>, <code>gid</code></td><td style="text-align: left"><code>Option&lt;u32&gt;</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Optional non-root UID/GID applied via <code>--cotis-exec</code></td></tr>
+<tr><td style="text-align: left"><code>supplementary_gids</code></td><td style="text-align: left"><code>Vec&lt;u32&gt;</code></td><td style="text-align: left"><code>[]</code></td><td style="text-align: left">Optional supplementary GIDs for group-scoped UDS IPC</td></tr>
+<tr><td style="text-align: left"><code>capabilities</code></td><td style="text-align: left"><code>Vec&lt;String&gt;</code></td><td style="text-align: left"><code>[]</code></td><td style="text-align: left">Must be a subset of the 11 allowlisted caps: <code>CAP_NET_ADMIN</code>, <code>CAP_NET_BIND_SERVICE</code>, <code>CAP_SYS_ADMIN</code>, <code>CAP_DAC_READ_SEARCH</code>, <code>CAP_SYSLOG</code>, <code>CAP_KILL</code>, <code>CAP_SETUID</code>, <code>CAP_SETGID</code>, <code>CAP_SETPCAP</code>, <code>CAP_CHOWN</code>, <code>CAP_FOWNER</code></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="early-boot--supervision-sequence-cratesipisdsrcbootstraprs"><a class="header" href="#early-boot--supervision-sequence-cratesipisdsrcbootstraprs">Early Boot &amp; Supervision Sequence (<code>crates/ipisd/src/bootstrap.rs</code>)</a></h3>
+<ol>
+<li>Refuses normal supervision when <code>is_pid_one()</code> is <code>false</code> (unless <code>--dry-run</code> is passed).</li>
+<li>Mounts <code>/proc</code> (<code>hidepid=invisible</code>), <code>/sys</code>, <code>/sys/fs/cgroup</code> (<code>nsdelegate</code>), <code>/run</code>, and <code>/etc</code> (<code>tmpfs</code>), plus read-only <code>/sys/firmware/efi/efivars</code> (<code>efivarfs</code>) when present, and mounts <code>/var/lib/ibitus</code> (<code>ext4</code> on <code>--state-device</code> or <code>tmpfs</code> fallback).</li>
+<li>Applies 7 KSPP sysctls: <code>kernel.io_uring_disabled = 2</code>, <code>kernel.kptr_restrict = 2</code>, <code>kernel.dmesg_restrict = 1</code>, <code>kernel.unprivileged_bpf_disabled = 1</code>, <code>fs.protected_hardlinks = 1</code>, <code>fs.protected_symlinks = 1</code>, and <code>kernel.sysrq = 0</code> (<code>optional_when_absent: true</code> when <code>CONFIG_MAGIC_SYSRQ</code> is compiled out).</li>
+<li>Moves PID 1 into <code>/sys/fs/cgroup/init.scope</code> (exempting kernel threads reporting <code>Kthread: 1</code>), initializes <code>/sys/fs/cgroup/workloads</code>, and delegates <code>+cpu +memory +io +pids</code>.</li>
+<li>Starts all System Cotes and polls <code>/run/ibitus/power.request</code> every <code>50 ms</code> for graceful <code>SIGTERM</code> shutdown, state unmount, and <code>reboot(2)</code>.</li>
+</ol>
+<hr>
+<h2 id="4-backend-system-cotes-forbidunsafe_code"><a class="header" href="#4-backend-system-cotes-forbidunsafe_code">4. Backend System Cotes (<code>#![forbid(unsafe_code)]</code>)</a></h2>
+<p>All five backend daemons share <code>ibitus-cotis-rt</code> hardened UDS binding and <code>SO_PEERCRED</code> peer authorization (<code>--allowed-peer-uid</code> defaults to the daemon’s own effective UID when omitted; <code>--socket-mode</code> accepts only <code>0600</code> or <code>0660</code>).</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/tecus-saga-and-zero-ssh-debug.svg" alt="IbitusOS Durable tecus Saga Recovery and Zero-SSH Diagnostics Pipeline"><span class="img-wrapper"><img src="../assets/tecus-saga-and-zero-ssh-debug.svg" alt="IbitusOS Durable tecus Saga Recovery and Zero-SSH Diagnostics Pipeline"></span></label></p>
+<h3 id="arond--factotum-identity--tpm-20-custody-cratesarondsrcserverrs"><a class="header" href="#arond--factotum-identity--tpm-20-custody-cratesarondsrcserverrs"><code>arond</code> — Factotum Identity &amp; TPM 2.0 Custody (<code>crates/arond/src/server.rs</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--uds &lt;PATH&gt;</code></td><td style="text-align: left"><code>/run/ibitus/arond.sock</code></td><td style="text-align: left">UDS path exposed to <code>oquenad</code></td></tr>
+<tr><td style="text-align: left"><code>--tpmrm &lt;PATH&gt;</code></td><td style="text-align: left"><code>/dev/tpmrm0</code></td><td style="text-align: left">Linux TPM 2.0 resource manager device node</td></tr>
+<tr><td style="text-align: left"><code>--ca-cert &lt;PATH&gt;</code></td><td style="text-align: left"><code>/usr/lib/ibitus/certs/ca.pem</code></td><td style="text-align: left">PEM-encoded SPIFFE trust bundle CA certificate(s)</td></tr>
+<tr><td style="text-align: left"><code>--svid-cert &lt;PATH&gt;</code></td><td style="text-align: left"><em>(none)</em></td><td style="text-align: left">Optional PEM certificate used to report real active X.509-SVID <code>notAfter</code></td></tr>
+<tr><td style="text-align: left"><code>--state-dir &lt;PATH&gt;</code></td><td style="text-align: left"><code>/var/lib/ibitus</code></td><td style="text-align: left">Persistent directory storing TPM-sealed Factotum key envelope</td></tr>
+<tr><td style="text-align: left"><code>--trust-domain &lt;NAME&gt;</code></td><td style="text-align: left"><code>ibitus.internal</code></td><td style="text-align: left">Node SPIFFE trust domain</td></tr>
+<tr><td style="text-align: left"><code>--node-id &lt;ID&gt;</code></td><td style="text-align: left"><code>ibitus-node-01</code></td><td style="text-align: left">Sovereign node identifier</td></tr>
+<tr><td style="text-align: left"><code>--spire-endpoint &lt;URL&gt;</code></td><td style="text-align: left"><code>[]</code> <em>(repeatable)</em></td><td style="text-align: left">Optional Bottom Turtle SPIRE endpoint(s) (Phase 2)</td></tr>
+<tr><td style="text-align: left"><code>--simulated-skew-micros &lt;I64&gt;</code></td><td style="text-align: left"><code>0</code></td><td style="text-align: left">Simulated clock offset in µs for PoC-2 clock-skew testing</td></tr>
+<tr><td style="text-align: left"><code>--allow-unsynced-rtc</code></td><td style="text-align: left"><code>false</code></td><td style="text-align: left">Opt-in pre-<code>ntpd-rs</code> / offline VM flag allowing valid RTC (<code>&gt;= 2024-01-01</code>) when <code>adjtimex(2)</code> reports <code>STA_UNSYNC</code></td></tr>
+<tr><td style="text-align: left"><code>--allowed-peer-uid &lt;UID&gt;</code></td><td style="text-align: left"><em>(current UID)</em></td><td style="text-align: left">Repeatable <code>SO_PEERCRED</code> UID allowlist permitted to connect</td></tr>
+<tr><td style="text-align: left"><code>--gateway-peer-uid &lt;UID&gt;</code></td><td style="text-align: left"><code>[]</code> <em>(repeatable)</em></td><td style="text-align: left">UDS UID(s) attested as <code>oquenad</code> authorized to mint delegated JWT-SVIDs</td></tr>
+<tr><td style="text-align: left"><code>--socket-mode &lt;MODE&gt;</code></td><td style="text-align: left"><code>0600</code></td><td style="text-align: left">Hardened UDS mode (<code>0600</code> or <code>0660</code>)</td></tr>
+<tr><td style="text-align: left"><code>--jwks-listen &lt;ADDR&gt;</code></td><td style="text-align: left"><em>(none)</em></td><td style="text-align: left">Optional read-only HTTP address serving <code>GET /.well-known/jwks.json</code></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="pisasud--ab-updates--persistent-storage-cratespisasudsrcserverrs"><a class="header" href="#pisasud--ab-updates--persistent-storage-cratespisasudsrcserverrs"><code>pisasud</code> — A/B Updates &amp; Persistent Storage (<code>crates/pisasud/src/server.rs</code>)</a></h3>
+<p>Persists <code>pisasu/slots.json</code> and writes durable WAL events to <code>&lt;state-dir&gt;/tecus/pisasud.jsonl</code>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--uds &lt;PATH&gt;</code></td><td style="text-align: left"><code>/run/ibitus/pisasud.sock</code></td><td style="text-align: left">UDS path exposed to <code>oquenad</code></td></tr>
+<tr><td style="text-align: left"><code>--state-dir &lt;PATH&gt;</code></td><td style="text-align: left"><code>/var/lib/ibitus</code></td><td style="text-align: left">Persistent node state root directory</td></tr>
+<tr><td style="text-align: left"><code>--os-version &lt;STR&gt;</code></td><td style="text-align: left"><code>CARGO_PKG_VERSION</code></td><td style="text-align: left">Immutable OS release string reported for the active slot</td></tr>
+<tr><td style="text-align: left"><code>--verity-root-hash &lt;HEX&gt;</code></td><td style="text-align: left"><code>live-dm-verity</code></td><td style="text-align: left">Active rootfs <code>dm-verity</code> root hash recorded for Slot A</td></tr>
+<tr><td style="text-align: left"><code>--allowed-peer-uid &lt;UID&gt;</code></td><td style="text-align: left"><em>(current UID)</em></td><td style="text-align: left">Repeatable <code>SO_PEERCRED</code> UID allowlist</td></tr>
+<tr><td style="text-align: left"><code>--socket-mode &lt;MODE&gt;</code></td><td style="text-align: left"><code>0600</code></td><td style="text-align: left">Hardened UDS mode (<code>0600</code> or <code>0660</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="pisand--networking--wireguard-control-cratespisandsrcserverrs"><a class="header" href="#pisand--networking--wireguard-control-cratespisandsrcserverrs"><code>pisand</code> — Networking &amp; WireGuard Control (<code>crates/pisand/src/server.rs</code>)</a></h3>
+<p>Speaks <code>NETLINK_ROUTE</code> via safe <code>rustix::net</code>, reads <code>/sys/class/net</code> &amp; <code>/proc/net/dev</code>, and persists WireGuard peer configs.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--uds &lt;PATH&gt;</code></td><td style="text-align: left"><code>/run/ibitus/pisand.sock</code></td><td style="text-align: left">UDS path exposed to <code>oquenad</code></td></tr>
+<tr><td style="text-align: left"><code>--state-dir &lt;PATH&gt;</code></td><td style="text-align: left"><code>/var/lib/ibitus</code></td><td style="text-align: left">Persistent state directory storing WireGuard peer records</td></tr>
+<tr><td style="text-align: left"><code>--allowed-peer-uid &lt;UID&gt;</code></td><td style="text-align: left"><em>(current UID)</em></td><td style="text-align: left">Repeatable <code>SO_PEERCRED</code> UID allowlist</td></tr>
+<tr><td style="text-align: left"><code>--socket-mode &lt;MODE&gt;</code></td><td style="text-align: left"><code>0600</code></td><td style="text-align: left">Hardened UDS mode (<code>0600</code> or <code>0660</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="ocad--ibitus-cotis-probe--multi-tier-cotis-runtime-cratesocadsrcserverrs"><a class="header" href="#ocad--ibitus-cotis-probe--multi-tier-cotis-runtime-cratesocadsrcserverrs"><code>ocad</code> (+ <code>ibitus-cotis-probe</code>) — Multi-Tier Cotis Runtime (<code>crates/ocad/src/server.rs</code>)</a></h3>
+<p>Writes saga state to <code>&lt;state-dir&gt;/tecus/ocad.jsonl</code>. Also provides two internal self-re-exec trampoline entrypoints (<code>ocad --cotis-trampoline --config-stdin</code> and <code>ocad --cotis-trampoline-stage2 --config-stdin</code>) accepting a validated JSON <code>TrampolineConfig</code> (<code>&lt;= 64 KiB</code>) over <code>stdin</code> with an empty pre-isolation environment, enforcing 6 Linux namespaces (plus optional <code>CLONE_NEWUSER</code>), <code>pivot_root</code>, allowlisted bind mounts, non-zero UID/GID, capability drop, <code>PR_SET_NO_NEW_PRIVS</code>, and a <strong>40-syscall <code>seccompiler</code> BPF <code>EPERM</code> deny filter</strong>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--uds &lt;PATH&gt;</code></td><td style="text-align: left"><code>/run/ibitus/ocad.sock</code></td><td style="text-align: left">UDS path exposed to <code>oquenad</code></td></tr>
+<tr><td style="text-align: left"><code>--state-dir &lt;PATH&gt;</code></td><td style="text-align: left"><code>/var/lib/ibitus</code></td><td style="text-align: left">Persistent node state directory for Cotis records &amp; logs</td></tr>
+<tr><td style="text-align: left"><code>--cgroup-root &lt;PATH&gt;</code></td><td style="text-align: left"><code>/sys/fs/cgroup</code></td><td style="text-align: left">Cgroup v2 filesystem root</td></tr>
+<tr><td style="text-align: left"><code>--audit-log &lt;PATH&gt;</code></td><td style="text-align: left"><code>/run/ibitus/audit-events.jsonl</code></td><td style="text-align: left">Bounded rotating JSONL audit log read by <code>maiand::StreamLsmEvents</code></td></tr>
+<tr><td style="text-align: left"><code>--isolate-namespaces</code></td><td style="text-align: left"><code>true</code></td><td style="text-align: left">Enables Linux namespace unsharing + <code>pivot_root</code> inside the Tier 1 trampoline</td></tr>
+<tr><td style="text-align: left"><code>--allowed-peer-uid &lt;UID&gt;</code></td><td style="text-align: left"><em>(current UID)</em></td><td style="text-align: left">Repeatable <code>SO_PEERCRED</code> UID allowlist</td></tr>
+<tr><td style="text-align: left"><code>--socket-mode &lt;MODE&gt;</code></td><td style="text-align: left"><code>0600</code></td><td style="text-align: left">Hardened UDS mode (<code>0600</code> or <code>0660</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="maiand--zero-ssh-observability-cratesmaiandsrcserverrs"><a class="header" href="#maiand--zero-ssh-observability-cratesmaiandsrcserverrs"><code>maiand</code> — Zero-SSH Observability (<code>crates/maiand/src/server.rs</code>)</a></h3>
+<p>Serves <code>/proc</code>, cgroup v2 stats, non-blocking <code>/dev/kmsg</code>, Cedar/LSM JSONL events, and redacted POSIX <code>ustar</code> <code>.tar</code> bundles (<code>32 KiB</code> gRPC chunks, <code>32 MiB</code> archive cap).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--uds &lt;PATH&gt;</code></td><td style="text-align: left"><code>/run/ibitus/maiand.sock</code></td><td style="text-align: left">UDS path exposed to <code>oquenad</code></td></tr>
+<tr><td style="text-align: left"><code>--audit-log &lt;PATH&gt;</code></td><td style="text-align: left"><code>/run/ibitus/audit-events.jsonl</code></td><td style="text-align: left">Shared audit JSONL log written by <code>oquenad</code> and <code>ocad</code></td></tr>
+<tr><td style="text-align: left"><code>--kmsg-path &lt;PATH&gt;</code></td><td style="text-align: left"><code>/dev/kmsg</code></td><td style="text-align: left">Kernel ring buffer device path</td></tr>
+<tr><td style="text-align: left"><code>--allowed-peer-uid &lt;UID&gt;</code></td><td style="text-align: left"><em>(current UID)</em></td><td style="text-align: left">Repeatable <code>SO_PEERCRED</code> UID allowlist</td></tr>
+<tr><td style="text-align: left"><code>--socket-mode &lt;MODE&gt;</code></td><td style="text-align: left"><code>0600</code></td><td style="text-align: left">Hardened UDS mode (<code>0600</code> or <code>0660</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<h2 id="5-shared-internal-libraries-ibitus-cotis-rt--tecus"><a class="header" href="#5-shared-internal-libraries-ibitus-cotis-rt--tecus">5. Shared Internal Libraries (<code>ibitus-cotis-rt</code> &amp; <code>tecus</code>)</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Library Crate</th><th style="text-align: left">Key Constants &amp; Invariants</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong><code>ibitus-cotis-rt</code></strong> (<code>#![forbid(unsafe_code)]</code>)</td><td style="text-align: left"><code>parse_socket_mode</code>: allows only <code>0600</code> (dir <code>0700</code>) or <code>0660</code> (dir <code>0750</code>); <code>bind_secure_uds</code>: rejects symlinks and non-socket files; <code>PeerAuthPolicy</code>: kernel <code>SO_PEERCRED</code> UID + optional <code>/proc/&lt;pid&gt;/cgroup</code> substring allowlist; <code>DEFAULT_AUDIT_LOG_MAX_BYTES = 4 MiB</code> exclusive <code>flock(2)</code> JSONL rotation to <code>&lt;path&gt;.1</code>; graceful <code>SIGTERM</code>/<code>SIGINT</code> shutdown propagating <code>JoinError</code>.</td></tr>
+<tr><td style="text-align: left"><strong><code>tecus</code></strong> (<code>#![forbid(unsafe_code)]</code>)</td><td style="text-align: left"><code>SCHEMA_VERSION = 1</code> append-only JSONL WAL flushed via <code>File::sync_data()</code>; sortable ULID <code>SagaId</code>; state machine <code>Running</code> -&gt; <code>Completed</code> | <code>Compensating</code> -&gt; <code>Compensated</code> | <code>Failed</code>; <code>JsonlSagaStore::open</code> truncates trailing torn lines lacking <code>\n</code> and fails closed on mid-file corruption or unknown schema versions.</td></tr>
+</tbody>
+</table>
+</div>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../how-to/open-source-release-and-governance.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../reference/contracts-quatiara.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../how-to/open-source-release-and-governance.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../reference/contracts-quatiara.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../theme/ibitus-book-e9df829e.js?v=e9df829e9ee3"></script>
+
+
+
+    </div>
+    </body>
+</html>

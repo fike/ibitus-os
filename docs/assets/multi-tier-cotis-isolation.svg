@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 450" role="img" aria-labelledby="tiers-title tiers-desc">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="tiers-title">Fail-Closed Multi-Tier Cotis Routing and Isolation Boundaries</title>
+  <desc id="tiers-desc">How boasaba::TierMapper and ocad::policy fail-closed admit workloads across four isolation tiers: Tier 1 OCI Cotes (active Dogfood namespace trampoline, youki planned Phase 3), Tier 2A Firecracker MicroVMs, Tier 2B Cloud Hypervisor MicroVMs, and Tier 3 WASI 0.3 Capability Cotes, explicitly rejecting unknown runtime classes, untrusted Tier 1 requests, io_uring outside Tier 2, Unsafe MicroVM caches, and shells.</desc>
+  <style>
+    :root {
+      --bg: #f4f3ef;
+      --surface: #fcfbf8;
+      --surface-alt: #e8e6df;
+      --ink: #14181f;
+      --ink-muted: #3f4956;
+      --rule: #c8c6bd;
+      --rule-strong: #18202c;
+      --accent: #0d5c75;
+      --accent-tint: #dff1f7;
+      --signal: #a63a14;
+      --signal-tint: #f8e5dc;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0f14;
+        --surface: #141922;
+        --surface-alt: #1b2230;
+        --ink: #edf0f5;
+        --ink-muted: #9aa7b8;
+        --rule: #273142;
+        --rule-strong: #ced6e2;
+        --accent: #48c6e8;
+        --accent-tint: #0e2a36;
+        --signal: #f59669;
+        --signal-tint: #2e1912;
+      }
+    }
+    .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
+    .band { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .box { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .box-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.5; }
+    .box-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.5; }
+    .box-planned { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; stroke-dasharray: 5 3; }
+    .h1 { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 16px; font-weight: 700; fill: var(--ink); }
+    .h2 { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .h2-sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .label { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 600; fill: var(--ink); }
+    .sub { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 11px; fill: var(--ink-muted); }
+    .wire-accent { stroke: var(--accent); stroke-width: 1.6; fill: none; }
+    .wire-signal { stroke: var(--signal); stroke-width: 1.6; fill: none; }
+  </style>
+
+  <rect x="1" y="1" width="1078" height="448" class="canvas"/>
+
+  <!-- Header -->
+  <rect x="1" y="1" width="1078" height="44" class="band"/>
+  <text x="24" y="28" class="h1">Fail-Closed Multi-Tier Cotis Routing &amp; Isolation Boundaries</text>
+  <text x="1056" y="28" text-anchor="end" class="h2">BOASABA · QUATIARA · OCAD</text>
+
+  <!-- Left Band: Intake & Fail-Closed Guardrails -->
+  <rect x="24" y="62" width="340" height="366" class="band"/>
+  <text x="38" y="83" class="h2">1. FAIL-CLOSED ADMISSION GATE</text>
+
+  <rect x="38" y="98" width="312" height="62" class="box"/>
+  <text x="50" y="118" class="label">boasaba / ibctl Request</text>
+  <text x="50" y="135" class="sub">CRI RuntimeClass + mounts + limits</text>
+  <text x="50" y="150" class="sub">Sent as quatiara AllocateCotisRequest</text>
+
+  <path d="M194 160v20" class="wire-accent"/>
+  <polygon points="194,180 189,172 199,172" fill="var(--accent)"/>
+
+  <rect x="38" y="180" width="312" height="76" class="box-accent"/>
+  <text x="50" y="200" class="label">TierMapper + ocad::policy</text>
+  <text x="50" y="217" class="sub">Validates CotisId, positive mem &amp; pids,</text>
+  <text x="50" y="233" class="sub">trust/io_uring compatibility, DAX RO only,</text>
+  <text x="50" y="248" class="sub">and DiskCacheMode &gt;= Writeback (ADR-0006)</text>
+
+  <path d="M194 256v22" class="wire-signal"/>
+  <polygon points="194,278 189,270 199,270" fill="var(--signal)"/>
+
+  <rect x="38" y="278" width="312" height="136" class="box-signal"/>
+  <text x="50" y="299" class="label">Fail-Closed Reject (Never Downgrades)</text>
+  <text x="50" y="319" class="sub">• Unknown RuntimeClass -&gt; InvalidArgument</text>
+  <text x="50" y="337" class="sub">• trusted=false in Tier 1 OCI -&gt; Reject</text>
+  <text x="50" y="355" class="sub">• io_uring=true in Tier 1 or Tier 3 -&gt; Reject</text>
+  <text x="50" y="373" class="sub">• cache=Unsafe in Tier 2 MicroVM -&gt; Reject</text>
+  <text x="50" y="391" class="sub">• Shells (/bin/sh, sshd, sudo), .. -&gt; Reject</text>
+
+  <!-- Wire from Gate to Right Tier Band -->
+  <path d="M350 218h38" class="wire-accent"/>
+  <polygon points="388,218 380,213 380,223" fill="var(--accent)"/>
+
+  <!-- Right Band: 4 Execution Tiers -->
+  <rect x="388" y="62" width="668" height="366" class="band"/>
+  <text x="404" y="83" class="h2">2. UNIFORM COTIS EXECUTION TIERS (SOLID = DOGFOOD ACTIVE · DASHED = PHASE 3)</text>
+
+  <!-- Tier 1 -->
+  <rect x="404" y="98" width="310" height="152" class="box-accent"/>
+  <text x="416" y="120" class="label">Tier 1 · OCI Cotis (Active)</text>
+  <text x="416" y="140" class="sub">Trust: Trusted first-party workloads only</text>
+  <text x="416" y="158" class="sub">Boundary: 2-stage trampoline (6 NS + pivot_root)</text>
+  <text x="416" y="176" class="sub">+ seccomp-BPF (40 syscalls) + cgroup v2; youki Ph. 3</text>
+  <text x="416" y="194" class="sub">Kernel: Shared host kernel (0 io_uring)</text>
+  <text x="416" y="212" class="sub">Strength: Lowest host CPU cost (0.79 ms/tx)</text>
+  <text x="416" y="236" class="sub">Verified: ibitus-cotis-probe in QEMU E2E</text>
+
+  <!-- Tier 2A -->
+  <rect x="730" y="98" width="310" height="152" class="box-planned"/>
+  <text x="742" y="120" class="label">Tier 2A · Firecracker (Ph. 3)</text>
+  <text x="742" y="140" class="sub">Trust: Untrusted code, CI, AI sandboxes</text>
+  <text x="742" y="158" class="sub">Boundary: KVM guest kernel + jailer (~5 MiB)</text>
+  <text x="742" y="176" class="sub">Storage: Mandatory Writeback+ cache floor</text>
+  <text x="742" y="194" class="sub">io_uring: Allowed safely inside guest VM</text>
+  <text x="742" y="212" class="sub">Snapshot: Requires guest clock resync</text>
+  <text x="742" y="236" class="sub">Targets: &lt;100 ms restore / ~125 ms cold boot</text>
+
+  <!-- Tier 2B -->
+  <rect x="404" y="264" width="310" height="150" class="box-planned"/>
+  <text x="416" y="286" class="label">Tier 2B · Cloud Hypervisor (Ph. 3)</text>
+  <text x="416" y="306" class="sub">Trust: Stateful multi-tenant DBs &amp; SLAs</text>
+  <text x="416" y="324" class="sub">Boundary: KVM guest + PCI / VFIO GPU passthru</text>
+  <text x="416" y="342" class="sub">Files: virtio-fs DAX (zero 9P lockstep tax)</text>
+  <text x="416" y="360" class="sub">Scaling: Live vCPU / memory hotplug</text>
+  <text x="416" y="378" class="sub">Targets: p99 &lt; 25 ms under host contention</text>
+  <text x="416" y="400" class="sub">io_uring: Isolated inside guest kernel</text>
+
+  <!-- Tier 3 -->
+  <rect x="730" y="264" width="310" height="150" class="box-planned"/>
+  <text x="742" y="286" class="label">Tier 3 · WASI 0.3 Cotis (Ph. 3)</text>
+  <text x="742" y="306" class="sub">Trust: Least-privilege plugins &amp; tasks</text>
+  <text x="742" y="324" class="sub">Boundary: Wasmtime 46+ Component Model</text>
+  <text x="742" y="342" class="sub">WIT World: ibitus:cotis@0.1.0 typed handles</text>
+  <text x="742" y="360" class="sub">Authority: Zero ambient FS · no fork/exec</text>
+  <text x="742" y="378" class="sub">Optional static Unikraft on Tier 2A VMM</text>
+  <text x="742" y="400" class="sub">Strict async/stream/future ABI boundary</text>
+</svg>
