@@ -1,21 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 //! gRPC `CotisService` implementation enforcing multi-tier isolation, cgroup v2 controls, and ADR-0006.
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use quatiara::v0::cotis_service_server::CotisService;
 use quatiara::v0::{
     AllocateCotisRequest, AllocateCotisResponse, AttachDebugCotisRequest, AttachDebugCotisResponse,
-    CotisState, CotisTier, FreeCotisRequest, FreeCotisResponse, FreezeCotisRequest,
-    FreezeCotisResponse, GetCotisRequest, GetCotisResponse, HotplugResourcesRequest,
-    HotplugResourcesResponse, ListCotesRequest, ListCotesResponse, ResourceLimits,
-    RestoreCotisRequest, RestoreCotisResponse, SnapshotCotisRequest, SnapshotCotisResponse,
-    StartCotisRequest, StartCotisResponse, StopCotisRequest, StopCotisResponse, ThawCotisRequest,
-    ThawCotisResponse,
+    CotisState, CotisTier, DebugSessionInput, DebugSessionOutput, FreeCotisRequest,
+    FreeCotisResponse, FreezeCotisRequest, FreezeCotisResponse, GetCotisRequest, GetCotisResponse,
+    HotplugResourcesRequest, HotplugResourcesResponse, ListCotesRequest, ListCotesResponse,
+    ResourceLimits, RestoreCotisRequest, RestoreCotisResponse, SnapshotCotisRequest,
+    SnapshotCotisResponse, StartCotisRequest, StartCotisResponse, StopCotisRequest,
+    StopCotisResponse, ThawCotisRequest, ThawCotisResponse,
 };
 use tecus::SagaStep;
-use tonic::{Request, Response, Status};
+use tokio_stream::Stream;
+use tonic::{Request, Response, Status, Streaming};
 
 use ibitus_cotis_rt::now_unix_ms as current_unix_ms;
 
@@ -68,8 +70,12 @@ fn ensure_not_transitioning(entry: &ManagedWorkload, cotis_id: &str) -> Result<(
     Ok(())
 }
 
+type DebugSessionStream =
+    Pin<Box<dyn Stream<Item = Result<DebugSessionOutput, Status>> + Send + 'static>>;
+
 #[tonic::async_trait]
 impl CotisService for OcadServiceImpl {
+    type OpenDebugSessionStream = DebugSessionStream;
     async fn allocate_cotis(
         &self,
         request: Request<AllocateCotisRequest>,
@@ -685,5 +691,14 @@ impl CotisService for OcadServiceImpl {
             debug_cotis_id: debug_id,
             expires_unix_ms,
         }))
+    }
+
+    async fn open_debug_session(
+        &self,
+        _request: Request<Streaming<DebugSessionInput>>,
+    ) -> Result<Response<Self::OpenDebugSessionStream>, Status> {
+        Err(Status::unimplemented(
+            "OpenDebugSession is not yet implemented",
+        ))
     }
 }

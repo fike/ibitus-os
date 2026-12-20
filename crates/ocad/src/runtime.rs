@@ -198,6 +198,7 @@ impl PersistedCotisMeta {
                 trust_domain: s.trust_domain,
                 path: s.path,
             }),
+            trust_attestation: Vec::new(),
         };
         ManagedWorkload {
             spec,

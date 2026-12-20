@@ -9,9 +9,12 @@ use std::time::Duration;
 use ibitus_cotis_rt::{PeerAuthPolicy, PeerCredentials};
 use quatiara::v0::inspect_service_server::InspectService;
 use quatiara::v0::{
-    BundleChunk, GenerateSupportBundleRequest, GetCgroupStatsRequest, GetCgroupStatsResponse,
-    ListProcessesRequest, ListProcessesResponse, LogEntry, LsmEvent, PacketFrame,
-    StartPacketCaptureRequest, StreamKernelLogsRequest, StreamLsmEventsRequest,
+    BundleChunk, ExportMetricsSnapshotRequest, ExportMetricsSnapshotResponse,
+    GenerateSupportBundleRequest, GetCgroupStatsRequest, GetCgroupStatsResponse,
+    GetHardwareHealthRequest, GetHardwareHealthResponse, GetTelemetryExportConfigRequest,
+    GetTelemetryExportConfigResponse, ListProcessesRequest, ListProcessesResponse, LogEntry,
+    LsmEvent, NodeEvent, PacketFrame, StartPacketCaptureRequest, StreamKernelLogsRequest,
+    StreamLsmEventsRequest, WatchEventsRequest,
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::Stream;
@@ -103,6 +106,7 @@ type LogStream = Pin<Box<dyn Stream<Item = Result<LogEntry, Status>> + Send + 's
 type LsmStream = Pin<Box<dyn Stream<Item = Result<LsmEvent, Status>> + Send + 'static>>;
 type PacketStream = Pin<Box<dyn Stream<Item = Result<PacketFrame, Status>> + Send + 'static>>;
 type BundleStream = Pin<Box<dyn Stream<Item = Result<BundleChunk, Status>> + Send + 'static>>;
+type NodeEventStream = Pin<Box<dyn Stream<Item = Result<NodeEvent, Status>> + Send + 'static>>;
 
 #[tonic::async_trait]
 impl InspectService for MaiandServiceImpl {
@@ -110,6 +114,7 @@ impl InspectService for MaiandServiceImpl {
     type StreamLsmEventsStream = LsmStream;
     type StartPacketCaptureStream = PacketStream;
     type GenerateSupportBundleStream = BundleStream;
+    type WatchEventsStream = NodeEventStream;
 
     async fn list_processes(
         &self,
@@ -382,6 +387,40 @@ impl InspectService for MaiandServiceImpl {
         });
 
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn watch_events(
+        &self,
+        _request: Request<WatchEventsRequest>,
+    ) -> Result<Response<Self::WatchEventsStream>, Status> {
+        Err(Status::unimplemented("WatchEvents is not yet implemented"))
+    }
+
+    async fn get_hardware_health(
+        &self,
+        _request: Request<GetHardwareHealthRequest>,
+    ) -> Result<Response<GetHardwareHealthResponse>, Status> {
+        Err(Status::unimplemented(
+            "GetHardwareHealth is not yet implemented",
+        ))
+    }
+
+    async fn get_telemetry_export_config(
+        &self,
+        _request: Request<GetTelemetryExportConfigRequest>,
+    ) -> Result<Response<GetTelemetryExportConfigResponse>, Status> {
+        Err(Status::unimplemented(
+            "GetTelemetryExportConfig is not yet implemented",
+        ))
+    }
+
+    async fn export_metrics_snapshot(
+        &self,
+        _request: Request<ExportMetricsSnapshotRequest>,
+    ) -> Result<Response<ExportMetricsSnapshotResponse>, Status> {
+        Err(Status::unimplemented(
+            "ExportMetricsSnapshot is not yet implemented",
+        ))
     }
 }
 

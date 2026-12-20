@@ -363,6 +363,7 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
             .pull_image(PullImageRequest {
                 image_ref: "oci://local/test:1".to_owned(),
                 expected_digest_sha256: String::new(),
+                cosign_policy: None,
             })
             .await
             .unwrap_err()
@@ -384,6 +385,7 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         .pull_image(PullImageRequest {
             image_ref: format!("file://{}", artifact.display()),
             expected_digest_sha256: art_digest,
+            cosign_policy: None,
         })
         .await
         .unwrap()
@@ -395,6 +397,7 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         .pull_image(PullImageRequest {
             image_ref: "oci://local/test:2".to_owned(),
             expected_digest_sha256: format!("sha256:{}", "c".repeat(64)),
+            cosign_policy: None,
         })
         .await
         .unwrap();

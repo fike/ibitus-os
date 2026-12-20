@@ -15,13 +15,18 @@ use quatiara::v0::node_service_server::NodeService;
 use quatiara::v0::pisasu_service_client::PisasuServiceClient;
 use quatiara::v0::pisasu_service_server::PisasuService;
 use quatiara::v0::{
-    CommitUpdateRequest, CommitUpdateResponse, ConfirmBootHealthRequest, ConfirmBootHealthResponse,
-    GetClockReadinessRequest, GetHealthRequest, GetHealthResponse, GetNodeInfoRequest,
+    ApplyNodeConfigRequest, ApplyNodeConfigResponse, CommitUpdateRequest, CommitUpdateResponse,
+    ConfirmBootHealthRequest, ConfirmBootHealthResponse, DiffNodeConfigRequest,
+    DiffNodeConfigResponse, GetClockReadinessRequest, GetDay0SeedStatusRequest,
+    GetDay0SeedStatusResponse, GetHealthRequest, GetHealthResponse, GetNodeInfoRequest,
     GetNodeInfoResponse, GetSagaStatusRequest, GetSagaStatusResponse, GetSlotStatusRequest,
-    GetSlotStatusResponse, HealthState, HealthStatus, ListSystemCotesRequest,
-    ListSystemCotesResponse, RebootRequest, RebootResponse, RollbackUpdateRequest,
+    GetSlotStatusResponse, HealthState, HealthStatus, InstallPolicyBundleRequest,
+    InstallPolicyBundleResponse, ListSysextsRequest, ListSysextsResponse, ListSystemCotesRequest,
+    ListSystemCotesResponse, MountSysextRequest, MountSysextResponse, RebootRequest,
+    RebootResponse, ResetNodeRequest, ResetNodeResponse, RollbackUpdateRequest,
     RollbackUpdateResponse, ShutdownRequest, ShutdownResponse, SlotId, SlotMetadata,
-    StageUpdateRequest, StageUpdateResponse, SystemCotisStatus,
+    StageUpdateRequest, StageUpdateResponse, SystemCotisStatus, UnmountSysextRequest,
+    UnmountSysextResponse,
 };
 use tecus::{SagaRunner, SagaStep};
 use tonic::{Request, Response, Status};
@@ -673,6 +678,8 @@ impl NodeService for OquenadNodeService {
             clock_synchronized,
             dm_verity_enforced: telemetry.dm_verity_enforced,
             ipisd_rss_bytes: telemetry.ipisd_rss_bytes,
+            watchdog_healthy: false,
+            watchdog_last_pet_unix_ms: 0,
         }))
     }
 
@@ -732,6 +739,49 @@ impl NodeService for OquenadNodeService {
             accepted: true,
             saga_id,
         }))
+    }
+
+    async fn get_day0_seed_status(
+        &self,
+        _request: Request<GetDay0SeedStatusRequest>,
+    ) -> Result<Response<GetDay0SeedStatusResponse>, Status> {
+        Err(Status::unimplemented(
+            "GetDay0SeedStatus is not yet implemented",
+        ))
+    }
+
+    async fn diff_node_config(
+        &self,
+        _request: Request<DiffNodeConfigRequest>,
+    ) -> Result<Response<DiffNodeConfigResponse>, Status> {
+        Err(Status::unimplemented(
+            "DiffNodeConfig is not yet implemented",
+        ))
+    }
+
+    async fn apply_node_config(
+        &self,
+        _request: Request<ApplyNodeConfigRequest>,
+    ) -> Result<Response<ApplyNodeConfigResponse>, Status> {
+        Err(Status::unimplemented(
+            "ApplyNodeConfig is not yet implemented",
+        ))
+    }
+
+    async fn install_policy_bundle(
+        &self,
+        _request: Request<InstallPolicyBundleRequest>,
+    ) -> Result<Response<InstallPolicyBundleResponse>, Status> {
+        Err(Status::unimplemented(
+            "InstallPolicyBundle is not yet implemented",
+        ))
+    }
+
+    async fn reset_node(
+        &self,
+        _request: Request<ResetNodeRequest>,
+    ) -> Result<Response<ResetNodeResponse>, Status> {
+        Err(Status::unimplemented("ResetNode is not yet implemented"))
     }
 }
 
@@ -1022,6 +1072,29 @@ impl PisasuService for OquenadPisasuService {
         }
 
         Err(Status::not_found(format!("unknown saga_id '{saga_id}'")))
+    }
+
+    async fn list_sysexts(
+        &self,
+        _request: Request<ListSysextsRequest>,
+    ) -> Result<Response<ListSysextsResponse>, Status> {
+        Err(Status::unimplemented("ListSysexts is not yet implemented"))
+    }
+
+    async fn mount_sysext(
+        &self,
+        _request: Request<MountSysextRequest>,
+    ) -> Result<Response<MountSysextResponse>, Status> {
+        Err(Status::unimplemented("MountSysext is not yet implemented"))
+    }
+
+    async fn unmount_sysext(
+        &self,
+        _request: Request<UnmountSysextRequest>,
+    ) -> Result<Response<UnmountSysextResponse>, Status> {
+        Err(Status::unimplemented(
+            "UnmountSysext is not yet implemented",
+        ))
     }
 }
 

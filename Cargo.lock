@@ -1527,6 +1527,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tower",
  "tracing",
@@ -1885,7 +1886,7 @@ dependencies = [
 [[package]]
 name = "quatiara"
 version = "0.1.0"
-source = "git+https://github.com/fike/quatiara?rev=523910eca28e9216f034064b34333349c0ab7fda#523910eca28e9216f034064b34333349c0ab7fda"
+source = "git+https://github.com/fike/quatiara?rev=d561e07f49b5337ba4a648c2fc6c89b05294276d#d561e07f49b5337ba4a648c2fc6c89b05294276d"
 dependencies = [
  "cedar-policy",
  "hyper-util",

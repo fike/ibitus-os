@@ -13,6 +13,7 @@ use quatiara::v0::{
     ConfigureInterfaceRequest, ConfigureInterfaceResponse, ConfigureWireGuardPeerRequest,
     ConfigureWireGuardPeerResponse, GetDatapathStatsRequest, GetDatapathStatsResponse,
     GetMeshStatusRequest, GetMeshStatusResponse, ListInterfacesRequest, ListInterfacesResponse,
+    RemoveWireGuardPeerRequest, RemoveWireGuardPeerResponse,
 };
 use rustix::fs::{Mode, OFlags, fchmod, open};
 use serde::{Deserialize, Serialize};
@@ -316,6 +317,15 @@ impl PisanService for PisandServiceImpl {
         Ok(Response::new(ConfigureWireGuardPeerResponse {
             configured: false,
         }))
+    }
+
+    async fn remove_wire_guard_peer(
+        &self,
+        _request: Request<RemoveWireGuardPeerRequest>,
+    ) -> Result<Response<RemoveWireGuardPeerResponse>, Status> {
+        Err(Status::unimplemented(
+            "RemoveWireGuardPeer is not yet implemented",
+        ))
     }
 
     async fn get_mesh_status(

@@ -11,9 +11,10 @@ use ibitus_cotis_rt::PeerCredentials;
 use quatiara::spiffe::SpiffeId;
 use quatiara::v0::aron_service_server::AronService;
 use quatiara::v0::{
-    GetAttestationStatusRequest, GetAttestationStatusResponse, GetClockReadinessRequest,
-    GetClockReadinessResponse, GetTrustBundleRequest, GetTrustBundleResponse, MintJwtSvidRequest,
-    MintJwtSvidResponse, SpireEndpointHealth,
+    GetAttestationQuoteRequest, GetAttestationQuoteResponse, GetAttestationStatusRequest,
+    GetAttestationStatusResponse, GetClockReadinessRequest, GetClockReadinessResponse,
+    GetTrustBundleRequest, GetTrustBundleResponse, MintJwtSvidRequest, MintJwtSvidResponse,
+    SpireEndpointHealth,
 };
 use rustix::process::geteuid;
 use rustls_pki_types::CertificateDer;
@@ -506,7 +507,17 @@ impl AronService for ArondServiceImpl {
             rtc_synced: report.rtc_synced,
             estimated_offset_micros: report.estimated_offset_micros,
             source_daemon: report.source_daemon,
+            nts_verified: false,
         }))
+    }
+
+    async fn get_attestation_quote(
+        &self,
+        _request: Request<GetAttestationQuoteRequest>,
+    ) -> Result<Response<GetAttestationQuoteResponse>, Status> {
+        Err(Status::unimplemented(
+            "GetAttestationQuote is not yet implemented",
+        ))
     }
 }
 
