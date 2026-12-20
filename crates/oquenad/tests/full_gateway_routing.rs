@@ -264,6 +264,22 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     );
 
     // 6. oquenad
+    let reset_root = dir.path().join("reset-sandbox");
+    let reset_state = reset_root.join("state");
+    let reset_luks = reset_root.join("state-luks.img");
+    let reset_sealed = reset_root.join("state-luks.sealed");
+    let reset_marker = reset_root.join("maintenance.mode");
+    fs::create_dir_all(reset_state.join("volumes")).unwrap();
+    fs::create_dir_all(reset_state.join("aron")).unwrap();
+    fs::write(reset_state.join("volumes/v1.json"), b"{}").unwrap();
+    fs::write(reset_state.join("aron/factotum.sealed"), b"secret").unwrap();
+    fs::write(&reset_sealed, b"sealed").unwrap();
+    let mut synthetic_luks = vec![0x22u8; 65_536];
+    synthetic_luks[0..6].copy_from_slice(b"LUKS\xba\xbe");
+    synthetic_luks[6..8].copy_from_slice(&2u16.to_be_bytes());
+    synthetic_luks[8..16].copy_from_slice(&16_384u64.to_be_bytes());
+    fs::write(&reset_luks, &synthetic_luks).unwrap();
+
     let (tls_cfg, _) = build_mtls_server_config(
         ca_cert.pem().as_bytes(),
         srv_cert.pem().as_bytes(),
@@ -289,7 +305,13 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
                 allow_host_reboot: true,
             },
         )
-        .unwrap(),
+        .unwrap()
+        .with_reset_config(oquenad::ResetConfig {
+            state_dir: reset_state.clone(),
+            luks_device: Some(reset_luks.clone()),
+            tpm_sealed_blob_path: reset_sealed.clone(),
+            maintenance_marker_path: reset_marker.clone(),
+        }),
     );
 
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -824,6 +846,72 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     assert_eq!(reboot_saga.state, "completed");
     tokio::time::sleep(Duration::from_millis(220)).await;
     assert_eq!(fs::read_to_string(&power_req).unwrap(), "reboot\n");
+
+    // NodeService.ResetNode Cedar enforcement + crypto wipe verification.
+    let mut aud_node = NodeServiceClient::new(aud_ch);
+    assert_eq!(
+        aud_node
+            .reset_node(quatiara::v0::ResetNodeRequest {
+                wipe_state_partition: true,
+                clear_tpm_seal: true,
+                reboot_to_maintenance: true,
+                confirmation_token: "RESET:gw-node".to_owned(),
+                reason: "unauthorized".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let mut upd_node = NodeServiceClient::new(upd_ch);
+    assert_eq!(
+        upd_node
+            .reset_node(quatiara::v0::ResetNodeRequest {
+                wipe_state_partition: true,
+                clear_tpm_seal: true,
+                reboot_to_maintenance: true,
+                confirmation_token: "RESET:gw-node".to_owned(),
+                reason: "unauthorized".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        node.reset_node(quatiara::v0::ResetNodeRequest {
+            wipe_state_partition: true,
+            clear_tpm_seal: true,
+            reboot_to_maintenance: true,
+            confirmation_token: "WRONG".to_owned(),
+            reason: "bad-token".to_owned(),
+        })
+        .await
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+    let reset_ok = node
+        .reset_node(quatiara::v0::ResetNodeRequest {
+            wipe_state_partition: true,
+            clear_tpm_seal: true,
+            reboot_to_maintenance: true,
+            confirmation_token: "RESET:gw-node".to_owned(),
+            reason: "decommission".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reset_ok.accepted);
+    assert!(!reset_sealed.exists());
+    assert!(!reset_state.join("volumes").exists());
+    assert_ne!(&fs::read(&reset_luks).unwrap()[0..6], b"LUKS\xba\xbe");
+    assert!(reset_marker.exists());
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        fs::read_to_string(&power_req).unwrap(),
+        "reboot-maintenance\n"
+    );
 
     h_gw.shutdown().await.unwrap();
     h_maian.shutdown().await.unwrap();

@@ -14,6 +14,7 @@ default = []
 synthetic-telemetry = []
 
 [dependencies]
+aws-lc-rs.workspace = true
 clap.workspace = true
 hyper-util.workspace = true
 ibitus-cotis-rt = { workspace = true }

@@ -145,6 +145,28 @@ pub enum TopCommand {
     Cotis(CotisArgs),
     /// Zero-SSH process, cgroup, kernel log, LSM audit, and support bundle inspection (`InspectService`).
     Inspect(InspectArgs),
+    /// Remote cryptographic wipe and factory reset (`NodeService.ResetNode` alias for `node reset`).
+    Reset(NodeResetArgs),
+}
+
+/// Arguments shared by `ibctl node reset` and top-level `ibctl reset`.
+#[derive(Debug, Args)]
+pub struct NodeResetArgs {
+    /// Cryptographically wipe LUKS2 headers and `/var/lib/ibitus` state directories.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub wipe_state: bool,
+    /// Overwrite and remove TPM-sealed blobs, Factotum keys, and gateway keys.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub clear_tpm_seal: bool,
+    /// Write Maintenance Mode marker and reboot instead of powering off.
+    #[arg(long, default_value_t = false)]
+    pub reboot_to_maintenance: bool,
+    /// Required exact confirmation token (`RESET:<node_id>`).
+    #[arg(long)]
+    pub confirm_token: String,
+    /// Audit reason recorded in `tecus` WAL prior to erasure.
+    #[arg(long, default_value = "operator-factory-reset")]
+    pub reason: String,
 }
 
 /// Arguments for `ibctl node`.
@@ -184,6 +206,8 @@ pub enum NodeSubcommand {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
+    /// Remote cryptographic wipe and factory reset guarded by Cedar `NodeReset`.
+    Reset(NodeResetArgs),
 }
 
 /// Arguments for `ibctl pisasu`.
@@ -730,6 +754,10 @@ pub async fn execute_cli_to_writer(
         TopCommand::Inspect(i) => {
             inspect::exec_inspect_to_writer(&client, cli.output, i.command, writer, rpc_secs)
                 .await?;
+        }
+        TopCommand::Reset(r) => {
+            let rendered = node::exec_node(&client, cli.output, NodeSubcommand::Reset(r)).await?;
+            writeln!(writer, "{rendered}")?;
         }
     }
     writer.flush()?;

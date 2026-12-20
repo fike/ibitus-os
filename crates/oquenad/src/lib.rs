@@ -10,12 +10,18 @@ pub mod auth;
 pub mod backend;
 pub mod cli;
 pub mod gateway;
+pub mod reset;
 pub mod server;
 pub mod service;
 pub mod tls;
 
 pub use auth::{authorize_request, authorize_request_with_context};
 pub use backend::BackendEndpoints;
+pub use reset::{
+    DEFAULT_MAINTENANCE_MARKER_PATH, DEFAULT_STATE_DIR, DEFAULT_TPM_SEALED_BLOB_PATH, ResetConfig,
+    clear_tpm_seal_artifacts, crypto_erase_luks2_header, validate_reset_confirmation,
+    wipe_state_directory, write_maintenance_marker,
+};
 pub use server::{OquenadHandle, ServerShutdownError, serve_tcp, serve_uds};
 pub use service::{NodeState, OquenadNodeService, OquenadPisasuService, TelemetryMode};
 pub use tls::{

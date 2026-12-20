@@ -260,6 +260,39 @@ pub(super) async fn exec_node(
                 )
             })
         }
+        NodeSubcommand::Reset(args) => {
+            if args.confirm_token.trim().is_empty() {
+                return Err(IbctlError::InvalidArgument(
+                    "--confirm-token must not be empty (expected RESET:<node_id>)".to_owned(),
+                ));
+            }
+            let r = client
+                .reset_node(quatiara::v0::ResetNodeRequest {
+                    wipe_state_partition: args.wipe_state,
+                    clear_tpm_seal: args.clear_tpm_seal,
+                    reboot_to_maintenance: args.reboot_to_maintenance,
+                    confirmation_token: args.confirm_token,
+                    reason: args.reason,
+                })
+                .await?;
+            let view = serde_json::json!({
+                "accepted": r.accepted,
+                "saga_id": r.saga_id,
+                "wipe_state": args.wipe_state,
+                "clear_tpm_seal": args.clear_tpm_seal,
+                "reboot_to_maintenance": args.reboot_to_maintenance,
+            });
+            format_output(out, &view, || {
+                render_table(
+                    &["ACCEPTED", "SAGA_ID", "MAINTENANCE"],
+                    &[vec![
+                        r.accepted.to_string(),
+                        r.saga_id,
+                        args.reboot_to_maintenance.to_string(),
+                    ]],
+                )
+            })
+        }
     }
 }
 
