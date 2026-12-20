@@ -21,13 +21,16 @@ clap = { workspace = true }
 ibitus-cotis-rt = { workspace = true }
 libc = { workspace = true }
 quatiara = { workspace = true }
+rcgen = { workspace = true }
 rtime-clock = { workspace = true }
 rustix = { workspace = true }
+rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -36,7 +39,6 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 hyper-util = { workspace = true }
-rcgen = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true }
 

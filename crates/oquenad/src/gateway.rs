@@ -322,11 +322,13 @@ impl PisanService for OquenadPisanService {
 
     async fn remove_wire_guard_peer(
         &self,
-        _request: Request<RemoveWireGuardPeerRequest>,
+        request: Request<RemoveWireGuardPeerRequest>,
     ) -> Result<Response<RemoveWireGuardPeerResponse>, Status> {
-        Err(Status::unimplemented(
-            "RemoveWireGuardPeer is not yet implemented",
-        ))
+        authz_node(&self.state, request.extensions(), Action::PisanManage)?;
+        self.client()
+            .await?
+            .remove_wire_guard_peer(request.into_inner())
+            .await
     }
 }
 

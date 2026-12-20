@@ -7,4 +7,5 @@ pub mod clock;
 pub mod jwt;
 pub mod server;
 pub mod service;
+pub mod svid;
 pub mod tpm;

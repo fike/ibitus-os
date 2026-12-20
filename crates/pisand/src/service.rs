@@ -1,30 +1,45 @@
 // SPDX-License-Identifier: Apache-2.0
-//! gRPC `PisanService` implementation managing interfaces, WireGuard peer config, and stats.
+//! gRPC `PisanService` implementation managing interfaces, VLANs, routes, DHCPv4, SLAAC, DNS,
+//! and live WireGuard `NETLINK_GENERIC` mesh programming.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use quatiara::v0::pisan_service_server::PisanService;
 use quatiara::v0::{
     ConfigureInterfaceRequest, ConfigureInterfaceResponse, ConfigureWireGuardPeerRequest,
     ConfigureWireGuardPeerResponse, GetDatapathStatsRequest, GetDatapathStatsResponse,
     GetMeshStatusRequest, GetMeshStatusResponse, ListInterfacesRequest, ListInterfacesResponse,
-    RemoveWireGuardPeerRequest, RemoveWireGuardPeerResponse,
+    NetworkInterface, RemoveWireGuardPeerRequest, RemoveWireGuardPeerResponse,
 };
 use rustix::fs::{Mode, OFlags, fchmod, open};
 use serde::{Deserialize, Serialize};
 use tonic::{Request, Response, Status};
 use ulid::Ulid;
 
+use crate::dhcp::{
+    DEFAULT_DHCP_INITIAL_TIMEOUT, DhcpManager, DhcpStartConfig, DhcpTransport, UdpDhcpTransport,
+    read_interface_mac,
+};
+use crate::dns::{DEFAULT_RESOLV_CONF_PATH, DnsManager, parse_dns_servers};
 use crate::netlink::NetlinkDriver;
+use crate::slaac::{
+    DEFAULT_SLAAC_INITIAL_TIMEOUT, Icmpv6SlaacTransport, SlaacManager, SlaacStartConfig,
+    SlaacTransport,
+};
 use crate::sysfs::{
     NetworkValidationError, is_wireguard_interface, parse_cidr, probe_raicus_bpf_loaded,
     read_dropped_packets, read_interfaces_from_sysfs, validate_endpoint, validate_iface_name,
     validate_mtu, validate_wg_pubkey,
+};
+use crate::wg_netlink::{
+    LinuxWireGuardDriver, WireGuardAllowedIp, WireGuardDriver, WireGuardPeerConfig,
+    load_or_generate_wg_private_key, resolve_wg_endpoint,
 };
 
 /// Persisted WireGuard peer configuration saved by `pisand`.
@@ -54,20 +69,40 @@ pub struct PisanState {
     pub bpf_root: PathBuf,
     /// Path to `asoium` runtime socket if running.
     pub asoium_uds: PathBuf,
-    /// Netlink driver (live Linux socket or test mock).
+    /// Netlink route driver (live Linux socket or test mock).
     pub netlink: Arc<dyn NetlinkDriver>,
+    /// WireGuard Generic Netlink driver (live Linux `NETLINK_GENERIC` or test mock).
+    pub wg_driver: Arc<dyn WireGuardDriver>,
+    /// DHCPv4 transport (UDP or test mock).
+    pub dhcp_transport: Arc<dyn DhcpTransport>,
+    /// IPv6 SLAAC ICMPv6 transport (raw ICMPv6 or test mock).
+    pub slaac_transport: Arc<dyn SlaacTransport>,
+    /// Per-interface DNS resolver manager & atomic `resolv.conf` writer.
+    pub dns: Arc<DnsManager>,
+    /// Background DHCPv4 lease/renewal task manager.
+    pub dhcp_manager: Arc<DhcpManager>,
+    /// Background IPv6 SLAAC RS/RA task manager.
+    pub slaac_manager: Arc<SlaacManager>,
+    /// Bounded initial DHCPv4 discovery timeout.
+    pub dhcp_initial_timeout: Duration,
+    /// Bounded initial SLAAC RS/RA timeout.
+    pub slaac_initial_timeout: Duration,
     /// Synchronized persistence lock for `/var/lib/ibitus/pisan/`.
     pub lock: Mutex<()>,
+    /// Dynamically created/discovered WireGuard `(iface_name -> ifindex)` cache.
+    wg_ifaces: Mutex<HashMap<String, u32>>,
 }
 
 impl PisanState {
-    /// Creates `PisanState` rooted at `state_dir`, loading `/sys/class/net` and `NETLINK_ROUTE`.
+    /// Creates `PisanState` rooted at `state_dir`, loading `/sys/class/net`, `NETLINK_ROUTE`,
+    /// `NETLINK_GENERIC`, DHCPv4, SLAAC, and DNS defaults.
     pub fn new(
         state_dir: impl Into<PathBuf>,
         netlink: Arc<dyn NetlinkDriver>,
     ) -> Result<Self, String> {
         let state_dir = state_dir.into();
         fs::create_dir_all(state_dir.join("pisan")).map_err(|e| e.to_string())?;
+        let dhcp_manager = Arc::new(DhcpManager::new(&state_dir));
         Ok(Self {
             state_dir,
             sys_net_root: PathBuf::from("/sys/class/net"),
@@ -75,8 +110,28 @@ impl PisanState {
             bpf_root: PathBuf::from("/sys/fs/bpf"),
             asoium_uds: PathBuf::from("/run/ibitus/asoium.sock"),
             netlink,
+            wg_driver: Arc::new(LinuxWireGuardDriver),
+            dhcp_transport: Arc::new(UdpDhcpTransport::default()),
+            slaac_transport: Arc::new(Icmpv6SlaacTransport),
+            dns: Arc::new(DnsManager::new(DEFAULT_RESOLV_CONF_PATH)),
+            dhcp_manager,
+            slaac_manager: Arc::new(SlaacManager::default()),
+            dhcp_initial_timeout: DEFAULT_DHCP_INITIAL_TIMEOUT,
+            slaac_initial_timeout: DEFAULT_SLAAC_INITIAL_TIMEOUT,
             lock: Mutex::new(()),
+            wg_ifaces: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Overrides the target `resolv.conf` path (primarily for unit/integration tests).
+    pub fn set_resolv_conf_path(&self, path: impl Into<PathBuf>) {
+        self.dns.set_resolv_conf_path(path);
+    }
+
+    /// Aborts any active DHCPv4 and SLAAC background loops owned by this state.
+    pub async fn shutdown_background_tasks(&self) {
+        self.dhcp_manager.shutdown_all().await;
+        self.slaac_manager.shutdown_all().await;
     }
 
     fn peers_path(&self) -> PathBuf {
@@ -141,7 +196,7 @@ impl PisanState {
         Ok(())
     }
 
-    fn current_interfaces(&self) -> Result<Vec<quatiara::v0::NetworkInterface>, Status> {
+    fn current_interfaces(&self) -> Result<Vec<NetworkInterface>, Status> {
         let addrs = self
             .netlink
             .dump_addrs()
@@ -153,6 +208,55 @@ impl PisanState {
             }
         }
         Ok(interfaces)
+    }
+
+    fn ensure_not_non_wg_interface(&self, iface_name: &str) -> Result<(), Status> {
+        let sys_dir = self.sys_net_root.join(iface_name);
+        if sys_dir.exists() && !is_wireguard_interface(&self.sys_net_root, iface_name) {
+            return Err(Status::failed_precondition(format!(
+                "interface '{iface_name}' exists and is not a WireGuard device"
+            )));
+        }
+        if let Some((_, Some(kind))) = self
+            .netlink
+            .get_link_info(iface_name)
+            .map_err(|e| Status::internal(e.to_string()))?
+            && kind != "wireguard"
+        {
+            return Err(Status::failed_precondition(format!(
+                "interface '{iface_name}' has link kind '{kind}', expected 'wireguard'"
+            )));
+        }
+        Ok(())
+    }
+
+    fn resolve_existing_wg_ifindex(&self, iface_name: &str) -> Result<Option<u32>, Status> {
+        let current = self.current_interfaces()?;
+        if let Some(existing) = current.into_iter().find(|i| i.name == iface_name) {
+            if !is_wireguard_interface(&self.sys_net_root, iface_name) {
+                return Err(Status::failed_precondition(format!(
+                    "interface '{iface_name}' exists and is not a WireGuard device"
+                )));
+            }
+            return Ok(Some(existing.ifindex));
+        }
+        if let Some((idx, kind)) = self
+            .netlink
+            .get_link_info(iface_name)
+            .map_err(|e| Status::internal(e.to_string()))?
+        {
+            if kind.as_deref() != Some("wireguard") {
+                return Err(Status::failed_precondition(format!(
+                    "interface '{iface_name}' is not a WireGuard device"
+                )));
+            }
+            return Ok(Some(idx));
+        }
+        Ok(self
+            .wg_ifaces
+            .lock()
+            .ok()
+            .and_then(|g| g.get(iface_name).copied()))
     }
 }
 
@@ -180,6 +284,48 @@ where
         .map_err(|e| Status::internal(format!("pisand worker join error: {e}")))?
 }
 
+fn validate_static_routes(
+    routes: &[quatiara::v0::StaticRoute],
+) -> Result<Vec<(IpAddr, u8, IpAddr, u32)>, Status> {
+    let mut out = Vec::with_capacity(routes.len());
+    for route in routes {
+        let (dst_ip, dst_prefix) = parse_cidr(&route.destination_cidr).map_err(map_val_err)?;
+        if route.gateway.is_empty()
+            || route.gateway != route.gateway.trim()
+            || route
+                .gateway
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(Status::invalid_argument(format!(
+                "invalid route gateway '{}'",
+                route.gateway
+            )));
+        }
+        let gw: IpAddr = route.gateway.parse().map_err(|_| {
+            Status::invalid_argument(format!("invalid route gateway '{}'", route.gateway))
+        })?;
+        if gw.is_unspecified() || gw.is_multicast() {
+            return Err(Status::invalid_argument(format!(
+                "route gateway '{}' cannot be unspecified or multicast",
+                route.gateway
+            )));
+        }
+        let same_family = matches!(
+            (dst_ip, gw),
+            (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
+        );
+        if !same_family {
+            return Err(Status::invalid_argument(format!(
+                "route destination '{}' and gateway '{}' IP families must match",
+                route.destination_cidr, route.gateway
+            )));
+        }
+        out.push((dst_ip, dst_prefix, gw, route.metric));
+    }
+    Ok(out)
+}
+
 #[tonic::async_trait]
 impl PisanService for PisandServiceImpl {
     async fn list_interfaces(
@@ -204,55 +350,186 @@ impl PisanService for PisandServiceImpl {
                 req.vlan_id
             )));
         }
-        if req.vlan_id != 0 {
-            return Err(Status::unimplemented(
-                "VLAN sub-interface creation is not yet supported by NETLINK_ROUTE driver",
-            ));
-        }
+        let vlan_id = u16::try_from(req.vlan_id)
+            .map_err(|_| Status::invalid_argument("VLAN ID exceeds u16"))?;
 
         let mut parsed_cidrs = Vec::with_capacity(req.cidr_addrs.len());
         for c in &req.cidr_addrs {
             parsed_cidrs.push(parse_cidr(c).map_err(map_val_err)?);
         }
+        let parsed_routes = validate_static_routes(&req.static_routes)?;
+        let parsed_dns = parse_dns_servers(&req.dns_servers)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+        let vlan_iface_name = if vlan_id != 0 {
+            let candidate = format!("{}.{vlan_id}", req.name);
+            validate_iface_name(&candidate).map_err(|_| {
+                Status::invalid_argument(format!(
+                    "VLAN interface name '{candidate}' exceeds Linux 15-character IFNAMSIZ limit"
+                ))
+            })?;
+            Some(candidate)
+        } else {
+            None
+        };
+
+        let st = Arc::clone(&self.state);
+        let cidrs_for_nl = parsed_cidrs.clone();
+        let routes_for_nl = parsed_routes.clone();
+        let req_name = req.name.clone();
+        let req_mtu = req.mtu;
+        let req_slaac_v6 = req.slaac_v6;
+        let req_dhcp_v4 = req.dhcp_v4;
+
+        let (target_name, target_ifindex, target_mac, base_up, existing_cidrs) =
+            run_blocking(move || {
+                let current = st.current_interfaces()?;
+                let parent = current
+                    .iter()
+                    .find(|i| i.name == req_name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Status::not_found(format!("network interface '{req_name}' not found"))
+                    })?;
+
+                let (target_name, target_ifindex, existing) =
+                    if let Some(vlan_name) = vlan_iface_name {
+                        let existing_vlan = current.iter().find(|i| i.name == vlan_name).cloned();
+                        let vlan_ifindex = st
+                            .netlink
+                            .create_vlan_link(parent.ifindex, vlan_id, &vlan_name)
+                            .map_err(|e| Status::internal(e.to_string()))?;
+                        (vlan_name, vlan_ifindex, existing_vlan)
+                    } else {
+                        (parent.name.clone(), parent.ifindex, Some(parent.clone()))
+                    };
+
+                let existing_cidrs = existing
+                    .as_ref()
+                    .map(|i| i.cidr_addrs.clone())
+                    .unwrap_or_default();
+                let has_ipv6 = req_slaac_v6
+                    || cidrs_for_nl
+                        .iter()
+                        .any(|(ip, _)| matches!(ip, IpAddr::V6(_)))
+                    || routes_for_nl
+                        .iter()
+                        .any(|(ip, _, _, _)| matches!(ip, IpAddr::V6(_)))
+                    || existing_cidrs
+                        .iter()
+                        .any(|c| parse_cidr(c).is_ok_and(|(ip, _)| matches!(ip, IpAddr::V6(_))));
+                if req_mtu != 0 && req_mtu < 1280 && has_ipv6 {
+                    return Err(Status::invalid_argument(
+                        "IPv6 requires MTU >= 1280 (RFC 8200)",
+                    ));
+                }
+
+                let existing_up = existing.as_ref().is_some_and(|i| i.up);
+                let set_up = if existing_up
+                    || vlan_id != 0
+                    || !cidrs_for_nl.is_empty()
+                    || req_dhcp_v4
+                    || req_slaac_v6
+                {
+                    Some(true)
+                } else {
+                    None
+                };
+
+                st.netlink
+                    .apply_interface(target_ifindex, req_mtu, set_up, &cidrs_for_nl)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+
+                if !routes_for_nl.is_empty() {
+                    st.netlink
+                        .apply_static_routes(target_ifindex, &routes_for_nl)
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                }
+
+                st.dns
+                    .set_static(&target_name, &parsed_dns)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+
+                let mac = read_interface_mac(&st.sys_net_root, &target_name);
+                Ok((
+                    target_name,
+                    target_ifindex,
+                    mac,
+                    set_up.unwrap_or(existing_up),
+                    existing_cidrs,
+                ))
+            })
+            .await?;
+
+        // Reconcile DHCPv4 (cancelling prior task if reconfigured or disabled).
+        if req_dhcp_v4 {
+            self.state
+                .dhcp_manager
+                .start_or_reconfigure(DhcpStartConfig {
+                    iface: target_name.clone(),
+                    ifindex: target_ifindex,
+                    mac: target_mac,
+                    initial_timeout: self.state.dhcp_initial_timeout,
+                    transport: Arc::clone(&self.state.dhcp_transport),
+                    netlink: Arc::clone(&self.state.netlink),
+                    dns: Arc::clone(&self.state.dns),
+                })
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+        } else {
+            self.state
+                .dhcp_manager
+                .stop_interface(&target_name, &self.state.dns)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+        }
+
+        // Reconcile IPv6 SLAAC (cancelling prior task if reconfigured or disabled).
+        if req_slaac_v6 {
+            self.state
+                .slaac_manager
+                .start_or_reconfigure(SlaacStartConfig {
+                    iface: target_name.clone(),
+                    ifindex: target_ifindex,
+                    mac: target_mac,
+                    initial_timeout: self.state.slaac_initial_timeout,
+                    transport: Arc::clone(&self.state.slaac_transport),
+                    netlink: Arc::clone(&self.state.netlink),
+                    dns: Arc::clone(&self.state.dns),
+                })
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+        } else {
+            self.state
+                .slaac_manager
+                .stop_interface(&target_name, &self.state.dns)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+        }
 
         let st = Arc::clone(&self.state);
         let updated = run_blocking(move || {
             let current = st.current_interfaces()?;
-            let target = current
-                .into_iter()
-                .find(|i| i.name == req.name)
-                .ok_or_else(|| {
-                    Status::not_found(format!("network interface '{}' not found", req.name))
-                })?;
-
-            let has_ipv6 = parsed_cidrs
-                .iter()
-                .any(|(ip, _)| matches!(ip, IpAddr::V6(_)))
-                || target
-                    .cidr_addrs
-                    .iter()
-                    .any(|c| parse_cidr(c).is_ok_and(|(ip, _)| matches!(ip, IpAddr::V6(_))));
-            if req.mtu != 0 && req.mtu < 1280 && has_ipv6 {
-                return Err(Status::invalid_argument(
-                    "IPv6 requires MTU >= 1280 (RFC 8200)",
-                ));
+            if let Some(found) = current.into_iter().find(|i| i.name == target_name) {
+                return Ok(found);
             }
-
-            // Preserve existing IFF_UP flag on MTU-only updates; bring UP when already UP or assigning CIDRs.
-            let set_up = if target.up || !parsed_cidrs.is_empty() {
-                Some(true)
-            } else {
-                None
-            };
-            st.netlink
-                .apply_interface(target.ifindex, req.mtu, set_up, &parsed_cidrs)
+            // Synthesize VLAN view when running under a mock netlink driver without sysfs VLAN dirs.
+            let addrs = st
+                .netlink
+                .dump_addrs()
                 .map_err(|e| Status::internal(e.to_string()))?;
-
-            Ok(st
-                .current_interfaces()?
-                .into_iter()
-                .find(|i| i.name == req.name)
-                .unwrap_or(target))
+            let cidr_addrs = addrs
+                .get(&target_ifindex)
+                .cloned()
+                .unwrap_or(existing_cidrs);
+            let mtu = st.netlink.reported_mtu(target_ifindex).unwrap_or(req_mtu);
+            Ok(NetworkInterface {
+                name: target_name,
+                ifindex: target_ifindex,
+                up: base_up,
+                mtu,
+                cidr_addrs,
+            })
         })
         .await?;
 
@@ -267,28 +544,69 @@ impl PisanService for PisandServiceImpl {
     ) -> Result<Response<ConfigureWireGuardPeerResponse>, Status> {
         let req = request.into_inner();
         validate_iface_name(&req.interface_name).map_err(map_val_err)?;
-        let _ = validate_wg_pubkey(&req.peer_public_key_b64).map_err(map_val_err)?;
+        let peer_pubkey = validate_wg_pubkey(&req.peer_public_key_b64).map_err(map_val_err)?;
         if !req.endpoint.is_empty() {
             validate_endpoint(&req.endpoint).map_err(map_val_err)?;
         }
+        let mut allowed_ips = Vec::with_capacity(req.allowed_ips.len());
         for cidr in &req.allowed_ips {
-            let _ = parse_cidr(cidr).map_err(map_val_err)?;
+            let (ip, prefix) = parse_cidr(cidr).map_err(map_val_err)?;
+            allowed_ips.push(WireGuardAllowedIp { ip, cidr: prefix });
         }
-        if req.persistent_keepalive_secs > u32::from(u16::MAX) {
-            return Err(Status::invalid_argument(format!(
+        let keepalive = u16::try_from(req.persistent_keepalive_secs).map_err(|_| {
+            Status::invalid_argument(format!(
                 "persistent_keepalive_secs {} exceeds maximum {}",
                 req.persistent_keepalive_secs,
                 u16::MAX
-            )));
-        }
+            ))
+        })?;
 
         let st = Arc::clone(&self.state);
         run_blocking(move || {
-            let iface_name = req.interface_name.clone();
+            let endpoint_addr =
+                resolve_wg_endpoint(&req.endpoint).map_err(Status::invalid_argument)?;
+
             let _guard = st
                 .lock
                 .lock()
                 .map_err(|e| Status::internal(e.to_string()))?;
+
+            // Fail closed if targeting an existing non-WireGuard interface (e.g. eth0).
+            st.ensure_not_non_wg_interface(&req.interface_name)?;
+
+            let ifindex = match st.resolve_existing_wg_ifindex(&req.interface_name)? {
+                Some(idx) => idx,
+                None => {
+                    let idx = st
+                        .netlink
+                        .create_wireguard_link(&req.interface_name)
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                    st.netlink
+                        .apply_interface(idx, 0, Some(true), &[])
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                    idx
+                }
+            };
+            if let Ok(mut cache) = st.wg_ifaces.lock() {
+                cache.insert(req.interface_name.clone(), ifindex);
+            }
+
+            let priv_key = load_or_generate_wg_private_key(&st.state_dir, &req.interface_name)
+                .map_err(Status::internal)?;
+            st.wg_driver
+                .ensure_device(&req.interface_name, ifindex, None, &priv_key)
+                .map_err(|e| Status::internal(e.to_string()))?;
+
+            let peer_cfg = WireGuardPeerConfig {
+                public_key: peer_pubkey,
+                endpoint: endpoint_addr,
+                allowed_ips,
+                persistent_keepalive_secs: keepalive,
+            };
+            st.wg_driver
+                .set_peer(ifindex, &peer_cfg)
+                .map_err(|e| Status::internal(e.to_string()))?;
+
             let mut peers = st.load_peers()?;
             let next = StoredWireGuardPeer {
                 interface_name: req.interface_name,
@@ -306,26 +624,61 @@ impl PisanService for PisandServiceImpl {
                 peers.push(next);
             }
             st.save_peers(&peers)?;
-            tracing::warn!(
-                interface = %iface_name,
-                "WireGuard peer persisted to disk, but live NETLINK_GENERIC programming is not implemented yet (#16)"
-            );
             Ok(())
         })
         .await?;
 
         Ok(Response::new(ConfigureWireGuardPeerResponse {
-            configured: false,
+            configured: true,
         }))
     }
 
     async fn remove_wire_guard_peer(
         &self,
-        _request: Request<RemoveWireGuardPeerRequest>,
+        request: Request<RemoveWireGuardPeerRequest>,
     ) -> Result<Response<RemoveWireGuardPeerResponse>, Status> {
-        Err(Status::unimplemented(
-            "RemoveWireGuardPeer is not yet implemented",
-        ))
+        let req = request.into_inner();
+        validate_iface_name(&req.interface_name).map_err(map_val_err)?;
+        let peer_pubkey = validate_wg_pubkey(&req.peer_public_key_b64).map_err(map_val_err)?;
+
+        let st = Arc::clone(&self.state);
+        let removed = run_blocking(move || {
+            let _guard = st
+                .lock
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+
+            st.ensure_not_non_wg_interface(&req.interface_name)?;
+
+            let mut removed_from_kernel = false;
+            if let Some(ifindex) = st.resolve_existing_wg_ifindex(&req.interface_name)? {
+                let dev = st
+                    .wg_driver
+                    .get_device(ifindex)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                if dev.peers.iter().any(|p| p.public_key == peer_pubkey) {
+                    removed_from_kernel = true;
+                }
+                st.wg_driver
+                    .remove_peer(ifindex, &peer_pubkey)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+            }
+
+            let mut peers = st.load_peers()?;
+            let before = peers.len();
+            peers.retain(|p| {
+                !(p.interface_name == req.interface_name
+                    && p.peer_public_key_b64 == req.peer_public_key_b64)
+            });
+            let removed_from_store = peers.len() < before;
+            if removed_from_store {
+                st.save_peers(&peers)?;
+            }
+            Ok(removed_from_kernel || removed_from_store)
+        })
+        .await?;
+
+        Ok(Response::new(RemoveWireGuardPeerResponse { removed }))
     }
 
     async fn get_mesh_status(
@@ -335,17 +688,37 @@ impl PisanService for PisandServiceImpl {
         let st = Arc::clone(&self.state);
         let status = run_blocking(move || {
             let ifaces = st.current_interfaces()?;
-            let active_wg_ifaces: HashSet<&str> = ifaces
-                .iter()
-                .filter(|i| i.up && is_wireguard_interface(&st.sys_net_root, &i.name))
-                .map(|i| i.name.as_str())
-                .collect();
-            // Do not fabricate active kernel peers from persisted JSON until NETLINK_GENERIC queries land (#16).
+            let mut active_wg: BTreeMap<String, u32> = BTreeMap::new();
+            let mut known_sysfs_names = std::collections::HashSet::new();
+            for iface in &ifaces {
+                known_sysfs_names.insert(iface.name.clone());
+                if iface.up && is_wireguard_interface(&st.sys_net_root, &iface.name) {
+                    active_wg.insert(iface.name.clone(), iface.ifindex);
+                }
+            }
+            if let Ok(cache) = st.wg_ifaces.lock() {
+                for (name, ifindex) in cache.iter() {
+                    if !known_sysfs_names.contains(name) {
+                        active_wg.insert(name.clone(), *ifindex);
+                    }
+                }
+            }
+
+            let mut active_peers = 0u32;
+            for ifindex in active_wg.values() {
+                let info = st
+                    .wg_driver
+                    .get_device(*ifindex)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                let count = u32::try_from(info.peers.len()).unwrap_or(u32::MAX);
+                active_peers = active_peers.saturating_add(count);
+            }
+
             Ok(GetMeshStatusResponse {
-                wireguard_active: !active_wg_ifaces.is_empty(),
+                wireguard_active: !active_wg.is_empty(),
                 asoium_l4_mtls_active: Path::new(&st.asoium_uds).exists(),
                 raicus_sockmap_loaded: probe_raicus_bpf_loaded(&st.bpf_root),
-                active_peers: 0,
+                active_peers,
             })
         })
         .await?;

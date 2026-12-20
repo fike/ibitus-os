@@ -1,24 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-//! End-to-end UDS integration test for `pisand` (`PisanService` + real read-only host netlink).
+//! End-to-end UDS integration test for `pisand` (`PisanService` + real read-only host netlink,
+//! WireGuard Generic Netlink mock, loopback UDP DHCPv4, SLAAC, VLANs, routes, and DNS).
 
 use std::collections::HashMap;
 use std::fs;
+use std::net::Ipv4Addr;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hyper_util::rt::TokioIo;
-use pisand::netlink::{LinuxNetlinkDriver, MockNetlinkDriver, NetlinkDriver};
+use pisand::dhcp::{DhcpMessage, DhcpMessageType, UdpDhcpTransport};
+use pisand::netlink::{LinuxNetlinkDriver, NetlinkDriver, RecordingNetlinkDriver};
 use pisand::server::serve_uds_with_shutdown;
 use pisand::service::PisanState;
+use pisand::slaac::MockSlaacTransport;
+use pisand::wg_netlink::MockWireGuardDriver;
 use quatiara::v0::pisan_service_client::PisanServiceClient;
 use quatiara::v0::{
     ConfigureInterfaceRequest, ConfigureWireGuardPeerRequest, GetDatapathStatsRequest,
-    GetMeshStatusRequest, ListInterfacesRequest,
+    GetMeshStatusRequest, ListInterfacesRequest, RemoveWireGuardPeerRequest, StaticRoute,
 };
 use tempfile::tempdir;
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{UdpSocket, UnixListener, UnixStream};
 use tonic::Code;
 use tonic::transport::Endpoint;
 use tower::service_fn;
@@ -38,7 +45,7 @@ async fn connect_uds(path: std::path::PathBuf) -> tonic::transport::Channel {
 }
 
 #[tokio::test]
-async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
+async fn pisand_lists_configures_vlans_routes_wg_and_stats() {
     let dir = tempdir().unwrap();
     let sys_net = dir.path().join("sys_net");
     let eth0 = sys_net.join("eth0");
@@ -47,21 +54,25 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
     fs::write(eth0.join("mtu"), "1500\n").unwrap();
     fs::write(eth0.join("operstate"), "down\n").unwrap();
     fs::write(eth0.join("flags"), "0x1003\n").unwrap();
+    fs::write(eth0.join("address"), "52:54:00:12:34:56\n").unwrap();
 
-    let mock_nl = Arc::new(MockNetlinkDriver {
+    let rec_nl = Arc::new(RecordingNetlinkDriver {
         addrs: Mutex::new(HashMap::from([(2u32, vec!["10.0.2.15/24".to_owned()])])),
-        mtus: Mutex::new(HashMap::new()),
-        admin_up_calls: Mutex::new(HashMap::new()),
+        ..Default::default()
     });
+    let mock_wg = Arc::new(MockWireGuardDriver::default());
+    let resolv_path = dir.path().join("run/resolv.conf");
 
-    let mut state = PisanState::new(dir.path(), mock_nl).unwrap();
+    let mut state = PisanState::new(dir.path(), rec_nl.clone()).unwrap();
     state.sys_net_root = sys_net.clone();
     state.bpf_root = dir.path().join("bpf");
+    state.wg_driver = mock_wg.clone();
+    state.set_resolv_conf_path(&resolv_path);
     let state = Arc::new(state);
 
     let uds = dir.path().join("pisand.sock");
     let listener = UnixListener::bind(&uds).unwrap();
-    let handle = serve_uds_with_shutdown(listener, state, std::future::pending());
+    let handle = serve_uds_with_shutdown(listener, Arc::clone(&state), std::future::pending());
     let mut client = PisanServiceClient::new(connect_uds(uds).await);
 
     let ifaces = client
@@ -81,8 +92,12 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
             vlan_id: 0,
             dhcp_v4: false,
             slaac_v6: false,
-            dns_servers: Vec::new(),
-            static_routes: Vec::new(),
+            dns_servers: vec!["1.1.1.1".to_owned()],
+            static_routes: vec![StaticRoute {
+                destination_cidr: "10.20.0.0/16".to_owned(),
+                gateway: "10.42.0.1".to_owned(),
+                metric: 100,
+            }],
         })
         .await
         .unwrap()
@@ -95,6 +110,12 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
         configured.cidr_addrs,
         vec!["10.0.2.15/24".to_owned(), "10.42.0.10/24".to_owned()]
     );
+    assert_eq!(rec_nl.routes.lock().unwrap().len(), 1);
+    assert!(
+        fs::read_to_string(&resolv_path)
+            .unwrap()
+            .contains("nameserver 1.1.1.1\n")
+    );
 
     // IPv6 MTU < 1280 rejected per RFC 8200.
     assert_eq!(
@@ -106,6 +127,106 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
                 vlan_id: 0,
                 dhcp_v4: false,
                 slaac_v6: false,
+                dns_servers: Vec::new(),
+                static_routes: Vec::new(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    // Mismatched route IP family and invalid DNS rejected.
+    assert_eq!(
+        client
+            .configure_interface(ConfigureInterfaceRequest {
+                name: "eth0".to_owned(),
+                mtu: 0,
+                cidr_addrs: vec![],
+                vlan_id: 0,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: Vec::new(),
+                static_routes: vec![StaticRoute {
+                    destination_cidr: "10.20.0.0/16".to_owned(),
+                    gateway: "fe80::1".to_owned(),
+                    metric: 10,
+                }],
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        client
+            .configure_interface(ConfigureInterfaceRequest {
+                name: "eth0".to_owned(),
+                mtu: 0,
+                cidr_addrs: vec![],
+                vlan_id: 0,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: vec!["not-an-ip".to_owned()],
+                static_routes: Vec::new(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    // Reject invalid route gateways (unspecified, multicast, whitespace, malformed) and
+    // VLAN interface names > 15 chars, and IPv6 MTU < 1280 with slaac_v6.
+    for bad_gw in ["0.0.0.0", "224.0.0.1", " 10.42.0.1 ", "bad-gw"] {
+        assert_eq!(
+            client
+                .configure_interface(ConfigureInterfaceRequest {
+                    name: "eth0".to_owned(),
+                    mtu: 0,
+                    cidr_addrs: vec![],
+                    vlan_id: 0,
+                    dhcp_v4: false,
+                    slaac_v6: false,
+                    dns_servers: Vec::new(),
+                    static_routes: vec![StaticRoute {
+                        destination_cidr: "10.20.0.0/16".to_owned(),
+                        gateway: bad_gw.to_owned(),
+                        metric: 10,
+                    }],
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+    }
+    assert_eq!(
+        client
+            .configure_interface(ConfigureInterfaceRequest {
+                name: "very_long_nic01".to_owned(),
+                mtu: 0,
+                cidr_addrs: vec![],
+                vlan_id: 100,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: Vec::new(),
+                static_routes: Vec::new(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        client
+            .configure_interface(ConfigureInterfaceRequest {
+                name: "eth0".to_owned(),
+                mtu: 1200,
+                cidr_addrs: vec![],
+                vlan_id: 0,
+                dhcp_v4: false,
+                slaac_v6: true,
                 dns_servers: Vec::new(),
                 static_routes: Vec::new(),
             })
@@ -149,23 +270,32 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
             .code(),
         Code::InvalidArgument
     );
-    assert_eq!(
-        client
-            .configure_interface(ConfigureInterfaceRequest {
-                name: "eth0".to_owned(),
-                mtu: 0,
-                cidr_addrs: vec![],
-                vlan_id: 100,
-                dhcp_v4: false,
-                slaac_v6: false,
-                dns_servers: Vec::new(),
-                static_routes: Vec::new(),
-            })
-            .await
-            .unwrap_err()
-            .code(),
-        Code::Unimplemented
-    );
+
+    // Live VLAN sub-interface creation (`vlan_id: 100` -> `eth0.100`).
+    let vlan_resp = client
+        .configure_interface(ConfigureInterfaceRequest {
+            name: "eth0".to_owned(),
+            mtu: 1500,
+            cidr_addrs: vec!["172.16.100.2/24".to_owned()],
+            vlan_id: 100,
+            dhcp_v4: false,
+            slaac_v6: false,
+            dns_servers: vec!["172.16.100.1".to_owned()],
+            static_routes: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .interface
+        .unwrap();
+    assert_eq!(vlan_resp.name, "eth0.100");
+    assert!(vlan_resp.up);
+    assert_eq!(vlan_resp.cidr_addrs, vec!["172.16.100.2/24".to_owned()]);
+    assert_eq!(rec_nl.vlans.lock().unwrap().len(), 1);
+    let resolv_after_vlan = fs::read_to_string(&resolv_path).unwrap();
+    assert!(resolv_after_vlan.contains("nameserver 1.1.1.1\n"));
+    assert!(resolv_after_vlan.contains("nameserver 172.16.100.1\n"));
+
     assert_eq!(
         client
             .configure_interface(ConfigureInterfaceRequest {
@@ -185,10 +315,37 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
     );
 
     let pubkey = STANDARD.encode([9u8; 32]);
-    // Without a kernel WireGuard device in sysfs, `configured` and `wireguard_active` stay false.
-    let wg_absent = client
+    // Targeting an existing non-WireGuard interface (`eth0`) MUST fail closed with FailedPrecondition.
+    assert_eq!(
+        client
+            .configure_wire_guard_peer(ConfigureWireGuardPeerRequest {
+                interface_name: "eth0".to_owned(),
+                peer_public_key_b64: pubkey.clone(),
+                endpoint: "198.51.100.10:51820".to_owned(),
+                allowed_ips: vec!["10.100.0.2/32".to_owned()],
+                persistent_keepalive_secs: 25,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        client
+            .remove_wire_guard_peer(RemoveWireGuardPeerRequest {
+                interface_name: "eth0".to_owned(),
+                peer_public_key_b64: pubkey.clone(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+
+    // Configuring peer on absent `wg1` creates the WireGuard link, generates key, and programs peer.
+    let wg_created = client
         .configure_wire_guard_peer(ConfigureWireGuardPeerRequest {
-            interface_name: "wg0".to_owned(),
+            interface_name: "wg1".to_owned(),
             peer_public_key_b64: pubkey.clone(),
             endpoint: "198.51.100.10:51820".to_owned(),
             allowed_ips: vec!["10.100.0.2/32".to_owned()],
@@ -197,16 +354,44 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
         .await
         .unwrap()
         .into_inner();
-    assert!(!wg_absent.configured);
-    let mesh_absent = client
+    assert!(wg_created.configured);
+    assert_eq!(
+        fs::metadata(dir.path().join("pisan/wg-wg1.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let mesh_after_add = client
         .get_mesh_status(GetMeshStatusRequest {})
         .await
         .unwrap()
         .into_inner();
-    assert!(!mesh_absent.wireguard_active);
-    assert_eq!(mesh_absent.active_peers, 0);
+    assert!(mesh_after_add.wireguard_active);
+    assert_eq!(mesh_after_add.active_peers, 1);
 
-    // Seed synthetic WireGuard sysfs device in down state (`flags=0x80`): still inactive.
+    // Remove peer from `wg1` and verify idempotent absent removal.
+    let rm = client
+        .remove_wire_guard_peer(RemoveWireGuardPeerRequest {
+            interface_name: "wg1".to_owned(),
+            peer_public_key_b64: pubkey.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(rm.removed);
+    let rm_again = client
+        .remove_wire_guard_peer(RemoveWireGuardPeerRequest {
+            interface_name: "wg1".to_owned(),
+            peer_public_key_b64: pubkey.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!rm_again.removed);
+
+    // Seed synthetic WireGuard sysfs device `wg0` in down state (`flags=0x80`): wg0 itself is inactive.
     let wg0 = sys_net.join("wg0");
     fs::create_dir_all(&wg0).unwrap();
     fs::write(wg0.join("ifindex"), "3\n").unwrap();
@@ -214,20 +399,20 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
     fs::write(wg0.join("operstate"), "unknown\n").unwrap();
     fs::write(wg0.join("flags"), "0x80\n").unwrap();
     fs::write(wg0.join("uevent"), "DEVTYPE=wireguard\n").unwrap();
-    assert!(
-        !client
+    assert_eq!(
+        client
             .get_mesh_status(GetMeshStatusRequest {})
             .await
             .unwrap()
             .into_inner()
-            .wireguard_active
+            .active_peers,
+        0
     );
 
-    // Bring wg0 UP (`flags=0x91`) and re-configure peer idempotently; configured stays false
-    // until live NETLINK_GENERIC kernel programming lands (#16).
+    // Bring wg0 UP (`flags=0x91`) and configure peer + update idempotently: `configured: true`, `active_peers: 1`.
     fs::write(wg0.join("flags"), "0x91\n").unwrap();
     assert!(
-        !client
+        client
             .configure_wire_guard_peer(ConfigureWireGuardPeerRequest {
                 interface_name: "wg0".to_owned(),
                 peer_public_key_b64: pubkey.clone(),
@@ -240,17 +425,28 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
             .into_inner()
             .configured
     );
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(dir.path().join("pisan/wireguard.json"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-    }
+    assert!(
+        client
+            .configure_wire_guard_peer(ConfigureWireGuardPeerRequest {
+                interface_name: "wg0".to_owned(),
+                peer_public_key_b64: pubkey.clone(),
+                endpoint: "198.51.100.12:51820".to_owned(),
+                allowed_ips: vec!["10.100.1.0/24".to_owned()],
+                persistent_keepalive_secs: 30,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .configured
+    );
+    assert_eq!(
+        fs::metadata(dir.path().join("pisan/wireguard.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
     // persistent_keepalive_secs > u16::MAX rejected.
     assert_eq!(
         client
@@ -318,7 +514,7 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
         .unwrap()
         .into_inner();
     assert!(mesh.wireguard_active);
-    assert_eq!(mesh.active_peers, 0);
+    assert_eq!(mesh.active_peers, 1);
 
     let stats = client
         .get_datapath_stats(GetDatapathStatsRequest {})
@@ -336,5 +532,152 @@ async fn pisand_lists_configures_interfaces_and_persists_wireguard_peers() {
             .any(|a| a.starts_with("127.0.0.1/"))
     );
 
+    state.shutdown_background_tasks().await;
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pisand_dhcpv4_slaac_and_multi_interface_dns_reconcile_and_cancel() {
+    let dir = tempdir().unwrap();
+    let sys_net = dir.path().join("sys_net");
+    for (name, idx, mac) in [
+        ("eth0", "2", "52:54:00:aa:00:01"),
+        ("eth1", "3", "52:54:00:aa:00:02"),
+    ] {
+        let d = sys_net.join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("ifindex"), format!("{idx}\n")).unwrap();
+        fs::write(d.join("mtu"), "1500\n").unwrap();
+        fs::write(d.join("flags"), "0x1003\n").unwrap();
+        fs::write(d.join("address"), format!("{mac}\n")).unwrap();
+    }
+
+    // Loopback UDP DHCPv4 server
+    let srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok((n, peer)) = srv.recv_from(&mut buf).await else {
+                break;
+            };
+            let Ok(req) = DhcpMessage::decode(&buf[..n]) else {
+                continue;
+            };
+            let reply_type = match req.msg_type {
+                DhcpMessageType::Discover => DhcpMessageType::Offer,
+                DhcpMessageType::Request => DhcpMessageType::Ack,
+                _ => continue,
+            };
+            let reply = DhcpMessage {
+                op: 2,
+                xid: req.xid,
+                flags: 0,
+                ciaddr: Ipv4Addr::UNSPECIFIED,
+                yiaddr: Ipv4Addr::new(10, 77, 0, 25),
+                mac: req.mac,
+                msg_type: reply_type,
+                subnet_mask: Some(Ipv4Addr::new(255, 255, 255, 0)),
+                routers: vec![Ipv4Addr::new(10, 77, 0, 1)],
+                dns_servers: vec![Ipv4Addr::new(10, 77, 0, 53)],
+                requested_ip: None,
+                lease_time_secs: Some(60),
+                server_id: Some(Ipv4Addr::new(10, 77, 0, 1)),
+                t1_secs: Some(30),
+                t2_secs: Some(52),
+            };
+            let _ = srv.send_to(&reply.encode(), peer).await;
+        }
+    });
+
+    let rec_nl = Arc::new(RecordingNetlinkDriver::default());
+    let resolv_path = dir.path().join("run/resolv.conf");
+    let mut state = PisanState::new(dir.path(), rec_nl.clone()).unwrap();
+    state.sys_net_root = sys_net;
+    state.dhcp_transport = Arc::new(UdpDhcpTransport::with_loopback_server(srv_addr));
+    state.slaac_transport = Arc::new(MockSlaacTransport::default());
+    state.dhcp_initial_timeout = Duration::from_secs(2);
+    state.slaac_initial_timeout = Duration::from_millis(200);
+    state.set_resolv_conf_path(&resolv_path);
+    let state = Arc::new(state);
+
+    let uds = dir.path().join("pisand-dyn.sock");
+    let listener = UnixListener::bind(&uds).unwrap();
+    let handle = serve_uds_with_shutdown(listener, Arc::clone(&state), std::future::pending());
+    let mut client = PisanServiceClient::new(connect_uds(uds).await);
+
+    // Enable DHCPv4 + SLAAC on eth0, plus static DNS on eth1.
+    let eth0_cfg = client
+        .configure_interface(ConfigureInterfaceRequest {
+            name: "eth0".to_owned(),
+            mtu: 1500,
+            cidr_addrs: vec![],
+            vlan_id: 0,
+            dhcp_v4: true,
+            slaac_v6: true,
+            dns_servers: vec!["9.9.9.9".to_owned()],
+            static_routes: vec![],
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .interface
+        .unwrap();
+    assert!(eth0_cfg.cidr_addrs.iter().any(|c| c == "10.77.0.25/24"));
+    assert!(
+        eth0_cfg
+            .cidr_addrs
+            .iter()
+            .any(|c| c == "fd00:10::5054:ff:feaa:1/64")
+    );
+    assert_eq!(state.dhcp_manager.active_task_count(), 1);
+    assert_eq!(state.slaac_manager.active_task_count(), 1);
+
+    client
+        .configure_interface(ConfigureInterfaceRequest {
+            name: "eth1".to_owned(),
+            mtu: 1500,
+            cidr_addrs: vec!["192.168.10.2/24".to_owned()],
+            vlan_id: 0,
+            dhcp_v4: false,
+            slaac_v6: false,
+            dns_servers: vec!["8.8.8.8".to_owned()],
+            static_routes: vec![],
+        })
+        .await
+        .unwrap();
+
+    let resolv_text = fs::read_to_string(&resolv_path).unwrap();
+    assert!(resolv_text.contains("nameserver 9.9.9.9\n"));
+    assert!(resolv_text.contains("nameserver 10.77.0.53\n"));
+    assert!(resolv_text.contains("nameserver fd00:10::53\n"));
+    assert!(resolv_text.contains("nameserver 8.8.8.8\n"));
+
+    // Disable DHCPv4 and SLAAC on eth0: cancels background tasks, clears eth0 dynamic DNS,
+    // removes eth0 DHCP lease, while preserving eth1's 8.8.8.8!
+    client
+        .configure_interface(ConfigureInterfaceRequest {
+            name: "eth0".to_owned(),
+            mtu: 1500,
+            cidr_addrs: vec![],
+            vlan_id: 0,
+            dhcp_v4: false,
+            slaac_v6: false,
+            dns_servers: vec![],
+            static_routes: vec![],
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(state.dhcp_manager.active_task_count(), 0);
+    assert_eq!(state.slaac_manager.active_task_count(), 0);
+    assert!(state.dhcp_manager.load_leases().unwrap().is_empty());
+    let resolv_after_disable = fs::read_to_string(&resolv_path).unwrap();
+    assert!(!resolv_after_disable.contains("10.77.0.53"));
+    assert!(!resolv_after_disable.contains("fd00:10::53"));
+    assert!(resolv_after_disable.contains("nameserver 8.8.8.8\n"));
+
+    state.shutdown_background_tasks().await;
+    srv_task.abort();
     handle.shutdown().await.unwrap();
 }

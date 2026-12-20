@@ -10,6 +10,7 @@ authors.workspace = true
 description = "IbitusOS networking System Cotis (pure-Rust NETLINK_ROUTE, sysfs discovery, WireGuard peer config, and datapath telemetry)"
 
 [dependencies]
+aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
 ibitus-cotis-rt = { workspace = true }
@@ -23,6 +24,7 @@ tonic = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 ulid = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 hyper-util = { workspace = true }

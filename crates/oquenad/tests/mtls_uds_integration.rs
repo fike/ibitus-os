@@ -6,7 +6,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arond::clock::FixedClockProbe;
+use arond::svid::{
+    RenewedSvidBundle, SvidAuthority, SvidError, SvidRotator, SvidRotatorConfig,
+    atomic_write_file_nofollow, inspect_leaf_validity,
+};
+use clap::Parser as _;
 use hyper_util::rt::TokioIo;
+use oquenad::cli::{OquenadArgs, run_cli_with_shutdown};
 use oquenad::{
     NodeState, ReloadableCertResolver, build_mtls_server_config,
     build_mtls_server_config_reloadable, serve_tcp, serve_uds,
@@ -550,4 +557,237 @@ async fn hot_rotates_ca_trust_bundle_without_listener_restart() {
     assert!(rejected1, "CA1 client must be rejected after CA reload");
 
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_svid_rotation_triggers_oquenad_auto_reload_without_dropped_rpcs() {
+    struct RotatingCaAuthority {
+        ca_key: KeyPair,
+        ca_params: CertificateParams,
+        ca_pem: Vec<u8>,
+        now_secs: u64,
+    }
+
+    #[tonic::async_trait]
+    impl SvidAuthority for RotatingCaAuthority {
+        async fn renew_svid(
+            &self,
+            csr_der: &[u8],
+            _node_spiffe: &quatiara::spiffe::SpiffeId,
+            _current_cert_pem: Option<&[u8]>,
+        ) -> Result<RenewedSvidBundle, SvidError> {
+            use x509_parser::prelude::FromDer as _;
+            struct CsrPubKey(Vec<u8>);
+            impl rcgen::PublicKeyData for CsrPubKey {
+                fn der_bytes(&self) -> &[u8] {
+                    &self.0
+                }
+                fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+                    &rcgen::PKCS_ECDSA_P256_SHA256
+                }
+            }
+            let issuer = Issuer::from_params(&self.ca_params, &self.ca_key);
+            let (_, csr) =
+                x509_parser::certification_request::X509CertificationRequest::from_der(csr_der)
+                    .unwrap();
+            let raw_pub = csr
+                .certification_request_info
+                .subject_pki
+                .subject_public_key
+                .data
+                .as_ref()
+                .to_vec();
+            let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+            let epoch = rcgen::date_time_ymd(1970, 1, 1);
+            params.not_before =
+                epoch + std::time::Duration::from_secs(self.now_secs.saturating_sub(10));
+            params.not_after = epoch + std::time::Duration::from_secs(self.now_secs + 7200);
+            params.key_usages = vec![
+                KeyUsagePurpose::DigitalSignature,
+                KeyUsagePurpose::KeyEncipherment,
+            ];
+            params.extended_key_usages = vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ];
+            if let Some(exts) = csr.requested_extensions() {
+                for ext in exts {
+                    if let x509_parser::extensions::ParsedExtension::SubjectAlternativeName(san) =
+                        ext
+                    {
+                        for gn in &san.general_names {
+                            if let x509_parser::extensions::GeneralName::URI(uri) = gn {
+                                params
+                                    .subject_alt_names
+                                    .push(SanType::URI((*uri).try_into().unwrap()));
+                            }
+                        }
+                    }
+                }
+            }
+            let cert = params.signed_by(&CsrPubKey(raw_pub), &issuer).unwrap();
+            let cert_pem = cert.pem().into_bytes();
+            let (_, not_after) = inspect_leaf_validity(&cert_pem)?;
+            Ok(RenewedSvidBundle {
+                cert_pem,
+                ca_pem: self.ca_pem.clone(),
+                expires_unix_ms: not_after.saturating_mul(1000),
+            })
+        }
+    }
+
+    let pki = TestPki::new();
+    let (srv_cert, srv_key) = pki.issue_server("spiffe://ibitus.internal/system/oquenad");
+    let (op_cert, op_key) = pki.issue_client("spiffe://ibitus.internal/role/operator/alice");
+
+    let dir = tempdir().unwrap();
+    let ca_path = dir.path().join("certs/ca.pem");
+    let cert_path = dir.path().join("certs/server.pem");
+    let key_path = dir.path().join("certs/server.key");
+    let status_path = dir.path().join("run/arond-svid-status.json");
+    atomic_write_file_nofollow(&ca_path, &pki.ca_pem, 0o644).unwrap();
+    atomic_write_file_nofollow(&cert_path, &srv_cert, 0o644).unwrap();
+    atomic_write_file_nofollow(&key_path, &srv_key, 0o600).unwrap();
+
+    let uds_path = dir.path().join("run/oquenad-auto-reload.sock");
+    let wal_path = dir.path().join("tecus/oquenad.jsonl");
+    let args = OquenadArgs::try_parse_from([
+        "oquenad",
+        "--uds",
+        uds_path.to_str().unwrap(),
+        "--ca-cert",
+        ca_path.to_str().unwrap(),
+        "--server-cert",
+        cert_path.to_str().unwrap(),
+        "--server-key",
+        key_path.to_str().unwrap(),
+        "--wal-path",
+        wal_path.to_str().unwrap(),
+    ])
+    .unwrap();
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_task = tokio::spawn(async move {
+        run_cli_with_shutdown(args, async move {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
+
+    for _ in 0..80 {
+        if uds_path.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(uds_path.exists(), "oquenad UDS listener must come up");
+
+    let op_tls = build_client_tls(&pki.ca_pem, &op_cert, &op_key);
+
+    // Keep an active gRPC channel open across the entire live rotation.
+    let active_chan = connect_uds_mtls(uds_path.clone(), op_tls.clone()).await;
+    let mut active_client = NodeServiceClient::new(active_chan);
+    assert_eq!(
+        active_client
+            .get_node_info(GetNodeInfoRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .node_id,
+        "ibitus-node-01"
+    );
+
+    // Helper to fetch the server leaf DER presented on a fresh TLS 1.3 handshake.
+    let fetch_peer_leaf = |tls_cfg: Arc<ClientConfig>, path: PathBuf| async move {
+        let connector = TlsConnector::from(tls_cfg);
+        let raw = UnixStream::connect(&path).await.unwrap();
+        let sni = ServerName::try_from("localhost").unwrap().to_owned();
+        let tls = connector.connect(sni, raw).await.unwrap();
+        tls.get_ref()
+            .1
+            .peer_certificates()
+            .unwrap()
+            .first()
+            .unwrap()
+            .as_ref()
+            .to_vec()
+    };
+
+    let initial_leaf_der = fetch_peer_leaf(op_tls.clone(), uds_path.clone()).await;
+
+    // Continuously run fresh mTLS handshakes + RPCs and active-channel RPCs during SVID rotation.
+    let (probe_stop_tx, mut probe_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let probe_uds = uds_path.clone();
+    let probe_tls = op_tls.clone();
+    let probe_task = tokio::spawn(async move {
+        let mut handshakes = 0u32;
+        loop {
+            tokio::select! {
+                _ = &mut probe_stop_rx => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                    let ch = connect_uds_mtls(probe_uds.clone(), probe_tls.clone()).await;
+                    let mut cli = NodeServiceClient::new(ch);
+                    let info = cli.get_node_info(GetNodeInfoRequest {}).await.unwrap().into_inner();
+                    assert_eq!(info.node_id, "ibitus-node-01");
+                    handshakes += 1;
+                }
+            }
+        }
+        handshakes
+    });
+
+    // Perform live atomic rotation via arond::svid::SvidRotator.
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let spiffe =
+        quatiara::spiffe::SpiffeId::parse("spiffe://ibitus.internal/system/oquenad").unwrap();
+    let rotator = SvidRotator::new(
+        SvidRotatorConfig::new(spiffe, &cert_path, &key_path, &ca_path, &status_path),
+        Arc::new(RotatingCaAuthority {
+            ca_key: pki.ca_key,
+            ca_params: pki.ca_params,
+            ca_pem: pki.ca_pem.clone(),
+            now_secs,
+        }),
+        Arc::new(FixedClockProbe {
+            now: now_secs,
+            offset_micros: 0,
+            max_micros: 500_000,
+        }),
+    );
+    rotator.rotate_once().await.unwrap();
+
+    // Poll until oquenad's 1s TLS file watcher picks up the rotated leaf certificate.
+    let mut observed_rotated_leaf = false;
+    for _ in 0..30 {
+        // Active RPC stream must remain healthy with zero dropped requests.
+        assert_eq!(
+            active_client
+                .get_node_info(GetNodeInfoRequest {})
+                .await
+                .unwrap()
+                .into_inner()
+                .node_id,
+            "ibitus-node-01"
+        );
+        let current_leaf_der = fetch_peer_leaf(op_tls.clone(), uds_path.clone()).await;
+        if current_leaf_der != initial_leaf_der {
+            observed_rotated_leaf = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    assert!(
+        observed_rotated_leaf,
+        "oquenad automatic TLS watcher must serve the rotated SVID leaf certificate"
+    );
+
+    let _ = probe_stop_tx.send(());
+    let total_handshakes = probe_task.await.unwrap();
+    assert!(total_handshakes > 0);
+
+    let _ = stop_tx.send(());
+    srv_task.await.unwrap().unwrap();
 }

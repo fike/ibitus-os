@@ -24,8 +24,11 @@ use ocad::runtime::OcadRuntime;
 use oquenad::{
     BackendEndpoints, NodeState, TelemetryMode, build_mtls_server_config, serve_tcp, serve_uds,
 };
-use pisand::netlink::MockNetlinkDriver;
+use pisand::dhcp::MockDhcpTransport;
+use pisand::netlink::RecordingNetlinkDriver;
 use pisand::service::PisanState;
+use pisand::slaac::MockSlaacTransport;
+use pisand::wg_netlink::MockWireGuardDriver;
 use pisasud::state::PisasuState;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -453,15 +456,12 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     fs::write(sys_net.join("wg0/operstate"), "unknown\n").unwrap();
     fs::write(sys_net.join("wg0/flags"), "0x91\n").unwrap();
     fs::write(sys_net.join("wg0/uevent"), "DEVTYPE=wireguard\n").unwrap();
-    let mut ps = PisanState::new(
-        &state_dir,
-        Arc::new(MockNetlinkDriver {
-            addrs: Mutex::new(HashMap::from([(2u32, vec!["10.0.2.15/24".to_owned()])])),
-            mtus: Mutex::new(HashMap::new()),
-            admin_up_calls: Mutex::new(HashMap::new()),
-        }),
-    )
-    .unwrap();
+    let nl_rec = Arc::new(RecordingNetlinkDriver {
+        addrs: Mutex::new(HashMap::from([(2u32, vec!["10.0.2.15/24".to_owned()])])),
+        ..Default::default()
+    });
+    let resolv_conf_path = dir.path().join("resolv.conf");
+    let mut ps = PisanState::new(&state_dir, nl_rec.clone()).unwrap();
     let proc_net_dev = dir.path().join("proc_net_dev");
     fs::write(
         &proc_net_dev,
@@ -474,9 +474,14 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     .unwrap();
     ps.sys_net_root = sys_net;
     ps.proc_net_dev = proc_net_dev;
+    ps.wg_driver = Arc::new(MockWireGuardDriver::default());
+    ps.dhcp_transport = Arc::new(MockDhcpTransport::default());
+    ps.slaac_transport = Arc::new(MockSlaacTransport::default());
+    ps.set_resolv_conf_path(&resolv_conf_path);
+    let ps_arc = Arc::new(ps);
     let h_pisan = pisand::server::serve_uds_with_shutdown(
         UnixListener::bind(&pisan_uds).unwrap(),
-        Arc::new(ps),
+        ps_arc.clone(),
         std::future::pending(),
     );
 
@@ -745,6 +750,100 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     .unwrap();
     assert_eq!(cfg_iface["mtu"], 1420);
 
+    let cfg_full: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "pisan",
+            "configure",
+            "--name",
+            "eth0",
+            "--mtu",
+            "1420",
+            "--dhcp-v4",
+            "--slaac-v6",
+            "--dns",
+            "1.1.1.1",
+            "--dns",
+            "2606:4700:4700::1111",
+            "--route",
+            "10.20.0.0/16@10.0.2.1:50",
+            "--route",
+            "2001:db8::/32@[fe80::1]:200",
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg_full["mtu"], 1420);
+    let full_cidrs = cfg_full["cidr_addrs"].as_array().unwrap();
+    assert!(full_cidrs.iter().any(|c| c == "10.88.0.50/24"));
+    assert!(full_cidrs.iter().any(|c| {
+        c.as_str()
+            .is_some_and(|s| s.starts_with("fd00:10::") && s.ends_with("/64"))
+    }));
+    let resolv_txt = fs::read_to_string(&resolv_conf_path).unwrap();
+    assert!(resolv_txt.contains("nameserver 1.1.1.1"));
+    assert!(resolv_txt.contains("nameserver 2606:4700:4700::1111"));
+    assert!(resolv_txt.contains("nameserver 10.88.0.2"));
+    assert!(resolv_txt.contains("nameserver fd00:10::53"));
+    {
+        let routes = nl_rec.routes.lock().unwrap();
+        assert!(routes.iter().any(|r| {
+            r.ifindex == 2
+                && r.dst_ip == "10.20.0.0".parse::<IpAddr>().unwrap()
+                && r.dst_prefix == 16
+                && r.gateway == "10.0.2.1".parse::<IpAddr>().unwrap()
+                && r.metric == 50
+        }));
+        assert!(routes.iter().any(|r| {
+            r.ifindex == 2
+                && r.dst_ip == "2001:db8::".parse::<IpAddr>().unwrap()
+                && r.dst_prefix == 32
+                && r.gateway == "fe80::1".parse::<IpAddr>().unwrap()
+                && r.metric == 200
+        }));
+    }
+
+    // Reconfiguring without --dhcp-v4 / --slaac-v6 clears dynamic resolvers and updates static DNS.
+    let _cfg_static: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "pisan",
+            "configure",
+            "--name",
+            "eth0",
+            "--dns",
+            "9.9.9.9",
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let resolv_after = fs::read_to_string(&resolv_conf_path).unwrap();
+    assert!(resolv_after.contains("nameserver 9.9.9.9"));
+    assert!(!resolv_after.contains("nameserver 10.88.0.2"));
+    assert!(!resolv_after.contains("nameserver fd00:10::53"));
+
+    assert!(
+        run(&[
+            "pisan",
+            "configure",
+            "--name",
+            "eth0",
+            "--route",
+            "10.0.0.0/8@fe80::1",
+        ])
+        .await
+        .is_err()
+    );
+    assert!(
+        run(&["pisan", "configure", "--name", "eth0", "--dns", "bad-ip"])
+            .await
+            .is_err()
+    );
+
     let wg_key = STANDARD.encode([3u8; 32]);
     let wg_peer: serde_json::Value = serde_json::from_str(
         &run(&[
@@ -763,7 +862,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(wg_peer["configured"], false);
+    assert_eq!(wg_peer["configured"], true);
 
     // Ensure global `--endpoint` placed AFTER `pisan wireguard-peer --peer-endpoint ...` does not collide.
     let wg_post_global = IbctlCli::try_parse_from([
@@ -790,12 +889,65 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     .unwrap();
     let wg_post_json: serde_json::Value =
         serde_json::from_str(&execute_cli(wg_post_global).await.unwrap()).unwrap();
-    assert_eq!(wg_post_json["configured"], false);
+    assert_eq!(wg_post_json["configured"], true);
 
     let mesh: serde_json::Value =
         serde_json::from_str(&run(&["--output", "json", "pisan", "mesh"]).await.unwrap()).unwrap();
     assert_eq!(mesh["wireguard_active"], true);
-    assert_eq!(mesh["active_peers"], 0);
+    assert_eq!(mesh["active_peers"], 1);
+
+    let wg_rm: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "pisan",
+            "wireguard-remove",
+            "--iface",
+            "wg0",
+            "--pubkey",
+            &wg_key,
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wg_rm["interface_name"], "wg0");
+    assert_eq!(wg_rm["removed"], true);
+
+    let mesh_after_rm: serde_json::Value =
+        serde_json::from_str(&run(&["--output", "json", "pisan", "mesh"]).await.unwrap()).unwrap();
+    assert_eq!(mesh_after_rm["wireguard_active"], true);
+    assert_eq!(mesh_after_rm["active_peers"], 0);
+
+    let wg_rm_again: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "pisan",
+            "wireguard-remove",
+            "--iface",
+            "wg0",
+            "--pubkey",
+            &wg_key,
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wg_rm_again["removed"], false);
+
+    assert!(
+        run(&[
+            "pisan",
+            "wireguard-remove",
+            "--iface",
+            "eth0",
+            "--pubkey",
+            &wg_key,
+        ])
+        .await
+        .is_err()
+    );
 
     let stats: serde_json::Value =
         serde_json::from_str(&run(&["--output", "json", "pisan", "stats"]).await.unwrap()).unwrap();
@@ -1540,6 +1692,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     h_maian.shutdown().await.unwrap();
     h_oca.shutdown().await.unwrap();
     h_pisan.shutdown().await.unwrap();
+    ps_arc.shutdown_background_tasks().await;
     h_aron.shutdown().await.unwrap();
     h_pisasu.shutdown().await.unwrap();
 }

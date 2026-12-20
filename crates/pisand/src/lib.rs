@@ -3,7 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dhcp;
+pub mod dns;
 pub mod netlink;
 pub mod server;
 pub mod service;
+pub mod slaac;
 pub mod sysfs;
+pub mod wg_netlink;

@@ -388,7 +388,7 @@ pub struct PisanArgs {
 pub enum PisanSubcommand {
     /// List network interfaces discovered via sysfs + `NETLINK_ROUTE`.
     Interfaces,
-    /// Configure interface MTU and IPv4/IPv6 CIDRs via `NETLINK_ROUTE`.
+    /// Configure interface MTU, CIDRs, VLAN, DHCPv4/SLAAC, DNS, and static routes via `NETLINK_ROUTE`.
     Configure {
         /// Interface name (e.g. `eth0`).
         #[arg(long)]
@@ -402,6 +402,18 @@ pub enum PisanSubcommand {
         /// Optional VLAN ID.
         #[arg(long, default_value_t = 0)]
         vlan_id: u32,
+        /// Enable DHCPv4 lease acquisition on this interface.
+        #[arg(long, default_value_t = false)]
+        dhcp_v4: bool,
+        /// Enable IPv6 SLAAC router solicitation and autoconfiguration on this interface.
+        #[arg(long, default_value_t = false)]
+        slaac_v6: bool,
+        /// DNS resolver IP address (repeatable).
+        #[arg(long = "dns")]
+        dns_servers: Vec<String>,
+        /// Static route formatted as `DST_CIDR@GW[:METRIC]` (repeatable).
+        #[arg(long = "route")]
+        routes: Vec<String>,
     },
     /// Configure a WireGuard mesh peer.
     WireguardPeer {
@@ -420,6 +432,15 @@ pub enum PisanSubcommand {
         /// Persistent keepalive in seconds.
         #[arg(long, default_value_t = 25)]
         keepalive: u32,
+    },
+    /// Remove a WireGuard mesh peer from an interface.
+    WireguardRemove {
+        /// WireGuard interface (e.g. `wg0`).
+        #[arg(long)]
+        iface: String,
+        /// Base64 Curve25519 peer public key.
+        #[arg(long)]
+        pubkey: String,
     },
     /// Show WireGuard/asoium/raicus mesh readiness.
     Mesh,
