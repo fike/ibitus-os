@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aws_lc_rs::digest;
-use ibitus_cotis_rt::PeerCredentials;
+use ibitus_cotis_rt::{PeerCredentials, cgroup_path_matches};
 use quatiara::spiffe::SpiffeId;
 use quatiara::v0::aron_service_server::AronService;
 use quatiara::v0::{
@@ -17,12 +17,13 @@ use quatiara::v0::{
     SpireEndpointHealth,
 };
 use quatiara::validation::{validate_attestation_nonce, validate_pcr_mask};
-use rustix::fs::{Mode, OFlags, open};
+use rustix::fs::{FileType, Mode, OFlags, fstat, open};
 use rustix::process::geteuid;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use std::io::Read as _;
 use tokio::net::{TcpStream, UnixStream};
+use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 
 use crate::clock::ClockProbe;
@@ -33,6 +34,7 @@ use crate::tpm::{DEFAULT_ATTESTATION_PCR_MASK, TpmBackend, TpmError};
 pub const DEFAULT_TCG_EVENT_LOG_PATH: &str = "/sys/kernel/security/tpm0/binary_bios_measurements";
 /// Hard upper bound on bytes read from the TCG event log (`4 MiB`).
 pub const MAX_TCG_EVENT_LOG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_ATTESTATION_RPCS: usize = 4;
 
 /// Metadata header propagated by an attested `oquenad` gateway identifying the mTLS caller SPIFFE ID.
 pub const ATTESTED_CALLER_HEADER: &str = "x-ibitus-attested-caller";
@@ -75,6 +77,7 @@ pub struct AronState {
     /// Confined ES256 Factotum JWT-SVID signer.
     pub signer: FactotumSigner,
     bundle_seq: Mutex<(Option<[u8; 32]>, u64)>,
+    attestation_sem: Arc<Semaphore>,
 }
 
 impl AronState {
@@ -138,6 +141,7 @@ impl AronState {
             clock,
             signer,
             bundle_seq: Mutex::new((None, 0)),
+            attestation_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ATTESTATION_RPCS)),
         })
     }
 
@@ -232,7 +236,7 @@ pub fn authorize_mint_caller(
             && !creds
                 .cgroup_path
                 .as_deref()
-                .is_some_and(|cg| cg.contains(pattern))
+                .is_some_and(|cg| cgroup_path_matches(cg, pattern))
         {
             return Err(Status::permission_denied(
                 "gateway UDS peer failed attested cgroup check",
@@ -268,6 +272,52 @@ pub fn authorize_mint_caller(
 
     Err(Status::permission_denied(format!(
         "UDS peer uid={} is not attested for subject '{subject_cotis_id}'",
+        creds.uid
+    )))
+}
+
+/// Verifies caller authorization for `GetAttestationStatus` and `GetAttestationQuote`.
+/// Workload cgroups are always denied; callers must match `gateway_uids` (plus optional anchored
+/// `gateway_cgroup`) or the current effective UID when `gateway_uids` is empty.
+pub fn authorize_attestation_caller(
+    creds: &PeerCredentials,
+    gateway_uids: &[u32],
+    gateway_cgroup: Option<&str>,
+) -> Result<(), Status> {
+    if creds
+        .cgroup_path
+        .as_deref()
+        .and_then(extract_workload_cgroup_id)
+        .is_some()
+    {
+        return Err(Status::permission_denied(
+            "workload cgroup is not authorized to invoke node attestation RPCs",
+        ));
+    }
+    if !gateway_uids.is_empty() {
+        if !gateway_uids.contains(&creds.uid) {
+            return Err(Status::permission_denied(format!(
+                "UDS peer uid={} is not authorized for node attestation RPCs",
+                creds.uid
+            )));
+        }
+        if let Some(pattern) = gateway_cgroup
+            && !creds
+                .cgroup_path
+                .as_deref()
+                .is_some_and(|cg| cgroup_path_matches(cg, pattern))
+        {
+            return Err(Status::permission_denied(
+                "attestation UDS peer failed attested cgroup check",
+            ));
+        }
+        return Ok(());
+    }
+    if creds.uid == current_euid() {
+        return Ok(());
+    }
+    Err(Status::permission_denied(format!(
+        "UDS peer uid={} is not authorized for node attestation RPCs",
         creds.uid
     )))
 }
@@ -366,7 +416,7 @@ impl AronService for ArondServiceImpl {
 
         let ca_path = self.state.ca_cert_path.clone();
         let (authorities_der, hash_bytes) = tokio::task::spawn_blocking(move || {
-            let ca_pem = fs::read(&ca_path)
+            let ca_pem = crate::svid::read_regular_bounded(&ca_path, 512 * 1024)
                 .map_err(|e| Status::failed_precondition(format!("read trust bundle: {e}")))?;
             let mut authorities_der = Vec::new();
             let mut ctx = digest::Context::new(&digest::SHA256);
@@ -404,8 +454,27 @@ impl AronService for ArondServiceImpl {
 
     async fn get_attestation_status(
         &self,
-        _request: Request<GetAttestationStatusRequest>,
+        request: Request<GetAttestationStatusRequest>,
     ) -> Result<Response<GetAttestationStatusResponse>, Status> {
+        let creds = request
+            .extensions()
+            .get::<PeerCredentials>()
+            .cloned()
+            .ok_or_else(|| {
+                Status::unauthenticated("missing verified SO_PEERCRED peer credentials")
+            })?;
+        authorize_attestation_caller(
+            &creds,
+            &self.state.attested_gateway_uids,
+            self.state.attested_gateway_cgroup.as_deref(),
+        )?;
+        let _permit = self
+            .state
+            .attestation_sem
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("attestation RPC concurrency limit reached"))?;
+
         let tpm = Arc::clone(&self.state.tpm);
         let svid_path = self.state.svid_cert_path.clone();
         let svid_status_path = self.state.svid_status_path.clone();
@@ -453,6 +522,33 @@ impl AronService for ArondServiceImpl {
                 Status::unauthenticated("missing verified SO_PEERCRED peer credentials")
             })?;
 
+        let attested_caller = extract_attested_caller_header(request.metadata())?;
+
+        let req = request.into_inner();
+        let subject_id = req.subject_cotis_id.trim();
+        if subject_id.is_empty() || subject_id != req.subject_cotis_id {
+            return Err(Status::invalid_argument(
+                "subject_cotis_id must be a non-empty valid Cotis identifier",
+            ));
+        }
+        let normalized = subject_id.to_ascii_lowercase();
+        if RESERVED_SYSTEM_SUBJECTS.contains(&normalized.as_str()) {
+            return Err(Status::permission_denied(format!(
+                "reserved System Cotis subject '{subject_id}' cannot be minted via MintJwtSvid"
+            )));
+        }
+        validate_cotis_segment(subject_id)?;
+
+        // Authorize caller before probing clock or TPM to prevent unauthorized oracle/DoS probes.
+        authorize_mint_caller(
+            &creds,
+            subject_id,
+            &self.state.trust_domain,
+            attested_caller.as_deref(),
+            &self.state.attested_gateway_uids,
+            self.state.attested_gateway_cgroup.as_deref(),
+        )?;
+
         let clock = self.state.clock.check();
         if !clock.synchronized || clock.clock_skew_blocked {
             return Err(Status::failed_precondition(
@@ -472,32 +568,6 @@ impl AronService for ArondServiceImpl {
                 "TPM resource manager gate blocked JWT-SVID minting (fail-closed)",
             ));
         }
-
-        let attested_caller = extract_attested_caller_header(request.metadata())?;
-
-        let req = request.into_inner();
-        let subject_id = req.subject_cotis_id.trim();
-        if subject_id.is_empty() || subject_id != req.subject_cotis_id {
-            return Err(Status::invalid_argument(
-                "subject_cotis_id must be a non-empty valid Cotis identifier",
-            ));
-        }
-        let normalized = subject_id.to_ascii_lowercase();
-        if RESERVED_SYSTEM_SUBJECTS.contains(&normalized.as_str()) {
-            return Err(Status::permission_denied(format!(
-                "reserved System Cotis subject '{subject_id}' cannot be minted via MintJwtSvid"
-            )));
-        }
-        validate_cotis_segment(subject_id)?;
-
-        authorize_mint_caller(
-            &creds,
-            subject_id,
-            &self.state.trust_domain,
-            attested_caller.as_deref(),
-            &self.state.attested_gateway_uids,
-            self.state.attested_gateway_cgroup.as_deref(),
-        )?;
 
         let spiffe = SpiffeId::parse(&format!(
             "spiffe://{}/workload/{subject_id}",
@@ -542,6 +612,25 @@ impl AronService for ArondServiceImpl {
         &self,
         request: Request<GetAttestationQuoteRequest>,
     ) -> Result<Response<GetAttestationQuoteResponse>, Status> {
+        let creds = request
+            .extensions()
+            .get::<PeerCredentials>()
+            .cloned()
+            .ok_or_else(|| {
+                Status::unauthenticated("missing verified SO_PEERCRED peer credentials")
+            })?;
+        authorize_attestation_caller(
+            &creds,
+            &self.state.attested_gateway_uids,
+            self.state.attested_gateway_cgroup.as_deref(),
+        )?;
+        let _permit = self
+            .state
+            .attestation_sem
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("attestation RPC concurrency limit reached"))?;
+
         let req = request.into_inner();
         validate_attestation_nonce(&req.nonce)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -594,9 +683,19 @@ impl AronService for ArondServiceImpl {
 }
 
 fn read_tcg_event_log_bounded(path: &Path) -> Vec<u8> {
-    let Ok(fd) = open(path, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty()) else {
+    let Ok(fd) = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
         return Vec::new();
     };
+    let Ok(st) = fstat(&fd) else {
+        return Vec::new();
+    };
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Vec::new();
+    }
     let mut file = fs::File::from(fd);
     let mut out = Vec::new();
     let limit = u64::try_from(MAX_TCG_EVENT_LOG_BYTES).unwrap_or(u64::MAX);
@@ -693,5 +792,188 @@ mod tests {
                 "expected denial for {bad_uri}"
             );
         }
+
+        // Anchored cgroup matching rejects substring bypass like /system/oquenad-evil.
+        let evil_gw = PeerCredentials {
+            uid: 1002,
+            gid: 1002,
+            pid: Some(43),
+            cgroup_path: Some("/system/oquenad-evil".to_owned()),
+        };
+        assert!(
+            authorize_mint_caller(
+                &evil_gw,
+                "api",
+                "ibitus.internal",
+                Some("spiffe://ibitus.internal/role/operator/alice"),
+                &[1002],
+                Some("/system/oquenad")
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_mint_caller(
+                &gw_creds,
+                "api",
+                "ibitus.internal",
+                Some("spiffe://ibitus.internal/role/operator/alice"),
+                &[1002],
+                Some("/system/oquenad")
+            )
+            .is_ok()
+        );
+
+        // Attestation authorization rejects workload cgroups, unauthorized UIDs, and evil cgroups.
+        let wl_creds = PeerCredentials {
+            uid: 1002,
+            gid: 1002,
+            pid: Some(44),
+            cgroup_path: Some("/workloads/api".to_owned()),
+        };
+        assert!(authorize_attestation_caller(&wl_creds, &[1002], Some("/system/oquenad")).is_err());
+        assert!(authorize_attestation_caller(&evil_gw, &[1002], Some("/system/oquenad")).is_err());
+        assert!(authorize_attestation_caller(&gw_creds, &[1002], Some("/system/oquenad")).is_ok());
+        assert!(authorize_attestation_caller(&gw_creds, &[9999], None).is_err());
+        let self_creds = PeerCredentials {
+            uid: current_euid(),
+            gid: 0,
+            pid: None,
+            cgroup_path: Some("/system/oquenad".to_owned()),
+        };
+        assert!(authorize_attestation_caller(&self_creds, &[], None).is_ok());
+
+        // Non-regular TCG event log path (directory / symlink) returns empty vector.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_tcg_event_log_bounded(dir.path()).is_empty());
+        let real = dir.path().join("log.bin");
+        fs::write(&real, b"abc").unwrap();
+        let sym = dir.path().join("log.sym");
+        std::os::unix::fs::symlink(&real, &sym).unwrap();
+        assert!(read_tcg_event_log_bounded(&sym).is_empty());
+        assert_eq!(read_tcg_event_log_bounded(&real), b"abc");
+    }
+
+    #[tokio::test]
+    async fn rpc_enforces_authz_before_probes_peercred_sem_and_symlink_ca() {
+        use crate::clock::FixedClockProbe;
+        use crate::tpm::TpmBackend;
+
+        struct FailingTpm;
+        impl TpmBackend for FailingTpm {
+            fn probe_manufacturer(&self) -> Result<String, TpmError> {
+                Err(TpmError::Io("tpm down".to_owned()))
+            }
+            fn get_random(&self, _n: u16) -> Result<Vec<u8>, TpmError> {
+                Err(TpmError::Io("tpm down".to_owned()))
+            }
+            fn seal_secret(&self, _p: &[u8]) -> Result<Vec<u8>, TpmError> {
+                Err(TpmError::Io("tpm down".to_owned()))
+            }
+            fn unseal_secret(&self, _s: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, TpmError> {
+                Err(TpmError::Io("tpm down".to_owned()))
+            }
+            fn generate_quote(
+                &self,
+                _nonce: &[u8],
+                _mask: u32,
+            ) -> Result<crate::tpm::AttestationQuote, TpmError> {
+                Err(TpmError::Io("tpm down".to_owned()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_ca = dir.path().join("real-ca.pem");
+        fs::write(&real_ca, b"placeholder").unwrap();
+        let sym_ca = dir.path().join("sym-ca.pem");
+        std::os::unix::fs::symlink(&real_ca, &sym_ca).unwrap();
+
+        let state = Arc::new(
+            AronState::new_with_custody(
+                "n1",
+                "ibitus.internal",
+                &sym_ca,
+                dir.path(),
+                vec![],
+                Arc::new(FailingTpm),
+                Arc::new(FixedClockProbe {
+                    now: 1_000,
+                    offset_micros: 999_999,
+                    max_micros: 500_000,
+                }),
+                KeyCustodyPolicy::AllowSoftwareFallback,
+            )
+            .unwrap()
+            .with_attested_gateway_uids(vec![1002]),
+        );
+        let svc = ArondServiceImpl::new(Arc::clone(&state));
+
+        // Unauthorized mint_jwt_svid returns PermissionDenied BEFORE clock/TPM probes.
+        let mut mint_req = Request::new(MintJwtSvidRequest {
+            audience: vec!["https://svc.internal".to_owned()],
+            subject_cotis_id: "app-01".to_owned(),
+        });
+        mint_req.extensions_mut().insert(PeerCredentials {
+            uid: 9999,
+            gid: 9999,
+            pid: Some(50),
+            cgroup_path: Some("/other".to_owned()),
+        });
+        assert_eq!(
+            svc.mint_jwt_svid(mint_req).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // Missing PeerCredentials on attestation RPCs returns Unauthenticated.
+        assert_eq!(
+            svc.get_attestation_status(Request::new(GetAttestationStatusRequest {}))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            svc.get_attestation_quote(Request::new(GetAttestationQuoteRequest {
+                nonce: vec![0x11; 32],
+                pcr_mask: 0,
+                pcr_hash_alg: "sha256".to_owned(),
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::Unauthenticated
+        );
+
+        // Exhausted attestation semaphore returns ResourceExhausted.
+        let _permits = state
+            .attestation_sem
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_ATTESTATION_RPCS as u32)
+            .await
+            .unwrap();
+        let mut att_req = Request::new(GetAttestationStatusRequest {});
+        att_req.extensions_mut().insert(PeerCredentials {
+            uid: 1002,
+            gid: 1002,
+            pid: Some(51),
+            cgroup_path: Some("/system/oquenad".to_owned()),
+        });
+        assert_eq!(
+            svc.get_attestation_status(att_req)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::ResourceExhausted
+        );
+
+        // Symlinked ca_cert_path in get_trust_bundle returns FailedPrecondition.
+        assert_eq!(
+            svc.get_trust_bundle(Request::new(GetTrustBundleRequest {
+                trust_domain: String::new(),
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::FailedPrecondition
+        );
     }
 }
