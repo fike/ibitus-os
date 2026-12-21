@@ -90,7 +90,7 @@ name = "arond"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "hyper-util",
  "ibitus-cotis-rt",
@@ -969,7 +969,7 @@ version = "0.1.0"
 dependencies = [
  "arond",
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "maiand",
  "ocad",
@@ -1042,7 +1042,7 @@ name = "ipisd"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "rustix",
  "serde",
  "serde_json",
@@ -1574,7 +1574,7 @@ version = "0.1.0"
 dependencies = [
  "arond",
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "hyper-util",
  "ibitus-cotis-rt",
@@ -1700,7 +1700,7 @@ name = "pisand"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "hyper-util",
  "ibitus-cotis-rt",
@@ -1724,7 +1724,7 @@ name = "pisasud"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "hyper-util",
  "ibitus-cotis-rt",
