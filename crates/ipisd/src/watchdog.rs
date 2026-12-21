@@ -6,13 +6,12 @@
 //! during an intentional graceful reboot or poweroff so an unexpected PID 1 exit triggers a
 //! hardware/kernel watchdog reset.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rustix::fs::OFlags;
+use rustix::fs::{FileType, Mode, OFlags, fstat, open};
 use serde::{Deserialize, Serialize};
 
 use crate::day0::{now_unix_ms, write_atomic_file};
@@ -44,45 +43,106 @@ pub trait WatchdogDevice {
     /// Emits a keepalive ping (`"1"`).
     fn pet(&mut self) -> io::Result<()>;
 
-    /// Emits magic-close (`"V"`) strictly before an intentional graceful shutdown.
+    /// Emits magic-close (`"V"`) and closes the device fd strictly before an intentional shutdown.
     fn disarm_magic_close(&mut self) -> io::Result<()>;
+
+    /// Reopens and pets the watchdog device if a graceful shutdown action failed and services restart.
+    fn rearm(&mut self) -> io::Result<()>;
 
     /// Human-readable device label recorded in [`WatchdogStatus`].
     fn device_label(&self) -> &str;
 }
 
-/// Linux `/dev/watchdog` writer opened with `O_WRONLY | O_NOFOLLOW | O_CLOEXEC`.
+/// Linux `/dev/watchdog` character-device writer opened with
+/// `O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
 ///
 /// Intentionally does **not** implement magic-close on `Drop`.
 pub struct LinuxWatchdog {
-    file: File,
+    file: Option<File>,
+    path: PathBuf,
     label: String,
+    #[cfg(test)]
+    allow_regular: bool,
 }
 
 impl LinuxWatchdog {
-    /// Opens `path` strictly without following symlinks.
+    /// Opens character device `path` strictly without following symlinks.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let flags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC).bits().cast_signed();
-        let file = OpenOptions::new()
-            .write(true)
-            .custom_flags(flags)
-            .open(path)?;
+        let file = open_watchdog_fd(path, false)?;
         Ok(Self {
-            file,
+            file: Some(file),
+            path: path.to_path_buf(),
             label: path.display().to_string(),
+            #[cfg(test)]
+            allow_regular: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_regular_for_test(path: &Path) -> io::Result<Self> {
+        let file = open_watchdog_fd(path, true)?;
+        Ok(Self {
+            file: Some(file),
+            path: path.to_path_buf(),
+            label: path.display().to_string(),
+            allow_regular: true,
         })
     }
 }
 
+fn open_watchdog_fd(path: &Path, allow_regular: bool) -> io::Result<File> {
+    let fd = open(
+        path,
+        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+    let st = fstat(&fd).map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+    let ft = FileType::from_raw_mode(st.st_mode);
+    let ok = ft == FileType::CharacterDevice || (allow_regular && ft == FileType::RegularFile);
+    if !ok {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("watchdog '{}' is not a character device", path.display()),
+        ));
+    }
+    Ok(File::from(fd))
+}
+
 impl WatchdogDevice for LinuxWatchdog {
     fn pet(&mut self) -> io::Result<()> {
-        self.file.write_all(b"1")?;
-        self.file.flush()
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "watchdog fd is closed"))?;
+        file.write_all(b"1")?;
+        file.flush()
     }
 
     fn disarm_magic_close(&mut self) -> io::Result<()> {
-        self.file.write_all(b"V")?;
-        self.file.flush()
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "watchdog fd is closed"))?;
+        if let Err(err) = file.write_all(b"V").and_then(|()| file.flush()) {
+            // Retain handle so caller can retry or observe failure.
+            self.file = Some(file);
+            return Err(err);
+        }
+        // Dropping `file` closes the fd immediately after `'V'`, activating Linux magic-close.
+        drop(file);
+        Ok(())
+    }
+
+    fn rearm(&mut self) -> io::Result<()> {
+        if self.file.is_none() {
+            #[cfg(test)]
+            let allow_regular = self.allow_regular;
+            #[cfg(not(test))]
+            let allow_regular = false;
+            self.file = Some(open_watchdog_fd(&self.path, allow_regular)?);
+        }
+        self.pet()
     }
 
     fn device_label(&self) -> &str {
@@ -96,6 +156,8 @@ pub struct WatchdogFeeder<W: WatchdogDevice> {
     status_path: PathBuf,
     interval: Duration,
     last_pet_instant: Option<Instant>,
+    last_error_persist: Option<Instant>,
+    last_error_detail: Option<String>,
     status: WatchdogStatus,
 }
 
@@ -109,6 +171,8 @@ impl<W: WatchdogDevice> WatchdogFeeder<W> {
             status_path,
             interval,
             last_pet_instant: None,
+            last_error_persist: None,
+            last_error_detail: None,
             status: WatchdogStatus {
                 healthy: false,
                 device: label,
@@ -140,6 +204,8 @@ impl<W: WatchdogDevice> WatchdogFeeder<W> {
         match self.device.pet() {
             Ok(()) => {
                 self.last_pet_instant = Some(now);
+                self.last_error_persist = None;
+                self.last_error_detail = None;
                 self.status.healthy = true;
                 self.status.last_pet_unix_ms = unix_ms;
                 self.status.detail = "ok".to_owned();
@@ -147,15 +213,24 @@ impl<W: WatchdogDevice> WatchdogFeeder<W> {
                 Ok(true)
             }
             Err(err) => {
+                let detail = format!("pet failed: {err}");
+                let changed = self.last_error_detail.as_deref() != Some(detail.as_str());
+                let due_persist = self
+                    .last_error_persist
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= self.interval);
                 self.status.healthy = false;
-                self.status.detail = format!("pet failed: {err}");
-                self.persist_status();
+                self.status.detail = detail.clone();
+                if changed || due_persist {
+                    self.last_error_persist = Some(now);
+                    self.last_error_detail = Some(detail);
+                    self.persist_status();
+                }
                 Err(err)
             }
         }
     }
 
-    /// Writes magic-close (`'V'`) for an intentional reboot or poweroff and persists status.
+    /// Writes magic-close (`'V'`) and closes the fd for an intentional reboot or poweroff.
     pub fn disarm_for_shutdown(&mut self) -> io::Result<()> {
         match self.device.disarm_magic_close() {
             Ok(()) => {
@@ -169,6 +244,29 @@ impl<W: WatchdogDevice> WatchdogFeeder<W> {
             Err(err) => {
                 self.status.healthy = false;
                 self.status.detail = format!("magic-close failed: {err}");
+                self.persist_status();
+                Err(err)
+            }
+        }
+    }
+
+    /// Reopens and re-arms the watchdog when a graceful shutdown action fails and System Cotes restart.
+    pub fn rearm_after_failed_shutdown(&mut self, now: Instant, unix_ms: u64) -> io::Result<()> {
+        match self.device.rearm() {
+            Ok(()) => {
+                self.status.disarmed = false;
+                self.status.healthy = true;
+                self.status.last_pet_unix_ms = unix_ms;
+                self.status.detail = "re-armed after failed shutdown".to_owned();
+                self.last_pet_instant = Some(now);
+                self.last_error_persist = None;
+                self.last_error_detail = None;
+                self.persist_status();
+                Ok(())
+            }
+            Err(err) => {
+                self.status.healthy = false;
+                self.status.detail = format!("re-arm failed: {err}");
                 self.persist_status();
                 Err(err)
             }
@@ -207,6 +305,7 @@ mod tests {
     struct MockWatchdog {
         pets: u32,
         disarms: u32,
+        rearms: u32,
         fail_next: bool,
     }
 
@@ -227,6 +326,14 @@ mod tests {
             Ok(())
         }
 
+        fn rearm(&mut self) -> io::Result<()> {
+            if self.fail_next {
+                return Err(io::Error::other("injected rearm fault"));
+            }
+            self.rearms = self.rearms.saturating_add(1);
+            Ok(())
+        }
+
         fn device_label(&self) -> &str {
             "/dev/watchdog-mock"
         }
@@ -239,6 +346,7 @@ mod tests {
         let mock = MockWatchdog {
             pets: 0,
             disarms: 0,
+            rearms: 0,
             fail_next: false,
         };
         let mut feeder = WatchdogFeeder::new(mock, status_path.clone(), Duration::from_secs(5));
@@ -264,13 +372,32 @@ mod tests {
         assert_eq!(disk.last_pet_unix_ms, 1_750_000_005_000);
         assert!(!disk.disarmed);
 
+        // Persistent pet failures rate-limit status persistence writes to once per interval.
         feeder.device.fail_next = true;
         assert!(
             feeder
                 .pet_if_due(t0 + Duration::from_secs(10), 1_750_000_010_000)
                 .is_err()
         );
+        let first_err_mtime = fs::metadata(&status_path).unwrap().modified().unwrap();
         assert!(!feeder.status().healthy);
+        fs::remove_file(&status_path).unwrap();
+        assert!(
+            feeder
+                .pet_if_due(t0 + Duration::from_secs(11), 1_750_000_011_000)
+                .is_err()
+        );
+        assert!(
+            !status_path.exists(),
+            "repeated pet error inside interval must not storm status file"
+        );
+        assert!(
+            feeder
+                .pet_if_due(t0 + Duration::from_secs(15), 1_750_000_015_000)
+                .is_err()
+        );
+        assert!(status_path.exists());
+        assert!(fs::metadata(&status_path).unwrap().modified().unwrap() >= first_err_mtime);
 
         feeder.device.fail_next = false;
         feeder.disarm_for_shutdown().unwrap();
@@ -281,24 +408,44 @@ mod tests {
                 .pet_if_due(t0 + Duration::from_secs(20), 1_750_000_020_000)
                 .unwrap()
         );
+
+        // Re-arm after failed shutdown restores active petting.
+        feeder
+            .rearm_after_failed_shutdown(t0 + Duration::from_secs(21), 1_750_000_021_000)
+            .unwrap();
+        assert_eq!(feeder.device.rearms, 1);
+        assert!(!feeder.status().disarmed);
+        assert!(feeder.status().healthy);
+        assert!(
+            feeder
+                .pet_if_due(t0 + Duration::from_secs(26), 1_750_000_026_000)
+                .unwrap()
+        );
     }
 
     #[test]
-    fn linux_watchdog_writes_one_on_pet_v_on_disarm_and_nothing_on_drop() {
+    fn linux_watchdog_writes_one_on_pet_v_on_disarm_closes_fd_and_rearms() {
         let dir = tempdir().unwrap();
         let dev = dir.path().join("watchdog-file");
         fs::write(&dev, b"").unwrap();
+        // Production open() strictly rejects non-character devices (regular files and symlinks).
+        assert!(LinuxWatchdog::open(&dev).is_err());
+
         {
-            let mut wd = LinuxWatchdog::open(&dev).unwrap();
+            let mut wd = LinuxWatchdog::open_regular_for_test(&dev).unwrap();
             wd.pet().unwrap();
             assert_eq!(wd.device_label(), dev.display().to_string());
         }
         // Drop must NOT emit magic-close 'V'.
         assert_eq!(fs::read(&dev).unwrap(), b"1");
 
-        let mut wd = LinuxWatchdog::open(&dev).unwrap();
+        let mut wd = LinuxWatchdog::open_regular_for_test(&dev).unwrap();
         wd.disarm_magic_close().unwrap();
         assert_eq!(fs::read(&dev).unwrap(), b"V");
+        // fd was closed on magic-close, so subsequent pet() fails until rearm().
+        assert!(wd.pet().is_err());
+        wd.rearm().unwrap();
+        assert!(fs::read(&dev).unwrap().ends_with(b"1"));
 
         let link = dir.path().join("watchdog-link");
         std::os::unix::fs::symlink(&dev, &link).unwrap();

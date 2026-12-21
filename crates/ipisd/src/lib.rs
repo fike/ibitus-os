@@ -21,11 +21,12 @@ pub use bootstrap::{
 };
 pub use cgroup::{CgroupError, CgroupV2Manager};
 pub use day0::{
-    DAY0_SIGNING_DOMAIN, DEFAULT_DAY0_BOOTSTRAP_PATH, DEFAULT_DAY0_STATUS_PATH,
-    DEFAULT_DAY0_TRUST_ANCHORS_PATH, DEFAULT_EFI_DAY0_SEED_PATH, DEFAULT_SMBIOS_OEM_DIR, Day0Error,
-    Day0NetworkDefaults, Day0OperatorBinding, Day0SeedPayload, Day0SeedSource, Day0SeedStatus,
-    Day0TrustAnchors, MAX_DAY0_SEED_BYTES, SignedDay0SeedEnvelope, discover_and_verify_day0_seed,
-    verify_signed_day0_seed,
+    DAY0_SIGNING_DOMAIN, DEFAULT_DAY0_BOOTSTRAP_PATH, DEFAULT_DAY0_CONSUMED_MARKER_PATH,
+    DEFAULT_DAY0_STATUS_PATH, DEFAULT_DAY0_TRUST_ANCHORS_PATH, DEFAULT_EFI_DAY0_SEED_PATH,
+    DEFAULT_SMBIOS_OEM_DIR, Day0Error, Day0NetworkDefaults, Day0OperatorBinding, Day0SeedPayload,
+    Day0SeedSource, Day0SeedStatus, Day0TrustAnchors, MAX_DAY0_SEED_BYTES, MIN_VALID_DAY0_UNIX_MS,
+    SignedDay0SeedEnvelope, discover_and_verify_day0_seed,
+    discover_and_verify_day0_seed_with_replay_guard, verify_signed_day0_seed,
 };
 pub use luks::{
     CryptsetupActivator, DEFAULT_CRYPTSETUP_BIN, DEFAULT_LUKS_PCRS, DEFAULT_LUKS_SEALED_BLOB_PATH,

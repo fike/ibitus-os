@@ -2,17 +2,18 @@
 //! Signed Day-0 bootstrap seed discovery, bounded reading, and Ed25519 verification (`ipisd`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::digest;
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, open};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -31,6 +32,12 @@ pub const DEFAULT_DAY0_TRUST_ANCHORS_PATH: &str = "/usr/lib/ibitus/certs/day0-si
 pub const DEFAULT_DAY0_STATUS_PATH: &str = "/run/ibitus/day0-seed-status.json";
 /// Default verified bootstrap payload JSON written strictly after signature verification.
 pub const DEFAULT_DAY0_BOOTSTRAP_PATH: &str = "/run/ibitus/day0-bootstrap.json";
+/// Default persistent one-shot replay-protection marker recorded after consuming a Day-0 seed.
+pub const DEFAULT_DAY0_CONSUMED_MARKER_PATH: &str = "/var/lib/ibitus/ipis/day0-consumed.json";
+/// Minimum acceptable wall-clock Unix epoch timestamp (`2024-01-01T00:00:00Z`) for expiry checks.
+pub const MIN_VALID_DAY0_UNIX_MS: u64 = 1_704_067_200_000;
+/// Maximum allowed forward clock skew on `issued_unix_ms` (5 minutes).
+pub const MAX_DAY0_ISSUED_FUTURE_SKEW_MS: u64 = 300_000;
 /// Domain-separation prefix prepended to canonical JSON payload bytes before Ed25519 signing.
 pub const DAY0_SIGNING_DOMAIN: &[u8] = b"ibitus-day0-seed-v1\0";
 /// Supported signed Day-0 envelope schema version.
@@ -93,10 +100,10 @@ pub struct Day0SeedPayload {
     pub node_id: String,
     /// SPIFFE trust domain assigned to the node.
     pub trust_domain: String,
-    /// Optional issuance timestamp in Unix milliseconds.
+    /// Mandatory issuance timestamp in Unix milliseconds (`0` disables lower-bound check).
     #[serde(default)]
     pub issued_unix_ms: u64,
-    /// Optional expiration timestamp in Unix milliseconds (`0` means non-expiring).
+    /// Mandatory expiration timestamp in Unix milliseconds (`0` is rejected fail-closed).
     #[serde(default)]
     pub expires_unix_ms: u64,
     /// Optional bootstrap network defaults.
@@ -194,6 +201,12 @@ pub enum Day0Error {
         /// Current clock timestamp.
         now_unix_ms: u64,
     },
+    /// Wall clock is below [`MIN_VALID_DAY0_UNIX_MS`], refusing fail-open expiry evaluation.
+    #[error("day-0 clock unready (unix_ms={0} < {MIN_VALID_DAY0_UNIX_MS})")]
+    ClockUnready(u64),
+    /// Day-0 seed was already consumed on a prior boot (replay rejected).
+    #[error("day-0 seed already consumed: {0}")]
+    AlreadyConsumed(String),
 }
 
 /// Returns current wall-clock Unix epoch timestamp in milliseconds (`0` on pre-epoch clock).
@@ -262,14 +275,34 @@ pub fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8
 }
 
 /// Atomically writes `bytes` to `path` via an exclusive sibling temp file and `rename`,
-/// enforcing explicit POSIX file permissions (`mode`).
+/// enforcing explicit POSIX file permissions (`mode`) and `fsync`ing the parent directory.
 pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "atomic write path missing parent",
-        )
-    })?;
+            "atomic write path must not be empty",
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to overwrite symlink '{}'", path.display()),
+        ));
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(meta) = fs::symlink_metadata(parent)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing symlink parent directory '{}'", parent.display()),
+        ));
+    }
     fs::create_dir_all(parent)?;
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path
@@ -283,15 +316,29 @@ pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> io::Res
         .custom_flags(libc_o_nofollow_cloexec())
         .mode(mode)
         .open(&tmp_path)?;
-    if let Err(err) = tmp
+    let write_res = tmp
         .write_all(bytes)
-        .and_then(|()| tmp.sync_all())
-        .and_then(|()| fs::set_permissions(&tmp_path, Permissions::from_mode(mode)))
-        .and_then(|()| fs::rename(&tmp_path, path))
-    {
+        .and_then(|()| {
+            fchmod(&tmp, Mode::from_raw_mode(mode))
+                .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))
+        })
+        .and_then(|()| tmp.sync_all());
+    drop(tmp);
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    let dir_fd = open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+    File::from(dir_fd).sync_all()?;
     Ok(())
 }
 
@@ -334,7 +381,17 @@ pub fn parse_smbios_type11_strings(raw: &[u8]) -> Vec<String> {
 
 /// Extracts a Day-0 seed JSON byte buffer from SMBIOS Type 11 strings accepting:
 /// `ibitus-day0=<json>`, `ibitus-day0-b64=<std-base64>`, or a raw JSON object (`{...}`).
+///
+/// Explicit `ibitus-day0=` / `ibitus-day0-b64=` entries always take precedence over raw `{...}`
+/// OEM strings so unrelated vendor JSON cannot shadow a signed seed.
 pub fn extract_smbios_day0_json(strings: &[String]) -> Result<Option<Vec<u8>>, Day0Error> {
+    if let Some(explicit) = extract_smbios_explicit(strings)? {
+        return Ok(Some(explicit));
+    }
+    extract_smbios_raw_json(strings)
+}
+
+fn extract_smbios_explicit(strings: &[String]) -> Result<Option<Vec<u8>>, Day0Error> {
     for entry in strings {
         let trimmed = entry.trim();
         let candidate = if let Some(raw_json) = trimmed.strip_prefix("ibitus-day0=") {
@@ -348,12 +405,9 @@ pub fn extract_smbios_day0_json(strings: &[String]) -> Result<Option<Vec<u8>>, D
             STANDARD
                 .decode(b64.trim())
                 .map_err(|e| Day0Error::Parse(format!("invalid ibitus-day0-b64: {e}")))?
-        } else if trimmed.starts_with('{') && trimmed.ends_with('}') {
-            trimmed.as_bytes().to_vec()
         } else {
             continue;
         };
-
         if candidate.is_empty() {
             return Err(Day0Error::Parse("SMBIOS Day-0 payload is empty".to_owned()));
         }
@@ -363,6 +417,22 @@ pub fn extract_smbios_day0_json(strings: &[String]) -> Result<Option<Vec<u8>>, D
             )));
         }
         return Ok(Some(candidate));
+    }
+    Ok(None)
+}
+
+fn extract_smbios_raw_json(strings: &[String]) -> Result<Option<Vec<u8>>, Day0Error> {
+    for entry in strings {
+        let trimmed = entry.trim();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            let candidate = trimmed.as_bytes().to_vec();
+            if candidate.len() > MAX_DAY0_SEED_BYTES {
+                return Err(Day0Error::Parse(format!(
+                    "SMBIOS Day-0 payload exceeds {MAX_DAY0_SEED_BYTES} bytes"
+                )));
+            }
+            return Ok(Some(candidate));
+        }
     }
     Ok(None)
 }
@@ -387,9 +457,15 @@ pub fn verify_signed_day0_seed(
     if env.schema_version != DAY0_SCHEMA_VERSION {
         return Err(Day0Error::UnsupportedSchema(env.schema_version));
     }
-    if env.key_id.trim().is_empty() || env.key_id.len() > 128 {
+    if env.key_id.is_empty()
+        || env.key_id.len() > 128
+        || !env
+            .key_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
         return Err(Day0Error::InvalidPayload(
-            "key_id must be 1..=128 non-empty characters".to_owned(),
+            "key_id must be 1..=128 ASCII [A-Za-z0-9._:-] characters".to_owned(),
         ));
     }
     validate_payload_fields(&env.payload)?;
@@ -426,37 +502,68 @@ pub fn verify_signed_day0_seed(
         .verify(&msg, &sig_bytes)
         .map_err(|_| Day0Error::SignatureInvalid("Ed25519 verification rejected".to_owned()))?;
 
-    if env.payload.expires_unix_ms > 0
-        && current_unix_ms > 0
-        && current_unix_ms > env.payload.expires_unix_ms
-    {
+    if current_unix_ms < MIN_VALID_DAY0_UNIX_MS {
+        return Err(Day0Error::ClockUnready(current_unix_ms));
+    }
+    if current_unix_ms > env.payload.expires_unix_ms {
         return Err(Day0Error::Expired {
             expires_unix_ms: env.payload.expires_unix_ms,
             now_unix_ms: current_unix_ms,
         });
+    }
+    if env.payload.issued_unix_ms > 0
+        && env.payload.issued_unix_ms
+            > current_unix_ms.saturating_add(MAX_DAY0_ISSUED_FUTURE_SKEW_MS)
+    {
+        return Err(Day0Error::InvalidPayload(
+            "day-0 seed issued_unix_ms is in the future".to_owned(),
+        ));
     }
 
     Ok(env)
 }
 
 fn validate_payload_fields(payload: &Day0SeedPayload) -> Result<(), Day0Error> {
-    if payload.node_id.trim().is_empty() || payload.node_id.len() > 128 {
-        return Err(Day0Error::InvalidPayload(
-            "node_id must be 1..=128 characters".to_owned(),
-        ));
-    }
-    if payload.trust_domain.trim().is_empty() || payload.trust_domain.len() > 253 {
-        return Err(Day0Error::InvalidPayload(
-            "trust_domain must be 1..=253 characters".to_owned(),
-        ));
-    }
-    if payload
-        .trust_domain
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || b == b'/')
+    if payload.node_id.is_empty()
+        || payload.node_id.len() > 128
+        || payload.node_id.contains("..")
+        || !payload
+            .node_id
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || !payload
+            .node_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err(Day0Error::InvalidPayload(
-            "trust_domain must not contain whitespace or '/'".to_owned(),
+            "node_id must be 1..=128 ASCII [A-Za-z0-9._-] starting alphanumeric without '..'"
+                .to_owned(),
+        ));
+    }
+    if payload.trust_domain.is_empty()
+        || payload.trust_domain.len() > 253
+        || payload.trust_domain.starts_with('.')
+        || payload.trust_domain.ends_with('.')
+        || payload.trust_domain.contains("..")
+        || !payload.trust_domain.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+    {
+        return Err(Day0Error::InvalidPayload(
+            "trust_domain must be lowercase ASCII [a-z0-9._-] without leading/trailing '.' or '..'"
+                .to_owned(),
+        ));
+    }
+    if payload.expires_unix_ms == 0 {
+        return Err(Day0Error::InvalidPayload(
+            "expires_unix_ms must be non-zero (fail-closed)".to_owned(),
+        ));
+    }
+    if payload.issued_unix_ms > 0 && payload.issued_unix_ms > payload.expires_unix_ms {
+        return Err(Day0Error::InvalidPayload(
+            "issued_unix_ms must not exceed expires_unix_ms".to_owned(),
         ));
     }
     if payload.nts_servers.len() > 16 || payload.operator_bindings.len() > 32 {
@@ -464,15 +571,79 @@ fn validate_payload_fields(payload: &Day0SeedPayload) -> Result<(), Day0Error> {
             "too many nts_servers or operator_bindings".to_owned(),
         ));
     }
-    for binding in &payload.operator_bindings {
-        if !binding
-            .spiffe_id
-            .starts_with(&format!("spiffe://{}/", payload.trust_domain))
+    for srv in &payload.nts_servers {
+        if srv.is_empty()
+            || srv.len() > 253
+            || srv
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
         {
             return Err(Day0Error::InvalidPayload(format!(
-                "operator_binding '{}' outside trust_domain '{}'",
-                binding.spiffe_id, payload.trust_domain
+                "invalid nts_server '{srv}'"
             )));
+        }
+    }
+    let expected_prefix = format!("spiffe://{}/role/operator/", payload.trust_domain);
+    for binding in &payload.operator_bindings {
+        let Some(tail) = binding.spiffe_id.strip_prefix(&expected_prefix) else {
+            return Err(Day0Error::InvalidPayload(format!(
+                "operator_binding '{}' outside '{expected_prefix}*'",
+                binding.spiffe_id
+            )));
+        };
+        if tail.is_empty()
+            || binding.spiffe_id.contains("..")
+            || binding
+                .spiffe_id
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(Day0Error::InvalidPayload(format!(
+                "invalid operator_binding spiffe_id '{}'",
+                binding.spiffe_id
+            )));
+        }
+        if !binding.cert_sha256.is_empty()
+            && (binding.cert_sha256.len() != 64
+                || !binding.cert_sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(Day0Error::InvalidPayload(
+                "operator_binding cert_sha256 must be empty or 64 hex chars".to_owned(),
+            ));
+        }
+    }
+    if let Some(net) = &payload.network {
+        if !net.interface_name.is_empty()
+            && (net.interface_name.len() > 15
+                || net.interface_name.contains("..")
+                || !net
+                    .interface_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+        {
+            return Err(Day0Error::InvalidPayload(format!(
+                "invalid network interface_name '{}'",
+                net.interface_name
+            )));
+        }
+        if net.cidr_addrs.len() > 32 || net.dns_servers.len() > 16 {
+            return Err(Day0Error::InvalidPayload(
+                "too many network cidr_addrs or dns_servers".to_owned(),
+            ));
+        }
+        for s in net
+            .cidr_addrs
+            .iter()
+            .chain(net.dns_servers.iter())
+            .chain(std::iter::once(&net.gateway))
+        {
+            if s.bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                return Err(Day0Error::InvalidPayload(format!(
+                    "invalid control/whitespace character in network field '{s}'"
+                )));
+            }
         }
     }
     Ok(())
@@ -505,17 +676,57 @@ fn discover_smbios_candidate(smbios_dir: &Path) -> Result<Option<Vec<u8>>, Day0E
         .collect();
     paths.sort();
 
+    let mut raw_fallback: Option<Vec<u8>> = None;
     for raw_path in paths {
-        if !raw_path.exists() {
-            continue;
+        let meta = match fs::symlink_metadata(&raw_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(Day0Error::Io {
+                    path: raw_path,
+                    source,
+                });
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(Day0Error::NotRegularFile(raw_path));
         }
         let raw = read_bounded_regular_file(&raw_path, MAX_DAY0_SEED_BYTES)?;
         let strings = parse_smbios_type11_strings(&raw);
-        if let Some(json) = extract_smbios_day0_json(&strings)? {
+        if let Some(json) = extract_smbios_explicit(&strings)? {
             return Ok(Some(json));
         }
+        if raw_fallback.is_none() {
+            raw_fallback = extract_smbios_raw_json(&strings)?;
+        }
     }
-    Ok(None)
+    Ok(raw_fallback)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Day0ConsumedMarker {
+    seed_sha256: String,
+    key_id: String,
+    node_id: String,
+    trust_domain: String,
+    consumed_unix_ms: u64,
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Discovers a Day-0 seed (EFI companion path first, then SMBIOS Type 11 OEM strings),
@@ -528,6 +739,29 @@ pub fn discover_and_verify_day0_seed(
     status_path: &Path,
     bootstrap_path: &Path,
     current_unix_ms: u64,
+) -> Day0SeedStatus {
+    discover_and_verify_day0_seed_with_replay_guard(
+        efi_seed_path,
+        smbios_dir,
+        anchors_path,
+        status_path,
+        bootstrap_path,
+        current_unix_ms,
+        None,
+    )
+}
+
+/// Same as [`discover_and_verify_day0_seed`], additionally enforcing a persistent one-shot
+/// consumed-seed marker at `consumed_marker_path` so verified Day-0 seeds cannot be replayed
+/// across subsequent boots.
+pub fn discover_and_verify_day0_seed_with_replay_guard(
+    efi_seed_path: &Path,
+    smbios_dir: &Path,
+    anchors_path: &Path,
+    status_path: &Path,
+    bootstrap_path: &Path,
+    current_unix_ms: u64,
+    consumed_marker_path: Option<&Path>,
 ) -> Day0SeedStatus {
     let candidate = match fs::symlink_metadata(efi_seed_path) {
         Ok(_) => match read_bounded_regular_file(efi_seed_path, MAX_DAY0_SEED_BYTES) {
@@ -552,7 +786,10 @@ pub fn discover_and_verify_day0_seed(
 
     let status = match candidate {
         None => {
-            let _ = fs::remove_file(bootstrap_path);
+            let detail = match remove_file_if_exists(bootstrap_path) {
+                Ok(()) => "no day-0 seed present".to_owned(),
+                Err(err) => format!("no day-0 seed present (cleanup error: {err})"),
+            };
             Day0SeedStatus {
                 seed_present: false,
                 signature_verified: false,
@@ -560,11 +797,14 @@ pub fn discover_and_verify_day0_seed(
                 signer_key_id: String::new(),
                 trust_domain: String::new(),
                 verified_unix_ms: 0,
-                detail: "no day-0 seed present".to_owned(),
+                detail,
             }
         }
         Some((source, Err(err))) => {
-            let _ = fs::remove_file(bootstrap_path);
+            let mut detail = err.to_string();
+            if let Err(rm_err) = remove_file_if_exists(bootstrap_path) {
+                detail = format!("{detail}; cleanup error: {rm_err}");
+            }
             Day0SeedStatus {
                 seed_present: true,
                 signature_verified: false,
@@ -572,29 +812,81 @@ pub fn discover_and_verify_day0_seed(
                 signer_key_id: String::new(),
                 trust_domain: String::new(),
                 verified_unix_ms: 0,
-                detail: err.to_string(),
+                detail,
             }
         }
         Some((source, Ok(raw_json))) => {
-            let outcome = read_trust_anchors(anchors_path)
+            let replay_check = if let Some(marker) = consumed_marker_path {
+                match fs::symlink_metadata(marker) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Ok(_) => Err(Day0Error::AlreadyConsumed(marker.display().to_string())),
+                    Err(source) => Err(Day0Error::Io {
+                        path: marker.to_path_buf(),
+                        source,
+                    }),
+                }
+            } else {
+                Ok(())
+            };
+            let outcome = replay_check
+                .and_then(|()| read_trust_anchors(anchors_path))
                 .and_then(|anchors| verify_signed_day0_seed(&raw_json, &anchors, current_unix_ms));
             match outcome {
                 Ok(env) => {
-                    if let Ok(bootstrap_json) = serde_json::to_vec(&env.payload) {
-                        let _ = write_atomic_file(bootstrap_path, &bootstrap_json, 0o640);
-                    }
-                    Day0SeedStatus {
-                        seed_present: true,
-                        signature_verified: true,
-                        source,
-                        signer_key_id: env.key_id,
-                        trust_domain: env.payload.trust_domain,
-                        verified_unix_ms: current_unix_ms,
-                        detail: "verified".to_owned(),
+                    let persist_res = (|| -> Result<(), String> {
+                        let bootstrap_json = serde_json::to_vec(&env.payload)
+                            .map_err(|e| format!("serialize bootstrap payload: {e}"))?;
+                        write_atomic_file(bootstrap_path, &bootstrap_json, 0o640)
+                            .map_err(|e| format!("write bootstrap payload: {e}"))?;
+                        if let Some(marker) = consumed_marker_path {
+                            let marker_doc = Day0ConsumedMarker {
+                                seed_sha256: hex_lower(
+                                    digest::digest(&digest::SHA256, &raw_json).as_ref(),
+                                ),
+                                key_id: env.key_id.clone(),
+                                node_id: env.payload.node_id.clone(),
+                                trust_domain: env.payload.trust_domain.clone(),
+                                consumed_unix_ms: current_unix_ms,
+                            };
+                            let marker_json = serde_json::to_vec(&marker_doc)
+                                .map_err(|e| format!("serialize consumed marker: {e}"))?;
+                            write_atomic_file(marker, &marker_json, 0o600)
+                                .map_err(|e| format!("write consumed marker: {e}"))?;
+                        }
+                        Ok(())
+                    })();
+                    match persist_res {
+                        Ok(()) => Day0SeedStatus {
+                            seed_present: true,
+                            signature_verified: true,
+                            source,
+                            signer_key_id: env.key_id,
+                            trust_domain: env.payload.trust_domain,
+                            verified_unix_ms: current_unix_ms,
+                            detail: "verified".to_owned(),
+                        },
+                        Err(err) => {
+                            let mut detail = err;
+                            if let Err(rm_err) = remove_file_if_exists(bootstrap_path) {
+                                detail = format!("{detail}; cleanup error: {rm_err}");
+                            }
+                            Day0SeedStatus {
+                                seed_present: true,
+                                signature_verified: false,
+                                source,
+                                signer_key_id: String::new(),
+                                trust_domain: String::new(),
+                                verified_unix_ms: 0,
+                                detail,
+                            }
+                        }
                     }
                 }
                 Err(err) => {
-                    let _ = fs::remove_file(bootstrap_path);
+                    let mut detail = err.to_string();
+                    if let Err(rm_err) = remove_file_if_exists(bootstrap_path) {
+                        detail = format!("{detail}; cleanup error: {rm_err}");
+                    }
                     Day0SeedStatus {
                         seed_present: true,
                         signature_verified: false,
@@ -602,15 +894,23 @@ pub fn discover_and_verify_day0_seed(
                         signer_key_id: String::new(),
                         trust_domain: String::new(),
                         verified_unix_ms: 0,
-                        detail: err.to_string(),
+                        detail,
                     }
                 }
             }
         }
     };
 
-    if let Ok(status_json) = serde_json::to_vec(&status) {
-        let _ = write_atomic_file(status_path, &status_json, 0o644);
+    match serde_json::to_vec(&status) {
+        Ok(status_json) => {
+            if let Err(err) = write_atomic_file(status_path, &status_json, 0o644) {
+                eprintln!(
+                    "ipisd warning: failed persisting day-0 status '{}': {err}",
+                    status_path.display()
+                );
+            }
+        }
+        Err(err) => eprintln!("ipisd warning: failed serializing day-0 status: {err}"),
     }
     status
 }
@@ -619,6 +919,7 @@ pub fn discover_and_verify_day0_seed(
 mod tests {
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
     use super::*;
@@ -729,7 +1030,8 @@ mod tests {
 
         // Unknown signer, wrong schema, expired seed.
         let (other_kp, _) = test_signer("other-key");
-        let unknown_env = sign_envelope("unknown-key", &other_kp, sample_payload(0));
+        let unknown_env =
+            sign_envelope("unknown-key", &other_kp, sample_payload(1_800_000_000_000));
         assert!(matches!(
             verify_signed_day0_seed(
                 &serde_json::to_vec(&unknown_env).unwrap(),
@@ -767,7 +1069,7 @@ mod tests {
         let anchors_path = dir.path().join("anchors.json");
         fs::write(&anchors_path, serde_json::to_vec(&anchors).unwrap()).unwrap();
 
-        let env = sign_envelope("oem-1", &kp, sample_payload(0));
+        let env = sign_envelope("oem-1", &kp, sample_payload(1_800_000_000_000));
         let env_json = serde_json::to_vec(&env).unwrap();
         let b64_line = format!("ibitus-day0-b64={}", STANDARD.encode(&env_json));
         let mut raw_smbios = vec![11u8, 5u8, 1u8, 0u8, 2u8];
@@ -829,19 +1131,193 @@ mod tests {
             &dir.path().join("no-anchors.json"),
             &status_path,
             &bootstrap_path,
-            100,
+            1_750_000_001_000,
         );
         assert!(!absent.seed_present);
         assert!(!absent.signature_verified);
 
         let (kp, anchors) = test_signer("k1");
-        let mut bad_payload = sample_payload(0);
+        let mut bad_payload = sample_payload(1_800_000_000_000);
         bad_payload.operator_bindings[0].spiffe_id =
             "spiffe://evil.example/role/operator/bob".to_owned();
         let env = sign_envelope("k1", &kp, bad_payload);
         assert!(matches!(
-            verify_signed_day0_seed(&serde_json::to_vec(&env).unwrap(), &anchors, 100),
+            verify_signed_day0_seed(
+                &serde_json::to_vec(&env).unwrap(),
+                &anchors,
+                1_750_000_001_000
+            ),
             Err(Day0Error::InvalidPayload(_))
         ));
+    }
+
+    #[test]
+    fn enforces_fail_closed_expiry_clock_floor_replay_smbios_precedence_and_allowlists() {
+        let dir = tempdir().unwrap();
+        let (kp, anchors) = test_signer("k1");
+        let anchors_path = dir.path().join("anchors.json");
+        fs::write(&anchors_path, serde_json::to_vec(&anchors).unwrap()).unwrap();
+
+        // Zero expiry rejected fail-closed.
+        let zero_exp = sign_envelope("k1", &kp, sample_payload(0));
+        assert!(matches!(
+            verify_signed_day0_seed(
+                &serde_json::to_vec(&zero_exp).unwrap(),
+                &anchors,
+                1_750_000_001_000
+            ),
+            Err(Day0Error::InvalidPayload(_))
+        ));
+
+        // Pre-2024 / zero clock rejected fail-closed.
+        let valid_env = sign_envelope("k1", &kp, sample_payload(1_800_000_000_000));
+        let valid_bytes = serde_json::to_vec(&valid_env).unwrap();
+        assert!(matches!(
+            verify_signed_day0_seed(&valid_bytes, &anchors, 0),
+            Err(Day0Error::ClockUnready(0))
+        ));
+        assert!(matches!(
+            verify_signed_day0_seed(&valid_bytes, &anchors, MIN_VALID_DAY0_UNIX_MS - 1),
+            Err(Day0Error::ClockUnready(_))
+        ));
+
+        // issued_unix_ms > expires_unix_ms and future issued_unix_ms rejected.
+        let mut inverted = sample_payload(1_750_000_000_000);
+        inverted.issued_unix_ms = 1_750_000_000_001;
+        let inv_env = sign_envelope("k1", &kp, inverted);
+        assert!(matches!(
+            verify_signed_day0_seed(
+                &serde_json::to_vec(&inv_env).unwrap(),
+                &anchors,
+                1_750_000_000_000
+            ),
+            Err(Day0Error::InvalidPayload(_))
+        ));
+        let mut future_issued = sample_payload(1_800_000_000_000);
+        future_issued.issued_unix_ms = 1_750_000_000_000 + MAX_DAY0_ISSUED_FUTURE_SKEW_MS + 10_000;
+        let fut_env = sign_envelope("k1", &kp, future_issued);
+        assert!(matches!(
+            verify_signed_day0_seed(
+                &serde_json::to_vec(&fut_env).unwrap(),
+                &anchors,
+                1_750_000_000_000
+            ),
+            Err(Day0Error::InvalidPayload(_))
+        ));
+
+        // Invalid node_id / trust_domain / non-operator binding rejected.
+        let mut bad_node = sample_payload(1_800_000_000_000);
+        bad_node.node_id = "../escape".to_owned();
+        assert!(matches!(
+            verify_signed_day0_seed(
+                &serde_json::to_vec(&sign_envelope("k1", &kp, bad_node)).unwrap(),
+                &anchors,
+                1_750_000_001_000
+            ),
+            Err(Day0Error::InvalidPayload(_))
+        ));
+        let mut bad_td = sample_payload(1_800_000_000_000);
+        bad_td.trust_domain = "UPPER.LOCAL".to_owned();
+        assert!(matches!(
+            verify_signed_day0_seed(
+                &serde_json::to_vec(&sign_envelope("k1", &kp, bad_td)).unwrap(),
+                &anchors,
+                1_750_000_001_000
+            ),
+            Err(Day0Error::InvalidPayload(_))
+        ));
+        let mut bad_role = sample_payload(1_800_000_000_000);
+        bad_role.operator_bindings[0].spiffe_id =
+            "spiffe://ibitus.internal/workload/api".to_owned();
+        assert!(matches!(
+            verify_signed_day0_seed(
+                &serde_json::to_vec(&sign_envelope("k1", &kp, bad_role)).unwrap(),
+                &anchors,
+                1_750_000_001_000
+            ),
+            Err(Day0Error::InvalidPayload(_))
+        ));
+
+        // Explicit ibitus-day0= wins over earlier raw {...} OEM string.
+        let extracted = extract_smbios_day0_json(&[
+            "{\"vendor\":\"decoy\"}".to_owned(),
+            "ibitus-day0={\"real\":1}".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(extracted, Some(b"{\"real\":1}".to_vec()));
+
+        // SMBIOS symlink is rejected fail-closed.
+        let sym_dmi = dir.path().join("sym-dmi/11-0");
+        fs::create_dir_all(&sym_dmi).unwrap();
+        let target = dir.path().join("target.raw");
+        fs::write(&target, b"x").unwrap();
+        std::os::unix::fs::symlink(&target, sym_dmi.join("raw")).unwrap();
+        assert!(matches!(
+            discover_smbios_candidate(&dir.path().join("sym-dmi")),
+            Err(Day0Error::NotRegularFile(_))
+        ));
+
+        // One-shot replay guard accepts first boot and rejects replay on second boot.
+        let efi_path = dir.path().join("efi-seed.json");
+        fs::write(&efi_path, &valid_bytes).unwrap();
+        let status_path = dir.path().join("status.json");
+        let bootstrap_path = dir.path().join("bootstrap.json");
+        let marker_path = dir.path().join("ipis/day0-consumed.json");
+
+        let first = discover_and_verify_day0_seed_with_replay_guard(
+            &efi_path,
+            &dir.path().join("no-dmi"),
+            &anchors_path,
+            &status_path,
+            &bootstrap_path,
+            1_750_000_001_000,
+            Some(&marker_path),
+        );
+        assert!(first.signature_verified);
+        assert!(marker_path.exists());
+        assert_eq!(
+            fs::metadata(&marker_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let second = discover_and_verify_day0_seed_with_replay_guard(
+            &efi_path,
+            &dir.path().join("no-dmi"),
+            &anchors_path,
+            &status_path,
+            &bootstrap_path,
+            1_750_000_002_000,
+            Some(&marker_path),
+        );
+        assert!(second.seed_present);
+        assert!(!second.signature_verified);
+        assert!(second.detail.contains("already consumed"));
+        assert!(!bootstrap_path.exists());
+
+        // Symlinked bootstrap target fails closed instead of claiming signature_verified.
+        let decoy = dir.path().join("decoy.json");
+        fs::write(&decoy, b"orig").unwrap();
+        let sym_boot = dir.path().join("sym-bootstrap.json");
+        std::os::unix::fs::symlink(&decoy, &sym_boot).unwrap();
+        let fail_write = discover_and_verify_day0_seed_with_replay_guard(
+            &efi_path,
+            &dir.path().join("no-dmi"),
+            &anchors_path,
+            &status_path,
+            &sym_boot,
+            1_750_000_001_000,
+            None,
+        );
+        assert!(!fail_write.signature_verified);
+        assert_eq!(fs::read(&decoy).unwrap(), b"orig");
+
+        // Bare filename atomic write works inside tempdir without missing-parent error.
+        let bare_dir = tempdir().unwrap();
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(bare_dir.path()).unwrap();
+        let bare_res = write_atomic_file(Path::new("bare.json"), b"ok", 0o600);
+        std::env::set_current_dir(prev).unwrap();
+        bare_res.unwrap();
+        assert_eq!(fs::read(bare_dir.path().join("bare.json")).unwrap(), b"ok");
     }
 }
