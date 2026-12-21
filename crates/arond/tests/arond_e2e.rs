@@ -745,6 +745,7 @@ async fn svid_rotator_updates_live_attestation_expiry_and_status_json() {
             let epoch = rcgen::date_time_ymd(1970, 1, 1);
             params.not_before = epoch + Duration::from_secs(self.now_secs - 10);
             params.not_after = epoch + Duration::from_secs(self.now_secs + 7200);
+            params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
             params.extended_key_usages = vec![
                 rcgen::ExtendedKeyUsagePurpose::ServerAuth,
                 rcgen::ExtendedKeyUsagePurpose::ClientAuth,
@@ -779,6 +780,10 @@ async fn svid_rotator_updates_live_attestation_expiry_and_status_json() {
     let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut ca_params = rcgen::CertificateParams::default();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
     ca_params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "e2e-svid-ca");

@@ -743,8 +743,10 @@ async fn live_svid_rotation_triggers_oquenad_auto_reload_without_dropped_rpcs() 
         .as_secs();
     let spiffe =
         quatiara::spiffe::SpiffeId::parse("spiffe://ibitus.internal/system/oquenad").unwrap();
+    let mut rot_cfg = SvidRotatorConfig::new(spiffe, &cert_path, &key_path, &ca_path, &status_path);
+    rot_cfg.dns_names = vec!["localhost".to_owned()];
     let rotator = SvidRotator::new(
-        SvidRotatorConfig::new(spiffe, &cert_path, &key_path, &ca_path, &status_path),
+        rot_cfg,
         Arc::new(RotatingCaAuthority {
             ca_key: pki.ca_key,
             ca_params: pki.ca_params,

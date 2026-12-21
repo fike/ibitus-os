@@ -30,7 +30,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
-use x509_parser::extensions::GeneralName;
+use x509_parser::certificate::X509Certificate;
+use x509_parser::extensions::{BasicConstraints, GeneralName};
 use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
@@ -214,7 +215,7 @@ pub enum AcmeTlsMaterials {
 pub type TpmQuoteHeaderProvider = Arc<dyn Fn() -> Option<(String, String)> + Send + Sync>;
 
 /// Pure-Rust bounded HTTP/1.1 ACME-mTLS authority client over `tokio_rustls::TlsConnector`
-/// (mandatory PQ-TLS 1.3 mTLS) or `tokio::net::UnixStream`.
+/// (mandatory PQ-TLS 1.3 mTLS) or `tokio::net::UnixStream` (enforcing `SO_PEERCRED` UID allowlist).
 #[derive(Clone)]
 pub struct AcmeMtlsAuthority {
     endpoint: AcmeEndpoint,
@@ -222,6 +223,12 @@ pub struct AcmeMtlsAuthority {
     require_pq: bool,
     timeout: Duration,
     tpm_quote_provider: Option<TpmQuoteHeaderProvider>,
+    allowed_uds_peer_uids: Vec<u32>,
+}
+
+fn default_acme_uds_peer_uids() -> Vec<u32> {
+    let euid = rustix::process::geteuid().as_raw();
+    if euid == 0 { vec![0] } else { vec![0, euid] }
 }
 
 impl AcmeMtlsAuthority {
@@ -248,6 +255,7 @@ impl AcmeMtlsAuthority {
             require_pq: true,
             timeout: DEFAULT_HTTP_TIMEOUT,
             tpm_quote_provider: None,
+            allowed_uds_peer_uids: default_acme_uds_peer_uids(),
         })
     }
 
@@ -264,7 +272,15 @@ impl AcmeMtlsAuthority {
             require_pq: true,
             timeout: DEFAULT_HTTP_TIMEOUT,
             tpm_quote_provider: None,
+            allowed_uds_peer_uids: default_acme_uds_peer_uids(),
         })
+    }
+
+    /// Restricts `unix://` ACME authority peer UIDs verified via `SO_PEERCRED` (empty denies all).
+    #[must_use]
+    pub fn with_allowed_uds_peer_uids(mut self, uids: Vec<u32>) -> Self {
+        self.allowed_uds_peer_uids = uids;
+        self
     }
 
     /// Overrides the per-request HTTP/TLS exchange timeout.
@@ -308,7 +324,7 @@ impl AcmeMtlsAuthority {
                     Some(c) if !c.is_empty() => c.to_vec(),
                     _ => read_regular_bounded(cert_path, MAX_PEM_READ_BYTES)?,
                 };
-                let key = Zeroizing::new(read_regular_bounded(key_path, MAX_PEM_READ_BYTES)?);
+                let key = read_private_key_bounded(key_path, MAX_PEM_READ_BYTES)?;
                 (ca, cert, key)
             }
             AcmeTlsMaterials::Inline {
@@ -435,6 +451,19 @@ impl AcmeMtlsAuthority {
                                 socket_path.display()
                             ))
                         })?;
+                let peer_cred = stream.peer_cred().map_err(|e| {
+                    SvidError::Authority(format!(
+                        "SO_PEERCRED failed on ACME UDS {}: {e}",
+                        socket_path.display()
+                    ))
+                })?;
+                if !self.allowed_uds_peer_uids.contains(&peer_cred.uid()) {
+                    return Err(SvidError::Authority(format!(
+                        "ACME UDS peer uid={} is not in allowlist {:?}",
+                        peer_cred.uid(),
+                        self.allowed_uds_peer_uids
+                    )));
+                }
                 exchange_http1(&mut stream, &wire, allow_empty_body, self.timeout).await
             }
         }
@@ -721,28 +750,28 @@ impl SvidRotator {
         Ok(status)
     }
 
-    /// Checks whether renewal is due and, if so, performs one fail-closed rotation cycle.
-    /// Returns `Ok(Some(status))` if rotated, `Ok(None)` if active SVID is still within its window.
+    /// Checks whether renewal is due and, if so, performs one fail-closed rotation cycle under
+    /// `rotate_lock`. Returns `Ok(Some(status))` if rotated, `Ok(None)` if active SVID is valid.
     pub async fn maybe_rotate(&self) -> Result<Option<SvidRuntimeStatus>, SvidError> {
+        let _guard = self.rotate_lock.lock().await;
         if !self.needs_renewal() {
             let _ = self.sync_status_from_disk(None);
             return Ok(None);
         }
-        self.rotate_once().await.map(Some)
+        self.rotate_once_locked().await.map(Some)
     }
 
     /// Executes one full X.509-SVID rotation cycle regardless of remaining certificate lifetime.
     pub async fn rotate_once(&self) -> Result<SvidRuntimeStatus, SvidError> {
         let _guard = self.rotate_lock.lock().await;
+        self.rotate_once_locked().await
+    }
+
+    async fn rotate_once_locked(&self) -> Result<SvidRuntimeStatus, SvidError> {
         match self.rotate_once_inner().await {
             Ok(status) => Ok(status),
             Err(err) => {
-                if matches!(
-                    err,
-                    SvidError::ClockSkewBlocked(_)
-                        | SvidError::Authority(_)
-                        | SvidError::Validation(_)
-                ) {
+                if validate_write_target_nofollow(&self.config.status_path).is_ok() {
                     let _ = self.sync_status_from_disk(Some(err.to_string()));
                 }
                 Err(err)
@@ -803,17 +832,39 @@ impl SvidRotator {
             )
             .await?;
 
+        let existing_ca_pem = match fs::symlink_metadata(&self.config.ca_path) {
+            Ok(_) => Some(read_regular_bounded(
+                &self.config.ca_path,
+                MAX_PEM_READ_BYTES,
+            )?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(SvidError::Io(format!(
+                    "stat existing CA '{}': {err}",
+                    self.config.ca_path.display()
+                )));
+            }
+        };
+
         let now_secs = self.clock.now_unix_secs();
-        let not_after_secs =
-            validate_renewed_bundle(&bundle, &expected_spki, &self.config.spiffe_id, now_secs)?;
+        let not_after_secs = validate_renewed_bundle_with_policy(
+            &bundle,
+            &expected_spki,
+            &self.config.spiffe_id,
+            &self.config.dns_names,
+            existing_ca_pem.as_deref(),
+            now_secs,
+        )?;
 
         // Re-verify all 4 target paths and parents before writing any file so a symlink at any
         // path fails atomically without leaving ca.pem, server.key, server.pem, or status out of sync.
         self.validate_all_write_targets()?;
 
-        atomic_write_file_nofollow(&self.config.ca_path, &bundle.ca_pem, 0o644)?;
-        atomic_write_file_nofollow(&self.config.key_path, key_pem.as_bytes(), 0o600)?;
-        atomic_write_file_nofollow(&self.config.cert_path, &bundle.cert_pem, 0o644)?;
+        commit_rotated_files_atomic(&[
+            (&self.config.ca_path, &bundle.ca_pem, 0o644),
+            (&self.config.key_path, key_pem.as_bytes(), 0o600),
+            (&self.config.cert_path, &bundle.cert_pem, 0o644),
+        ])?;
 
         let now_ms = now_secs.saturating_mul(1000);
         let status = SvidRuntimeStatus {
@@ -905,19 +956,46 @@ pub fn inspect_leaf_validity(cert_pem: &[u8]) -> Result<(u64, u64), SvidError> {
 }
 
 /// Validates a renewed SVID bundle against the generated public key SPKI, expected SPIFFE ID,
-/// non-expired validity window, and non-empty parseable CA trust bundle.
+/// RFC 5280 BasicConstraints/KU/EKU, cryptographic leaf->intermediate->CA chain, and validity window.
 pub fn validate_renewed_bundle(
     bundle: &RenewedSvidBundle,
     expected_spki_der: &[u8],
     expected_spiffe: &SpiffeId,
     now_secs: u64,
 ) -> Result<u64, SvidError> {
+    validate_renewed_bundle_with_policy(
+        bundle,
+        expected_spki_der,
+        expected_spiffe,
+        &[],
+        None,
+        now_secs,
+    )
+}
+
+/// Validates a renewed SVID bundle with full DNS SAN allowlist and CA cross-sign pinning against
+/// `existing_ca_pem` (if already present on disk).
+pub fn validate_renewed_bundle_with_policy(
+    bundle: &RenewedSvidBundle,
+    expected_spki_der: &[u8],
+    expected_spiffe: &SpiffeId,
+    expected_dns_names: &[String],
+    existing_ca_pem: Option<&[u8]>,
+    now_secs: u64,
+) -> Result<u64, SvidError> {
+    const MAX_CHAIN_INTERMEDIATES: usize = 6;
+
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bundle.cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| SvidError::Validation(format!("parse renewed cert PEM: {e}")))?;
     let leaf = certs.first().ok_or_else(|| {
         SvidError::Validation("renewed cert_pem contains no certificates".to_owned())
     })?;
+    if certs.len().saturating_sub(1) > MAX_CHAIN_INTERMEDIATES {
+        return Err(SvidError::Validation(format!(
+            "renewed certificate chain exceeds {MAX_CHAIN_INTERMEDIATES} intermediates"
+        )));
+    }
 
     let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bundle.ca_pem)
         .collect::<Result<Vec<_>, _>>()
@@ -927,17 +1005,59 @@ pub fn validate_renewed_bundle(
             "renewed ca_pem contains no CA certificates".to_owned(),
         ));
     }
+
+    let mut parsed_cas: Vec<X509Certificate<'_>> = Vec::with_capacity(ca_certs.len());
     for ca in &ca_certs {
-        parse_x509_certificate(ca.as_ref())
+        let (_, parsed_ca) = parse_x509_certificate(ca.as_ref())
             .map_err(|e| SvidError::Validation(format!("invalid CA X.509 DER: {e}")))?;
+        validate_ca_cert_constraints(&parsed_ca, now_secs)?;
+        parsed_cas.push(parsed_ca);
     }
 
-    let (_, parsed_leaf) = parse_x509_certificate(leaf.as_ref())
-        .map_err(|e| SvidError::Validation(format!("parse renewed leaf X.509 DER: {e}")))?;
+    let mut parsed_chain: Vec<X509Certificate<'_>> = Vec::with_capacity(certs.len());
+    for der in &certs {
+        let (_, parsed) = parse_x509_certificate(der.as_ref())
+            .map_err(|e| SvidError::Validation(format!("parse renewed chain X.509 DER: {e}")))?;
+        parsed_chain.push(parsed);
+    }
+    let parsed_leaf = parsed_chain
+        .first()
+        .ok_or_else(|| SvidError::Validation("missing leaf cert".to_owned()))?;
 
     if parsed_leaf.public_key().raw != expected_spki_der {
         return Err(SvidError::Validation(
             "renewed leaf public key does not match generated ephemeral keypair".to_owned(),
+        ));
+    }
+    if parsed_leaf.is_ca() {
+        return Err(SvidError::Validation(
+            "renewed leaf certificate must not have BasicConstraints CA=TRUE".to_owned(),
+        ));
+    }
+
+    let ku = parsed_leaf
+        .key_usage()
+        .map_err(|e| SvidError::Validation(format!("parse leaf KeyUsage: {e}")))?
+        .ok_or_else(|| {
+            SvidError::Validation("renewed leaf missing KeyUsage extension".to_owned())
+        })?;
+    if !ku.value.digital_signature() || ku.value.key_cert_sign() || ku.value.crl_sign() {
+        return Err(SvidError::Validation(
+            "renewed leaf KeyUsage must include digitalSignature and exclude keyCertSign/cRLSign"
+                .to_owned(),
+        ));
+    }
+
+    let eku = parsed_leaf
+        .extended_key_usage()
+        .map_err(|e| SvidError::Validation(format!("parse leaf ExtendedKeyUsage: {e}")))?
+        .ok_or_else(|| {
+            SvidError::Validation("renewed leaf missing ExtendedKeyUsage extension".to_owned())
+        })?;
+    if (!eku.value.server_auth && !eku.value.client_auth) || eku.value.any {
+        return Err(SvidError::Validation(
+            "renewed leaf ExtendedKeyUsage must include serverAuth or clientAuth without anyExtendedKeyUsage"
+                .to_owned(),
         ));
     }
 
@@ -947,18 +1067,36 @@ pub fn validate_renewed_bundle(
         .ok_or_else(|| {
             SvidError::Validation("renewed leaf missing SubjectAlternativeName".to_owned())
         })?;
-    let mut uris = san.value.general_names.iter().filter_map(|gn| match gn {
-        GeneralName::URI(uri) => Some(*uri),
-        _ => None,
-    });
-    let first_uri = uris
-        .next()
-        .ok_or_else(|| SvidError::Validation("renewed leaf missing SPIFFE URI SAN".to_owned()))?;
-    if uris.next().is_some() {
-        return Err(SvidError::Validation(
-            "renewed leaf contains multiple URI SAN entries".to_owned(),
-        ));
+    let mut matched_uri: Option<&str> = None;
+    for gn in &san.value.general_names {
+        match gn {
+            GeneralName::URI(uri) => {
+                if matched_uri.is_some() {
+                    return Err(SvidError::Validation(
+                        "renewed leaf contains multiple URI SAN entries".to_owned(),
+                    ));
+                }
+                matched_uri = Some(*uri);
+            }
+            GeneralName::DNSName(dns) => {
+                let allowed = expected_dns_names
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(dns));
+                if !allowed {
+                    return Err(SvidError::Validation(format!(
+                        "renewed leaf contains unexpected DNS SAN '{dns}'"
+                    )));
+                }
+            }
+            other => {
+                return Err(SvidError::Validation(format!(
+                    "renewed leaf contains disallowed SAN entry type: {other:?}"
+                )));
+            }
+        }
     }
+    let first_uri = matched_uri
+        .ok_or_else(|| SvidError::Validation("renewed leaf missing SPIFFE URI SAN".to_owned()))?;
     let parsed_spiffe = SpiffeId::parse(first_uri)
         .map_err(|e| SvidError::Validation(format!("invalid leaf SPIFFE SAN: {e}")))?;
     if &parsed_spiffe != expected_spiffe {
@@ -987,7 +1125,177 @@ pub fn validate_renewed_bundle(
         ));
     }
 
+    // Verify intermediates' CA constraints, pathLen, and leaf -> intermediate -> root CA signatures.
+    for (idx, inter) in parsed_chain.iter().enumerate().skip(1) {
+        validate_ca_cert_constraints(inter, now_secs)?;
+        let subordinate_cas = idx.saturating_sub(1);
+        if let Some(bc) = inter.basic_constraints().map_err(|e| {
+            SvidError::Validation(format!("parse intermediate BasicConstraints: {e}"))
+        })? && let Some(max_len) = bc.value.path_len_constraint
+            && subordinate_cas > usize::try_from(max_len).unwrap_or(usize::MAX)
+        {
+            return Err(SvidError::Validation(
+                "intermediate BasicConstraints pathLenConstraint exceeded".to_owned(),
+            ));
+        }
+    }
+    for pair in parsed_chain.windows(2) {
+        let child = &pair[0];
+        let parent = &pair[1];
+        if child.issuer() != parent.subject() {
+            return Err(SvidError::Validation(
+                "certificate chain issuer DN does not match parent subject DN".to_owned(),
+            ));
+        }
+        child
+            .verify_signature(Some(parent.public_key()))
+            .map_err(|e| {
+                SvidError::Validation(format!("certificate chain signature invalid: {e}"))
+            })?;
+    }
+    let top = parsed_chain
+        .last()
+        .ok_or_else(|| SvidError::Validation("missing chain top certificate".to_owned()))?;
+    let subordinate_cas_below_root = parsed_chain.len().saturating_sub(1);
+    let anchored = parsed_cas.iter().any(|ca| {
+        if top.issuer() != ca.subject() {
+            return false;
+        }
+        if let Ok(Some(bc)) = ca.basic_constraints()
+            && let Some(max_len) = bc.value.path_len_constraint
+            && subordinate_cas_below_root > usize::try_from(max_len).unwrap_or(usize::MAX)
+        {
+            return false;
+        }
+        top.verify_signature(Some(ca.public_key())).is_ok()
+    });
+    if !anchored {
+        return Err(SvidError::Validation(
+            "renewed leaf chain is not signed by any CA in renewed ca_pem".to_owned(),
+        ));
+    }
+
+    // Refuse blind replacement of an existing CA trust bundle unless every new CA either matches
+    // an existing CA byte-for-byte or is cross-signed by an existing CA.
+    if let Some(old_pem) = existing_ca_pem {
+        let old_der: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(old_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SvidError::Validation(format!("parse existing CA PEM: {e}")))?;
+        if old_der.is_empty() {
+            return Err(SvidError::Validation(
+                "existing ca_path contains zero certificates".to_owned(),
+            ));
+        }
+        let mut old_parsed = Vec::with_capacity(old_der.len());
+        for d in &old_der {
+            let (_, c) = parse_x509_certificate(d.as_ref())
+                .map_err(|e| SvidError::Validation(format!("parse existing CA DER: {e}")))?;
+            old_parsed.push(c);
+        }
+        for (new_der, new_ca) in ca_certs.iter().zip(parsed_cas.iter()) {
+            let pinned_exact = old_der.iter().any(|old| old.as_ref() == new_der.as_ref());
+            let cross_signed = old_parsed.iter().any(|old_ca| {
+                new_ca.issuer() == old_ca.subject()
+                    && new_ca.verify_signature(Some(old_ca.public_key())).is_ok()
+            });
+            if !pinned_exact && !cross_signed {
+                return Err(SvidError::Validation(
+                    "renewed ca_pem introduces unanchored CA not matching or cross-signed by existing ca_path"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+
+    let _ = leaf;
     Ok(not_after)
+}
+
+fn validate_ca_cert_constraints(
+    cert: &X509Certificate<'_>,
+    now_secs: u64,
+) -> Result<(), SvidError> {
+    let bc = cert
+        .basic_constraints()
+        .map_err(|e| SvidError::Validation(format!("parse CA BasicConstraints: {e}")))?;
+    if !matches!(
+        bc.map(|ext| ext.value),
+        Some(BasicConstraints { ca: true, .. })
+    ) {
+        return Err(SvidError::Validation(
+            "CA certificate missing BasicConstraints CA=TRUE".to_owned(),
+        ));
+    }
+    let ku = cert
+        .key_usage()
+        .map_err(|e| SvidError::Validation(format!("parse CA KeyUsage: {e}")))?
+        .ok_or_else(|| SvidError::Validation("CA certificate missing KeyUsage".to_owned()))?;
+    if !ku.value.key_cert_sign() {
+        return Err(SvidError::Validation(
+            "CA certificate KeyUsage missing keyCertSign".to_owned(),
+        ));
+    }
+    let nb = u64::try_from(cert.validity().not_before.timestamp())
+        .map_err(|_| SvidError::Validation("CA notBefore before Unix epoch".to_owned()))?;
+    let na = u64::try_from(cert.validity().not_after.timestamp())
+        .map_err(|_| SvidError::Validation("CA notAfter before Unix epoch".to_owned()))?;
+    if na <= nb
+        || now_secs >= na
+        || nb > now_secs.saturating_add(LEAF_NOT_BEFORE_SKEW_TOLERANCE_SECS)
+    {
+        return Err(SvidError::Validation(
+            "CA certificate is expired or not yet valid".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Safely reads a private key regular non-symlink file up to `max_bytes`, requiring strict `0600`
+/// permissions (no group/other bits), into zeroizing memory.
+pub fn read_private_key_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, SvidError> {
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| SvidError::Io(format!("open '{}': {e}", path.display())))?;
+    let st = fstat(&fd).map_err(|e| SvidError::Io(format!("fstat '{}': {e}", path.display())))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(SvidError::Io(format!(
+            "'{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if (st.st_mode & 0o077) != 0 {
+        return Err(SvidError::Io(format!(
+            "private key '{}' has overly permissive mode {:o} (must be 0600)",
+            path.display(),
+            st.st_mode & 0o777
+        )));
+    }
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if st.st_size < 0 || u64::try_from(st.st_size).unwrap_or(u64::MAX) > max_u64 {
+        return Err(SvidError::Io(format!(
+            "'{}' exceeds maximum read size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    let mut file = File::from(fd);
+    let mut buf = Zeroizing::new(Vec::new());
+    std::io::Read::by_ref(&mut file)
+        .take(max_u64.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| SvidError::Io(format!("read '{}': {e}", path.display())))?;
+    if buf.len() > max_bytes {
+        return Err(SvidError::Io(format!(
+            "'{}' exceeded maximum read size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(buf)
 }
 
 /// Safely reads a regular non-symlink file up to `max_bytes` using `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
@@ -1072,9 +1380,7 @@ fn validate_write_target_nofollow(path: &Path) -> Result<(), SvidError> {
     Ok(())
 }
 
-/// Atomically writes `bytes` to `path` using an `O_NOFOLLOW | O_EXCL` temporary file in the same
-/// parent directory, explicit `fchmod` (`mode`), `sync_all()`, and `rename()`.
-pub fn atomic_write_file_nofollow(path: &Path, bytes: &[u8], mode: u32) -> Result<(), SvidError> {
+fn stage_atomic_temp_file(path: &Path, bytes: &[u8], mode: u32) -> Result<PathBuf, SvidError> {
     validate_write_target_nofollow(path)?;
 
     let parent = match path.parent() {
@@ -1114,7 +1420,6 @@ pub fn atomic_write_file_nofollow(path: &Path, bytes: &[u8], mode: u32) -> Resul
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-
     if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)) {
         let _ = fs::remove_file(&tmp_path);
         return Err(SvidError::Io(format!(
@@ -1122,16 +1427,14 @@ pub fn atomic_write_file_nofollow(path: &Path, bytes: &[u8], mode: u32) -> Resul
             tmp_path.display()
         )));
     }
+    Ok(tmp_path)
+}
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(SvidError::Io(format!(
-            "rename '{}' -> '{}': {err}",
-            tmp_path.display(),
-            path.display()
-        )));
-    }
-
+fn sync_parent_dir(path: &Path) {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     if let Ok(dir_fd) = open(
         parent,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -1140,6 +1443,86 @@ pub fn atomic_write_file_nofollow(path: &Path, bytes: &[u8], mode: u32) -> Resul
         let dir_file = File::from(dir_fd);
         let _ = dir_file.sync_all();
     }
+}
+
+fn snapshot_existing_secret(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, SvidError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => read_regular_bounded(path, MAX_PEM_READ_BYTES)
+            .map(Zeroizing::new)
+            .map(Some),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(SvidError::Io(format!(
+            "snapshot '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn commit_rotated_files_atomic(targets: &[(&Path, &[u8], u32)]) -> Result<(), SvidError> {
+    let mut snapshots = Vec::with_capacity(targets.len());
+    for (path, _, _) in targets {
+        snapshots.push(snapshot_existing_secret(path)?);
+    }
+
+    let mut staged: Vec<PathBuf> = Vec::with_capacity(targets.len());
+    for (path, bytes, mode) in targets {
+        match stage_atomic_temp_file(path, bytes, *mode) {
+            Ok(tmp) => staged.push(tmp),
+            Err(err) => {
+                for leftover in staged {
+                    let _ = fs::remove_file(&leftover);
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let mut committed_count = 0usize;
+    for (idx, ((path, _, _), tmp)) in targets.iter().zip(staged.iter()).enumerate() {
+        if let Err(err) = fs::rename(tmp, path) {
+            for leftover in staged.iter().skip(idx) {
+                let _ = fs::remove_file(leftover);
+            }
+            for back in 0..committed_count {
+                let (prev_path, _, prev_mode) = targets[back];
+                match &snapshots[back] {
+                    Some(prev_bytes) => {
+                        let _ = atomic_write_file_nofollow(prev_path, prev_bytes, prev_mode);
+                    }
+                    None => {
+                        let _ = fs::remove_file(prev_path);
+                    }
+                }
+                sync_parent_dir(prev_path);
+            }
+            return Err(SvidError::Io(format!(
+                "rename '{}' -> '{}' failed (rolled back {committed_count} file(s)): {err}",
+                tmp.display(),
+                path.display()
+            )));
+        }
+        committed_count = committed_count.saturating_add(1);
+    }
+
+    for (path, _, _) in targets {
+        sync_parent_dir(path);
+    }
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `path` using an `O_NOFOLLOW | O_EXCL` temporary file in the same
+/// parent directory, explicit `fchmod` (`mode`), `sync_all()`, and `rename()`.
+pub fn atomic_write_file_nofollow(path: &Path, bytes: &[u8], mode: u32) -> Result<(), SvidError> {
+    let tmp_path = stage_atomic_temp_file(path, bytes, mode)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SvidError::Io(format!(
+            "rename '{}' -> '{}': {err}",
+            tmp_path.display(),
+            path.display()
+        )));
+    }
+    sync_parent_dir(path);
     Ok(())
 }
 
@@ -1628,7 +2011,7 @@ mod tests {
             max_micros: 500_000,
         });
         let auth_ok = Arc::new(StaticAuthority {
-            ca: TestCa::new("ibitus-test-ca-2"),
+            ca,
             now_secs,
             ttl_secs: 3600,
             override_spiffe: None,
@@ -2100,7 +2483,37 @@ mod tests {
         assert_eq!(fs::read(&decoy_target).unwrap(), init_cert);
         assert_eq!(fs::read(&key_path).unwrap(), *init_key);
         assert_eq!(fs::read(&ca_path).unwrap(), ca.ca_pem);
-        assert_eq!(fs::read(&status_path).unwrap(), initial_status_bytes);
+        // SvidError::Io is now recorded in renewal_error when status_path itself is healthy.
+        let recorded = read_svid_status(&status_path).unwrap();
+        assert!(
+            recorded
+                .renewal_error
+                .as_deref()
+                .is_some_and(|e| e.contains("symlink"))
+        );
+
+        // When status_path itself is a symlink, it must remain untouched.
+        let status_decoy = dir.path().join("status-decoy.json");
+        fs::write(&status_decoy, &initial_status_bytes).unwrap();
+        let sym_status = dir.path().join("run/sym-status.json");
+        std::os::unix::fs::symlink(&status_decoy, &sym_status).unwrap();
+        let sym_rot = SvidRotator::new(
+            SvidRotatorConfig::new(
+                SpiffeId::parse("spiffe://ibitus.internal/system/oquenad").unwrap(),
+                &cert_path,
+                &key_path,
+                &ca_path,
+                &sym_status,
+            ),
+            auth,
+            Arc::new(FixedClockProbe {
+                now: now_secs,
+                offset_micros: 0,
+                max_micros: 500_000,
+            }),
+        );
+        assert!(matches!(sym_rot.rotate_once().await, Err(SvidError::Io(_))));
+        assert_eq!(fs::read(&status_decoy).unwrap(), initial_status_bytes);
 
         // Also test symlink on parent directory of key_path.
         let real_certs = dir.path().join("real-certs");
@@ -2397,5 +2810,248 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(45)).await;
         let _ = stop_tx.send(());
         run_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enforces_ca_chain_constraints_cross_sign_peercred_key_mode_and_rollback() {
+        let dir = tempdir().unwrap();
+        let ca1 = TestCa::new("ibitus-root-1");
+        let ca2 = TestCa::new("ibitus-root-2");
+        let spiffe = SpiffeId::parse("spiffe://ibitus.internal/system/oquenad").unwrap();
+        let now_secs = 1_750_000_000u64;
+        let epoch = date_time_ymd(1970, 1, 1);
+
+        let (leaf1, _) = ca1.sign_leaf(&spiffe.to_string(), now_secs - 10, now_secs + 600, &[]);
+        let leaf1_der = CertificateDer::pem_slice_iter(&leaf1)
+            .next()
+            .unwrap()
+            .unwrap();
+        let (_, parsed_leaf1) = parse_x509_certificate(leaf1_der.as_ref()).unwrap();
+        let spki1 = parsed_leaf1.public_key().raw.to_vec();
+
+        // Wrong CA rejected (signature chain verification).
+        assert!(
+            validate_renewed_bundle_with_policy(
+                &RenewedSvidBundle {
+                    cert_pem: leaf1.clone(),
+                    ca_pem: ca2.ca_pem.clone(),
+                    expires_unix_ms: 0,
+                },
+                &spki1,
+                &spiffe,
+                &[],
+                None,
+                now_secs,
+            )
+            .is_err()
+        );
+
+        // Unanchored CA replacement rejected when existing_ca_pem differs and is not cross-signed.
+        assert!(
+            validate_renewed_bundle_with_policy(
+                &RenewedSvidBundle {
+                    cert_pem: leaf1.clone(),
+                    ca_pem: ca1.ca_pem.clone(),
+                    expires_unix_ms: 0,
+                },
+                &spki1,
+                &spiffe,
+                &[],
+                Some(&ca2.ca_pem),
+                now_secs,
+            )
+            .is_err()
+        );
+
+        // Cross-signed CA rotation accepted.
+        let ca_cross_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_cross_params = CertificateParams::default();
+        ca_cross_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_cross_params
+            .distinguished_name
+            .push(DnType::CommonName, "ibitus-root-cross");
+        ca_cross_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        ca_cross_params.not_before = epoch + Duration::from_secs(now_secs - 100);
+        ca_cross_params.not_after = epoch + Duration::from_secs(now_secs + 3600);
+        let issuer1 = Issuer::from_params(&ca1.ca_params, &ca1.ca_key);
+        let ca_cross_cert = ca_cross_params.signed_by(&ca_cross_key, &issuer1).unwrap();
+        let ca_cross_pem = ca_cross_cert.pem().into_bytes();
+        let cross_issuer = Issuer::from_params(&ca_cross_params, &ca_cross_key);
+        let leaf_cross_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut leaf_cross_p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        leaf_cross_p.not_before = epoch + Duration::from_secs(now_secs - 10);
+        leaf_cross_p.not_after = epoch + Duration::from_secs(now_secs + 600);
+        leaf_cross_p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf_cross_p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        leaf_cross_p.subject_alt_names.push(SanType::URI(
+            spiffe.to_string().as_str().try_into().unwrap(),
+        ));
+        let leaf_cross = leaf_cross_p
+            .signed_by(&leaf_cross_key, &cross_issuer)
+            .unwrap();
+        assert!(
+            validate_renewed_bundle_with_policy(
+                &RenewedSvidBundle {
+                    cert_pem: leaf_cross.pem().into_bytes(),
+                    ca_pem: ca_cross_pem,
+                    expires_unix_ms: 0,
+                },
+                &leaf_cross_key.subject_public_key_info(),
+                &spiffe,
+                &[],
+                Some(&ca1.ca_pem),
+                now_secs,
+            )
+            .is_ok()
+        );
+
+        // Non-CA in ca_pem rejected; CA=TRUE leaf rejected; missing KU/EKU rejected; unexpected DNS rejected.
+        assert!(
+            validate_renewed_bundle_with_policy(
+                &RenewedSvidBundle {
+                    cert_pem: leaf1.clone(),
+                    ca_pem: leaf1.clone(),
+                    expires_unix_ms: 0,
+                },
+                &spki1,
+                &spiffe,
+                &[],
+                None,
+                now_secs,
+            )
+            .is_err()
+        );
+        let (dns_leaf, _) = ca1.sign_leaf(
+            &spiffe.to_string(),
+            now_secs - 10,
+            now_secs + 600,
+            &["evil.example"],
+        );
+        let dns_der = CertificateDer::pem_slice_iter(&dns_leaf)
+            .next()
+            .unwrap()
+            .unwrap();
+        let (_, parsed_dns_leaf) = parse_x509_certificate(dns_der.as_ref()).unwrap();
+        assert!(
+            validate_renewed_bundle_with_policy(
+                &RenewedSvidBundle {
+                    cert_pem: dns_leaf,
+                    ca_pem: ca1.ca_pem.clone(),
+                    expires_unix_ms: 0,
+                },
+                parsed_dns_leaf.public_key().raw,
+                &spiffe,
+                &[],
+                None,
+                now_secs,
+            )
+            .is_err()
+        );
+        let ca_leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_leaf_p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_leaf_p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_leaf_p.not_before = epoch + Duration::from_secs(now_secs - 10);
+        ca_leaf_p.not_after = epoch + Duration::from_secs(now_secs + 600);
+        ca_leaf_p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        ca_leaf_p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        ca_leaf_p.subject_alt_names.push(SanType::URI(
+            spiffe.to_string().as_str().try_into().unwrap(),
+        ));
+        let ca_leaf = ca_leaf_p.signed_by(&ca_leaf_key, &issuer1).unwrap();
+        assert!(
+            validate_renewed_bundle_with_policy(
+                &RenewedSvidBundle {
+                    cert_pem: ca_leaf.pem().into_bytes(),
+                    ca_pem: ca1.ca_pem.clone(),
+                    expires_unix_ms: 0,
+                },
+                &ca_leaf_key.subject_public_key_info(),
+                &spiffe,
+                &[],
+                None,
+                now_secs,
+            )
+            .is_err()
+        );
+        let no_ku_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut no_ku_p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        no_ku_p.not_before = epoch + Duration::from_secs(now_secs - 10);
+        no_ku_p.not_after = epoch + Duration::from_secs(now_secs + 600);
+        no_ku_p.subject_alt_names.push(SanType::URI(
+            spiffe.to_string().as_str().try_into().unwrap(),
+        ));
+        let no_ku_cert = no_ku_p.signed_by(&no_ku_key, &issuer1).unwrap();
+        assert!(
+            validate_renewed_bundle_with_policy(
+                &RenewedSvidBundle {
+                    cert_pem: no_ku_cert.pem().into_bytes(),
+                    ca_pem: ca1.ca_pem.clone(),
+                    expires_unix_ms: 0,
+                },
+                &no_ku_key.subject_public_key_info(),
+                &spiffe,
+                &[],
+                None,
+                now_secs,
+            )
+            .is_err()
+        );
+
+        // Overly permissive private key rejected by build_client_config.
+        let ca_p = dir.path().join("ca.pem");
+        let cert_p = dir.path().join("client.pem");
+        let key_p = dir.path().join("client.key");
+        let (_, cli_key) = ca1.sign_leaf(&spiffe.to_string(), now_secs - 10, now_secs + 600, &[]);
+        atomic_write_file_nofollow(&ca_p, &ca1.ca_pem, 0o644).unwrap();
+        atomic_write_file_nofollow(&cert_p, &leaf1, 0o644).unwrap();
+        atomic_write_file_nofollow(&key_p, &cli_key, 0o644).unwrap();
+        let bad_mode_auth = AcmeMtlsAuthority::new_https_from_paths(
+            "https://localhost:8443",
+            &ca_p,
+            &cert_p,
+            &key_p,
+        )
+        .unwrap();
+        assert!(matches!(
+            bad_mode_auth.build_client_config(None),
+            Err(SvidError::Io(_))
+        ));
+
+        // SO_PEERCRED mismatch on AcmeEndpoint::Unix rejected before sending any HTTP bytes.
+        let uds_path = dir.path().join("peercred.sock");
+        let listener = UnixListener::bind(&uds_path).unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let deny_auth = AcmeMtlsAuthority::new(
+            AcmeEndpoint::parse(&format!("unix://{}", uds_path.display())).unwrap(),
+            None,
+        )
+        .unwrap()
+        .with_allowed_uds_peer_uids(vec![u32::MAX - 1]);
+        assert!(matches!(
+            deny_auth.renew_svid(b"csr", &spiffe, None).await,
+            Err(SvidError::Authority(_))
+        ));
+        srv.await.unwrap();
+
+        // Mid-rotation rename failure (cert_path is a directory) rolls back ca_path & key_path.
+        let rb_dir = dir.path().join("rollback");
+        let rb_ca = rb_dir.join("ca.pem");
+        let rb_key = rb_dir.join("server.key");
+        let rb_cert = rb_dir.join("server.pem");
+        fs::create_dir_all(&rb_cert).unwrap();
+        atomic_write_file_nofollow(&rb_ca, b"old-ca", 0o644).unwrap();
+        atomic_write_file_nofollow(&rb_key, b"old-key", 0o600).unwrap();
+        assert!(
+            commit_rotated_files_atomic(&[
+                (&rb_ca, b"new-ca", 0o644),
+                (&rb_key, b"new-key", 0o600),
+                (&rb_cert, b"new-cert", 0o644),
+            ])
+            .is_err()
+        );
+        assert_eq!(fs::read(&rb_ca).unwrap(), b"old-ca");
+        assert_eq!(fs::read(&rb_key).unwrap(), b"old-key");
     }
 }

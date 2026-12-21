@@ -70,6 +70,10 @@ pub struct ArondArgs {
     #[arg(long)]
     pub acme_endpoint: Option<String>,
 
+    /// Allowed `SO_PEERCRED` peer UID(s) when `--acme-endpoint` uses `unix://`.
+    #[arg(long = "acme-peer-uid")]
+    pub acme_peer_uids: Vec<u32>,
+
     /// Optional SPIFFE ID requested during automatic X.509-SVID rotation
     /// (defaults to `spiffe://<trust_domain>/system/oquenad`).
     #[arg(long)]
@@ -352,7 +356,11 @@ where
             }),
             AcmeEndpoint::Unix { .. } => None,
         };
-        let authority = Arc::new(AcmeMtlsAuthority::new(endpoint, tls).map_err(|e| e.to_string())?);
+        let mut auth = AcmeMtlsAuthority::new(endpoint, tls).map_err(|e| e.to_string())?;
+        if !args.acme_peer_uids.is_empty() {
+            auth = auth.with_allowed_uds_peer_uids(args.acme_peer_uids.clone());
+        }
+        let authority = Arc::new(auth);
         let poll_secs = args.svid_poll_interval_secs.max(1);
         let rot_cfg = SvidRotatorConfig {
             renew_before_secs: args.svid_renew_before_secs,
@@ -486,6 +494,7 @@ mod tests {
             svid_key: None,
             svid_status_path: dir.path().join("arond-svid-status.json"),
             acme_endpoint: None,
+            acme_peer_uids: vec![],
             svid_spiffe_id: None,
             svid_renew_before_secs: DEFAULT_RENEW_BEFORE_SECS,
             svid_poll_interval_secs: 30,
