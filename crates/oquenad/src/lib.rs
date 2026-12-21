@@ -10,6 +10,7 @@ pub mod auth;
 pub mod backend;
 pub mod cli;
 pub mod gateway;
+pub mod node_config;
 pub mod reset;
 pub mod server;
 pub mod service;
@@ -17,6 +18,10 @@ pub mod tls;
 
 pub use auth::{authorize_request, authorize_request_with_context};
 pub use backend::BackendEndpoints;
+pub use node_config::{
+    PolicyTrustAnchors, canonical_break_glass_signing_message,
+    canonical_policy_bundle_signing_message, validate_sysctl_entry,
+};
 pub use reset::{
     DEFAULT_MAINTENANCE_MARKER_PATH, DEFAULT_STATE_DIR, DEFAULT_TPM_SEALED_BLOB_PATH, ResetConfig,
     clear_tpm_seal_artifacts, crypto_erase_luks2_header, validate_reset_confirmation,

@@ -11,36 +11,38 @@ use quatiara::v0::pisan_service_client::PisanServiceClient;
 use quatiara::v0::pisasu_service_client::PisasuServiceClient;
 use quatiara::v0::storage_service_client::StorageServiceClient;
 use quatiara::v0::{
-    AllocateCotisRequest, AllocateCotisResponse, AttachDebugCotisRequest, AttachDebugCotisResponse,
-    BundleChunk, CommitUpdateRequest, CommitUpdateResponse, ConfigureInterfaceRequest,
-    ConfigureInterfaceResponse, ConfigureWireGuardPeerRequest, ConfigureWireGuardPeerResponse,
-    ConfirmBootHealthRequest, ConfirmBootHealthResponse, CosignVerificationPolicy, CotisSpec,
-    CreateVolumeRequest, CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse,
-    EscrowRecoveryKeyRequest, EscrowRecoveryKeyResponse, ExportMetricsSnapshotRequest,
-    ExportMetricsSnapshotResponse, FreeCotisRequest, FreeCotisResponse, FreezeCotisRequest,
-    FreezeCotisResponse, GenerateSupportBundleRequest, GetAttestationStatusRequest,
-    GetAttestationStatusResponse, GetCgroupStatsRequest, GetCgroupStatsResponse,
-    GetClockReadinessRequest, GetClockReadinessResponse, GetCotisRequest, GetCotisResponse,
-    GetDatapathStatsRequest, GetDatapathStatsResponse, GetDay0SeedStatusRequest,
-    GetDay0SeedStatusResponse, GetHardwareHealthRequest, GetHardwareHealthResponse,
-    GetHealthRequest, GetHealthResponse, GetMeshStatusRequest, GetMeshStatusResponse,
-    GetNodeInfoRequest, GetNodeInfoResponse, GetSagaStatusRequest, GetSagaStatusResponse,
-    GetSlotStatusRequest, GetSlotStatusResponse, GetStatePartitionStatusRequest,
-    GetStatePartitionStatusResponse, GetTelemetryExportConfigRequest,
-    GetTelemetryExportConfigResponse, GetTrustBundleRequest, GetTrustBundleResponse,
-    HotplugResourcesRequest, HotplugResourcesResponse, ListCotesRequest, ListCotesResponse,
+    AllocateCotisRequest, AllocateCotisResponse, ApplyNodeConfigRequest, ApplyNodeConfigResponse,
+    AttachDebugCotisRequest, AttachDebugCotisResponse, BundleChunk, CommitUpdateRequest,
+    CommitUpdateResponse, ConfigureInterfaceRequest, ConfigureInterfaceResponse,
+    ConfigureWireGuardPeerRequest, ConfigureWireGuardPeerResponse, ConfirmBootHealthRequest,
+    ConfirmBootHealthResponse, CosignVerificationPolicy, CotisSpec, CreateVolumeRequest,
+    CreateVolumeResponse, DebugSessionInput, DebugSessionOutput, DeleteVolumeRequest,
+    DeleteVolumeResponse, DiffNodeConfigRequest, DiffNodeConfigResponse, EscrowRecoveryKeyRequest,
+    EscrowRecoveryKeyResponse, ExportMetricsSnapshotRequest, ExportMetricsSnapshotResponse,
+    FreeCotisRequest, FreeCotisResponse, FreezeCotisRequest, FreezeCotisResponse,
+    GenerateSupportBundleRequest, GetAttestationStatusRequest, GetAttestationStatusResponse,
+    GetCgroupStatsRequest, GetCgroupStatsResponse, GetClockReadinessRequest,
+    GetClockReadinessResponse, GetCotisRequest, GetCotisResponse, GetDatapathStatsRequest,
+    GetDatapathStatsResponse, GetDay0SeedStatusRequest, GetDay0SeedStatusResponse,
+    GetHardwareHealthRequest, GetHardwareHealthResponse, GetHealthRequest, GetHealthResponse,
+    GetMeshStatusRequest, GetMeshStatusResponse, GetNodeInfoRequest, GetNodeInfoResponse,
+    GetSagaStatusRequest, GetSagaStatusResponse, GetSlotStatusRequest, GetSlotStatusResponse,
+    GetStatePartitionStatusRequest, GetStatePartitionStatusResponse,
+    GetTelemetryExportConfigRequest, GetTelemetryExportConfigResponse, GetTrustBundleRequest,
+    GetTrustBundleResponse, HotplugResourcesRequest, HotplugResourcesResponse,
+    InstallPolicyBundleRequest, InstallPolicyBundleResponse, ListCotesRequest, ListCotesResponse,
     ListImagesRequest, ListImagesResponse, ListInterfacesRequest, ListInterfacesResponse,
     ListProcessesRequest, ListProcessesResponse, ListSystemCotesRequest, ListSystemCotesResponse,
     ListVolumesRequest, ListVolumesResponse, LogEntry, LsmEvent, MintJwtSvidRequest,
-    MintJwtSvidResponse, NodeEvent, NodeEventKind, PacketFrame, PruneImagesRequest,
+    MintJwtSvidResponse, NodeConfig, NodeEvent, NodeEventKind, PacketFrame, PruneImagesRequest,
     PruneImagesResponse, PullImageRequest, PullImageResponse, RebootRequest, RebootResponse,
     RemoveWireGuardPeerRequest, RemoveWireGuardPeerResponse, ResetNodeRequest, ResetNodeResponse,
     ResourceLimits, RestoreCotisRequest, RestoreCotisResponse, RollbackUpdateRequest,
-    RollbackUpdateResponse, ShutdownRequest, ShutdownResponse, SnapshotCotisRequest,
-    SnapshotCotisResponse, StageUpdateRequest, StageUpdateResponse, StartCotisRequest,
-    StartCotisResponse, StartPacketCaptureRequest, StopCotisRequest, StopCotisResponse,
-    StreamKernelLogsRequest, StreamLsmEventsRequest, TelemetryFormat, ThawCotisRequest,
-    ThawCotisResponse, WatchEventsRequest,
+    RollbackUpdateResponse, ShutdownRequest, ShutdownResponse, SignedPolicyBundle,
+    SnapshotCotisRequest, SnapshotCotisResponse, StageUpdateRequest, StageUpdateResponse,
+    StartCotisRequest, StartCotisResponse, StartPacketCaptureRequest, StopCotisRequest,
+    StopCotisResponse, StreamKernelLogsRequest, StreamLsmEventsRequest, TelemetryFormat,
+    ThawCotisRequest, ThawCotisResponse, WatchEventsRequest,
 };
 use rustls::ClientConfig;
 use thiserror::Error;
@@ -246,6 +248,49 @@ impl IbitusClient {
     ) -> Result<ResetNodeResponse, ClientError> {
         Ok(NodeServiceClient::new(self.channel.clone())
             .reset_node(req)
+            .await?
+            .into_inner())
+    }
+
+    /// Invokes `NodeService.DiffNodeConfig`.
+    pub async fn diff_node_config(
+        &self,
+        desired: NodeConfig,
+    ) -> Result<DiffNodeConfigResponse, ClientError> {
+        Ok(NodeServiceClient::new(self.channel.clone())
+            .diff_node_config(DiffNodeConfigRequest {
+                desired: Some(desired),
+            })
+            .await?
+            .into_inner())
+    }
+
+    /// Invokes `NodeService.ApplyNodeConfig`.
+    pub async fn apply_node_config(
+        &self,
+        desired: NodeConfig,
+        dry_run: bool,
+    ) -> Result<ApplyNodeConfigResponse, ClientError> {
+        Ok(NodeServiceClient::new(self.channel.clone())
+            .apply_node_config(ApplyNodeConfigRequest {
+                desired: Some(desired),
+                dry_run,
+            })
+            .await?
+            .into_inner())
+    }
+
+    /// Invokes `NodeService.InstallPolicyBundle`.
+    pub async fn install_policy_bundle(
+        &self,
+        bundle: SignedPolicyBundle,
+        dry_run: bool,
+    ) -> Result<InstallPolicyBundleResponse, ClientError> {
+        Ok(NodeServiceClient::new(self.channel.clone())
+            .install_policy_bundle(InstallPolicyBundleRequest {
+                bundle: Some(bundle),
+                dry_run,
+            })
             .await?
             .into_inner())
     }
@@ -739,6 +784,30 @@ impl IbitusClient {
                 ttl_seconds,
                 ebpf_profiles,
             })
+            .await?
+            .into_inner())
+    }
+
+    /// Opens the bidirectional `CotisService.OpenDebugSession` interactive debug stream.
+    pub async fn open_debug_session(
+        &self,
+        input: tokio::sync::mpsc::Receiver<DebugSessionInput>,
+    ) -> Result<tonic::Streaming<DebugSessionOutput>, ClientError> {
+        struct MpscStream<T>(tokio::sync::mpsc::Receiver<T>);
+
+        impl<T> tonic::codegen::tokio_stream::Stream for MpscStream<T> {
+            type Item = T;
+
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                self.0.poll_recv(cx)
+            }
+        }
+
+        Ok(CotisServiceClient::new(self.channel.clone())
+            .open_debug_session(MpscStream(input))
             .await?
             .into_inner())
     }

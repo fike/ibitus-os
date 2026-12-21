@@ -52,7 +52,7 @@ libc = "0.2"
 prost = "0.14"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 rtime-clock = "0.17"
-rustix = { version = "1.1", features = ["event", "fs", "mount", "net", "process", "stdio", "system", "thread", "time"] }
+rustix = { version = "1.1", features = ["event", "fs", "mount", "net", "process", "pty", "stdio", "system", "termios", "thread", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std"] }
 rustls-pki-types = "1.16"
 seccompiler = "0.5"

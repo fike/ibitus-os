@@ -630,7 +630,7 @@ pub fn run_trampoline_stage2_main(args: &[String]) -> Result<(), String> {
     execute_stage2(&cfg)
 }
 
-fn ensure_clean_preisolation_env() -> Result<(), String> {
+pub(crate) fn ensure_clean_preisolation_env() -> Result<(), String> {
     check_clean_preisolation_env(std::env::vars_os())
 }
 
@@ -1064,6 +1064,14 @@ fn harden_proc_mounts() -> Result<(), String> {
 }
 
 fn drop_privileges_and_capabilities(cfg: &TrampolineConfig) -> Result<(), String> {
+    drop_privileges_to_uid_gid(cfg.uid, cfg.gid, cfg.use_user_namespace)
+}
+
+pub(crate) fn drop_privileges_to_uid_gid(
+    uid: u32,
+    gid: u32,
+    use_user_namespace: bool,
+) -> Result<(), String> {
     let last_cap = read_cap_last_cap(Path::new(CAP_LAST_CAP_PATH));
     clear_ambient_capability_set().map_err(|e| format!("clear ambient caps: {e}"))?;
 
@@ -1093,17 +1101,17 @@ fn drop_privileges_and_capabilities(cfg: &TrampolineConfig) -> Result<(), String
             s.effective
                 .contains(CapabilitySet::SETUID | CapabilitySet::SETGID)
         });
-    if can_switch_ids && !cfg.use_user_namespace {
-        if cfg.uid == 0 || cfg.gid == 0 {
+    if can_switch_ids && !use_user_namespace {
+        if uid == 0 || gid == 0 {
             return Err("refusing to drop into UID/GID 0".to_owned());
         }
         set_thread_groups(&[]).map_err(|e| format!("setgroups([]): {e}"))?;
-        let target_gid = Gid::from_raw(cfg.gid);
+        let target_gid = Gid::from_raw(gid);
         set_thread_res_gid(target_gid, target_gid, target_gid)
-            .map_err(|e| format!("setresgid({}): {e}", cfg.gid))?;
-        let target_uid = Uid::from_raw(cfg.uid);
+            .map_err(|e| format!("setresgid({gid}): {e}"))?;
+        let target_uid = Uid::from_raw(uid);
         set_thread_res_uid(target_uid, target_uid, target_uid)
-            .map_err(|e| format!("setresuid({}): {e}", cfg.uid))?;
+            .map_err(|e| format!("setresuid({uid}): {e}"))?;
     }
 
     let cap_res = set_capabilities(

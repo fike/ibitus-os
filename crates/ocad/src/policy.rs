@@ -36,7 +36,8 @@ pub const FORBIDDEN_EXECUTABLES: &[&str] = &[
 pub const FORBIDDEN_BASENAMES: &[&str] = &[
     "sh", "bash", "ash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox", "toybox", "env",
     "ssh", "sshd", "sudo", "su", "doas", "pkexec", "chroot", "unshare", "nsenter", "setpriv",
-    "mount", "umount", "kmod", "insmod", "modprobe", "kexec",
+    "mount", "umount", "kmod", "insmod", "modprobe", "kexec", "python", "python3", "perl", "ruby",
+    "nc", "ncat", "socat",
 ];
 
 /// Host source directory prefixes allowed for Tier 1 private bind mounts.
@@ -427,6 +428,13 @@ mod tests {
             "/bin/busybox",
             "/bin/dash",
             "/opt/tools/SH",
+            "/usr/bin/python",
+            "/usr/bin/python3",
+            "/usr/bin/perl",
+            "/usr/bin/ruby",
+            "/usr/bin/nc",
+            "/usr/bin/ncat",
+            "/usr/bin/socat",
             "/usr/libexec/ibitus/",
             "/usr/libexec/ibitus/app\n",
             "/usr/libexec/ibitus/app\x1f",

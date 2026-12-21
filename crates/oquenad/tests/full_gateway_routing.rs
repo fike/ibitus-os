@@ -86,6 +86,18 @@ async fn connect_mtls(addr: String, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u
         .unwrap()
 }
 
+async fn wait_for_power_request(path: &std::path::Path, expected: &str) -> String {
+    for _ in 0..80 {
+        if let Ok(content) = fs::read_to_string(path)
+            && content == expected
+        {
+            return content;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    fs::read_to_string(path).unwrap_or_default()
+}
+
 #[tokio::test]
 async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand() {
     let dir = tempdir().unwrap();
@@ -844,8 +856,10 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
         .unwrap()
         .into_inner();
     assert_eq!(reboot_saga.state, "completed");
-    tokio::time::sleep(Duration::from_millis(220)).await;
-    assert_eq!(fs::read_to_string(&power_req).unwrap(), "reboot\n");
+    assert_eq!(
+        wait_for_power_request(&power_req, "reboot\n").await,
+        "reboot\n"
+    );
 
     // PisasuService sysext Cedar enforcement: auditor may list, only operator/updater may mount/unmount.
     let mut aud_pisasu = PisasuServiceClient::new(aud_ch.clone());
@@ -959,9 +973,8 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     assert!(!reset_state.join("volumes").exists());
     assert_ne!(&fs::read(&reset_luks).unwrap()[0..6], b"LUKS\xba\xbe");
     assert!(reset_marker.exists());
-    tokio::time::sleep(Duration::from_millis(220)).await;
     assert_eq!(
-        fs::read_to_string(&power_req).unwrap(),
+        wait_for_power_request(&power_req, "reboot-maintenance\n").await,
         "reboot-maintenance\n"
     );
 

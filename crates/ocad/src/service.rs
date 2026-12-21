@@ -1,26 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 //! gRPC `CotisService` implementation enforcing multi-tier isolation, cgroup v2 controls, and ADR-0006.
 
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use quatiara::v0::cotis_service_server::CotisService;
 use quatiara::v0::{
     AllocateCotisRequest, AllocateCotisResponse, AttachDebugCotisRequest, AttachDebugCotisResponse,
-    CotisState, CotisTier, DebugSessionInput, DebugSessionOutput, FreeCotisRequest,
-    FreeCotisResponse, FreezeCotisRequest, FreezeCotisResponse, GetCotisRequest, GetCotisResponse,
+    CotisState, CotisTier, DebugSessionInput, FreeCotisRequest, FreeCotisResponse,
+    FreezeCotisRequest, FreezeCotisResponse, GetCotisRequest, GetCotisResponse,
     HotplugResourcesRequest, HotplugResourcesResponse, ListCotesRequest, ListCotesResponse,
     ResourceLimits, RestoreCotisRequest, RestoreCotisResponse, SnapshotCotisRequest,
     SnapshotCotisResponse, StartCotisRequest, StartCotisResponse, StopCotisRequest,
     StopCotisResponse, ThawCotisRequest, ThawCotisResponse,
 };
 use tecus::SagaStep;
-use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
 use ibitus_cotis_rt::now_unix_ms as current_unix_ms;
 
+use crate::debug_session::{DebugSessionOutputStream, handle_open_debug_session};
 use crate::policy::{
     append_audit_event, validate_cotis_spec, validate_debug_request, validate_resource_limits,
 };
@@ -70,8 +69,7 @@ fn ensure_not_transitioning(entry: &ManagedWorkload, cotis_id: &str) -> Result<(
     Ok(())
 }
 
-type DebugSessionStream =
-    Pin<Box<dyn Stream<Item = Result<DebugSessionOutput, Status>> + Send + 'static>>;
+type DebugSessionStream = DebugSessionOutputStream;
 
 #[tonic::async_trait]
 impl CotisService for OcadServiceImpl {
@@ -695,10 +693,10 @@ impl CotisService for OcadServiceImpl {
 
     async fn open_debug_session(
         &self,
-        _request: Request<Streaming<DebugSessionInput>>,
+        request: Request<Streaming<DebugSessionInput>>,
     ) -> Result<Response<Self::OpenDebugSessionStream>, Status> {
-        Err(Status::unimplemented(
-            "OpenDebugSession is not yet implemented",
-        ))
+        let stream =
+            handle_open_debug_session(Arc::clone(&self.runtime), request.into_inner()).await?;
+        Ok(Response::new(stream))
     }
 }
