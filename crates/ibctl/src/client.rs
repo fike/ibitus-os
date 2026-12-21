@@ -16,27 +16,31 @@ use quatiara::v0::{
     ConfigureInterfaceResponse, ConfigureWireGuardPeerRequest, ConfigureWireGuardPeerResponse,
     ConfirmBootHealthRequest, ConfirmBootHealthResponse, CosignVerificationPolicy, CotisSpec,
     CreateVolumeRequest, CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse,
-    EscrowRecoveryKeyRequest, EscrowRecoveryKeyResponse, FreeCotisRequest, FreeCotisResponse,
-    FreezeCotisRequest, FreezeCotisResponse, GenerateSupportBundleRequest,
-    GetAttestationStatusRequest, GetAttestationStatusResponse, GetCgroupStatsRequest,
-    GetCgroupStatsResponse, GetClockReadinessRequest, GetClockReadinessResponse, GetCotisRequest,
-    GetCotisResponse, GetDatapathStatsRequest, GetDatapathStatsResponse, GetDay0SeedStatusRequest,
-    GetDay0SeedStatusResponse, GetHealthRequest, GetHealthResponse, GetMeshStatusRequest,
-    GetMeshStatusResponse, GetNodeInfoRequest, GetNodeInfoResponse, GetSagaStatusRequest,
-    GetSagaStatusResponse, GetSlotStatusRequest, GetSlotStatusResponse,
-    GetStatePartitionStatusRequest, GetStatePartitionStatusResponse, GetTrustBundleRequest,
-    GetTrustBundleResponse, HotplugResourcesRequest, HotplugResourcesResponse, ListCotesRequest,
-    ListCotesResponse, ListImagesRequest, ListImagesResponse, ListInterfacesRequest,
-    ListInterfacesResponse, ListProcessesRequest, ListProcessesResponse, ListSystemCotesRequest,
-    ListSystemCotesResponse, ListVolumesRequest, ListVolumesResponse, LogEntry, LsmEvent,
-    MintJwtSvidRequest, MintJwtSvidResponse, PacketFrame, PruneImagesRequest, PruneImagesResponse,
-    PullImageRequest, PullImageResponse, RebootRequest, RebootResponse, RemoveWireGuardPeerRequest,
-    RemoveWireGuardPeerResponse, ResetNodeRequest, ResetNodeResponse, ResourceLimits,
-    RestoreCotisRequest, RestoreCotisResponse, RollbackUpdateRequest, RollbackUpdateResponse,
-    ShutdownRequest, ShutdownResponse, SnapshotCotisRequest, SnapshotCotisResponse,
-    StageUpdateRequest, StageUpdateResponse, StartCotisRequest, StartCotisResponse,
-    StartPacketCaptureRequest, StopCotisRequest, StopCotisResponse, StreamKernelLogsRequest,
-    StreamLsmEventsRequest, ThawCotisRequest, ThawCotisResponse,
+    EscrowRecoveryKeyRequest, EscrowRecoveryKeyResponse, ExportMetricsSnapshotRequest,
+    ExportMetricsSnapshotResponse, FreeCotisRequest, FreeCotisResponse, FreezeCotisRequest,
+    FreezeCotisResponse, GenerateSupportBundleRequest, GetAttestationStatusRequest,
+    GetAttestationStatusResponse, GetCgroupStatsRequest, GetCgroupStatsResponse,
+    GetClockReadinessRequest, GetClockReadinessResponse, GetCotisRequest, GetCotisResponse,
+    GetDatapathStatsRequest, GetDatapathStatsResponse, GetDay0SeedStatusRequest,
+    GetDay0SeedStatusResponse, GetHardwareHealthRequest, GetHardwareHealthResponse,
+    GetHealthRequest, GetHealthResponse, GetMeshStatusRequest, GetMeshStatusResponse,
+    GetNodeInfoRequest, GetNodeInfoResponse, GetSagaStatusRequest, GetSagaStatusResponse,
+    GetSlotStatusRequest, GetSlotStatusResponse, GetStatePartitionStatusRequest,
+    GetStatePartitionStatusResponse, GetTelemetryExportConfigRequest,
+    GetTelemetryExportConfigResponse, GetTrustBundleRequest, GetTrustBundleResponse,
+    HotplugResourcesRequest, HotplugResourcesResponse, ListCotesRequest, ListCotesResponse,
+    ListImagesRequest, ListImagesResponse, ListInterfacesRequest, ListInterfacesResponse,
+    ListProcessesRequest, ListProcessesResponse, ListSystemCotesRequest, ListSystemCotesResponse,
+    ListVolumesRequest, ListVolumesResponse, LogEntry, LsmEvent, MintJwtSvidRequest,
+    MintJwtSvidResponse, NodeEvent, NodeEventKind, PacketFrame, PruneImagesRequest,
+    PruneImagesResponse, PullImageRequest, PullImageResponse, RebootRequest, RebootResponse,
+    RemoveWireGuardPeerRequest, RemoveWireGuardPeerResponse, ResetNodeRequest, ResetNodeResponse,
+    ResourceLimits, RestoreCotisRequest, RestoreCotisResponse, RollbackUpdateRequest,
+    RollbackUpdateResponse, ShutdownRequest, ShutdownResponse, SnapshotCotisRequest,
+    SnapshotCotisResponse, StageUpdateRequest, StageUpdateResponse, StartCotisRequest,
+    StartCotisResponse, StartPacketCaptureRequest, StopCotisRequest, StopCotisResponse,
+    StreamKernelLogsRequest, StreamLsmEventsRequest, TelemetryFormat, ThawCotisRequest,
+    ThawCotisResponse, WatchEventsRequest,
 };
 use rustls::ClientConfig;
 use thiserror::Error;
@@ -869,6 +873,56 @@ impl IbitusClient {
             assembler.push(chunk)?;
         }
         assembler.finish()
+    }
+
+    /// Opens the `InspectService.WatchEvents` stream filtered by optional `kinds` and `cotis_id`.
+    pub async fn watch_events(
+        &self,
+        kinds: Vec<NodeEventKind>,
+        cotis_id: String,
+        follow: bool,
+        tail_events: u32,
+    ) -> Result<tonic::Streaming<NodeEvent>, ClientError> {
+        Ok(InspectServiceClient::new(self.channel.clone())
+            .watch_events(WatchEventsRequest {
+                kinds: kinds.into_iter().map(|k| k as i32).collect(),
+                cotis_id,
+                follow,
+                tail_events,
+            })
+            .await?
+            .into_inner())
+    }
+
+    /// Queries `InspectService.GetHardwareHealth` (NVMe SMART, EDAC ECC, thermals, pstore).
+    pub async fn hardware_health(&self) -> Result<GetHardwareHealthResponse, ClientError> {
+        Ok(InspectServiceClient::new(self.channel.clone())
+            .get_hardware_health(GetHardwareHealthRequest {})
+            .await?
+            .into_inner())
+    }
+
+    /// Queries `InspectService.GetTelemetryExportConfig`.
+    pub async fn telemetry_export_config(
+        &self,
+    ) -> Result<GetTelemetryExportConfigResponse, ClientError> {
+        Ok(InspectServiceClient::new(self.channel.clone())
+            .get_telemetry_export_config(GetTelemetryExportConfigRequest {})
+            .await?
+            .into_inner())
+    }
+
+    /// Queries `InspectService.ExportMetricsSnapshot` for the requested `TelemetryFormat`.
+    pub async fn export_metrics_snapshot(
+        &self,
+        format: TelemetryFormat,
+    ) -> Result<ExportMetricsSnapshotResponse, ClientError> {
+        Ok(InspectServiceClient::new(self.channel.clone())
+            .export_metrics_snapshot(ExportMetricsSnapshotRequest {
+                format: format as i32,
+            })
+            .await?
+            .into_inner())
     }
 }
 
