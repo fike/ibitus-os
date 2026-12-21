@@ -2,15 +2,22 @@
 //! Pure-Rust RFC 4861/4862/8106 IPv6 SLAAC (ICMPv6 RS/RA/RDNSS) and background refresh manager.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::IoSliceMut;
 use std::net::{IpAddr, Ipv6Addr, SocketAddrV6};
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{SHA256, digest};
-use rustix::io::Errno;
-use rustix::net::sockopt::{Timeout, set_ipv6_multicast_hops, set_socket_timeout};
+use nix::sys::socket::sockopt::{BindToDevice, Ipv6RecvHopLimit};
+use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrIn6, recvmsg, setsockopt};
+use rustix::net::sockopt::{
+    Timeout, set_ipv6_multicast_hops, set_ipv6_multicast_if, set_ipv6_unicast_hops,
+    set_socket_timeout,
+};
 use rustix::net::{
-    AddressFamily, RecvFlags, SendFlags, SocketType, ipproto, recvfrom, sendto, socket,
+    AddressFamily, SendFlags, SocketFlags, SocketType, ipproto, sendto, socket_with,
 };
 use thiserror::Error;
 use tokio::task::JoinHandle;
@@ -25,6 +32,7 @@ const ND_OPT_PREFIX_INFO: u8 = 3;
 const ND_OPT_RDNSS: u8 = 25;
 const PIO_FLAG_AUTONOMOUS: u8 = 0x40;
 const MAX_ICMPV6_PACKET_BYTES: usize = 2048;
+const MAX_NON_RA_FRAMES: usize = 128;
 
 /// Default bounded timeout for the initial SLAAC Router Solicitation exchange.
 pub const DEFAULT_SLAAC_INITIAL_TIMEOUT: Duration = Duration::from_millis(750);
@@ -328,25 +336,70 @@ pub struct Icmpv6SlaacTransport;
 impl SlaacTransport for Icmpv6SlaacTransport {
     async fn solicit_router(
         &self,
-        _iface: &str,
+        iface: &str,
         ifindex: u32,
         mac: [u8; 6],
         timeout: Duration,
     ) -> Result<Option<(Ipv6Addr, RouterAdvertisement)>, SlaacError> {
-        tokio::task::spawn_blocking(move || solicit_blocking(ifindex, mac, timeout))
+        let iface_owned = iface.to_owned();
+        tokio::task::spawn_blocking(move || solicit_blocking(&iface_owned, ifindex, mac, timeout))
             .await
             .map_err(|e| SlaacError::Transport(format!("SLAAC worker join error: {e}")))?
     }
 }
 
+/// Validates RFC 4861 §6.1.2 Router Advertisement sender metadata:
+/// - IPv6 Hop Limit ancillary value must equal `255`
+/// - `scope_id` must be non-zero and match `expected_ifindex`
+/// - Source IPv6 address must be unicast link-local (`fe80::/10`)
+pub fn validate_ra_metadata(
+    src_ip: Ipv6Addr,
+    scope_id: u32,
+    expected_ifindex: u32,
+    hop_limit: Option<i32>,
+) -> Result<(), SlaacError> {
+    if hop_limit != Some(255) {
+        return Err(SlaacError::Malformed(format!(
+            "RA hop limit {:?} != required 255 (RFC 4861 §6.1.2)",
+            hop_limit
+        )));
+    }
+    if expected_ifindex == 0 || scope_id == 0 || scope_id != expected_ifindex {
+        return Err(SlaacError::Malformed(format!(
+            "RA scope_id {scope_id} does not match interface index {expected_ifindex}"
+        )));
+    }
+    if !src_ip.is_unicast_link_local() {
+        return Err(SlaacError::Malformed(format!(
+            "RA source address {src_ip} is not unicast link-local (RFC 4861 §6.1.2)"
+        )));
+    }
+    Ok(())
+}
+
 fn solicit_blocking(
+    iface: &str,
     ifindex: u32,
     mac: [u8; 6],
     timeout: Duration,
 ) -> Result<Option<(Ipv6Addr, RouterAdvertisement)>, SlaacError> {
-    let fd = socket(AddressFamily::INET6, SocketType::RAW, Some(ipproto::ICMPV6))
-        .map_err(|e| SlaacError::Transport(e.to_string()))?;
+    let fd = socket_with(
+        AddressFamily::INET6,
+        SocketType::RAW,
+        SocketFlags::CLOEXEC,
+        Some(ipproto::ICMPV6),
+    )
+    .map_err(|e| SlaacError::Transport(e.to_string()))?;
     set_ipv6_multicast_hops(&fd, 255).map_err(|e| SlaacError::Transport(e.to_string()))?;
+    set_ipv6_unicast_hops(&fd, Some(255)).map_err(|e| SlaacError::Transport(e.to_string()))?;
+    set_ipv6_multicast_if(&fd, ifindex).map_err(|e| SlaacError::Transport(e.to_string()))?;
+    // Bind socket strictly to the target interface and request kernel IPV6_HOPLIMIT cmsgs.
+    // Note: ICMP6_FILTER for type 134 is enforced in userspace after SO_BINDTODEVICE to keep
+    // `#![forbid(unsafe_code)]` with zero raw setsockopt calls.
+    setsockopt(&fd, BindToDevice, &OsString::from(iface))
+        .map_err(|e| SlaacError::Transport(format!("SO_BINDTODEVICE({iface}): {e}")))?;
+    setsockopt(&fd, Ipv6RecvHopLimit, &true)
+        .map_err(|e| SlaacError::Transport(format!("IPV6_RECVHOPLIMIT: {e}")))?;
 
     let all_routers = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
     let dest = SocketAddrV6::new(all_routers, 0, 0, ifindex);
@@ -364,7 +417,12 @@ fn recv_ra_loop(
     deadline: Instant,
 ) -> Result<Option<(Ipv6Addr, RouterAdvertisement)>, SlaacError> {
     let mut buf = vec![0u8; MAX_ICMPV6_PACKET_BYTES];
+    let mut cmsg_buf = nix::cmsg_space!(i32);
+    let mut skipped = 0usize;
     loop {
+        if skipped >= MAX_NON_RA_FRAMES {
+            return Ok(None);
+        }
         let now = Instant::now();
         let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
@@ -373,20 +431,57 @@ fn recv_ra_loop(
         set_socket_timeout(fd, Timeout::Recv, Some(remaining))
             .map_err(|e| SlaacError::Transport(e.to_string()))?;
 
-        match recvfrom(fd, &mut buf[..], RecvFlags::empty()) {
-            Ok((n, _, peer)) => {
-                let Some(v6_peer) = peer.and_then(|a| SocketAddrV6::try_from(a).ok()) else {
+        let recv_res = {
+            let mut iov = [IoSliceMut::new(&mut buf[..])];
+            recvmsg::<SockaddrIn6>(
+                fd.as_raw_fd(),
+                &mut iov,
+                Some(&mut cmsg_buf),
+                MsgFlags::empty(),
+            )
+            .map(|msg| {
+                let truncated = msg.flags.contains(MsgFlags::MSG_TRUNC);
+                let peer = msg.address.map(|a| (a.ip(), a.scope_id()));
+                let hop_limit = msg.cmsgs().ok().and_then(|iter| {
+                    let mut hl = None;
+                    for cmsg in iter {
+                        if let ControlMessageOwned::Ipv6HopLimit(v) = cmsg {
+                            hl = Some(v);
+                        }
+                    }
+                    hl
+                });
+                (msg.bytes, truncated, peer, hop_limit)
+            })
+        };
+
+        match recv_res {
+            Ok((n, truncated, peer, hop_limit)) => {
+                if truncated || n < 16 {
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+                let Some((src_ip, scope_id)) = peer else {
+                    skipped = skipped.saturating_add(1);
                     continue;
                 };
-                if v6_peer.scope_id() != 0 && v6_peer.scope_id() != ifindex {
+                if buf.first().copied() != Some(ICMPV6_ROUTER_ADVERTISEMENT)
+                    || buf.get(1).copied() != Some(0)
+                {
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+                if validate_ra_metadata(src_ip, scope_id, ifindex, hop_limit).is_err() {
+                    skipped = skipped.saturating_add(1);
                     continue;
                 }
                 if let Ok(ra) = parse_router_advertisement(&buf[..n]) {
-                    return Ok(Some((*v6_peer.ip(), ra)));
+                    return Ok(Some((src_ip, ra)));
                 }
+                skipped = skipped.saturating_add(1);
             }
-            Err(Errno::INTR) => continue,
-            Err(Errno::AGAIN | Errno::TIMEDOUT) => return Ok(None),
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::ETIMEDOUT) => return Ok(None),
             Err(err) => return Err(SlaacError::Transport(err.to_string())),
         }
     }
@@ -896,9 +991,27 @@ mod tests {
             .await;
         assert!(live_res.is_ok() || matches!(live_res, Err(SlaacError::Transport(_))));
 
+        // RFC 4861 §6.1.2 metadata validation: accept only hop_limit=255, matching non-zero scope_id,
+        // and unicast link-local source address.
+        let ll = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        assert!(validate_ra_metadata(ll, 2, 2, Some(255)).is_ok());
+        assert!(validate_ra_metadata(ll, 2, 2, None).is_err());
+        assert!(validate_ra_metadata(ll, 2, 2, Some(254)).is_err());
+        assert!(validate_ra_metadata(ll, 2, 2, Some(64)).is_err());
+        assert!(validate_ra_metadata(ll, 0, 2, Some(255)).is_err());
+        assert!(validate_ra_metadata(ll, 3, 2, Some(255)).is_err());
+        assert!(validate_ra_metadata(ll, 0, 0, Some(255)).is_err());
+        for bad_ip in ["2001:db8::1", "fd00::1", "::", "::1", "ff02::1"] {
+            let ip: Ipv6Addr = bad_ip.parse().unwrap();
+            assert!(
+                validate_ra_metadata(ip, 2, 2, Some(255)).is_err(),
+                "expected rejection for non-link-local source {bad_ip}"
+            );
+        }
+
         // Exercise recv_ra_loop directly over an unprivileged IPv6 loopback UDP socket:
-        // first packet is non-RA junk (must be skipped), second packet is a valid RA (must succeed),
-        // and an empty socket times out cleanly with Ok(None).
+        // non-RA junk and spoofed loopback/zero-scope/missing-hop-limit RAs MUST all be dropped,
+        // timing out cleanly with Ok(None).
         let rx = std::net::UdpSocket::bind("[::1]:0").unwrap();
         let rx_addr = rx.local_addr().unwrap();
         let tx = std::net::UdpSocket::bind("[::1]:0").unwrap();
@@ -922,15 +1035,8 @@ mod tests {
             .unwrap();
 
         let rx_fd: rustix::fd::OwnedFd = rx.into();
-        let (peer_ip, parsed_ra) =
-            recv_ra_loop(&rx_fd, 1, Instant::now() + Duration::from_millis(200))
-                .unwrap()
-                .expect("expected valid RA after skipping non-RA packet");
-        assert_eq!(peer_ip, Ipv6Addr::LOCALHOST);
-        assert_eq!(parsed_ra, valid_ra);
-
         assert!(
-            recv_ra_loop(&rx_fd, 1, Instant::now() + Duration::from_millis(15))
+            recv_ra_loop(&rx_fd, 1, Instant::now() + Duration::from_millis(50))
                 .unwrap()
                 .is_none()
         );

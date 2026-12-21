@@ -39,7 +39,7 @@ use crate::sysfs::{
 };
 use crate::wg_netlink::{
     LinuxWireGuardDriver, WireGuardAllowedIp, WireGuardDriver, WireGuardPeerConfig,
-    load_or_generate_wg_private_key, resolve_wg_endpoint,
+    ensure_private_pisan_dir, load_or_generate_wg_private_key, resolve_wg_endpoint,
 };
 
 /// Persisted WireGuard peer configuration saved by `pisand`.
@@ -87,8 +87,10 @@ pub struct PisanState {
     pub dhcp_initial_timeout: Duration,
     /// Bounded initial SLAAC RS/RA timeout.
     pub slaac_initial_timeout: Duration,
-    /// Synchronized persistence lock for `/var/lib/ibitus/pisan/`.
+    /// Synchronized persistence lock for `/var/lib/ibitus/pisan/` and netlink mutations.
     pub lock: Mutex<()>,
+    /// Async serializer across `configure_interface` RPCs (including DHCP/SLAAC lifecycle).
+    config_lock: tokio::sync::Mutex<()>,
     /// Dynamically created/discovered WireGuard `(iface_name -> ifindex)` cache.
     wg_ifaces: Mutex<HashMap<String, u32>>,
 }
@@ -101,7 +103,7 @@ impl PisanState {
         netlink: Arc<dyn NetlinkDriver>,
     ) -> Result<Self, String> {
         let state_dir = state_dir.into();
-        fs::create_dir_all(state_dir.join("pisan")).map_err(|e| e.to_string())?;
+        ensure_private_pisan_dir(&state_dir.join("pisan"))?;
         let dhcp_manager = Arc::new(DhcpManager::new(&state_dir));
         Ok(Self {
             state_dir,
@@ -119,6 +121,7 @@ impl PisanState {
             dhcp_initial_timeout: DEFAULT_DHCP_INITIAL_TIMEOUT,
             slaac_initial_timeout: DEFAULT_SLAAC_INITIAL_TIMEOUT,
             lock: Mutex::new(()),
+            config_lock: tokio::sync::Mutex::new(()),
             wg_ifaces: Mutex::new(HashMap::new()),
         })
     }
@@ -164,13 +167,19 @@ impl PisanState {
         let mode = Mode::from_raw_mode(0o600);
         let fd = open(
             &tmp,
-            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             mode,
         )
         .map_err(|e| {
             Status::internal(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
         })?;
-        let _ = fchmod(&fd, mode);
+        if let Err(err) = fchmod(&fd, mode) {
+            drop(fd);
+            let _ = fs::remove_file(&tmp);
+            return Err(Status::internal(
+                std::io::Error::from_raw_os_error(err.raw_os_error()).to_string(),
+            ));
+        }
         let mut file = File::from(fd);
         if let Err(err) = file.write_all(&encoded).and_then(|()| file.sync_all()) {
             drop(file);
@@ -230,14 +239,28 @@ impl PisanState {
         Ok(())
     }
 
+    fn evict_wg_iface(&self, iface_name: &str) {
+        if let Ok(mut cache) = self.wg_ifaces.lock() {
+            cache.remove(iface_name);
+        }
+    }
+
+    fn cache_wg_iface(&self, iface_name: &str, ifindex: u32) {
+        if let Ok(mut cache) = self.wg_ifaces.lock() {
+            cache.insert(iface_name.to_owned(), ifindex);
+        }
+    }
+
     fn resolve_existing_wg_ifindex(&self, iface_name: &str) -> Result<Option<u32>, Status> {
         let current = self.current_interfaces()?;
         if let Some(existing) = current.into_iter().find(|i| i.name == iface_name) {
             if !is_wireguard_interface(&self.sys_net_root, iface_name) {
+                self.evict_wg_iface(iface_name);
                 return Err(Status::failed_precondition(format!(
                     "interface '{iface_name}' exists and is not a WireGuard device"
                 )));
             }
+            self.cache_wg_iface(iface_name, existing.ifindex);
             return Ok(Some(existing.ifindex));
         }
         if let Some((idx, kind)) = self
@@ -246,17 +269,26 @@ impl PisanState {
             .map_err(|e| Status::internal(e.to_string()))?
         {
             if kind.as_deref() != Some("wireguard") {
+                self.evict_wg_iface(iface_name);
                 return Err(Status::failed_precondition(format!(
                     "interface '{iface_name}' is not a WireGuard device"
                 )));
             }
+            self.cache_wg_iface(iface_name, idx);
             return Ok(Some(idx));
         }
-        Ok(self
+        let cached = self
             .wg_ifaces
             .lock()
             .ok()
-            .and_then(|g| g.get(iface_name).copied()))
+            .and_then(|g| g.get(iface_name).copied());
+        if let Some(cached_idx) = cached {
+            if self.wg_driver.get_device(cached_idx).is_ok() {
+                return Ok(Some(cached_idx));
+            }
+            self.evict_wg_iface(iface_name);
+        }
+        Ok(None)
     }
 }
 
@@ -373,6 +405,7 @@ impl PisanService for PisandServiceImpl {
             None
         };
 
+        let _cfg_guard = self.state.config_lock.lock().await;
         let st = Arc::clone(&self.state);
         let cidrs_for_nl = parsed_cidrs.clone();
         let routes_for_nl = parsed_routes.clone();
@@ -383,6 +416,10 @@ impl PisanService for PisandServiceImpl {
 
         let (target_name, target_ifindex, target_mac, base_up, existing_cidrs) =
             run_blocking(move || {
+                let _guard = st
+                    .lock
+                    .lock()
+                    .map_err(|e| Status::internal(e.to_string()))?;
                 let current = st.current_interfaces()?;
                 let parent = current
                     .iter()
@@ -696,13 +733,17 @@ impl PisanService for PisandServiceImpl {
                     active_wg.insert(iface.name.clone(), iface.ifindex);
                 }
             }
-            if let Ok(cache) = st.wg_ifaces.lock() {
-                for (name, ifindex) in cache.iter() {
-                    if !known_sysfs_names.contains(name) {
-                        active_wg.insert(name.clone(), *ifindex);
-                    }
-                }
-            }
+            let cached_entries: Vec<(String, u32)> = st
+                .wg_ifaces
+                .lock()
+                .map(|cache| {
+                    cache
+                        .iter()
+                        .filter(|(name, _)| !known_sysfs_names.contains(*name))
+                        .map(|(name, idx)| (name.clone(), *idx))
+                        .collect()
+                })
+                .unwrap_or_default();
 
             let mut active_peers = 0u32;
             for ifindex in active_wg.values() {
@@ -714,8 +755,37 @@ impl PisanService for PisandServiceImpl {
                 active_peers = active_peers.saturating_add(count);
             }
 
+            let mut cache_wg_live = false;
+            for (name, cached_idx) in cached_entries {
+                let resolved_idx = match st
+                    .netlink
+                    .get_link_info(&name)
+                    .map_err(|e| Status::internal(e.to_string()))?
+                {
+                    Some((live_idx, Some(ref kind))) if kind == "wireguard" => {
+                        st.cache_wg_iface(&name, live_idx);
+                        live_idx
+                    }
+                    Some((_, _)) => {
+                        st.evict_wg_iface(&name);
+                        continue;
+                    }
+                    None => cached_idx,
+                };
+                match st.wg_driver.get_device(resolved_idx) {
+                    Ok(info) => {
+                        cache_wg_live = true;
+                        let count = u32::try_from(info.peers.len()).unwrap_or(u32::MAX);
+                        active_peers = active_peers.saturating_add(count);
+                    }
+                    Err(_) => {
+                        st.evict_wg_iface(&name);
+                    }
+                }
+            }
+
             Ok(GetMeshStatusResponse {
-                wireguard_active: !active_wg.is_empty(),
+                wireguard_active: !active_wg.is_empty() || cache_wg_live,
                 asoium_l4_mtls_active: Path::new(&st.asoium_uds).exists(),
                 raicus_sockmap_loaded: probe_raicus_bpf_loaded(&st.bpf_root),
                 active_peers,
@@ -742,4 +812,194 @@ impl PisanService for PisandServiceImpl {
 
 fn map_val_err(err: NetworkValidationError) -> Status {
     Status::invalid_argument(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netlink::RecordingNetlinkDriver;
+    use crate::wg_netlink::{MockWireGuardDriver, WireGuardDeviceInfo};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tempfile::tempdir;
+
+    struct FailingGetDeviceWg {
+        fail_ifindex: u32,
+        inner: MockWireGuardDriver,
+    }
+
+    impl WireGuardDriver for FailingGetDeviceWg {
+        fn ensure_device(
+            &self,
+            iface: &str,
+            ifindex: u32,
+            listen_port: Option<u16>,
+            private_key: &[u8; 32],
+        ) -> Result<(), crate::netlink::NetlinkError> {
+            self.inner
+                .ensure_device(iface, ifindex, listen_port, private_key)
+        }
+
+        fn set_peer(
+            &self,
+            ifindex: u32,
+            peer: &WireGuardPeerConfig,
+        ) -> Result<(), crate::netlink::NetlinkError> {
+            self.inner.set_peer(ifindex, peer)
+        }
+
+        fn remove_peer(
+            &self,
+            ifindex: u32,
+            peer_pubkey: &[u8; 32],
+        ) -> Result<(), crate::netlink::NetlinkError> {
+            self.inner.remove_peer(ifindex, peer_pubkey)
+        }
+
+        fn get_device(
+            &self,
+            ifindex: u32,
+        ) -> Result<WireGuardDeviceInfo, crate::netlink::NetlinkError> {
+            if ifindex == self.fail_ifindex {
+                return Err(crate::netlink::NetlinkError::KernelErrno(-19));
+            }
+            self.inner.get_device(ifindex)
+        }
+    }
+
+    struct NonWgLinkNetlink {
+        inner: RecordingNetlinkDriver,
+        override_non_wg: AtomicBool,
+    }
+
+    impl NetlinkDriver for NonWgLinkNetlink {
+        fn dump_addrs(&self) -> Result<HashMap<u32, Vec<String>>, crate::netlink::NetlinkError> {
+            self.inner.dump_addrs()
+        }
+
+        fn apply_interface(
+            &self,
+            ifindex: u32,
+            mtu: u32,
+            admin_up: Option<bool>,
+            cidrs: &[(IpAddr, u8)],
+        ) -> Result<(), crate::netlink::NetlinkError> {
+            self.inner.apply_interface(ifindex, mtu, admin_up, cidrs)
+        }
+
+        fn create_vlan_link(
+            &self,
+            parent_ifindex: u32,
+            vlan_id: u16,
+            vlan_iface_name: &str,
+        ) -> Result<u32, crate::netlink::NetlinkError> {
+            self.inner
+                .create_vlan_link(parent_ifindex, vlan_id, vlan_iface_name)
+        }
+
+        fn apply_static_routes(
+            &self,
+            ifindex: u32,
+            routes: &[(IpAddr, u8, IpAddr, u32)],
+        ) -> Result<(), crate::netlink::NetlinkError> {
+            self.inner.apply_static_routes(ifindex, routes)
+        }
+
+        fn create_wireguard_link(
+            &self,
+            iface_name: &str,
+        ) -> Result<u32, crate::netlink::NetlinkError> {
+            self.inner.create_wireguard_link(iface_name)
+        }
+
+        fn get_link_info(
+            &self,
+            iface_name: &str,
+        ) -> Result<Option<(u32, Option<String>)>, crate::netlink::NetlinkError> {
+            if self.override_non_wg.load(Ordering::SeqCst) && iface_name == "wgstale" {
+                return Ok(Some((999, Some("veth".to_owned()))));
+            }
+            self.inner.get_link_info(iface_name)
+        }
+    }
+
+    #[tokio::test]
+    async fn evicts_stale_wg_cache_entries_and_serializes_configure_interface() {
+        let dir = tempdir().unwrap();
+        let sys_net = dir.path().join("sys_net");
+        let eth0 = sys_net.join("eth0");
+        fs::create_dir_all(&eth0).unwrap();
+        fs::write(eth0.join("ifindex"), "2\n").unwrap();
+        fs::write(eth0.join("mtu"), "1500\n").unwrap();
+        fs::write(eth0.join("operstate"), "up\n").unwrap();
+        fs::write(eth0.join("flags"), "0x1003\n").unwrap();
+
+        let nl = Arc::new(NonWgLinkNetlink {
+            inner: RecordingNetlinkDriver::default(),
+            override_non_wg: AtomicBool::new(false),
+        });
+        let wg = Arc::new(FailingGetDeviceWg {
+            fail_ifindex: 777,
+            inner: MockWireGuardDriver::default(),
+        });
+
+        let mut state = PisanState::new(dir.path(), nl.clone()).unwrap();
+        state.sys_net_root = sys_net;
+        state.bpf_root = dir.path().join("bpf");
+        state.wg_driver = wg;
+        state.set_resolv_conf_path(dir.path().join("resolv.conf"));
+        state.cache_wg_iface("wgdead", 777);
+        state.cache_wg_iface("wgstale", 888);
+
+        let state = Arc::new(state);
+        let svc = PisandServiceImpl::new(Arc::clone(&state));
+
+        // Disappeared WG device (get_device fails) is evicted by resolve_existing_wg_ifindex.
+        assert_eq!(state.resolve_existing_wg_ifindex("wgdead").unwrap(), None);
+        assert!(!state.wg_ifaces.lock().unwrap().contains_key("wgdead"));
+
+        // Re-seed disappeared WG device and verify get_mesh_status evicts both dead and non-WG entries.
+        state.cache_wg_iface("wgdead", 777);
+        nl.override_non_wg.store(true, Ordering::SeqCst);
+        let mesh = svc
+            .get_mesh_status(Request::new(GetMeshStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!mesh.wireguard_active);
+        assert_eq!(mesh.active_peers, 0);
+        assert!(!state.wg_ifaces.lock().unwrap().contains_key("wgdead"));
+        assert!(!state.wg_ifaces.lock().unwrap().contains_key("wgstale"));
+
+        // Concurrent configure_interface calls complete cleanly under config_lock + state.lock.
+        let s1 = svc.clone();
+        let s2 = svc.clone();
+        let r1 = tokio::spawn(async move {
+            s1.configure_interface(Request::new(ConfigureInterfaceRequest {
+                name: "eth0".to_owned(),
+                mtu: 1420,
+                cidr_addrs: vec!["10.50.0.1/24".to_owned()],
+                vlan_id: 0,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: vec!["1.1.1.1".to_owned()],
+                static_routes: vec![],
+            }))
+            .await
+        });
+        let r2 = tokio::spawn(async move {
+            s2.configure_interface(Request::new(ConfigureInterfaceRequest {
+                name: "eth0".to_owned(),
+                mtu: 1400,
+                cidr_addrs: vec!["10.50.0.2/24".to_owned()],
+                vlan_id: 0,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: vec!["9.9.9.9".to_owned()],
+                static_routes: vec![],
+            }))
+            .await
+        });
+        assert!(r1.await.unwrap().is_ok());
+        assert!(r2.await.unwrap().is_ok());
+    }
 }
