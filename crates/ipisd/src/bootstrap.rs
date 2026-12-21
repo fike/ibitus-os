@@ -8,7 +8,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rustix::fs::{FileType, Mode, OFlags, chown, fstat, open};
+use rustix::fs::{FileType, Mode, OFlags, chown, fstat, major, minor, open, stat};
 use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
 use rustix::process::{Gid, Uid, geteuid};
 use rustix::system::{RebootCommand, reboot};
@@ -363,19 +363,9 @@ pub fn mount_state_partition_with_luks(
                 })?;
             let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
             match mount(&mapper_dev, target, "ext4", flags, None) {
-                Ok(()) | Err(rustix::io::Errno::BUSY) => {
-                    if let Err(err) = write_luks_token_metadata(
-                        target,
-                        &header,
-                        DEFAULT_LUKS_PCRS,
-                        DEFAULT_STATE_MAPPER_NAME,
-                    ) {
-                        return Err(BootError::DirIo {
-                            path: target.join("pisasu/luks-tpm2.token"),
-                            source: err,
-                        });
-                    }
-                    return Ok(StateMountOutcome::Luks2Ext4);
+                Ok(()) => {}
+                Err(rustix::io::Errno::BUSY) => {
+                    verify_mount_source(target, &mapper_dev, Path::new("/proc/self/mountinfo"))?;
                 }
                 Err(err) => {
                     return Err(BootError::Mount {
@@ -385,6 +375,18 @@ pub fn mount_state_partition_with_luks(
                     });
                 }
             }
+            if let Err(err) = write_luks_token_metadata(
+                target,
+                &header,
+                DEFAULT_LUKS_PCRS,
+                DEFAULT_STATE_MAPPER_NAME,
+            ) {
+                return Err(BootError::DirIo {
+                    path: target.join("pisasu/luks-tpm2.token"),
+                    source: err,
+                });
+            }
+            return Ok(StateMountOutcome::Luks2Ext4);
         }
         if luks_opts.require_luks2 {
             return Err(BootError::Mount {
@@ -406,6 +408,87 @@ pub fn mount_state_partition_with_luks(
     }
 
     mount_state_partition(device, target, allow_ephemeral_state)
+}
+
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let oct = &bytes[i + 1..i + 4];
+            if oct.iter().all(|b| (b'0'..=b'7').contains(b)) {
+                let val = ((oct[0] - b'0') << 6) | ((oct[1] - b'0') << 3) | (oct[2] - b'0');
+                out.push(val as char);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// Verifies on `EBUSY` that `target` is already mounted from `expected_device` (as `ext4`)
+/// by inspecting `/proc/self/mountinfo` (matching source path or block `major:minor`).
+pub(crate) fn verify_mount_source(
+    target: &Path,
+    expected_device: &Path,
+    mountinfo_path: &Path,
+) -> Result<(), BootError> {
+    let target_str = target.to_string_lossy();
+    let expected_str = expected_device.to_string_lossy();
+    let expected_devno = stat(expected_device).ok().and_then(|st| {
+        (FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice)
+            .then(|| format!("{}:{}", major(st.st_rdev), minor(st.st_rdev)))
+    });
+    let content = fs::read_to_string(mountinfo_path).map_err(|e| BootError::Mount {
+        target: target_str.to_string(),
+        fstype: "ext4".to_owned(),
+        message: format!("EBUSY mount source check failed reading mountinfo: {e}"),
+    })?;
+    let mut matched: Option<(String, String, String)> = None;
+    for line in content.lines() {
+        let Some((pre, post)) = line.split_once(" - ") else {
+            continue;
+        };
+        let pre_fields: Vec<&str> = pre.split(' ').collect();
+        let post_fields: Vec<&str> = post.split(' ').collect();
+        if pre_fields.len() < 5 || post_fields.len() < 2 {
+            continue;
+        }
+        let mnt_point = unescape_mountinfo_field(pre_fields[4]);
+        if mnt_point == target_str {
+            let devno = pre_fields[2].to_owned();
+            let fstype = post_fields[0].to_owned();
+            let src = unescape_mountinfo_field(post_fields[1]);
+            matched = Some((devno, fstype, src));
+        }
+    }
+    let Some((devno, fstype, src)) = matched else {
+        return Err(BootError::Mount {
+            target: target_str.to_string(),
+            fstype: "ext4".to_owned(),
+            message: format!(
+                "EBUSY at '{}' but no matching entry found in mountinfo",
+                target.display()
+            ),
+        });
+    };
+    let dev_match = src == expected_str || expected_devno.as_deref() == Some(devno.as_str());
+    if fstype != "ext4" || !dev_match {
+        return Err(BootError::Mount {
+            target: target_str.to_string(),
+            fstype: "ext4".to_owned(),
+            message: format!(
+                "EBUSY at '{}' is mounted as fstype='{fstype}' source='{src}' (dev {devno}), expected ext4 from '{}'",
+                target.display(),
+                expected_device.display()
+            ),
+        });
+    }
+    Ok(())
 }
 
 impl<'a> LuksMountOptions<'a> {
@@ -580,7 +663,11 @@ pub fn ensure_runtime_dirs(run_root: &Path, state_root: &Path) -> Result<(), Boo
                 path: dir.clone(),
                 source,
             })?;
-            let mode = if sub == "aron" { 0o700 } else { 0o750 };
+            let mode = if sub == "aron" || sub == "pisan" {
+                0o700
+            } else {
+                0o750
+            };
             fs::set_permissions(&dir, Permissions::from_mode(mode))
                 .map_err(|source| BootError::DirIo { path: dir, source })?;
         }
@@ -706,7 +793,7 @@ pub fn prepare_cotis_runtime_ownership(
             "pisand" => {
                 let pisan_dir = state_root.join("pisan");
                 if pisan_dir.exists() {
-                    do_chown(&pisan_dir, u, g, Some(0o0750))?;
+                    do_chown(&pisan_dir, u, g, Some(0o0700))?;
                 }
             }
             "maiand" => {
@@ -1128,5 +1215,70 @@ mod tests {
         assert_eq!(mode_of(&run_root.join("ibitus/oquenad")), 0o2750);
         assert_eq!(mode_of(&run_root.join("ibitus/rootless-none")), 0o0750);
         assert_eq!(mode_of(&state_root.join("oquenad")), 0o0700);
+    }
+
+    #[test]
+    fn verify_mount_source_enforces_matching_ext4_mapper_device() {
+        let dir = tempdir().unwrap();
+        let mountinfo = dir.path().join("mountinfo");
+        fs::write(
+            &mountinfo,
+            "42 1 252:0 / /var/lib/ibitus rw,nosuid,nodev,noexec - ext4 /dev/mapper/ibitus-state rw\n",
+        )
+        .unwrap();
+        assert!(
+            verify_mount_source(
+                Path::new("/var/lib/ibitus"),
+                Path::new("/dev/mapper/ibitus-state"),
+                &mountinfo,
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_mount_source(
+                Path::new("/var/lib/ibitus"),
+                Path::new("/dev/vda6"),
+                &mountinfo,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_mount_source(
+                Path::new("/var/lib/other"),
+                Path::new("/dev/mapper/ibitus-state"),
+                &mountinfo,
+            )
+            .is_err()
+        );
+        fs::write(
+            &mountinfo,
+            "43 1 0:42 / /var/lib/ibitus rw,nosuid,nodev,noexec - tmpfs /dev/mapper/ibitus-state rw\n",
+        )
+        .unwrap();
+        assert!(
+            verify_mount_source(
+                Path::new("/var/lib/ibitus"),
+                Path::new("/dev/mapper/ibitus-state"),
+                &mountinfo,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ensure_runtime_dirs_sets_pisan_dir_to_0700() {
+        let dir = tempdir().unwrap();
+        let run_root = dir.path().join("run");
+        let state_root = dir.path().join("state");
+        fs::create_dir_all(&state_root).unwrap();
+        ensure_runtime_dirs(&run_root, &state_root).unwrap();
+        assert_eq!(
+            fs::metadata(state_root.join("pisan"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 }

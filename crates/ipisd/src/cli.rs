@@ -25,8 +25,9 @@ use crate::bootstrap::{
     prepare_cotis_runtime_ownership,
 };
 use crate::day0::{
-    DEFAULT_DAY0_BOOTSTRAP_PATH, DEFAULT_DAY0_STATUS_PATH, DEFAULT_DAY0_TRUST_ANCHORS_PATH,
-    DEFAULT_EFI_DAY0_SEED_PATH, DEFAULT_SMBIOS_OEM_DIR, discover_and_verify_day0_seed, now_unix_ms,
+    DEFAULT_DAY0_BOOTSTRAP_PATH, DEFAULT_DAY0_CONSUMED_MARKER_PATH, DEFAULT_DAY0_STATUS_PATH,
+    DEFAULT_DAY0_TRUST_ANCHORS_PATH, DEFAULT_EFI_DAY0_SEED_PATH, DEFAULT_SMBIOS_OEM_DIR,
+    discover_and_verify_day0_seed_with_replay_guard, now_unix_ms,
 };
 use crate::luks::DEFAULT_LUKS_SEALED_BLOB_PATH;
 use crate::manifest::validate_exec_path;
@@ -194,14 +195,14 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
 
     let state_path = Path::new("/var/lib/ibitus");
     let luks_opts = LuksMountOptions::with_defaults(cfg.require_luks2, &cfg.luks_sealed_blob);
-    match mount_state_partition_with_luks(
+    let state_outcome = mount_state_partition_with_luks(
         &cfg.state_device,
         state_path,
         cfg.allow_ephemeral_state,
         &luks_opts,
     )
-    .map_err(|e| e.to_string())?
-    {
+    .map_err(|e| e.to_string())?;
+    match state_outcome {
         StateMountOutcome::Ext4 => println!("ipisd: state partition mounted (ext4)"),
         StateMountOutcome::Luks2Ext4 => println!("ipisd: state partition mounted (luks2+ext4)"),
         StateMountOutcome::TmpfsFallback => println!("ipisd: state partition mounted (tmpfs)"),
@@ -209,13 +210,16 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     }
 
     ensure_runtime_dirs(Path::new("/run"), state_path).map_err(|e| e.to_string())?;
-    let day0_status = discover_and_verify_day0_seed(
+    let consumed_marker = (state_outcome != StateMountOutcome::Skipped)
+        .then_some(Path::new(DEFAULT_DAY0_CONSUMED_MARKER_PATH));
+    let day0_status = discover_and_verify_day0_seed_with_replay_guard(
         &cfg.day0_seed,
         Path::new(DEFAULT_SMBIOS_OEM_DIR),
         &cfg.day0_anchors,
         Path::new(DEFAULT_DAY0_STATUS_PATH),
         Path::new(DEFAULT_DAY0_BOOTSTRAP_PATH),
         now_unix_ms(),
+        consumed_marker,
     );
     if day0_status.signature_verified {
         println!(
@@ -328,6 +332,12 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
             }
             if let Err(err) = execute_host_power_action(action, state_path) {
                 eprintln!("ipisd error: host {label} failed ({err}); restarting System Cotes");
+                if let Some(ref mut feeder) = watchdog
+                    && let Err(rearm_err) =
+                        feeder.rearm_after_failed_shutdown(std::time::Instant::now(), now_unix_ms())
+                {
+                    eprintln!("ipisd warning: watchdog re-arm failed: {rearm_err}");
+                }
                 let _ = supervisor.start_all();
             }
         }
