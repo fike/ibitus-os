@@ -70,6 +70,9 @@ pub struct SlotEntry {
     pub verity_root_hash: String,
     /// Remaining bootloader retry counter before automatic fallback.
     pub boot_attempts_remaining: u32,
+    /// Security epoch of the signed OTA manifest installed in this slot.
+    #[serde(default)]
+    pub security_epoch: u64,
 }
 
 impl From<&SlotEntry> for SlotMetadata {
@@ -117,6 +120,9 @@ pub struct SlotState {
     /// Target state schema version to downgrade to if the committed slot rolls back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_schema_target: Option<u32>,
+    /// Monotonic minimum security epoch enforced on incoming OTA manifests.
+    #[serde(default)]
+    pub min_security_epoch: u64,
 }
 
 /// Persisted OCI image index stored under `<state_dir>/images/registry.json`.
@@ -297,8 +303,12 @@ pub struct PisasuState {
     pub http_client: crate::oci::OciHttpClient,
     /// Trusted Ed25519 keyring verifying signed immutable EROFS `sysext` extensions.
     pub sysext_anchors: crate::ota::OtaTrustAnchors,
-    /// Read-only `sysext` mounter (real `rustix::mount` or test mock).
+    /// Allowed root directory confining caller-supplied `sysext` image paths.
+    pub sysext_allowed_root: PathBuf,
+    /// Read-only `sysext` mounter (real `losetup`+`veritysetup`+`rustix::mount` or test mock).
     pub sysext_mounter: Arc<dyn crate::sysext::SysextMounter>,
+    /// LUKS2 keyslot 1 recovery key enroller (fail-closed when unconfigured).
+    pub recovery_key_enroller: Arc<dyn crate::escrow::RecoveryKeyEnroller>,
 }
 
 impl PisasuState {
@@ -354,6 +364,7 @@ impl PisasuState {
                         os_version: initial_os_version.to_owned(),
                         verity_root_hash: initial_verity_hash.to_owned(),
                         boot_attempts_remaining: 3,
+                        security_epoch: 0,
                     },
                     SlotEntry {
                         slot: SlotId::B as i32,
@@ -362,6 +373,7 @@ impl PisasuState {
                         os_version: String::new(),
                         verity_root_hash: String::new(),
                         boot_attempts_remaining: 0,
+                        security_epoch: 0,
                     },
                 ],
                 staged_saga_id: None,
@@ -369,11 +381,13 @@ impl PisasuState {
                 last_health_notes: None,
                 state_snapshot_id: None,
                 rollback_schema_target: None,
+                min_security_epoch: 0,
             };
             atomic_write_json(&slots_path, &seeded)?;
             seeded
         };
 
+        let sysext_allowed_root = state_dir.join("images");
         Ok(Self {
             state_dir,
             run_dir: PathBuf::from("/run/ibitus"),
@@ -388,7 +402,9 @@ impl PisasuState {
             ota_config: crate::ota::OtaConfig::default(),
             http_client: crate::oci::OciHttpClient::default(),
             sysext_anchors: crate::ota::OtaTrustAnchors::default(),
+            sysext_allowed_root,
             sysext_mounter: Arc::new(crate::sysext::LinuxSysextMounter),
+            recovery_key_enroller: Arc::new(crate::escrow::LinuxLuksKeyslotEnroller::unconfigured()),
         })
     }
 
@@ -417,6 +433,23 @@ impl PisasuState {
     #[must_use]
     pub fn with_sysext_mounter(mut self, mounter: Arc<dyn crate::sysext::SysextMounter>) -> Self {
         self.sysext_mounter = mounter;
+        self
+    }
+
+    /// Overrides the confinement root directory allowed for caller-supplied `sysext` images.
+    #[must_use]
+    pub fn with_sysext_allowed_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.sysext_allowed_root = root.into();
+        self
+    }
+
+    /// Overrides the LUKS2 recovery keyslot enroller (used in tests or custom deployments).
+    #[must_use]
+    pub fn with_recovery_key_enroller(
+        mut self,
+        enroller: Arc<dyn crate::escrow::RecoveryKeyEnroller>,
+    ) -> Self {
+        self.recovery_key_enroller = enroller;
         self
     }
 
@@ -598,46 +631,42 @@ impl PisasuState {
             )));
         }
 
-        let pending = {
-            let mut guard = self
-                .slots
-                .lock()
-                .map_err(|e| StateError::Io(e.to_string()))?;
-            let Some(expected_next) = guard.next_boot_slot else {
-                return Ok(None);
-            };
-            if expected_next == booted_slot {
-                // New slot booted successfully; promote active_slot and await ConfirmBootHealth.
-                guard.active_slot = booted_slot;
-                guard.next_boot_slot = None;
-                guard.boot_confirmed = false;
-                for entry in &mut guard.slots {
-                    entry.active = entry.slot == booted_slot;
-                }
-                atomic_write_json(&self.slots_path(), &*guard)?;
-                return Ok(None);
-            }
-            if booted_slot == guard.active_slot {
-                // Bootloader fell back to the previous slot after exhausting retries.
-                let failed_idx = usize::from(expected_next == slot_b);
-                guard.slots[failed_idx].boot_attempts_remaining = 0;
-                guard.slots[failed_idx].active = false;
-                let booted_idx = usize::from(booted_slot == slot_b);
-                guard.slots[booted_idx].active = true;
-                guard.next_boot_slot = None;
-                guard.boot_confirmed = false;
-                let snap_id = guard.state_snapshot_id.take();
-                let target_ver = guard.rollback_schema_target.take().unwrap_or(1);
-                (snap_id, target_ver, guard.clone())
-            } else {
-                return Err(StateError::PreconditionFailed(format!(
-                    "booted_slot {booted_slot} matches neither active_slot {} nor next_boot_slot {expected_next}",
-                    guard.active_slot
-                )));
-            }
+        // Hold `slots` lock continuously across migration, write, and in-memory update (acyclic: slots -> storage_lock).
+        let mut guard = self
+            .slots
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?;
+        let Some(expected_next) = guard.next_boot_slot else {
+            return Ok(None);
         };
+        if expected_next == booted_slot {
+            guard.active_slot = booted_slot;
+            guard.next_boot_slot = None;
+            guard.boot_confirmed = false;
+            for entry in &mut guard.slots {
+                entry.active = entry.slot == booted_slot;
+            }
+            atomic_write_json(&self.slots_path(), &*guard)?;
+            return Ok(None);
+        }
+        if booted_slot != guard.active_slot {
+            return Err(StateError::PreconditionFailed(format!(
+                "booted_slot {booted_slot} matches neither active_slot {} nor next_boot_slot {expected_next}",
+                guard.active_slot
+            )));
+        }
 
-        let (snap_id_opt, target_ver, mut updated_slots) = pending;
+        let mut updated_slots = guard.clone();
+        let failed_idx = usize::from(expected_next == slot_b);
+        updated_slots.slots[failed_idx].boot_attempts_remaining = 0;
+        updated_slots.slots[failed_idx].active = false;
+        let booted_idx = usize::from(booted_slot == slot_b);
+        updated_slots.slots[booted_idx].active = true;
+        updated_slots.next_boot_slot = None;
+        updated_slots.boot_confirmed = false;
+        let snap_id_opt = updated_slots.state_snapshot_id.take();
+        let target_ver = updated_slots.rollback_schema_target.take().unwrap_or(1);
+
         if let Some(snap_id) = snap_id_opt {
             let mut report = self.apply_backward_migration_for_rollback(&snap_id, target_ver)?;
             updated_slots.state_snapshot_id = None;
@@ -647,18 +676,16 @@ impl PisasuState {
             let _ = slots_registry()
                 .migrate_to(&mut slots_doc, target_ver)
                 .map_err(|e| StateError::Io(e.to_string()))?;
-            atomic_write_json(&self.slots_path(), &slots_doc)?;
-            let mut guard = self
-                .slots
-                .lock()
+            let migrated: SlotState = serde_json::from_value(slots_doc.clone())
                 .map_err(|e| StateError::Io(e.to_string()))?;
-            *guard =
-                serde_json::from_value(slots_doc).map_err(|e| StateError::Io(e.to_string()))?;
+            atomic_write_json(&self.slots_path(), &slots_doc)?;
+            *guard = migrated;
             report.downgraded_files.push("pisasu/slots.json".to_owned());
             return Ok(Some(report));
         }
 
         atomic_write_json(&self.slots_path(), &updated_slots)?;
+        *guard = updated_slots;
         Ok(None)
     }
 
@@ -881,7 +908,9 @@ impl PisasuState {
         .map_err(|e| StateError::InvalidIdentifier(e.to_string()))?;
 
         let created_unix_ms = now_unix_ms();
-        let luks_keyslot = 1u32;
+        let luks_keyslot = self
+            .recovery_key_enroller
+            .enroll_recovery_key(recovery_material.as_slice(), 1)?;
         let record = RecoveryEscrowRecord {
             key_fingerprint_sha256: wrapped.key_fingerprint_sha256.clone(),
             luks_keyslot,
@@ -1152,7 +1181,7 @@ impl PisasuState {
         .unwrap_or_default())
     }
 
-    /// Verifies, mounts, and persists a signed immutable EROFS `sysext` extension.
+    /// Confines, verifies, seals, mounts, and persists a signed immutable EROFS `sysext` extension.
     pub fn mount_sysext_verified(
         &self,
         name: &str,
@@ -1160,43 +1189,83 @@ impl PisasuState {
         expected_verity_root_hash: &str,
         signature: &[u8],
     ) -> Result<crate::sysext::SysextEntry, StateError> {
-        let _signer = crate::sysext::verify_sysext_artifact(
-            name,
-            image_path,
-            expected_verity_root_hash,
-            signature,
-            &self.sysext_anchors,
-        )?;
+        validate_identifier(name)?;
+        let reg_path = self.state_dir.join("pisasu/sysexts.json");
+        {
+            let _guard = self
+                .storage_lock
+                .lock()
+                .map_err(|e| StateError::Io(e.to_string()))?;
+            let list =
+                read_bounded_json::<Vec<crate::sysext::SysextEntry>>(&reg_path).unwrap_or_default();
+            if list.iter().any(|e| e.name == name && e.mounted) {
+                return Err(StateError::AlreadyExists(format!(
+                    "sysext '{name}' is already mounted"
+                )));
+            }
+        }
+
+        let staged_dir = self.state_dir.join("pisasu/sysexts-verified");
+        let verified =
+            crate::sysext::verify_and_seal_sysext_artifact(&crate::sysext::SysextVerifyRequest {
+                name,
+                image_path,
+                allowed_root: &self.sysext_allowed_root,
+                staged_dir: &staged_dir,
+                expected_verity_root_hash,
+                signature,
+                anchors: &self.sysext_anchors,
+            })?;
         let mount_path = crate::sysext::sysext_mount_path(&self.state_dir, name);
-        self.sysext_mounter
-            .mount_erofs_ro(image_path, &mount_path)?;
+        if let Err(err) = self.sysext_mounter.mount_erofs_ro(
+            name,
+            &verified.staged_image_path,
+            expected_verity_root_hash,
+            &mount_path,
+        ) {
+            let _ = fs::remove_file(&verified.staged_image_path);
+            return Err(err);
+        }
 
         let entry = crate::sysext::SysextEntry {
             name: name.to_owned(),
             version: "v1".to_owned(),
             verity_root_hash: expected_verity_root_hash.to_ascii_lowercase(),
             image_path: image_path.display().to_string(),
+            staged_image_path: verified.staged_image_path.display().to_string(),
             mount_path: mount_path.display().to_string(),
             verified: true,
             mounted: true,
         };
-        let _guard = self
-            .storage_lock
-            .lock()
-            .map_err(|e| StateError::Io(e.to_string()))?;
-        let reg_path = self.state_dir.join("pisasu/sysexts.json");
-        let mut list =
-            read_bounded_json::<Vec<crate::sysext::SysextEntry>>(&reg_path).unwrap_or_default();
-        if let Some(existing) = list.iter_mut().find(|e| e.name == name) {
-            *existing = entry.clone();
-        } else {
-            list.push(entry.clone());
+        let persist_res = (|| -> Result<(), StateError> {
+            let _guard = self
+                .storage_lock
+                .lock()
+                .map_err(|e| StateError::Io(e.to_string()))?;
+            let mut list =
+                read_bounded_json::<Vec<crate::sysext::SysextEntry>>(&reg_path).unwrap_or_default();
+            if list.iter().any(|e| e.name == name && e.mounted) {
+                return Err(StateError::AlreadyExists(format!(
+                    "sysext '{name}' is already mounted"
+                )));
+            }
+            if let Some(existing) = list.iter_mut().find(|e| e.name == name) {
+                *existing = entry.clone();
+            } else {
+                list.push(entry.clone());
+            }
+            atomic_write_json(&reg_path, &list)
+        })();
+        if let Err(err) = persist_res {
+            let _ = self.sysext_mounter.unmount(name, &mount_path);
+            let _ = fs::remove_file(&verified.staged_image_path);
+            return Err(err);
         }
-        atomic_write_json(&reg_path, &list)?;
         Ok(entry)
     }
 
-    /// Unmounts a previously mounted `sysext` extension and updates persisted state.
+    /// Unmounts a previously mounted `sysext` extension using the canonical recomputed mountpoint
+    /// and cleans up its sealed staging copy.
     pub fn unmount_sysext_entry(&self, name: &str) -> Result<bool, StateError> {
         validate_identifier(name)?;
         let _guard = self
@@ -1210,8 +1279,13 @@ impl PisasuState {
             return Err(StateError::NotFound(name.to_owned()));
         };
         if entry.mounted {
-            self.sysext_mounter.unmount(Path::new(&entry.mount_path))?;
+            let canonical_mount = crate::sysext::sysext_mount_path(&self.state_dir, name);
+            self.sysext_mounter.unmount(name, &canonical_mount)?;
             entry.mounted = false;
+        }
+        if !entry.staged_image_path.is_empty() {
+            let _ = fs::remove_file(&entry.staged_image_path);
+            entry.staged_image_path.clear();
         }
         atomic_write_json(&reg_path, &list)?;
         Ok(true)
@@ -1803,6 +1877,7 @@ mod tests {
             os_version: "0.1.0-test".to_owned(),
             verity_root_hash: "c".repeat(64),
             boot_attempts_remaining: 3,
+            security_epoch: 1,
         };
         let meta = SlotMetadata::from(&entry);
         assert_eq!(meta.slot, 2);

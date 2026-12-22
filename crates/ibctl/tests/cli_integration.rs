@@ -396,16 +396,76 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     impl pisasud::sysext::SysextMounter for CliMockSysextMounter {
         fn mount_erofs_ro(
             &self,
-            _image_path: &std::path::Path,
+            _name: &str,
+            _verified_image: &std::path::Path,
+            _verity_root_hash: &str,
             mount_path: &std::path::Path,
         ) -> Result<(), pisasud::state::StateError> {
             fs::create_dir_all(mount_path)
                 .map_err(|e| pisasud::state::StateError::Io(e.to_string()))
         }
-        fn unmount(&self, _mount_path: &std::path::Path) -> Result<(), pisasud::state::StateError> {
+        fn unmount(
+            &self,
+            _name: &str,
+            _mount_path: &std::path::Path,
+        ) -> Result<(), pisasud::state::StateError> {
             Ok(())
         }
     }
+    struct CliMockRecoveryEnroller;
+    impl pisasud::escrow::RecoveryKeyEnroller for CliMockRecoveryEnroller {
+        fn enroll_recovery_key(
+            &self,
+            _recovery_key: &[u8],
+            keyslot: u32,
+        ) -> Result<u32, pisasud::state::StateError> {
+            Ok(keyslot)
+        }
+    }
+    let ota_anchors_path = dir.path().join("ota-anchors.json");
+    fs::write(
+        &ota_anchors_path,
+        serde_json::to_vec(&pisasud::ota::OtaTrustAnchors {
+            signers: sysext_signers.clone(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let ota_src_dir = dir.path().join("ota-src");
+    fs::create_dir_all(&ota_src_dir).unwrap();
+    let ota_root_src = ota_src_dir.join("root-b.erofs");
+    let ota_verity_src = ota_src_dir.join("verity-b.img");
+    let ota_uki_src = ota_src_dir.join("slot-b.efi");
+    fs::write(&ota_root_src, b"cli-ota-root").unwrap();
+    fs::write(&ota_verity_src, b"cli-ota-verity").unwrap();
+    fs::write(&ota_uki_src, b"cli-ota-uki").unwrap();
+    let cli_ota_manifest = pisasud::ota::OtaTargetManifest {
+        schema_version: 1,
+        target_version: "0.2.0".to_owned(),
+        security_epoch: 1,
+        expires_unix_ms: 1_950_000_000_000,
+        rootfs_sha256: pisasud::ota::sha256_hex_lower(b"cli-ota-root"),
+        verity_sha256: pisasud::ota::sha256_hex_lower(b"cli-ota-verity"),
+        uki_sha256: pisasud::ota::sha256_hex_lower(b"cli-ota-uki"),
+        verity_root_hash: "a".repeat(64),
+        rootfs_uri: format!("file://{}", ota_root_src.display()),
+        verity_uri: format!("file://{}", ota_verity_src.display()),
+        uki_uri: format!("file://{}", ota_uki_src.display()),
+    };
+    let cli_ota_msg = pisasud::ota::canonical_ota_signing_message(&cli_ota_manifest).unwrap();
+    let cli_ota_signed = pisasud::ota::SignedOtaManifest {
+        key_id: "cli-ext-key".to_owned(),
+        signature_b64: STANDARD.encode(sysext_kp.sign(&cli_ota_msg).as_ref()),
+        manifest: cli_ota_manifest,
+    };
+    let cli_ota_manifest_path = ota_src_dir.join("update.json");
+    fs::write(
+        &cli_ota_manifest_path,
+        serde_json::to_vec(&cli_ota_signed).unwrap(),
+    )
+    .unwrap();
+    let cli_ota_manifest_uri = format!("file://{}", cli_ota_manifest_path.display());
+
     let mut pisasu_state = PisasuState::open(
         &state_dir,
         SagaRunner::new(Arc::new(
@@ -415,10 +475,22 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
         &"1".repeat(64),
     )
     .unwrap();
+    pisasu_state.ota_config = pisasud::ota::OtaConfig {
+        trust_anchors_path: Some(ota_anchors_path),
+        slot_targets: pisasud::ota::OtaSlotTargets {
+            root_a: dir.path().join("cli-slot-a.erofs"),
+            verity_a: dir.path().join("cli-slot-a.verity"),
+            root_b: dir.path().join("cli-slot-b.erofs"),
+            verity_b: dir.path().join("cli-slot-b.verity"),
+            esp_linux_dir: dir.path().join("cli-esp/EFI/Linux"),
+        },
+        allowed_file_root: Some(ota_src_dir),
+    };
     pisasu_state.sysext_anchors = pisasud::ota::OtaTrustAnchors {
         signers: sysext_signers,
     };
     pisasu_state.sysext_mounter = Arc::new(CliMockSysextMounter);
+    pisasu_state.recovery_key_enroller = Arc::new(CliMockRecoveryEnroller);
     let h_pisasu = pisasud::server::serve_uds_with_shutdown(
         UnixListener::bind(&pisasu_uds).unwrap(),
         Arc::new(pisasu_state),
@@ -1234,7 +1306,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             "pisasu",
             "stage",
             "--uri",
-            "0.2.0",
+            &cli_ota_manifest_uri,
             "--verity-hash",
             &"a".repeat(64),
         ])
@@ -1523,7 +1595,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     let mut cli_erofs = vec![0x01u8; 4_096];
     cli_erofs[pisasud::sysext::EROFS_SUPER_OFFSET..pisasud::sysext::EROFS_SUPER_OFFSET + 4]
         .copy_from_slice(&pisasud::sysext::EROFS_SUPER_MAGIC_LE);
-    let cli_sysext_img = dir.path().join("cli-ext.erofs");
+    let cli_sysext_img = state_dir.join("images/cli-ext.erofs");
     fs::write(&cli_sysext_img, &cli_erofs).unwrap();
     let cli_sysext_verity = "e".repeat(64);
     let cli_sysext_digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &cli_erofs);

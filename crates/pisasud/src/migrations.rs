@@ -101,7 +101,11 @@ impl SchemaMigrationStep for ImagesV1ToV2 {
                     && let Some(Value::Object(meta)) = sig_map.get(img_ref)
                 {
                     for (k, v) in meta {
-                        entry_obj.insert(k.clone(), v.clone());
+                        let allowed = (k == "signature_verified" && v.is_boolean())
+                            || (k == "verified_signer" && v.is_string());
+                        if allowed {
+                            entry_obj.insert(k.clone(), v.clone());
+                        }
                     }
                 }
             }
@@ -373,5 +377,38 @@ mod tests {
         assert!(registry_for_store("volume").is_some());
         assert!(registry_for_store("node_config").is_some());
         assert!(registry_for_store("unknown").is_none());
+    }
+
+    #[test]
+    fn images_v1_to_v2_upgrade_allowlists_only_signature_fields() {
+        let mut doc = serde_json::json!({
+            "schema_version": 1,
+            "images": [
+                {
+                    "image_ref": "oci://local/app:1",
+                    "digest_sha256": format!("sha256:{}", "a".repeat(64)),
+                    "size_bytes": 1024,
+                    "pulled_unix_ms": 100
+                }
+            ],
+            "_ibitus_forward_extensions": {
+                "entry_signatures": {
+                    "oci://local/app:1": {
+                        "signature_verified": true,
+                        "verified_signer": "ci@ibitus.internal",
+                        "digest_sha256": "injected",
+                        "evil_field": "drop-me"
+                    }
+                }
+            }
+        });
+        images_registry()
+            .migrate_to(&mut doc, IMAGES_SCHEMA_VERSION)
+            .unwrap();
+        let entry = &doc["images"][0];
+        assert_eq!(entry["signature_verified"], true);
+        assert_eq!(entry["verified_signer"], "ci@ibitus.internal");
+        assert_eq!(entry["digest_sha256"], format!("sha256:{}", "a".repeat(64)));
+        assert!(entry.get("evil_field").is_none());
     }
 }
