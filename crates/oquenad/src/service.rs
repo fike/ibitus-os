@@ -34,7 +34,8 @@ use tonic::{Request, Response, Status};
 use crate::auth::authorize_request_with_context;
 use crate::backend::{BackendEndpoints, BackendPool};
 use crate::reset::{
-    ResetConfig, clear_tpm_seal_artifacts, crypto_erase_luks2_header, validate_reset_confirmation,
+    ResetConfig, clear_tpm_device_if_configured, clear_tpm_seal_artifacts,
+    crypto_erase_luks2_header, state_partition_requires_luks_device, validate_reset_confirmation,
     wipe_state_directory, write_maintenance_marker,
 };
 use crate::server::MAX_GRPC_MESSAGE_BYTES;
@@ -1029,6 +1030,18 @@ impl NodeService for OquenadNodeService {
         let wipe_state = req.wipe_state_partition;
         let clear_tpm = req.clear_tpm_seal;
         let maintenance = req.reboot_to_maintenance;
+        if wipe_state
+            && cfg.luks_device.is_none()
+            && state_partition_requires_luks_device(
+                &cfg.state_dir,
+                Path::new("/proc/self/mountinfo"),
+                Path::new("/sys/block"),
+            )
+        {
+            return Err(Status::failed_precondition(
+                "encrypted state partition requires --luks-device for factory reset",
+            ));
+        }
 
         let outcome = self
             .state
@@ -1040,20 +1053,23 @@ impl NodeService for OquenadNodeService {
                     maintenance,
                     reason: reason.clone(),
                 };
+                let s_maint = WriteMaintenanceModeStep {
+                    cfg: cfg.clone(),
+                    reason,
+                };
                 let s_tpm = ClearTpmSealStep { cfg: cfg.clone() };
-                let s_wipe = CryptoEraseStateStep { cfg: cfg.clone() };
-                let s_maint = WriteMaintenanceModeStep { cfg, reason };
-                let mut steps: Vec<&dyn SagaStep<()>> = vec![&s_intent];
+                let s_wipe = CryptoEraseStateStep { cfg };
+                let mut steps: Vec<&dyn SagaStep<ResetSagaContext>> = vec![&s_intent];
+                if maintenance {
+                    steps.push(&s_maint);
+                }
                 if clear_tpm {
                     steps.push(&s_tpm);
                 }
                 if wipe_state {
                     steps.push(&s_wipe);
                 }
-                if maintenance {
-                    steps.push(&s_maint);
-                }
-                let mut ctx = ();
+                let mut ctx = ResetSagaContext::default();
                 runner.execute("node_factory_reset", &steps, &mut ctx)
             })
             .await
@@ -1079,6 +1095,12 @@ impl NodeService for OquenadNodeService {
     }
 }
 
+#[derive(Default)]
+struct ResetSagaContext {
+    marker_written: bool,
+    destructive_started: bool,
+}
+
 struct ResetIntentStep {
     wipe_state: bool,
     clear_tpm: bool,
@@ -1086,17 +1108,17 @@ struct ResetIntentStep {
     reason: String,
 }
 
-impl SagaStep<()> for ResetIntentStep {
+impl SagaStep<ResetSagaContext> for ResetIntentStep {
     fn name(&self) -> &'static str {
         "record_reset_intent"
     }
-    fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+    fn execute(&self, _ctx: &mut ResetSagaContext) -> Result<(), String> {
         Ok(())
     }
-    fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+    fn compensate(&self, _ctx: &mut ResetSagaContext) -> Result<(), String> {
         Ok(())
     }
-    fn context_json(&self, _ctx: &()) -> Option<serde_json::Value> {
+    fn context_json(&self, _ctx: &ResetSagaContext) -> Option<serde_json::Value> {
         Some(serde_json::json!({
             "wipe_state_partition": self.wipe_state,
             "clear_tpm_seal": self.clear_tpm,
@@ -1110,15 +1132,27 @@ struct ClearTpmSealStep {
     cfg: ResetConfig,
 }
 
-impl SagaStep<()> for ClearTpmSealStep {
+impl SagaStep<ResetSagaContext> for ClearTpmSealStep {
     fn name(&self) -> &'static str {
         "clear_tpm_seal"
     }
-    fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
-        let _ = clear_tpm_seal_artifacts(&self.cfg.tpm_sealed_blob_path, &self.cfg.state_dir)?;
+    fn execute(&self, ctx: &mut ResetSagaContext) -> Result<(), String> {
+        ctx.destructive_started = true;
+        let mut errors = Vec::new();
+        if let Err(err) =
+            clear_tpm_seal_artifacts(&self.cfg.tpm_sealed_blob_path, &self.cfg.state_dir)
+        {
+            errors.push(err);
+        }
+        if let Err(err) = clear_tpm_device_if_configured(self.cfg.tpm_device.as_deref()) {
+            errors.push(err);
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
         Ok(())
     }
-    fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+    fn compensate(&self, _ctx: &mut ResetSagaContext) -> Result<(), String> {
         Ok(())
     }
 }
@@ -1127,18 +1161,24 @@ struct CryptoEraseStateStep {
     cfg: ResetConfig,
 }
 
-impl SagaStep<()> for CryptoEraseStateStep {
+impl SagaStep<ResetSagaContext> for CryptoEraseStateStep {
     fn name(&self) -> &'static str {
         "crypto_erase_state"
     }
-    fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
-        if let Some(ref luks_dev) = self.cfg.luks_device {
-            let _ = crypto_erase_luks2_header(luks_dev)?;
+    fn execute(&self, ctx: &mut ResetSagaContext) -> Result<(), String> {
+        ctx.destructive_started = true;
+        if let Some(ref luks_dev) = self.cfg.luks_device
+            && !crypto_erase_luks2_header(luks_dev)?
+        {
+            return Err(format!(
+                "configured LUKS2 device '{}' does not exist",
+                luks_dev.display()
+            ));
         }
         let _ = wipe_state_directory(&self.cfg.state_dir)?;
         Ok(())
     }
-    fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+    fn compensate(&self, _ctx: &mut ResetSagaContext) -> Result<(), String> {
         Ok(())
     }
 }
@@ -1148,14 +1188,19 @@ struct WriteMaintenanceModeStep {
     reason: String,
 }
 
-impl SagaStep<()> for WriteMaintenanceModeStep {
+impl SagaStep<ResetSagaContext> for WriteMaintenanceModeStep {
     fn name(&self) -> &'static str {
         "write_maintenance_mode"
     }
-    fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
-        write_maintenance_marker(&self.cfg.maintenance_marker_path, &self.reason)
+    fn execute(&self, ctx: &mut ResetSagaContext) -> Result<(), String> {
+        write_maintenance_marker(&self.cfg.maintenance_marker_path, &self.reason)?;
+        ctx.marker_written = true;
+        Ok(())
     }
-    fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+    fn compensate(&self, ctx: &mut ResetSagaContext) -> Result<(), String> {
+        if ctx.marker_written && !ctx.destructive_started {
+            let _ = fs::remove_file(&self.cfg.maintenance_marker_path);
+        }
         Ok(())
     }
 }
@@ -1881,5 +1926,108 @@ tmpfs /run tmpfs rw,nosuid,nodev,mode=0755 0 0\n";
         std::os::unix::fs::symlink(&target, &day0_path).unwrap();
         let sym = read_day0_seed_status_from_sysroot(root);
         assert!(!sym.seed_present);
+    }
+
+    #[tokio::test]
+    async fn reset_node_fails_closed_without_luks_device_and_writes_marker_before_wipe() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(state_dir.join("pisasu")).unwrap();
+        fs::write(state_dir.join("pisasu/luks-tpm2.token"), b"{}").unwrap();
+        let marker = dir.path().join("run/maintenance.mode");
+        let sealed = dir.path().join("state-luks.sealed");
+        fs::write(&sealed, b"sealed").unwrap();
+
+        let store = Arc::new(tecus::InMemorySagaStore::new());
+        let mut node_state = NodeState::with_backends(
+            "node-rst",
+            "ibitus.internal",
+            SagaRunner::new(store.clone()),
+            TelemetryMode::Synthetic,
+            BackendEndpoints {
+                allow_host_reboot: true,
+                power_request_path: dir.path().join("power.req"),
+                ..BackendEndpoints::empty()
+            },
+        )
+        .unwrap()
+        .with_reset_config(ResetConfig {
+            state_dir: state_dir.clone(),
+            luks_device: None,
+            tpm_sealed_blob_path: sealed.clone(),
+            maintenance_marker_path: marker.clone(),
+            tpm_device: None,
+        });
+        node_state.telemetry_sysroot = dir.path().to_path_buf();
+        let svc = OquenadNodeService::new(Arc::new(node_state));
+
+        let make_req = || {
+            let mut req = Request::new(ResetNodeRequest {
+                wipe_state_partition: true,
+                clear_tpm_seal: true,
+                reboot_to_maintenance: true,
+                confirmation_token: "RESET:node-rst".to_owned(),
+                reason: "audit-test".to_owned(),
+            });
+            req.extensions_mut()
+                .insert(crate::tls::PeerIdentity::from_spiffe_id(
+                    quatiara::spiffe::SpiffeId::parse(
+                        "spiffe://ibitus.internal/role/operator/alice",
+                    )
+                    .unwrap(),
+                ));
+            req
+        };
+
+        // Fail closed when encrypted token exists and luks_device is None.
+        let err = svc.reset_node(make_req()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(sealed.exists());
+
+        // Configured missing luks_device writes marker first, then fails closed cleanly.
+        let missing_luks = dir.path().join("missing.luks");
+        let node_state2 = NodeState::with_backends(
+            "node-rst",
+            "ibitus.internal",
+            SagaRunner::new(store.clone()),
+            TelemetryMode::Synthetic,
+            BackendEndpoints {
+                allow_host_reboot: true,
+                power_request_path: dir.path().join("power2.req"),
+                ..BackendEndpoints::empty()
+            },
+        )
+        .unwrap()
+        .with_reset_config(ResetConfig {
+            state_dir,
+            luks_device: Some(missing_luks),
+            tpm_sealed_blob_path: sealed,
+            maintenance_marker_path: marker.clone(),
+            tpm_device: None,
+        });
+        let svc2 = OquenadNodeService::new(Arc::new(node_state2));
+        let resp_err = svc2.reset_node(make_req()).await.unwrap_err();
+        assert_eq!(resp_err.code(), tonic::Code::FailedPrecondition);
+        // Destructive step already started (clear_tpm_seal ran), so marker stays present for recovery!
+        assert!(marker.exists());
+        // Verify write_maintenance_mode ran BEFORE clear_tpm_seal and crypto_erase_state.
+        use tecus::SagaStore as _;
+        let events = store.load_events().unwrap();
+        let started_steps: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                tecus::SagaEventKind::StepStarted { step, .. } => Some(step.as_str()),
+                _ => None,
+            })
+            .collect();
+        let pos_maint = started_steps
+            .iter()
+            .position(|&s| s == "write_maintenance_mode");
+        let pos_tpm = started_steps.iter().position(|&s| s == "clear_tpm_seal");
+        let pos_wipe = started_steps
+            .iter()
+            .position(|&s| s == "crypto_erase_state");
+        assert!(pos_maint.is_some() && pos_tpm.is_some() && pos_wipe.is_some());
+        assert!(pos_maint < pos_tpm && pos_tpm < pos_wipe);
     }
 }

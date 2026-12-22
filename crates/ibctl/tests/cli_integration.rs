@@ -560,6 +560,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             luks_device: None,
             tpm_sealed_blob_path: reset_sealed.clone(),
             maintenance_marker_path: reset_marker.clone(),
+            tpm_device: None,
         }),
     );
 
