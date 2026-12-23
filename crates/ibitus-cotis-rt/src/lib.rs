@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dirfs;
+
 use std::fs::{self, OpenOptions, Permissions};
 use std::future::Future;
 use std::io::{self, Write};

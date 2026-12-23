@@ -69,6 +69,22 @@ pub struct OquenadArgs {
     #[arg(long)]
     pub policy_trust_anchors: Option<PathBuf>,
 
+    /// Optional raw LUKS2 state partition device or image erased during `ResetNode`.
+    #[arg(long)]
+    pub luks_device: Option<PathBuf>,
+
+    /// TPM 2.0 PCR-sealed LUKS2 blob path removed during `ResetNode`.
+    #[arg(long, default_value = crate::reset::DEFAULT_TPM_SEALED_BLOB_PATH)]
+    pub tpm_sealed_blob: PathBuf,
+
+    /// Maintenance-mode marker JSON path written before destructive `ResetNode` steps.
+    #[arg(long, default_value = crate::reset::DEFAULT_MAINTENANCE_MARKER_PATH)]
+    pub maintenance_marker: PathBuf,
+
+    /// Optional TPM 2.0 resource manager device node (e.g. `/dev/tpmrm0`) cleared during `ResetNode`.
+    #[arg(long)]
+    pub tpm_device: Option<PathBuf>,
+
     /// Optional `pisasud` UDS backend socket.
     #[arg(long)]
     pub pisasud_uds: Option<PathBuf>,
@@ -252,7 +268,14 @@ async fn start_listeners(
         backends,
     )
     .map_err(|e| e.to_string())?
-    .with_state_dir(&args.state_dir);
+    .with_state_dir(&args.state_dir)
+    .with_reset_config(crate::reset::ResetConfig {
+        state_dir: args.state_dir.clone(),
+        luks_device: args.luks_device.clone(),
+        tpm_sealed_blob_path: args.tpm_sealed_blob.clone(),
+        maintenance_marker_path: args.maintenance_marker.clone(),
+        tpm_device: args.tpm_device.clone(),
+    });
 
     if let Some(anchors_path) = &args.policy_trust_anchors {
         let anchors = PolicyTrustAnchors::load_from_path(anchors_path)?;
@@ -504,6 +527,35 @@ mod tests {
             with_policy.policy_trust_anchors,
             Some(PathBuf::from("/tmp/anchors.json"))
         );
+
+        let with_reset = OquenadArgs::try_parse_from([
+            "oquenad",
+            "--ca-cert",
+            "/tmp/ca.pem",
+            "--server-cert",
+            "/tmp/srv.pem",
+            "--server-key",
+            "/tmp/srv.key",
+            "--luks-device",
+            "/dev/vda6",
+            "--tpm-sealed-blob",
+            "/boot/efi/sealed",
+            "--maintenance-marker",
+            "/run/ibitus/maint.mode",
+            "--tpm-device",
+            "/dev/tpmrm0",
+        ])
+        .unwrap();
+        assert_eq!(with_reset.luks_device, Some(PathBuf::from("/dev/vda6")));
+        assert_eq!(
+            with_reset.tpm_sealed_blob,
+            PathBuf::from("/boot/efi/sealed")
+        );
+        assert_eq!(
+            with_reset.maintenance_marker,
+            PathBuf::from("/run/ibitus/maint.mode")
+        );
+        assert_eq!(with_reset.tpm_device, Some(PathBuf::from("/dev/tpmrm0")));
 
         let bare_flag = OquenadArgs::try_parse_from([
             "oquenad",
