@@ -323,6 +323,7 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
             luks_device: Some(reset_luks.clone()),
             tpm_sealed_blob_path: reset_sealed.clone(),
             maintenance_marker_path: reset_marker.clone(),
+            tpm_device: None,
         }),
     );
 
