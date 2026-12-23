@@ -109,12 +109,12 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
     }),
     step("deny-check", {
-      command: ["cargo", "deny", "check"],
+      command: ["cargo", "deny", "--offline", "check"],
       inputs: ["Cargo.toml", "Cargo.lock", "deny.toml"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
     step("deny-check-fuzz", {
-      command: ["cargo", "deny", "--manifest-path", "fuzz/Cargo.toml", "check"],
+      command: ["cargo", "deny", "--offline", "--manifest-path", "fuzz/Cargo.toml", "check"],
       inputs: ["fuzz/Cargo.toml", "fuzz/Cargo.lock", "deny.toml"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
