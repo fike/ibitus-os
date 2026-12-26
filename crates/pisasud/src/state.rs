@@ -299,6 +299,8 @@ pub struct PisasuState {
     pub sysext_anchors: crate::ota::OtaTrustAnchors,
     /// Read-only `sysext` mounter (real `rustix::mount` or test mock).
     pub sysext_mounter: Arc<dyn crate::sysext::SysextMounter>,
+    /// Daemon-pinned Fulcio CA bundle, Rekor keys, and minimum Cosign policy.
+    pub cosign_trust: crate::oci::CosignTrustConfig,
 }
 
 impl PisasuState {
@@ -389,6 +391,7 @@ impl PisasuState {
             http_client: crate::oci::OciHttpClient::default(),
             sysext_anchors: crate::ota::OtaTrustAnchors::default(),
             sysext_mounter: Arc::new(crate::sysext::LinuxSysextMounter),
+            cosign_trust: crate::oci::CosignTrustConfig::default(),
         })
     }
 
@@ -417,6 +420,13 @@ impl PisasuState {
     #[must_use]
     pub fn with_sysext_mounter(mut self, mounter: Arc<dyn crate::sysext::SysextMounter>) -> Self {
         self.sysext_mounter = mounter;
+        self
+    }
+
+    /// Configures daemon-pinned Fulcio CA bundle, Rekor log keys, and minimum Cosign policy.
+    #[must_use]
+    pub fn with_cosign_trust(mut self, trust: crate::oci::CosignTrustConfig) -> Self {
+        self.cosign_trust = trust;
         self
     }
 
@@ -1078,7 +1088,11 @@ impl PisasuState {
                 expected_digest_sha256,
                 MAX_LOCAL_IMAGE_BYTES,
             )?;
-            let (sig_ok, signer) = if let Some(policy) = cosign_policy
+            let effective_policy = crate::oci::resolve_effective_cosign_policy(
+                self.cosign_trust.min_policy.as_ref(),
+                cosign_policy,
+            )?;
+            let (sig_ok, signer) = if let Some(policy) = effective_policy.as_ref()
                 && policy.required
             {
                 let sidecar = PathBuf::from(format!("{local_path}.cosign.json"));
@@ -1087,14 +1101,19 @@ impl PisasuState {
                     .map_err(|e| {
                         StateError::PreconditionFailed(format!("invalid Cosign sidecar JSON: {e}"))
                     })?;
-                let who = crate::oci::verify_cosign_policy(&d, &bundle, policy)?;
+                let who =
+                    crate::oci::verify_cosign_policy(&d, &bundle, policy, &self.cosign_trust)?;
                 (true, who)
             } else {
                 (false, String::new())
             };
             (d, sz, sig_ok, signer)
         } else {
-            if cosign_policy.is_some_and(|p| p.required) {
+            let effective_policy = crate::oci::resolve_effective_cosign_policy(
+                self.cosign_trust.min_policy.as_ref(),
+                cosign_policy,
+            )?;
+            if effective_policy.as_ref().is_some_and(|p| p.required) {
                 return Err(StateError::PreconditionFailed(
                         "Cosign policy requires a verified remote OCI pull or local .cosign.json bundle"
                             .to_owned(),
