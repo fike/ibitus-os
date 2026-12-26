@@ -911,6 +911,16 @@ mod tests {
         let state_dir = dir.path().join("state");
         fs::create_dir_all(&state_dir).unwrap();
 
+        struct UnitMockRecoveryEnroller;
+        impl pisasud::escrow::RecoveryKeyEnroller for UnitMockRecoveryEnroller {
+            fn enroll_recovery_key(
+                &self,
+                _recovery_key: &[u8],
+                keyslot: u32,
+            ) -> Result<u32, pisasud::state::StateError> {
+                Ok(keyslot)
+            }
+        }
         let pisasu_uds = dir.path().join("pisasud.sock");
         let pisasu_state = PisasuState::open(
             &state_dir,
@@ -920,7 +930,8 @@ mod tests {
             "0.2.0",
             &"2".repeat(64),
         )
-        .unwrap();
+        .unwrap()
+        .with_recovery_key_enroller(Arc::new(UnitMockRecoveryEnroller));
         let h_pisasu = pisasud::server::serve_uds_with_shutdown(
             UnixListener::bind(&pisasu_uds).unwrap(),
             Arc::new(pisasu_state),

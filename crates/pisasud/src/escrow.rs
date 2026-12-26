@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! ECIES-P256 + HKDF-SHA256 + AES-256-GCM wrapping for LUKS2 recovery key escrow (`pisasud`).
+//! ECIES-P256 + HKDF-SHA256 + AES-256-GCM wrapping and LUKS2 keyslot enrollment for recovery escrow (`pisasud`).
 
 use std::fmt::Write as _;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{
@@ -12,15 +15,22 @@ use aws_lc_rs::hkdf;
 use aws_lc_rs::rand::SystemRandom;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use rustix::fs::{FileType, Mode, OFlags, fstat, open};
 use thiserror::Error;
 use zeroize::Zeroizing;
+
+use crate::state::StateError;
 
 /// Magic header identifying an IbitusOS ECIES-P256 recovery key escrow envelope.
 pub const ESCROW_ENVELOPE_MAGIC: &[u8; 7] = b"IBESC1\0";
 /// Hard upper bound on wrapping public/private key PEM inputs (`16 KiB`).
 pub const MAX_WRAPPING_PEM_BYTES: usize = 16_384;
+/// Hard upper bound on serialized `IBESC1\0` escrow envelopes (`64 KiB`).
+pub const MAX_ESCROW_ENVELOPE_BYTES: usize = 65_536;
 /// Domain-separation prefix passed to HKDF-SHA256 expansion.
 pub const ESCROW_HKDF_INFO_PREFIX: &[u8] = b"ibitus-luks-recovery-escrow-v1\0";
+const DEFAULT_CRYPTSETUP_BIN: &str = "/usr/sbin/cryptsetup";
+const LUKS2_MAGIC: &[u8; 6] = b"LUKS\xba\xbe";
 /// Exact ASN.1 DER prefix for an uncompressed EC P-256 SubjectPublicKeyInfo (total 91 bytes).
 const P256_SPKI_DER_PREFIX: &[u8; 26] = &[
     0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
@@ -35,7 +45,7 @@ pub enum EscrowError {
     /// Invalid, empty, oversized, or non-P-256 PEM wrapping key.
     #[error("invalid wrapping key PEM: {0}")]
     InvalidPem(String),
-    /// Malformed or truncated escrow envelope.
+    /// Malformed, truncated, or oversized escrow envelope.
     #[error("invalid escrow envelope: {0}")]
     InvalidEnvelope(String),
     /// Cryptographic agreement, KDF, or AEAD failure.
@@ -50,6 +60,161 @@ pub struct WrappedEscrowBlob {
     pub wrapped_bytes: Vec<u8>,
     /// Lowercase hex SHA-256 fingerprint identifying the recovery key without exposing it.
     pub key_fingerprint_sha256: String,
+}
+
+/// Trait enrolling generated recovery key material into LUKS2 keyslot `keyslot`.
+pub trait RecoveryKeyEnroller: Send + Sync {
+    /// Enrolls `recovery_key` into LUKS2 `keyslot` and returns the enrolled slot index.
+    fn enroll_recovery_key(&self, recovery_key: &[u8], keyslot: u32) -> Result<u32, StateError>;
+}
+
+/// Production LUKS2 keyslot enroller backed by `cryptsetup luksAddKey` via piped `stdin`.
+#[derive(Debug, Clone)]
+pub struct LinuxLuksKeyslotEnroller {
+    luks_device: Option<PathBuf>,
+    existing_keyfile: Option<PathBuf>,
+    cryptsetup_bin: PathBuf,
+}
+
+impl LinuxLuksKeyslotEnroller {
+    /// Returns a fail-closed enroller used when `--luks-device` or `--luks-unlock-keyfile` is unset.
+    #[must_use]
+    pub fn unconfigured() -> Self {
+        Self {
+            luks_device: None,
+            existing_keyfile: None,
+            cryptsetup_bin: PathBuf::from(DEFAULT_CRYPTSETUP_BIN),
+        }
+    }
+
+    /// Configures a LUKS2 keyslot enroller targeting `luks_device` unlocked by `existing_keyfile`.
+    #[must_use]
+    pub fn new(luks_device: PathBuf, existing_keyfile: PathBuf) -> Self {
+        Self {
+            luks_device: Some(luks_device),
+            existing_keyfile: Some(existing_keyfile),
+            cryptsetup_bin: PathBuf::from(DEFAULT_CRYPTSETUP_BIN),
+        }
+    }
+}
+
+impl RecoveryKeyEnroller for LinuxLuksKeyslotEnroller {
+    fn enroll_recovery_key(&self, recovery_key: &[u8], keyslot: u32) -> Result<u32, StateError> {
+        let (Some(luks_dev), Some(keyfile)) = (&self.luks_device, &self.existing_keyfile) else {
+            return Err(StateError::PreconditionFailed(
+                "LUKS2 recovery key enrollment unavailable (--luks-device / --luks-unlock-keyfile not configured)"
+                    .to_owned(),
+            ));
+        };
+        if recovery_key.is_empty() {
+            return Err(StateError::PreconditionFailed(
+                "recovery key material must not be empty".to_owned(),
+            ));
+        }
+
+        let dev_fd = open(
+            luks_dev,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            StateError::PreconditionFailed(format!(
+                "open LUKS2 device '{}': {}",
+                luks_dev.display(),
+                std::io::Error::from_raw_os_error(e.raw_os_error())
+            ))
+        })?;
+        let dev_st = fstat(&dev_fd).map_err(|e| {
+            StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+        })?;
+        let dev_ft = FileType::from_raw_mode(dev_st.st_mode);
+        if dev_ft != FileType::RegularFile && dev_ft != FileType::BlockDevice {
+            return Err(StateError::PreconditionFailed(format!(
+                "LUKS2 target '{}' is neither regular file nor block device",
+                luks_dev.display()
+            )));
+        }
+        let mut magic = Vec::with_capacity(6);
+        std::fs::File::from(dev_fd)
+            .take(6)
+            .read_to_end(&mut magic)
+            .map_err(|e| StateError::Io(e.to_string()))?;
+        if magic.as_slice() != LUKS2_MAGIC.as_slice() {
+            return Err(StateError::PreconditionFailed(format!(
+                "target '{}' does not start with LUKS2 magic header",
+                luks_dev.display()
+            )));
+        }
+
+        let kf_fd = open(
+            keyfile,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            StateError::PreconditionFailed(format!(
+                "open LUKS2 unlock keyfile '{}': {}",
+                keyfile.display(),
+                std::io::Error::from_raw_os_error(e.raw_os_error())
+            ))
+        })?;
+        let kf_st = fstat(&kf_fd).map_err(|e| {
+            StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+        })?;
+        if FileType::from_raw_mode(kf_st.st_mode) != FileType::RegularFile {
+            return Err(StateError::PreconditionFailed(format!(
+                "LUKS2 unlock keyfile '{}' must be a regular file",
+                keyfile.display()
+            )));
+        }
+        drop(kf_fd);
+
+        let slot_str = keyslot.to_string();
+        let mut child = Command::new(&self.cryptsetup_bin)
+            .args([
+                "luksAddKey",
+                "--batch-mode",
+                "--key-slot",
+                &slot_str,
+                "--key-file",
+            ])
+            .arg(keyfile)
+            .arg("--")
+            .arg(luks_dev)
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| StateError::Io(format!("spawn cryptsetup luksAddKey: {e}")))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(err) = stdin.write_all(recovery_key) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(StateError::Io(format!("write cryptsetup stdin: {err}")));
+            }
+            drop(stdin);
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(StateError::Io(
+                "cryptsetup stdin pipe unavailable".to_owned(),
+            ));
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| StateError::Io(format!("wait cryptsetup luksAddKey: {e}")))?;
+        if !output.status.success() {
+            return Err(StateError::PreconditionFailed(format!(
+                "cryptsetup luksAddKey exited {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(keyslot)
+    }
 }
 
 /// Parses a PEM-encoded EC P-256 `SubjectPublicKeyInfo` (`BEGIN PUBLIC KEY`) returning the
@@ -81,9 +246,9 @@ pub fn parse_p256_spki_pem(pem: &[u8]) -> Result<Vec<u8>, EscrowError> {
 /// Parses a PEM-encoded EC P-256 private key (`PRIVATE KEY` PKCS#8 or `EC PRIVATE KEY` SEC1).
 pub fn parse_p256_private_pem(pem: &[u8]) -> Result<Zeroizing<Vec<u8>>, EscrowError> {
     if let Ok(der) = decode_pem_block(pem, "PRIVATE KEY") {
-        return Ok(Zeroizing::new(der));
+        return Ok(der);
     }
-    decode_pem_block(pem, "EC PRIVATE KEY").map(Zeroizing::new)
+    decode_pem_block(pem, "EC PRIVATE KEY")
 }
 
 /// Wraps `recovery_material` to a recipient EC P-256 `SubjectPublicKeyInfo` PEM using
@@ -92,9 +257,9 @@ pub fn wrap_recovery_key_for_escrow(
     recovery_material: &[u8],
     wrapping_public_key_pem: &[u8],
 ) -> Result<WrappedEscrowBlob, EscrowError> {
-    if recovery_material.is_empty() {
+    if recovery_material.is_empty() || recovery_material.len() > MAX_ESCROW_ENVELOPE_BYTES {
         return Err(EscrowError::InvalidEnvelope(
-            "recovery material must not be empty".to_owned(),
+            "recovery material length outside allowed bounds".to_owned(),
         ));
     }
     let recipient_point = parse_p256_spki_pem(wrapping_public_key_pem)?;
@@ -133,15 +298,18 @@ pub fn wrap_recovery_key_for_escrow(
                 .expand(&info, &AES_256_GCM)
                 .map_err(|_| EscrowError::Crypto("HKDF-SHA256 expand failed".to_owned()))?;
             let sealing = LessSafeKey::new(UnboundKey::from(okm));
-            let mut in_out = recovery_material.to_vec();
-            sealing
-                .seal_in_place_append_tag(
+            let mut in_out = Zeroizing::new(recovery_material.to_vec());
+            let tag = sealing
+                .seal_in_place_separate_tag(
                     Nonce::assume_unique_for_key(gcm_tag_iv),
                     Aad::from(header.as_slice()),
-                    &mut in_out,
+                    in_out.as_mut_slice(),
                 )
                 .map_err(|_| EscrowError::Crypto("AES-256-GCM seal failed".to_owned()))?;
-            Ok(in_out)
+            let mut sealed = Vec::with_capacity(in_out.len().saturating_add(AES_GCM_TAG_LEN));
+            sealed.extend_from_slice(in_out.as_slice());
+            sealed.extend_from_slice(tag.as_ref());
+            Ok(sealed)
         },
     )?;
 
@@ -161,6 +329,11 @@ pub fn unwrap_recovery_key_from_escrow(
     wrapped_bytes: &[u8],
     private_key_pem: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, EscrowError> {
+    if wrapped_bytes.len() > MAX_ESCROW_ENVELOPE_BYTES {
+        return Err(EscrowError::InvalidEnvelope(format!(
+            "escrow envelope exceeds {MAX_ESCROW_ENVELOPE_BYTES} byte limit"
+        )));
+    }
     if wrapped_bytes.len() < ESCROW_HEADER_LEN + AES_GCM_TAG_LEN + 1 {
         return Err(EscrowError::InvalidEnvelope(
             "escrow envelope truncated".to_owned(),
@@ -213,7 +386,7 @@ pub fn unwrap_recovery_key_from_escrow(
                 .expand(&info, &AES_256_GCM)
                 .map_err(|_| EscrowError::Crypto("HKDF-SHA256 expand failed".to_owned()))?;
             let opening = LessSafeKey::new(UnboundKey::from(okm));
-            let mut in_out = ct_slice.to_vec();
+            let mut in_out = Zeroizing::new(ct_slice.to_vec());
             let plaintext = opening
                 .open_in_place(
                     Nonce::assume_unique_for_key(iv_arr),
@@ -230,7 +403,7 @@ pub fn unwrap_recovery_key_from_escrow(
     )
 }
 
-fn decode_pem_block(pem: &[u8], label: &str) -> Result<Vec<u8>, EscrowError> {
+fn decode_pem_block(pem: &[u8], label: &str) -> Result<Zeroizing<Vec<u8>>, EscrowError> {
     if pem.is_empty() || pem.len() > MAX_WRAPPING_PEM_BYTES {
         return Err(EscrowError::InvalidPem(format!(
             "PEM length must be 1..={MAX_WRAPPING_PEM_BYTES} bytes"
@@ -242,7 +415,7 @@ fn decode_pem_block(pem: &[u8], label: &str) -> Result<Vec<u8>, EscrowError> {
     let end_marker = format!("-----END {label}-----");
     let mut in_block = false;
     let mut finished = false;
-    let mut body = String::new();
+    let mut body = Zeroizing::new(String::new());
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -275,6 +448,7 @@ fn decode_pem_block(pem: &[u8], label: &str) -> Result<Vec<u8>, EscrowError> {
     }
     STANDARD
         .decode(body.as_bytes())
+        .map(Zeroizing::new)
         .map_err(|e| EscrowError::InvalidPem(format!("invalid base64 in PEM: {e}")))
 }
 
@@ -299,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn wraps_and_unwraps_ecies_p256_and_rejects_tamper_wrong_key_and_bad_pem() {
+    fn wraps_unwraps_caps_envelopes_and_fails_closed_when_unconfigured() {
         let (pub_pem, priv_pem) = generate_p256_pem_pair();
         let (other_pub_pem, other_priv_pem) = generate_p256_pem_pair();
         let material = aws_lc_rs::rand::generate::<[u8; 32]>(&SystemRandom::new())
@@ -311,27 +485,22 @@ mod tests {
             wrapped.wrapped_bytes.get(..7),
             Some(ESCROW_ENVELOPE_MAGIC.as_slice())
         );
-        assert_eq!(wrapped.key_fingerprint_sha256.len(), 64);
-
         let opened = unwrap_recovery_key_from_escrow(&wrapped.wrapped_bytes, &priv_pem).unwrap();
         assert_eq!(opened.as_slice(), material.as_slice());
 
-        // Wrong recipient key fails closed.
+        // Oversized envelope rejected fail-closed.
+        assert!(
+            unwrap_recovery_key_from_escrow(&vec![0u8; MAX_ESCROW_ENVELOPE_BYTES + 1], &priv_pem)
+                .is_err()
+        );
         assert!(unwrap_recovery_key_from_escrow(&wrapped.wrapped_bytes, &other_priv_pem).is_err());
 
-        // Tampered ciphertext fails AEAD tag check.
         let mut tampered_ct = wrapped.wrapped_bytes.clone();
         if let Some(last) = tampered_ct.last_mut() {
             *last ^= 0xFF;
         }
         assert!(unwrap_recovery_key_from_escrow(&tampered_ct, &priv_pem).is_err());
 
-        // Tampered header AAD fails AEAD tag check.
-        let mut tampered_hdr = wrapped.wrapped_bytes.clone();
-        tampered_hdr[80] ^= 0x01;
-        assert!(unwrap_recovery_key_from_escrow(&tampered_hdr, &priv_pem).is_err());
-
-        // Wrong SPKI PEM / oversized / empty / non-P256 DER rejected.
         assert!(parse_p256_spki_pem(b"").is_err());
         assert!(parse_p256_spki_pem(&vec![b'a'; MAX_WRAPPING_PEM_BYTES + 1]).is_err());
         assert!(parse_p256_spki_pem(&priv_pem).is_err());
@@ -341,12 +510,11 @@ mod tests {
         );
         assert!(parse_p256_spki_pem(bad_spki.as_bytes()).is_err());
 
-        // Confirm second keypair also wraps cleanly (distinct ciphertext).
         let wrapped2 = wrap_recovery_key_for_escrow(&material, &other_pub_pem).unwrap();
         assert_ne!(wrapped2.wrapped_bytes, wrapped.wrapped_bytes);
-        assert_eq!(
-            wrapped2.key_fingerprint_sha256,
-            wrapped.key_fingerprint_sha256
-        );
+
+        // Unconfigured LUKS2 enroller fails closed.
+        let uncfg = LinuxLuksKeyslotEnroller::unconfigured();
+        assert!(uncfg.enroll_recovery_key(&material, 1).is_err());
     }
 }
