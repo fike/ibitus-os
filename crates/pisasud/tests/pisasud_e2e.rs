@@ -37,6 +37,105 @@ async fn connect_uds(path: std::path::PathBuf) -> tonic::transport::Channel {
         .unwrap()
 }
 
+struct MockRecoveryKeyEnroller;
+
+impl pisasud::escrow::RecoveryKeyEnroller for MockRecoveryKeyEnroller {
+    fn enroll_recovery_key(
+        &self,
+        _recovery_key: &[u8],
+        keyslot: u32,
+    ) -> Result<u32, pisasud::state::StateError> {
+        Ok(keyslot)
+    }
+}
+
+fn setup_signed_ota_state(
+    state: &mut PisasuState,
+    root: &std::path::Path,
+) -> (std::path::PathBuf, aws_lc_rs::signature::Ed25519KeyPair) {
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use pisasud::ota::{OtaConfig, OtaSlotTargets, OtaTrustAnchors};
+    use std::collections::BTreeMap;
+
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let mut signers = BTreeMap::new();
+    signers.insert(
+        "ota-e2e".to_owned(),
+        STANDARD.encode(kp.public_key().as_ref()),
+    );
+    let anchors_path = root.join("ota-anchors.json");
+    fs::write(
+        &anchors_path,
+        serde_json::to_vec(&OtaTrustAnchors { signers }).unwrap(),
+    )
+    .unwrap();
+    let ota_src = root.join("ota-src");
+    fs::create_dir_all(&ota_src).unwrap();
+    let esp_linux = root.join("esp/EFI/Linux");
+    fs::create_dir_all(&esp_linux).unwrap();
+    state.ota_config = OtaConfig {
+        trust_anchors_path: Some(anchors_path),
+        slot_targets: OtaSlotTargets {
+            root_a: root.join("slot-a.erofs"),
+            verity_a: root.join("slot-a.verity"),
+            root_b: root.join("slot-b.erofs"),
+            verity_b: root.join("slot-b.verity"),
+            esp_linux_dir: esp_linux,
+        },
+        allowed_file_root: Some(ota_src.clone()),
+    };
+    (ota_src, kp)
+}
+
+fn write_signed_manifest(
+    ota_src: &std::path::Path,
+    kp: &aws_lc_rs::signature::Ed25519KeyPair,
+    name: &str,
+    version: &str,
+    verity_hash: &str,
+    epoch: u64,
+) -> String {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use pisasud::ota::{
+        OtaTargetManifest, SignedOtaManifest, canonical_ota_signing_message, sha256_hex_lower,
+    };
+
+    let root_src = ota_src.join(format!("{name}-root.erofs"));
+    let verity_src = ota_src.join(format!("{name}-verity.img"));
+    let uki_src = ota_src.join(format!("{name}-slot.efi"));
+    fs::write(&root_src, b"slot-rootfs-payload").unwrap();
+    fs::write(&verity_src, b"slot-verity-payload").unwrap();
+    fs::write(&uki_src, b"slot-uki-payload").unwrap();
+    let manifest = OtaTargetManifest {
+        schema_version: 1,
+        target_version: version.to_owned(),
+        security_epoch: epoch,
+        expires_unix_ms: 1_950_000_000_000,
+        rootfs_sha256: sha256_hex_lower(b"slot-rootfs-payload"),
+        verity_sha256: sha256_hex_lower(b"slot-verity-payload"),
+        uki_sha256: sha256_hex_lower(b"slot-uki-payload"),
+        verity_root_hash: verity_hash.to_owned(),
+        rootfs_uri: format!("file://{}", root_src.display()),
+        verity_uri: format!("file://{}", verity_src.display()),
+        uki_uri: format!("file://{}", uki_src.display()),
+    };
+    let sig_msg = canonical_ota_signing_message(&manifest).unwrap();
+    let sig = kp.sign(&sig_msg);
+    let signed = SignedOtaManifest {
+        key_id: "ota-e2e".to_owned(),
+        signature_b64: STANDARD.encode(sig.as_ref()),
+        manifest,
+    };
+    let path = ota_src.join(format!("{name}.json"));
+    fs::write(&path, serde_json::to_vec(&signed).unwrap()).unwrap();
+    format!("file://{}", path.display())
+}
+
 #[tokio::test]
 async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
     let dir = tempdir().unwrap();
@@ -44,8 +143,17 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
     let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
     let mut state =
         PisasuState::open(dir.path(), SagaRunner::new(store), "0.1.0", &"1".repeat(64)).unwrap();
+    let (ota_src, ota_kp) = setup_signed_ota_state(&mut state, dir.path());
     let power_req = dir.path().join("run/power.request");
     state.power_request_path = Some(power_req.clone());
+    // Fail-closed escrow check before wiring mock enroller.
+    let wrap_pub_check = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .unwrap()
+        .public_key_pem()
+        .into_bytes();
+    assert!(state.escrow_recovery_key(&wrap_pub_check).is_err());
+    assert!(!dir.path().join("pisasu/recovery-escrow.json").exists());
+    state.recovery_key_enroller = Arc::new(MockRecoveryKeyEnroller);
     let state = Arc::new(state);
 
     let uds = dir.path().join("pisasud.sock");
@@ -165,12 +273,39 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         .into_inner();
     assert_eq!(saga.state, "completed");
 
+    // Bare non-URI tuf_target rejected fail-closed.
+    assert_eq!(
+        pisasu
+            .stage_update(StageUpdateRequest {
+                tuf_target: "0.2.0".to_owned(),
+                expected_verity_root_hash: "a".repeat(64),
+                dry_run: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    let dry_uri = write_signed_manifest(&ota_src, &ota_kp, "dry", "0.2.0", &"a".repeat(64), 1);
+    let aborted_uri = write_signed_manifest(
+        &ota_src,
+        &ota_kp,
+        "aborted",
+        "0.2.0-aborted",
+        &"d".repeat(64),
+        1,
+    );
+    let staged_uri = write_signed_manifest(&ota_src, &ota_kp, "v020", "0.2.0", &"b".repeat(64), 1);
+    let restaged_uri =
+        write_signed_manifest(&ota_src, &ota_kp, "v021", "0.2.1", &"e".repeat(64), 2);
+
     // dry_run=true must leave slots.json and WAL untouched.
     let slots_before_dry = fs::read_to_string(dir.path().join("pisasu/slots.json")).unwrap();
     let wal_before_dry = fs::read_to_string(&wal).unwrap();
     let dry = pisasu
         .stage_update(StageUpdateRequest {
-            tuf_target: "0.2.0".to_owned(),
+            tuf_target: dry_uri,
             expected_verity_root_hash: "a".repeat(64),
             dry_run: true,
         })
@@ -189,7 +324,7 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
     // Stage -> rollback before commit (A2.3 bug fix): discards staging and keeps active slot A.
     let pre_staged = pisasu
         .stage_update(StageUpdateRequest {
-            tuf_target: "0.2.0-aborted".to_owned(),
+            tuf_target: aborted_uri,
             expected_verity_root_hash: "d".repeat(64),
             dry_run: false,
         })
@@ -227,7 +362,7 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
 
     let staged = pisasu
         .stage_update(StageUpdateRequest {
-            tuf_target: "0.2.0".to_owned(),
+            tuf_target: staged_uri,
             expected_verity_root_hash: "b".repeat(64),
             dry_run: false,
         })
@@ -272,7 +407,7 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
 
     let restaged = pisasu
         .stage_update(StageUpdateRequest {
-            tuf_target: "0.2.1".to_owned(),
+            tuf_target: restaged_uri,
             expected_verity_root_hash: "e".repeat(64),
             dry_run: false,
         })
@@ -499,7 +634,9 @@ struct MockSysextMounter {
 impl pisasud::sysext::SysextMounter for MockSysextMounter {
     fn mount_erofs_ro(
         &self,
-        _image_path: &std::path::Path,
+        _name: &str,
+        _verified_image: &std::path::Path,
+        _verity_root_hash: &str,
         mount_path: &std::path::Path,
     ) -> Result<(), pisasud::state::StateError> {
         fs::create_dir_all(mount_path)
@@ -508,7 +645,11 @@ impl pisasud::sysext::SysextMounter for MockSysextMounter {
         Ok(())
     }
 
-    fn unmount(&self, mount_path: &std::path::Path) -> Result<(), pisasud::state::StateError> {
+    fn unmount(
+        &self,
+        _name: &str,
+        mount_path: &std::path::Path,
+    ) -> Result<(), pisasud::state::StateError> {
         self.unmounted
             .lock()
             .unwrap()
@@ -608,7 +749,8 @@ async fn pisasud_e2e_signed_ota_oci_cosign_and_sysext() {
     let manifest = OtaTargetManifest {
         schema_version: 1,
         target_version: "0.2.0".to_owned(),
-        expires_unix_ms: 0,
+        security_epoch: 1,
+        expires_unix_ms: 1_950_000_000_000,
         rootfs_sha256: sha256_hex_lower(b"slot-b-rootfs"),
         verity_sha256: sha256_hex_lower(b"slot-b-verity"),
         uki_sha256: sha256_hex_lower(b"slot-b-uki"),
@@ -801,7 +943,7 @@ async fn pisasud_e2e_signed_ota_oci_cosign_and_sysext() {
     // 3. Signed immutable EROFS sysext mount -> list -> unmount + unsigned rejection.
     let mut erofs = vec![0x01u8; 4_096];
     erofs[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + 4].copy_from_slice(&EROFS_SUPER_MAGIC_LE);
-    let sysext_img = dir.path().join("gpu-ext.erofs");
+    let sysext_img = dir.path().join("images/gpu-ext.erofs");
     fs::write(&sysext_img, &erofs).unwrap();
     let sysext_verity = "f".repeat(64);
     let img_digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &erofs);
@@ -827,7 +969,7 @@ async fn pisasud_e2e_signed_ota_oci_cosign_and_sysext() {
         .mount_sysext(MountSysextRequest {
             name: "gpu-ext".to_owned(),
             image_path: sysext_img.display().to_string(),
-            expected_verity_root_hash: sysext_verity,
+            expected_verity_root_hash: sysext_verity.clone(),
             signature: sysext_sig.as_ref().to_vec(),
         })
         .await
@@ -838,6 +980,21 @@ async fn pisasud_e2e_signed_ota_oci_cosign_and_sysext() {
     assert!(mounted.verified);
     assert!(mounted.mounted);
     assert_eq!(mounter.mounted.lock().unwrap().len(), 1);
+
+    // Duplicate mount of an already-mounted sysext fails closed.
+    assert_eq!(
+        pisasu
+            .mount_sysext(MountSysextRequest {
+                name: "gpu-ext".to_owned(),
+                image_path: sysext_img.display().to_string(),
+                expected_verity_root_hash: sysext_verity.clone(),
+                signature: sysext_sig.as_ref().to_vec(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
 
     let listed = pisasu
         .list_sysexts(ListSysextsRequest {})

@@ -173,6 +173,16 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     let power_req = dir.path().join("power.request");
 
     // 1. pisasud
+    struct GwMockRecoveryEnroller;
+    impl pisasud::escrow::RecoveryKeyEnroller for GwMockRecoveryEnroller {
+        fn enroll_recovery_key(
+            &self,
+            _recovery_key: &[u8],
+            keyslot: u32,
+        ) -> Result<u32, pisasud::state::StateError> {
+            Ok(keyslot)
+        }
+    }
     let pisasu_uds = dir.path().join("pisasud.sock");
     let pisasu_state = Arc::new(
         PisasuState::open(
@@ -183,7 +193,8 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
             "0.1.0",
             &"1".repeat(64),
         )
-        .unwrap(),
+        .unwrap()
+        .with_recovery_key_enroller(Arc::new(GwMockRecoveryEnroller)),
     );
     let h_pisasu = pisasud::server::serve_uds_with_shutdown(
         UnixListener::bind(&pisasu_uds).unwrap(),

@@ -291,14 +291,56 @@ impl PisasuService for PisasudUpdateService {
         validate_verity_hash(&req.expected_verity_root_hash).map_err(map_state_err)?;
 
         let _ab_guard = self.state.ab_op_lock.lock().await;
-        let inactive_slot = {
+        let (inactive_slot, min_security_epoch) = {
             let guard = self
                 .state
                 .slots
                 .lock()
                 .map_err(|e| Status::internal(e.to_string()))?;
-            opposite_slot(guard.active_slot)
+            (opposite_slot(guard.active_slot), guard.min_security_epoch)
         };
+
+        if !(req.tuf_target.starts_with("file://")
+            || req.tuf_target.starts_with("https://")
+            || req.tuf_target.starts_with("http://"))
+        {
+            return Err(Status::invalid_argument(
+                "tuf_target must be a signed OTA manifest URI (file://, https://, or loopback http://)",
+            ));
+        }
+
+        let anchors_path = self
+            .state
+            .ota_config
+            .trust_anchors_path
+            .as_ref()
+            .ok_or_else(|| {
+                Status::failed_precondition("OTA trust_anchors_path not configured (fail-closed)")
+            })?;
+        let anchors = crate::ota::load_ota_trust_anchors(anchors_path).map_err(map_state_err)?;
+        let raw_manifest = crate::ota::fetch_ota_uri_bytes(
+            &req.tuf_target,
+            self.state.ota_config.allowed_file_root.as_deref(),
+            u64::try_from(crate::ota::MAX_OTA_MANIFEST_BYTES).unwrap_or(262_144),
+            &self.state.http_client,
+        )
+        .await
+        .map_err(map_state_err)?;
+        let signed: crate::ota::SignedOtaManifest = serde_json::from_slice(&raw_manifest)
+            .map_err(|e| Status::invalid_argument(format!("invalid OTA manifest JSON: {e}")))?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let verity = req.expected_verity_root_hash;
+        crate::ota::verify_signed_ota_manifest(
+            &signed,
+            &anchors,
+            &verity,
+            now_ms,
+            min_security_epoch,
+        )
+        .map_err(map_state_err)?;
 
         if req.dry_run {
             return Ok(Response::new(StageUpdateResponse {
@@ -308,51 +350,18 @@ impl PisasuService for PisasudUpdateService {
             }));
         }
 
-        let verity = req.expected_verity_root_hash;
-        let mut version = req.tuf_target.clone();
-        if (req.tuf_target.starts_with("file://")
-            || req.tuf_target.starts_with("https://")
-            || req.tuf_target.starts_with("http://"))
-            && !req.dry_run
-        {
-            let anchors_path = self
-                .state
-                .ota_config
-                .trust_anchors_path
-                .as_ref()
-                .ok_or_else(|| {
-                    Status::failed_precondition(
-                        "OTA trust_anchors_path not configured (fail-closed)",
-                    )
-                })?;
-            let anchors =
-                crate::ota::load_ota_trust_anchors(anchors_path).map_err(map_state_err)?;
-            let raw_manifest = crate::ota::fetch_ota_uri_bytes(
-                &req.tuf_target,
-                self.state.ota_config.allowed_file_root.as_deref(),
-                u64::try_from(crate::ota::MAX_OTA_MANIFEST_BYTES).unwrap_or(262_144),
-                &self.state.http_client,
-            )
-            .await
-            .map_err(map_state_err)?;
-            let signed: crate::ota::SignedOtaManifest = serde_json::from_slice(&raw_manifest)
-                .map_err(|e| Status::invalid_argument(format!("invalid OTA manifest JSON: {e}")))?;
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                .unwrap_or(0);
-            crate::ota::verify_signed_ota_manifest(&signed, &anchors, &verity, now_ms)
-                .map_err(map_state_err)?;
-            crate::ota::stage_ota_bundle_to_slot(
-                inactive_slot,
-                &signed.manifest,
-                &self.state.ota_config,
-                &self.state.http_client,
-            )
-            .await
-            .map_err(map_state_err)?;
-            version = signed.manifest.target_version;
-        }
+        let staging_dir = self.state.state_dir.join("pisasu/ota-staging");
+        crate::ota::stage_ota_bundle_to_slot(
+            inactive_slot,
+            &signed.manifest,
+            &self.state.ota_config,
+            &staging_dir,
+            &self.state.http_client,
+        )
+        .await
+        .map_err(map_state_err)?;
+        let version = signed.manifest.target_version;
+        let security_epoch = signed.manifest.security_epoch;
         let st = Arc::clone(&self.state);
         let outcome = self
             .state
@@ -362,12 +371,12 @@ impl PisasuService for PisasudUpdateService {
                     name: "write_staged_slot_metadata",
                     state: st,
                     mutate: move |slots: &mut SlotState| {
-                        // Always stage onto the non-booted inactive slot and clear any stale pending reboot.
                         let target_idx = slot_index(opposite_slot(slots.active_slot));
                         slots.slots[target_idx].bootable = true;
                         slots.slots[target_idx].os_version.clone_from(&version);
                         slots.slots[target_idx].verity_root_hash.clone_from(&verity);
                         slots.slots[target_idx].boot_attempts_remaining = 3;
+                        slots.slots[target_idx].security_epoch = security_epoch;
                         slots.staged_slot = slots.slots[target_idx].slot;
                         slots.next_boot_slot = None;
                         slots.staged_saga_id = None;
@@ -604,6 +613,9 @@ impl PisasuService for PisasudUpdateService {
                         slots.slots[idx].boot_attempts_remaining = 3;
                         slots.slots[idx].active = true;
                         slots.slots[idx].bootable = true;
+                        slots.min_security_epoch = slots
+                            .min_security_epoch
+                            .max(slots.slots[idx].security_epoch);
                         Ok(())
                     },
                 };
@@ -624,7 +636,8 @@ impl PisasuService for PisasudUpdateService {
         let _ = crate::ota::confirm_slot_uki_healthy(
             &self.state.ota_config.slot_targets.esp_linux_dir,
             active,
-        );
+        )
+        .map_err(map_state_err)?;
 
         Ok(Response::new(ConfirmBootHealthResponse {
             confirmed_slot: active,
