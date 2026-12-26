@@ -56,6 +56,18 @@ pub struct PisasudArgs {
     #[arg(long, default_value = "0600")]
     pub socket_mode: String,
 
+    /// Optional confinement root directory for caller-supplied `sysext` EROFS images.
+    #[arg(long)]
+    pub sysext_root: Option<PathBuf>,
+
+    /// Optional raw LUKS2 state partition device used to enroll recovery keyslot 1.
+    #[arg(long)]
+    pub luks_device: Option<PathBuf>,
+
+    /// Optional existing LUKS2 unlock keyfile used by `cryptsetup luksAddKey` for keyslot 1.
+    #[arg(long)]
+    pub luks_unlock_keyfile: Option<PathBuf>,
+
     /// Optional PEM-encoded Fulcio root CA bundle for keyless Cosign verification.
     #[arg(long)]
     pub fulcio_ca_bundle: Option<PathBuf>,
@@ -195,16 +207,23 @@ pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
 
     let wal_path = args.state_dir.join("tecus/pisasud.jsonl");
     let store = Arc::new(JsonlSagaStore::open(&wal_path).map_err(|e| e.to_string())?);
-    let state = Arc::new(
-        PisasuState::open(
-            &args.state_dir,
-            SagaRunner::new(store),
-            &args.os_version,
-            &verity_root_hash,
-        )
-        .map_err(|e| e.to_string())?
-        .with_cosign_trust(cosign_trust),
-    );
+    let mut pisasu_state = PisasuState::open(
+        &args.state_dir,
+        SagaRunner::new(store),
+        &args.os_version,
+        &verity_root_hash,
+    )
+    .map_err(|e| e.to_string())?
+    .with_cosign_trust(cosign_trust);
+    if let Some(sysext_root) = &args.sysext_root {
+        pisasu_state = pisasu_state.with_sysext_allowed_root(sysext_root);
+    }
+    if let (Some(luks_dev), Some(keyfile)) = (&args.luks_device, &args.luks_unlock_keyfile) {
+        pisasu_state = pisasu_state.with_recovery_key_enroller(Arc::new(
+            crate::escrow::LinuxLuksKeyslotEnroller::new(luks_dev.clone(), keyfile.clone()),
+        ));
+    }
+    let state = Arc::new(pisasu_state);
     match state.recover_incomplete_sagas() {
         Ok(report) => {
             if !report.recovered.is_empty() || !report.failed.is_empty() {
@@ -277,6 +296,9 @@ mod tests {
             allowed_peer_uids: Vec::new(),
             allowed_peer_cgroups: Vec::new(),
             socket_mode: "0600".to_owned(),
+            sysext_root: None,
+            luks_device: None,
+            luks_unlock_keyfile: None,
             fulcio_ca_bundle: None,
             rekor_pubkeys: Vec::new(),
             require_cosign: false,
@@ -296,6 +318,9 @@ mod tests {
             allowed_peer_uids: Vec::new(),
             allowed_peer_cgroups: Vec::new(),
             socket_mode: "0775".to_owned(),
+            sysext_root: None,
+            luks_device: None,
+            luks_unlock_keyfile: None,
             fulcio_ca_bundle: None,
             rekor_pubkeys: Vec::new(),
             require_cosign: false,

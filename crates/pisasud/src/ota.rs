@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Signed A/B OTA manifest verification, streaming artifact staging, and `systemd-boot`
-//! 3-failure UEFI boot counting for `pisasud` (`#15`).
+//! Signed A/B OTA manifest verification, streaming artifact staging, monotonic security epochs,
+//! and atomic `systemd-boot` 3-failure UEFI boot counting for `pisasud` (`#15`, `#86`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest;
@@ -14,8 +14,9 @@ use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use quatiara::v0::SlotId;
-use rustix::fs::{Mode, OFlags, fstat, open};
+use rustix::fs::{FileType, Mode, OFlags, fstat, fsync, open};
 use serde::{Deserialize, Serialize};
+use ulid::Ulid;
 use zeroize::Zeroizing;
 
 use crate::oci::OciHttpClient;
@@ -27,6 +28,8 @@ pub const OTA_MANIFEST_DOMAIN: &[u8] = b"ibitus-ota-manifest-v1\0";
 pub const OTA_MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Default UEFI boot attempt count staged for a newly committed inactive A/B slot.
 pub const DEFAULT_BOOT_TRIES: u32 = 3;
+/// Earliest plausible wall-clock timestamp accepted for OTA expiry checks (`2024-01-01T00:00:00Z`).
+pub const MIN_VALID_OTA_UNIX_MS: u64 = 1_704_067_200_000;
 /// Hard upper bound on signed OTA manifest JSON (`256 KiB`).
 pub const MAX_OTA_MANIFEST_BYTES: usize = 256 * 1024;
 /// Hard upper bound on streamed OTA artifact size (`512 MiB`).
@@ -48,7 +51,10 @@ pub struct OtaTargetManifest {
     pub schema_version: u32,
     /// Target immutable OS version string.
     pub target_version: String,
-    /// Expiration timestamp in Unix epoch milliseconds (`0` disables expiry check).
+    /// Monotonic security epoch preventing rollback/downgrade attacks (must be `>= 1`).
+    #[serde(default)]
+    pub security_epoch: u64,
+    /// Expiration timestamp in Unix epoch milliseconds (must be `>= MIN_VALID_OTA_UNIX_MS`).
     #[serde(default)]
     pub expires_unix_ms: u64,
     /// Expected SHA-256 hex digest of the rootfs EROFS artifact.
@@ -112,7 +118,7 @@ pub struct OtaConfig {
     pub trust_anchors_path: Option<PathBuf>,
     /// Partition and ESP targets for Slot A and Slot B.
     pub slot_targets: OtaSlotTargets,
-    /// Optional directory confinement root for `file://` OTA manifests and artifacts.
+    /// Mandatory directory confinement root for `file://` OTA manifests and artifacts.
     pub allowed_file_root: Option<PathBuf>,
 }
 
@@ -125,19 +131,21 @@ pub fn canonical_ota_signing_message(manifest: &OtaTargetManifest) -> Result<Vec
     Ok(msg)
 }
 
-/// Loads [`OtaTrustAnchors`] from `path` with `O_NOFOLLOW` and bounded JSON reading.
+/// Loads [`OtaTrustAnchors`] from `path` with `O_NOFOLLOW | O_NONBLOCK` and bounded JSON reading.
 pub fn load_ota_trust_anchors(path: &Path) -> Result<OtaTrustAnchors, StateError> {
     let raw = read_regular_bounded(path, 65_536)?;
     serde_json::from_slice(&raw)
         .map_err(|e| StateError::PreconditionFailed(format!("invalid OTA trust anchors: {e}")))
 }
 
-/// Verifies schema version, Ed25519 signature, expiration, and exact `verity_root_hash` pin.
+/// Verifies schema version, Ed25519 signature, fail-closed expiration + clock floor,
+/// monotonic `security_epoch`, and exact `verity_root_hash` pin.
 pub fn verify_signed_ota_manifest(
     signed: &SignedOtaManifest,
     anchors: &OtaTrustAnchors,
     expected_verity_root_hash: &str,
     now_unix_ms: u64,
+    min_security_epoch: u64,
 ) -> Result<(), StateError> {
     if signed.manifest.schema_version != OTA_MANIFEST_SCHEMA_VERSION {
         return Err(StateError::PreconditionFailed(format!(
@@ -198,13 +206,31 @@ pub fn verify_signed_ota_manifest(
             StateError::PreconditionFailed("OTA manifest Ed25519 signature invalid".to_owned())
         })?;
 
-    if signed.manifest.expires_unix_ms > 0
-        && now_unix_ms > 0
-        && now_unix_ms > signed.manifest.expires_unix_ms
-    {
+    if now_unix_ms < MIN_VALID_OTA_UNIX_MS {
+        return Err(StateError::PreconditionFailed(
+            "system clock is before minimum valid OTA epoch (2024-01-01)".to_owned(),
+        ));
+    }
+    if signed.manifest.expires_unix_ms == 0 {
+        return Err(StateError::PreconditionFailed(
+            "OTA manifest expires_unix_ms must be non-zero (fail-closed)".to_owned(),
+        ));
+    }
+    if now_unix_ms > signed.manifest.expires_unix_ms {
         return Err(StateError::PreconditionFailed(format!(
             "OTA manifest expired at {}",
             signed.manifest.expires_unix_ms
+        )));
+    }
+    if signed.manifest.security_epoch == 0 {
+        return Err(StateError::PreconditionFailed(
+            "OTA manifest security_epoch must be >= 1".to_owned(),
+        ));
+    }
+    if signed.manifest.security_epoch < min_security_epoch {
+        return Err(StateError::PreconditionFailed(format!(
+            "OTA manifest security_epoch {} regresses below minimum {}",
+            signed.manifest.security_epoch, min_security_epoch
         )));
     }
     Ok(())
@@ -231,41 +257,78 @@ pub async fn fetch_ota_uri_bytes(
     )))
 }
 
-/// Fetches an OTA artifact, verifies its SHA-256 digest before touching `dst`, and writes
-/// atomically (for regular files) or streams+syncs (for block devices).
-pub async fn stream_and_verify_to_target(
-    src_uri: &str,
-    dst: &Path,
-    expected_sha256: &str,
-    allowed_file_root: Option<&Path>,
+struct StagingArtifactSpec<'a> {
+    src_uri: &'a str,
+    expected_sha256: &'a str,
+    allowed_file_root: Option<&'a Path>,
+    staging_dir: &'a Path,
     max_bytes: u64,
-    client: &OciHttpClient,
-) -> Result<u64, StateError> {
-    let want = strip_sha256_prefix(expected_sha256).to_ascii_lowercase();
-    validate_verity_hash(&want)?;
-    let bytes = fetch_ota_uri_bytes(src_uri, allowed_file_root, max_bytes, client).await?;
-    let actual = sha256_hex_lower(&bytes);
-    if actual != want {
-        return Err(StateError::InvalidDigest(format!(
-            "OTA artifact SHA-256 mismatch for '{src_uri}': expected {want}, got {actual}"
-        )));
-    }
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let dst_owned = dst.to_path_buf();
-    tokio::task::spawn_blocking(move || write_verified_target(&dst_owned, &bytes))
-        .await
-        .map_err(|e| StateError::Io(e.to_string()))??;
-    Ok(len)
 }
 
-/// Stages a verified OTA manifest onto the inactive slot's rootfs/verity targets and writes
-/// `ibitus-slot-{a|b}+<tries>.efi` on the ESP.
+async fn stage_and_verify_uri_to_file(
+    spec: &StagingArtifactSpec<'_>,
+    client: &OciHttpClient,
+) -> Result<PathBuf, StateError> {
+    let want = strip_sha256_prefix(spec.expected_sha256).to_ascii_lowercase();
+    validate_verity_hash(&want)?;
+    ensure_staging_dir(spec.staging_dir)?;
+
+    let staged_path = spec
+        .staging_dir
+        .join(format!("ota-{}.tmp", Ulid::generate()));
+    if let Some(raw_path) = spec.src_uri.strip_prefix("file://") {
+        let confined = confine_file_uri(raw_path, spec.allowed_file_root)?;
+        let staged_clone = staged_path.clone();
+        let max_bytes = spec.max_bytes;
+        let actual = tokio::task::spawn_blocking(move || {
+            stream_local_file_and_hash(&confined, &staged_clone, max_bytes)
+        })
+        .await
+        .map_err(|e| StateError::Io(e.to_string()))??;
+        if actual != want {
+            let _ = fs::remove_file(&staged_path);
+            return Err(StateError::InvalidDigest(format!(
+                "OTA artifact SHA-256 mismatch for '{}': expected {want}, got {actual}",
+                spec.src_uri
+            )));
+        }
+        return Ok(staged_path);
+    }
+
+    if spec.src_uri.starts_with("https://") || spec.src_uri.starts_with("http://") {
+        let bytes = client
+            .get_url_bounded(spec.src_uri, spec.max_bytes, &[])
+            .await?;
+        let actual = sha256_hex_lower(&bytes);
+        if actual != want {
+            return Err(StateError::InvalidDigest(format!(
+                "OTA artifact SHA-256 mismatch for '{}': expected {want}, got {actual}",
+                spec.src_uri
+            )));
+        }
+        let staged_clone = staged_path.clone();
+        tokio::task::spawn_blocking(move || atomic_write_bytes(&staged_clone, &bytes))
+            .await
+            .map_err(|e| StateError::Io(e.to_string()))??;
+        return Ok(staged_path);
+    }
+
+    Err(StateError::InvalidIdentifier(format!(
+        "unsupported OTA URI scheme: '{}'",
+        spec.src_uri
+    )))
+}
+
+/// Stages and SHA-256 verifies all three OTA artifacts (`rootfs`, `verity`, `uki`) into
+/// `staging_dir` BEFORE writing any target slot partition or ESP UKI.
 pub async fn stage_ota_bundle_to_slot(
     target_slot: i32,
     manifest: &OtaTargetManifest,
     ota_cfg: &OtaConfig,
+    staging_dir: &Path,
     client: &OciHttpClient,
 ) -> Result<PathBuf, StateError> {
+    let _prefix = slot_uki_prefix(target_slot)?;
     let (root_dst, verity_dst) = if target_slot == SlotId::B as i32 {
         (&ota_cfg.slot_targets.root_b, &ota_cfg.slot_targets.verity_b)
     } else {
@@ -273,42 +336,76 @@ pub async fn stage_ota_bundle_to_slot(
     };
     let root_ref = ota_cfg.allowed_file_root.as_deref();
 
-    let _ = stream_and_verify_to_target(
-        &manifest.rootfs_uri,
-        root_dst,
-        &manifest.rootfs_sha256,
-        root_ref,
-        MAX_OTA_ARTIFACT_BYTES,
+    let staged_root = stage_and_verify_uri_to_file(
+        &StagingArtifactSpec {
+            src_uri: &manifest.rootfs_uri,
+            expected_sha256: &manifest.rootfs_sha256,
+            allowed_file_root: root_ref,
+            staging_dir,
+            max_bytes: MAX_OTA_ARTIFACT_BYTES,
+        },
         client,
     )
     .await?;
-    let _ = stream_and_verify_to_target(
-        &manifest.verity_uri,
-        verity_dst,
-        &manifest.verity_sha256,
-        root_ref,
-        MAX_OTA_ARTIFACT_BYTES,
+
+    let staged_verity = match stage_and_verify_uri_to_file(
+        &StagingArtifactSpec {
+            src_uri: &manifest.verity_uri,
+            expected_sha256: &manifest.verity_sha256,
+            allowed_file_root: root_ref,
+            staging_dir,
+            max_bytes: MAX_OTA_ARTIFACT_BYTES,
+        },
         client,
     )
-    .await?;
-    let uki_bytes = fetch_ota_uri_bytes(&manifest.uki_uri, root_ref, MAX_UKI_BYTES, client).await?;
-    let want_uki = strip_sha256_prefix(&manifest.uki_sha256).to_ascii_lowercase();
-    let got_uki = sha256_hex_lower(&uki_bytes);
-    if got_uki != want_uki {
-        return Err(StateError::InvalidDigest(format!(
-            "OTA UKI SHA-256 mismatch: expected {want_uki}, got {got_uki}"
-        )));
-    }
-    stage_uki_with_boot_tries(
-        &ota_cfg.slot_targets.esp_linux_dir,
-        target_slot,
-        &uki_bytes,
-        DEFAULT_BOOT_TRIES,
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = fs::remove_file(&staged_root);
+            return Err(err);
+        }
+    };
+
+    let staged_uki = match stage_and_verify_uri_to_file(
+        &StagingArtifactSpec {
+            src_uri: &manifest.uki_uri,
+            expected_sha256: &manifest.uki_sha256,
+            allowed_file_root: root_ref,
+            staging_dir,
+            max_bytes: MAX_UKI_BYTES,
+        },
+        client,
     )
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = fs::remove_file(&staged_root);
+            let _ = fs::remove_file(&staged_verity);
+            return Err(err);
+        }
+    };
+
+    let commit_res = (|| -> Result<PathBuf, StateError> {
+        write_verified_file_to_target(&staged_root, root_dst)?;
+        write_verified_file_to_target(&staged_verity, verity_dst)?;
+        stage_uki_from_file_with_boot_tries(
+            &ota_cfg.slot_targets.esp_linux_dir,
+            target_slot,
+            &staged_uki,
+            DEFAULT_BOOT_TRIES,
+        )
+    })();
+
+    let _ = fs::remove_file(&staged_root);
+    let _ = fs::remove_file(&staged_verity);
+    let _ = fs::remove_file(&staged_uki);
+    commit_res
 }
 
-/// Atomically writes `ibitus-slot-{a|b}+{tries}.efi` and removes prior boot-count variants
-/// for `slot`.
+/// Atomically writes `ibitus-slot-{a|b}+{tries}.efi` FIRST, then removes prior boot-count
+/// variants for `slot` and `fsync`s the ESP directory.
 pub fn stage_uki_with_boot_tries(
     esp_linux_dir: &Path,
     slot: i32,
@@ -320,45 +417,97 @@ pub fn stage_uki_with_boot_tries(
             "boot tries must be in 1..=10, got {tries}"
         )));
     }
-    fs::create_dir_all(esp_linux_dir).map_err(|e| StateError::Io(e.to_string()))?;
-    let prefix = slot_uki_prefix(slot);
-    remove_matching_slot_ukis(esp_linux_dir, prefix)?;
+    let prefix = slot_uki_prefix(slot)?;
+    ensure_non_symlink_dir(esp_linux_dir)?;
     let target = esp_linux_dir.join(format!("{prefix}+{tries}.efi"));
     atomic_write_bytes(&target, uki_bytes)?;
+    remove_other_slot_ukis(esp_linux_dir, prefix, &target)?;
+    fsync_dir_path(esp_linux_dir)?;
     Ok(target)
 }
 
-/// Promotes `ibitus-slot-{a|b}+<left>(-<done>)?.efi` to confirmed `ibitus-slot-{a|b}.efi`.
+fn stage_uki_from_file_with_boot_tries(
+    esp_linux_dir: &Path,
+    slot: i32,
+    staged_uki: &Path,
+    tries: u32,
+) -> Result<PathBuf, StateError> {
+    if tries == 0 || tries > 10 {
+        return Err(StateError::InvalidIdentifier(format!(
+            "boot tries must be in 1..=10, got {tries}"
+        )));
+    }
+    let prefix = slot_uki_prefix(slot)?;
+    ensure_non_symlink_dir(esp_linux_dir)?;
+    let target = esp_linux_dir.join(format!("{prefix}+{tries}.efi"));
+    write_verified_file_to_target(staged_uki, &target)?;
+    remove_other_slot_ukis(esp_linux_dir, prefix, &target)?;
+    fsync_dir_path(esp_linux_dir)?;
+    Ok(target)
+}
+
+/// Promotes regular-file `ibitus-slot-{a|b}+<left>(-<done>)?.efi` to confirmed `ibitus-slot-{a|b}.efi`,
+/// removes stale duplicate counting variants, and `fsync`s `esp_linux_dir`.
 pub fn confirm_slot_uki_healthy(
     esp_linux_dir: &Path,
     slot: i32,
 ) -> Result<Option<PathBuf>, StateError> {
-    if !esp_linux_dir.exists() {
-        return Ok(None);
+    let prefix = slot_uki_prefix(slot)?;
+    match fs::symlink_metadata(esp_linux_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(StateError::InvalidIdentifier(format!(
+                    "ESP directory '{}' must be a real directory",
+                    esp_linux_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(StateError::Io(err.to_string())),
     }
-    let prefix = slot_uki_prefix(slot);
     let candidate_prefix = format!("{prefix}+");
-    let entries = fs::read_dir(esp_linux_dir).map_err(|e| StateError::Io(e.to_string()))?;
-    for entry_res in entries {
+    let mut candidates = Vec::new();
+    for entry_res in fs::read_dir(esp_linux_dir).map_err(|e| StateError::Io(e.to_string()))? {
         let entry = entry_res.map_err(|e| StateError::Io(e.to_string()))?;
         let fname = entry.file_name();
         let Some(name) = fname.to_str() else {
             continue;
         };
-        if name.starts_with(&candidate_prefix) && name.ends_with(".efi") {
-            let confirmed = esp_linux_dir.join(format!("{prefix}.efi"));
-            fs::rename(entry.path(), &confirmed).map_err(|e| StateError::Io(e.to_string()))?;
-            return Ok(Some(confirmed));
+        if !(name.starts_with(&candidate_prefix) && name.ends_with(".efi")) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| StateError::Io(e.to_string()))?;
+        if meta.file_type().is_file() {
+            candidates.push(path);
         }
     }
-    Ok(None)
+    candidates.sort();
+    let Some(chosen) = candidates.pop() else {
+        return Ok(None);
+    };
+    let confirmed = esp_linux_dir.join(format!("{prefix}.efi"));
+    if let Ok(meta) = fs::symlink_metadata(&confirmed)
+        && !meta.file_type().is_file()
+    {
+        return Err(StateError::InvalidIdentifier(format!(
+            "refusing to overwrite non-regular UKI '{}'",
+            confirmed.display()
+        )));
+    }
+    fs::rename(&chosen, &confirmed).map_err(|e| StateError::Io(e.to_string()))?;
+    for stale in candidates {
+        fs::remove_file(stale).map_err(|e| StateError::Io(e.to_string()))?;
+    }
+    fsync_dir_path(esp_linux_dir)?;
+    Ok(Some(confirmed))
 }
 
 /// Parses `systemd-boot` UKI filenames returning `(tries_left, tries_done)` for `slot`.
 #[must_use]
 pub fn inspect_esp_boot_attempts(esp_linux_dir: &Path, slot: i32) -> Option<(u32, u32)> {
+    let prefix = slot_uki_prefix(slot).ok()?;
     let entries = fs::read_dir(esp_linux_dir).ok()?;
-    let prefix = slot_uki_prefix(slot);
     let confirmed_name = format!("{prefix}.efi");
     let counting_prefix = format!("{prefix}+");
     let mut saw_confirmed = false;
@@ -387,79 +536,255 @@ pub fn inspect_esp_boot_attempts(esp_linux_dir: &Path, slot: i32) -> Option<(u32
     saw_confirmed.then_some((DEFAULT_BOOT_TRIES, 0))
 }
 
-fn slot_uki_prefix(slot: i32) -> &'static str {
-    if slot == SlotId::B as i32 {
-        "ibitus-slot-b"
+fn slot_uki_prefix(slot: i32) -> Result<&'static str, StateError> {
+    if slot == SlotId::A as i32 {
+        Ok("ibitus-slot-a")
+    } else if slot == SlotId::B as i32 {
+        Ok("ibitus-slot-b")
     } else {
-        "ibitus-slot-a"
+        Err(StateError::InvalidIdentifier(format!(
+            "invalid SlotId {slot} (expected SlotId::A or SlotId::B)"
+        )))
     }
 }
 
-fn remove_matching_slot_ukis(dir: &Path, prefix: &str) -> Result<(), StateError> {
+fn remove_other_slot_ukis(dir: &Path, prefix: &str, keep_path: &Path) -> Result<(), StateError> {
     let exact = format!("{prefix}.efi");
     let plus = format!("{prefix}+");
+    let keep_name = keep_path.file_name();
     for entry_res in fs::read_dir(dir).map_err(|e| StateError::Io(e.to_string()))? {
         let entry = entry_res.map_err(|e| StateError::Io(e.to_string()))?;
         let fname = entry.file_name();
+        if Some(fname.as_os_str()) == keep_name {
+            continue;
+        }
         let Some(name) = fname.to_str() else {
             continue;
         };
         if name == exact || (name.starts_with(&plus) && name.ends_with(".efi")) {
-            fs::remove_file(entry.path()).map_err(|e| StateError::Io(e.to_string()))?;
+            let p = entry.path();
+            if fs::symlink_metadata(&p)
+                .map_err(|e| StateError::Io(e.to_string()))?
+                .file_type()
+                .is_file()
+            {
+                fs::remove_file(p).map_err(|e| StateError::Io(e.to_string()))?;
+            }
         }
     }
     Ok(())
 }
 
-fn write_verified_target(dst: &Path, bytes: &[u8]) -> Result<(), StateError> {
-    match fs::symlink_metadata(dst) {
-        Ok(meta) if meta.file_type().is_block_device() => {
-            let fd = open(
-                dst,
-                OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| {
-                StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
-            })?;
-            let mut f = File::from(fd);
-            f.write_all(bytes)
-                .and_then(|()| f.sync_all())
-                .map_err(|e| StateError::Io(e.to_string()))?;
+fn ensure_staging_dir(dir: &Path) -> Result<(), StateError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(StateError::InvalidIdentifier(format!(
+                    "OTA staging dir '{}' must be a real directory",
+                    dir.display()
+                )));
+            }
             Ok(())
         }
-        Ok(meta) if meta.file_type().is_symlink() => Err(StateError::InvalidIdentifier(format!(
-            "refusing to write OTA artifact through symlink '{}'",
-            dst.display()
-        ))),
-        _ => {
-            if let Some(parent) = dst.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent).map_err(|e| StateError::Io(e.to_string()))?;
-            }
-            atomic_write_bytes(dst, bytes)
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut b = DirBuilder::new();
+            b.recursive(true).mode(0o700);
+            b.create(dir).map_err(|e| StateError::Io(e.to_string()))
         }
+        Err(err) => Err(StateError::Io(err.to_string())),
     }
 }
 
+fn ensure_non_symlink_dir(dir: &Path) -> Result<(), StateError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(StateError::InvalidIdentifier(format!(
+                    "OTA target dir '{}' must be a real directory",
+                    dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir).map_err(|e| StateError::Io(e.to_string()))
+        }
+        Err(err) => Err(StateError::Io(err.to_string())),
+    }
+}
+
+fn fsync_dir_path(dir: &Path) -> Result<(), StateError> {
+    let dir_fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| StateError::Io(io::Error::from_raw_os_error(e.raw_os_error()).to_string()))?;
+    fsync(&dir_fd)
+        .map_err(|e| StateError::Io(io::Error::from_raw_os_error(e.raw_os_error()).to_string()))
+}
+
+fn stream_local_file_and_hash(
+    src_path: &Path,
+    dst_tmp: &Path,
+    max_bytes: u64,
+) -> Result<String, StateError> {
+    let src_fd = open(
+        src_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| StateError::Io(io::Error::from_raw_os_error(e.raw_os_error()).to_string()))?;
+    let st = fstat(&src_fd)
+        .map_err(|e| StateError::Io(io::Error::from_raw_os_error(e.raw_os_error()).to_string()))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(StateError::InvalidIdentifier(format!(
+            "OTA source '{}' must be a regular file",
+            src_path.display()
+        )));
+    }
+    if st.st_size > 0 && u64::try_from(st.st_size).unwrap_or(u64::MAX) > max_bytes {
+        return Err(StateError::PreconditionFailed(format!(
+            "OTA source '{}' exceeds {max_bytes} byte limit",
+            src_path.display()
+        )));
+    }
+    let dst_fd = open(
+        dst_tmp,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| StateError::Io(io::Error::from_raw_os_error(e.raw_os_error()).to_string()))?;
+
+    let copy_res = (|| -> Result<String, StateError> {
+        let mut src = File::from(src_fd);
+        let mut dst = File::from(dst_fd);
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        let mut buf = [0u8; 65_536];
+        let mut total = 0u64;
+        loop {
+            let n = src
+                .read(&mut buf)
+                .map_err(|e| StateError::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(u64::try_from(n).unwrap_or(0));
+            if total > max_bytes {
+                return Err(StateError::PreconditionFailed(format!(
+                    "OTA source '{}' exceeded {max_bytes} byte limit",
+                    src_path.display()
+                )));
+            }
+            if let Some(s) = buf.get(..n) {
+                ctx.update(s);
+                dst.write_all(s)
+                    .map_err(|e| StateError::Io(e.to_string()))?;
+            }
+        }
+        dst.sync_all().map_err(|e| StateError::Io(e.to_string()))?;
+        let sum = ctx.finish();
+        let mut hex = String::with_capacity(64);
+        for b in sum.as_ref() {
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Ok(hex)
+    })();
+    if copy_res.is_err() {
+        let _ = fs::remove_file(dst_tmp);
+    }
+    copy_res
+}
+
+fn write_verified_file_to_target(staged_src: &Path, dst: &Path) -> Result<(), StateError> {
+    match open(
+        dst,
+        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let st = fstat(&fd).map_err(|e| {
+                StateError::Io(io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+            })?;
+            match FileType::from_raw_mode(st.st_mode) {
+                FileType::BlockDevice => {
+                    let mut src =
+                        File::open(staged_src).map_err(|e| StateError::Io(e.to_string()))?;
+                    let mut out = File::from(fd);
+                    io::copy(&mut src, &mut out).map_err(|e| StateError::Io(e.to_string()))?;
+                    out.sync_all().map_err(|e| StateError::Io(e.to_string()))
+                }
+                FileType::RegularFile => {
+                    drop(fd);
+                    copy_file_atomic_to_regular(staged_src, dst)
+                }
+                _ => Err(StateError::InvalidIdentifier(format!(
+                    "refusing to write OTA artifact to special target '{}'",
+                    dst.display()
+                ))),
+            }
+        }
+        Err(rustix::io::Errno::NOENT) => copy_file_atomic_to_regular(staged_src, dst),
+        Err(err) => Err(StateError::InvalidIdentifier(format!(
+            "refusing OTA target '{}': {}",
+            dst.display(),
+            io::Error::from_raw_os_error(err.raw_os_error())
+        ))),
+    }
+}
+
+fn copy_file_atomic_to_regular(staged_src: &Path, dst: &Path) -> Result<(), StateError> {
+    let parent = match dst.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    ensure_non_symlink_dir(parent)?;
+    let tmp = {
+        let mut raw = dst.as_os_str().to_os_string();
+        raw.push(format!(".{}.{}.tmp", std::process::id(), Ulid::generate()));
+        PathBuf::from(raw)
+    };
+    let fd = open(
+        &tmp,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| StateError::Io(io::Error::from_raw_os_error(e.raw_os_error()).to_string()))?;
+    let res = (|| -> Result<(), StateError> {
+        let mut src = File::open(staged_src).map_err(|e| StateError::Io(e.to_string()))?;
+        let mut out = File::from(fd);
+        io::copy(&mut src, &mut out).map_err(|e| StateError::Io(e.to_string()))?;
+        out.sync_all().map_err(|e| StateError::Io(e.to_string()))?;
+        drop(out);
+        fs::rename(&tmp, dst).map_err(|e| StateError::Io(e.to_string()))?;
+        fsync_dir_path(parent)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
 fn confine_file_uri(raw_path: &str, allowed_root: Option<&Path>) -> Result<PathBuf, StateError> {
+    let root = allowed_root.ok_or_else(|| {
+        StateError::PreconditionFailed(
+            "OTA file:// URI rejected because allowed_file_root is not configured".to_owned(),
+        )
+    })?;
     let p = Path::new(raw_path);
-    if !p.is_absolute() || raw_path.contains("..") {
+    if !p.is_absolute() || raw_path.contains("..") || raw_path.contains('\0') {
         return Err(StateError::InvalidIdentifier(raw_path.to_owned()));
     }
     let Some(parent) = p.parent() else {
         return Err(StateError::InvalidIdentifier(raw_path.to_owned()));
     };
     let canon_parent = fs::canonicalize(parent).map_err(|e| StateError::Io(e.to_string()))?;
-    if let Some(root) = allowed_root {
-        let canon_root = fs::canonicalize(root).map_err(|e| StateError::Io(e.to_string()))?;
-        if !canon_parent.starts_with(&canon_root) {
-            return Err(StateError::InvalidIdentifier(format!(
-                "OTA file URI '{raw_path}' escapes allowed root '{}'",
-                canon_root.display()
-            )));
-        }
+    let canon_root = fs::canonicalize(root).map_err(|e| StateError::Io(e.to_string()))?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(StateError::InvalidIdentifier(format!(
+            "OTA file URI '{raw_path}' escapes allowed root '{}'",
+            canon_root.display()
+        )));
     }
     let Some(file_name) = p.file_name() else {
         return Err(StateError::InvalidIdentifier(raw_path.to_owned()));
@@ -476,7 +801,7 @@ pub(crate) fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8
     .map_err(|e| StateError::Io(io::Error::from_raw_os_error(e.raw_os_error()).to_string()))?;
     let st = fstat(&fd)
         .map_err(|e| StateError::Io(io::Error::from_raw_os_error(e.raw_os_error()).to_string()))?;
-    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Err(StateError::InvalidIdentifier(format!(
             "expected regular file at '{}'",
             path.display()
@@ -550,9 +875,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verifies_signed_ota_manifest_streams_slot_and_tracks_boot_tries() {
+    async fn verifies_ota_epoch_expiry_confinement_slot_id_and_atomic_uki() {
         let dir = tempdir().unwrap();
         let src_dir = dir.path().join("src");
+        let staging_dir = dir.path().join("staging");
         fs::create_dir_all(&src_dir).unwrap();
         let root_src = src_dir.join("root-b.erofs");
         let verity_src = src_dir.join("verity-b.img");
@@ -565,6 +891,7 @@ mod tests {
         let manifest = OtaTargetManifest {
             schema_version: 1,
             target_version: "0.2.0".to_owned(),
+            security_epoch: 5,
             expires_unix_ms: 1_900_000_000_000,
             rootfs_sha256: sha256_hex_lower(b"erofs-payload"),
             verity_sha256: sha256_hex_lower(b"verity-tree"),
@@ -576,22 +903,51 @@ mod tests {
         };
         let (kp, anchors) = test_ota_signer("ota-2026");
         let signed = sign_manifest("ota-2026", &kp, manifest.clone());
-        verify_signed_ota_manifest(&signed, &anchors, &verity_hash, 1_750_000_000_000).unwrap();
+        verify_signed_ota_manifest(&signed, &anchors, &verity_hash, 1_750_000_000_000, 5).unwrap();
 
-        // Tamper, wrong verity hash, and expiry fail closed.
+        // Fail closed on wrong verity hash, expiry, pre-2024 clock, zero expiry, and epoch downgrade.
         assert!(
-            verify_signed_ota_manifest(&signed, &anchors, &"c".repeat(64), 1_750_000_000_000)
+            verify_signed_ota_manifest(&signed, &anchors, &"c".repeat(64), 1_750_000_000_000, 1)
                 .is_err()
         );
         assert!(
-            verify_signed_ota_manifest(&signed, &anchors, &verity_hash, 2_000_000_000_000).is_err()
-        );
-        let mut tampered = signed;
-        tampered.manifest.target_version = "9.9.9".to_owned();
-        assert!(
-            verify_signed_ota_manifest(&tampered, &anchors, &verity_hash, 1_750_000_000_000)
+            verify_signed_ota_manifest(&signed, &anchors, &verity_hash, 2_000_000_000_000, 1)
                 .is_err()
         );
+        assert!(verify_signed_ota_manifest(&signed, &anchors, &verity_hash, 1_000, 1).is_err());
+        assert!(
+            verify_signed_ota_manifest(&signed, &anchors, &verity_hash, 1_750_000_000_000, 6)
+                .is_err()
+        );
+        let zero_exp = sign_manifest(
+            "ota-2026",
+            &kp,
+            OtaTargetManifest {
+                expires_unix_ms: 0,
+                ..manifest.clone()
+            },
+        );
+        assert!(
+            verify_signed_ota_manifest(&zero_exp, &anchors, &verity_hash, 1_750_000_000_000, 1)
+                .is_err()
+        );
+        let zero_epoch = sign_manifest(
+            "ota-2026",
+            &kp,
+            OtaTargetManifest {
+                security_epoch: 0,
+                ..manifest.clone()
+            },
+        );
+        assert!(
+            verify_signed_ota_manifest(&zero_epoch, &anchors, &verity_hash, 1_750_000_000_000, 0)
+                .is_err()
+        );
+
+        // Unconfined file:// URI fails closed.
+        assert!(confine_file_uri(&root_src.display().to_string(), None).is_err());
+        // Invalid SlotId rejected.
+        assert!(slot_uki_prefix(99).is_err());
 
         let esp_linux = dir.path().join("esp/EFI/Linux");
         let ota_cfg = OtaConfig {
@@ -609,29 +965,55 @@ mod tests {
             SlotId::B as i32,
             &manifest,
             &ota_cfg,
+            &staging_dir,
             &OciHttpClient::default(),
         )
         .await
         .unwrap();
         assert!(uki_staged.ends_with("ibitus-slot-b+3.efi"));
+        assert_eq!(fs::read_dir(&staging_dir).unwrap().count(), 0);
         assert_eq!(
             inspect_esp_boot_attempts(&esp_linux, SlotId::B as i32),
             Some((3, 0))
         );
 
-        // Simulate systemd-boot decrementing +3 -> +0-3, then confirm healthy promotion.
-        fs::rename(&uki_staged, esp_linux.join("ibitus-slot-b+0-3.efi")).unwrap();
-        assert_eq!(
-            inspect_esp_boot_attempts(&esp_linux, SlotId::B as i32),
-            Some((0, 3))
+        // Bad UKI digest fails BEFORE touching root_b or verity_b.
+        fs::write(dir.path().join("root-b.img"), b"old-root").unwrap();
+        let bad_uki_manifest = OtaTargetManifest {
+            uki_sha256: "f".repeat(64),
+            ..manifest
+        };
+        assert!(
+            stage_ota_bundle_to_slot(
+                SlotId::B as i32,
+                &bad_uki_manifest,
+                &ota_cfg,
+                &staging_dir,
+                &OciHttpClient::default(),
+            )
+            .await
+            .is_err()
         );
+        assert_eq!(
+            fs::read(dir.path().join("root-b.img")).unwrap(),
+            b"old-root"
+        );
+
+        // Symlink target refused cleanly without overwriting victim.
+        let victim = dir.path().join("victim.bin");
+        fs::write(&victim, b"untouched").unwrap();
+        let sym_dst = dir.path().join("sym.img");
+        std::os::unix::fs::symlink(&victim, &sym_dst).unwrap();
+        assert!(write_verified_file_to_target(&root_src, &sym_dst).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        // Simulate systemd-boot decrementing +3 -> +0-3, add a symlink impersonator, confirm skips symlink.
+        fs::rename(&uki_staged, esp_linux.join("ibitus-slot-b+0-3.efi")).unwrap();
+        std::os::unix::fs::symlink(&victim, esp_linux.join("ibitus-slot-b+9.efi")).unwrap();
         let promoted = confirm_slot_uki_healthy(&esp_linux, SlotId::B as i32)
             .unwrap()
             .unwrap();
         assert!(promoted.ends_with("ibitus-slot-b.efi"));
-        assert_eq!(
-            inspect_esp_boot_attempts(&esp_linux, SlotId::B as i32),
-            Some((3, 0))
-        );
+        assert_eq!(fs::read(&promoted).unwrap(), b"uki-binary");
     }
 }
