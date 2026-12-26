@@ -846,10 +846,16 @@ impl StorageService for PisasudStorageService {
         let req = request.into_inner();
         let entry = if crate::oci::looks_like_remote_registry(&req.image_ref) {
             let oci_ref = crate::oci::parse_oci_reference(&req.image_ref).map_err(map_state_err)?;
+            let effective_policy = crate::oci::resolve_effective_cosign_policy(
+                self.state.cosign_trust.min_policy.as_ref(),
+                req.cosign_policy.as_ref(),
+            )
+            .map_err(map_state_err)?;
             let pulled = crate::oci::pull_oci_distribution_v2(
                 &oci_ref,
                 &req.expected_digest_sha256,
-                req.cosign_policy.as_ref(),
+                effective_policy.as_ref(),
+                &self.state.cosign_trust,
                 &self.state.state_dir.join("images/blobs"),
                 &self.state.http_client,
             )

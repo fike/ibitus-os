@@ -67,6 +67,34 @@ pub struct PisasudArgs {
     /// Optional existing LUKS2 unlock keyfile used by `cryptsetup luksAddKey` for keyslot 1.
     #[arg(long)]
     pub luks_unlock_keyfile: Option<PathBuf>,
+
+    /// Optional PEM-encoded Fulcio root CA bundle for keyless Cosign verification.
+    #[arg(long)]
+    pub fulcio_ca_bundle: Option<PathBuf>,
+
+    /// Optional PEM-encoded Rekor transparency log SPKI public key(s) (repeatable).
+    #[arg(long = "rekor-pubkey")]
+    pub rekor_pubkeys: Vec<PathBuf>,
+
+    /// Require Cosign signature verification on all pulled images.
+    #[arg(long, default_value_t = false)]
+    pub require_cosign: bool,
+
+    /// Optional PEM-encoded pinned static Cosign SPKI public key for minimum policy enforcement.
+    #[arg(long)]
+    pub cosign_pubkey: Option<PathBuf>,
+
+    /// Optional pinned Fulcio certificate identity pattern for minimum Cosign policy.
+    #[arg(long, default_value = "")]
+    pub cosign_identity_regexp: String,
+
+    /// Optional pinned Fulcio OIDC issuer URL for minimum Cosign policy.
+    #[arg(long, default_value = "")]
+    pub cosign_oidc_issuer: String,
+
+    /// Require Rekor transparency log verification in the daemon minimum Cosign policy.
+    #[arg(long, default_value_t = false)]
+    pub cosign_require_rekor: bool,
 }
 
 /// Handle controlling a background `pisasud` UDS server.
@@ -153,6 +181,30 @@ pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
     let verity_root_hash =
         resolve_verity_root_hash(&args.verity_root_hash, Path::new("/proc/cmdline"));
 
+    let mut cosign_trust = crate::oci::CosignTrustConfig::default();
+    if let Some(ca_path) = &args.fulcio_ca_bundle {
+        cosign_trust.fulcio_ca_pem =
+            crate::ota::read_regular_bounded(ca_path, 256 * 1024).map_err(|e| e.to_string())?;
+    }
+    for rk_path in &args.rekor_pubkeys {
+        cosign_trust
+            .rekor_pubkeys_pem
+            .push(crate::ota::read_regular_bounded(rk_path, 64 * 1024).map_err(|e| e.to_string())?);
+    }
+    if args.require_cosign {
+        let trusted_public_key_pem = match &args.cosign_pubkey {
+            Some(p) => crate::ota::read_regular_bounded(p, 64 * 1024).map_err(|e| e.to_string())?,
+            None => Vec::new(),
+        };
+        cosign_trust.min_policy = Some(quatiara::v0::CosignVerificationPolicy {
+            required: true,
+            certificate_identity_regexp: args.cosign_identity_regexp.clone(),
+            certificate_oidc_issuer: args.cosign_oidc_issuer.clone(),
+            trusted_public_key_pem,
+            require_rekor_tlog: args.cosign_require_rekor,
+        });
+    }
+
     let wal_path = args.state_dir.join("tecus/pisasud.jsonl");
     let store = Arc::new(JsonlSagaStore::open(&wal_path).map_err(|e| e.to_string())?);
     let mut pisasu_state = PisasuState::open(
@@ -161,7 +213,8 @@ pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
         &args.os_version,
         &verity_root_hash,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?
+    .with_cosign_trust(cosign_trust);
     if let Some(sysext_root) = &args.sysext_root {
         pisasu_state = pisasu_state.with_sysext_allowed_root(sysext_root);
     }
@@ -246,6 +299,13 @@ mod tests {
             sysext_root: None,
             luks_device: None,
             luks_unlock_keyfile: None,
+            fulcio_ca_bundle: None,
+            rekor_pubkeys: Vec::new(),
+            require_cosign: false,
+            cosign_pubkey: None,
+            cosign_identity_regexp: String::new(),
+            cosign_oidc_issuer: String::new(),
+            cosign_require_rekor: false,
         };
         let err = run_cli(bad).await.unwrap_err();
         assert!(err.contains("--uds"));
@@ -261,6 +321,13 @@ mod tests {
             sysext_root: None,
             luks_device: None,
             luks_unlock_keyfile: None,
+            fulcio_ca_bundle: None,
+            rekor_pubkeys: Vec::new(),
+            require_cosign: false,
+            cosign_pubkey: None,
+            cosign_identity_regexp: String::new(),
+            cosign_oidc_issuer: String::new(),
+            cosign_require_rekor: false,
         };
         assert!(run_cli(bad_mode).await.is_err());
 

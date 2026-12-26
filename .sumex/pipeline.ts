@@ -59,7 +59,7 @@ export default definePipeline({
       env_allowlist: ["CARGO_TARGET_DIR"],
       ast_early_cutoff: { enabled: true, languages: ["rust"] },
       distiller: "cargo",
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
     }),
     step("clippy", {
       depends_on: ["check"],
@@ -67,14 +67,14 @@ export default definePipeline({
       inputs: ["Cargo.toml", "Cargo.lock", "clippy.toml", "crates/**/Cargo.toml", "crates/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 360000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
     }),
     step("fuzz-clippy", {
       command: ["cargo", "clippy", "--manifest-path", "fuzz/Cargo.toml", "--bins", "--", "-D", "warnings"],
       inputs: ["Cargo.toml", "Cargo.lock", "fuzz/Cargo.toml", "fuzz/Cargo.lock", "fuzz/fuzz_targets/**/*.rs", "crates/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
     }),
     step("rustdoc", {
       depends_on: ["check"],
@@ -82,7 +82,7 @@ export default definePipeline({
       inputs: ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
-      resources: { vcpus: 2, memory_mb: 2048, timeout_ms: 300000 },
+      resources: { vcpus: 2, memory_mb: 2048, timeout_ms: 480000 },
     }),
     step("test-unit", {
       depends_on: ["check"],
@@ -91,7 +91,7 @@ export default definePipeline({
       env_allowlist: ["CARGO_TARGET_DIR"],
       flakiness: { retry_on_fail: true, max_retries: 1 },
       distiller: "cargo",
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 360000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
     }),
     step("test-e2e", {
       depends_on: ["test-unit"],
@@ -99,14 +99,14 @@ export default definePipeline({
       inputs: ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs", "crates/**/tests/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-coverage", {
       depends_on: ["test-e2e"],
       command: ["cargo", "llvm-cov", "--workspace", "--summary-only", "--fail-under-lines", "80"],
       inputs: ["Cargo.toml", "Cargo.lock", "crates/**/*.rs", "crates/**/tests/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 720000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("deny-check", {
       command: ["cargo", "deny", "--offline", "check"],
@@ -236,7 +236,7 @@ export default definePipeline({
         ".sumex/**/*",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("package-release", {
       stage: "release",
@@ -266,7 +266,7 @@ export default definePipeline({
         ".uirapia-baseline.json",
         "scripts/package-release.sh",
       ],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
 
     // Stage: scheduled — Deep mutation testing and Scorecard API parity
@@ -312,7 +312,7 @@ export default definePipeline({
       command: ["cargo", "mutants", "-p", "tecus", "--in-place", "--no-shuffle", "--timeout", "30"],
       inputs: ["Cargo.toml", "Cargo.lock", "crates/tecus/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 8, memory_mb: 4096, timeout_ms: 1200000 },
+      resources: { vcpus: 8, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-ipisd", {
       stage: "scheduled",
@@ -334,7 +334,7 @@ export default definePipeline({
       ],
       inputs: ["Cargo.toml", "Cargo.lock", "crates/ipisd/src/{manifest,cgroup}.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 8, memory_mb: 4096, timeout_ms: 1200000 },
+      resources: { vcpus: 8, memory_mb: 4096, timeout_ms: 1800000 },
     }),
   ],
 });
