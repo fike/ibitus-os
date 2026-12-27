@@ -12,9 +12,9 @@ pub const MAX_USTAR_NAME_BYTES: usize = 99;
 /// Maximum total support bundle archive size in memory (`32 MiB`).
 pub const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum continuation lines consumed after an unclosed `BEGIN ... PRIVATE KEY` marker.
-const MAX_UNCLOSED_PEM_LINES: usize = 80;
+const MAX_UNCLOSED_PEM_LINES: usize = 256;
 /// Maximum identifier length inspected for secret key matching.
-const MAX_KEY_NAME_BYTES: usize = 64;
+const MAX_KEY_NAME_BYTES: usize = 256;
 
 const DIRECT_SECRET_TOKENS: &[&str] = &[
     "password",
@@ -183,6 +183,28 @@ pub fn sanitize_text(input: &str) -> String {
     out
 }
 
+/// Redacts secrets from a single-line field (e.g. `audit.detail`, `svid.renewal_error`) and
+/// flattens embedded CR/LF newlines into spaces.
+#[must_use]
+pub(crate) fn sanitize_single_line(raw: &str) -> String {
+    sanitize_text(raw)
+        .trim_end_matches('\n')
+        .replace(['\r', '\n'], " ")
+}
+
+/// Truncates `s` to at most `max_bytes` bytes on a valid UTF-8 character boundary.
+#[must_use]
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    s[..end].to_owned()
+}
+
 /// Computes lowercase hex SHA-256 prefix (16 hex chars) of `bytes` to derive a `bundle_id`.
 #[must_use]
 pub fn sha256_prefix(bytes: &[u8]) -> String {
@@ -206,28 +228,69 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-fn strip_kmsg_prefix(line: &str) -> &str {
-    let Some(rest) = line.strip_prefix('[') else {
-        return line;
-    };
-    let Some((sev, after_sev)) = rest.split_once(']') else {
-        return line;
-    };
-    if sev.is_empty() || !sev.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return line;
+fn strip_single_log_prefix(line: &str) -> Option<&str> {
+    // 1. Formatted maiand prefix: `[alpha] spaces digits: `
+    if let Some(rest) = line.strip_prefix('[')
+        && let Some((inside, after_bracket)) = rest.split_once(']')
+    {
+        if !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let after_space = after_bracket.trim_start_matches(' ');
+            if let Some((ts, body)) = after_space.split_once(':')
+                && !ts.is_empty()
+                && ts.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Some(body.trim_start_matches(' '));
+            }
+        }
+        // 2. Linux dmesg / pstore timestamp prefix: `[   12.345678] `
+        let trimmed_ts = inside.trim();
+        if !trimmed_ts.is_empty() {
+            let valid_ts = match trimmed_ts.split_once('.') {
+                Some((secs, frac)) => {
+                    !secs.is_empty()
+                        && !frac.is_empty()
+                        && secs.bytes().all(|b| b.is_ascii_digit())
+                        && frac.bytes().all(|b| b.is_ascii_digit())
+                }
+                None => trimmed_ts.bytes().all(|b| b.is_ascii_digit()),
+            };
+            if valid_ts {
+                return Some(after_bracket.trim_start_matches(' '));
+            }
+        }
     }
-    let after_space = after_sev.trim_start_matches(' ');
-    let Some((ts, body)) = after_space.split_once(':') else {
-        return line;
-    };
-    if ts.is_empty() || !ts.bytes().all(|b| b.is_ascii_digit()) {
-        return line;
+
+    // 3. Raw `/dev/kmsg` record header: `prio,seq,usec,...;`
+    if let Some((header, body)) = line.split_once(';')
+        && !header.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        let mut cols = header.split(',');
+        let c0 = cols.next();
+        let c1 = cols.next();
+        let c2 = cols.next();
+        if c0.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            && c1.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            && c2.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Some(body.trim_start_matches(' '));
+        }
     }
-    body.trim_start_matches(' ')
+
+    None
+}
+
+fn strip_log_prefix(mut line: &str) -> &str {
+    for _ in 0..3 {
+        let Some(next) = strip_single_log_prefix(line) else {
+            break;
+        };
+        line = next;
+    }
+    line
 }
 
 fn looks_like_pem_continuation(line: &str) -> bool {
-    let stripped = strip_kmsg_prefix(line).trim();
+    let stripped = strip_log_prefix(line).trim();
     if stripped.is_empty() {
         return true;
     }
@@ -265,6 +328,78 @@ fn find_closing_quote(rest_after_open: &str, quote: char) -> Option<usize> {
         }
     }
     None
+}
+
+fn find_closing_escaped_quote(rest_after_open: &str) -> Option<usize> {
+    let bytes = rest_after_open.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes.get(i..i.saturating_add(4)) == Some(b"\\\\\\\"") {
+            i = i.saturating_add(4);
+            continue;
+        }
+        if bytes.get(i..i.saturating_add(3)) == Some(b"\\\\\"") {
+            i = i.saturating_add(3);
+            continue;
+        }
+        if bytes.get(i..i.saturating_add(2)) == Some(b"\\\\") {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if bytes.get(i..i.saturating_add(2)) == Some(b"\\\"") {
+            return Some(2usize.saturating_add(i).saturating_add(2));
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+fn find_balanced_escaped_json_container(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if in_str {
+            if bytes.get(i..i.saturating_add(4)) == Some(b"\\\\\\\"") {
+                i = i.saturating_add(4);
+                continue;
+            }
+            if bytes.get(i..i.saturating_add(3)) == Some(b"\\\\\"") {
+                i = i.saturating_add(3);
+                continue;
+            }
+            if bytes.get(i..i.saturating_add(2)) == Some(b"\\\\") {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if bytes.get(i..i.saturating_add(2)) == Some(b"\\\"") {
+                in_str = false;
+                i = i.saturating_add(2);
+                continue;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        if bytes.get(i..i.saturating_add(2)) == Some(b"\\\"") {
+            in_str = true;
+            i = i.saturating_add(2);
+            continue;
+        }
+        match bytes[i] {
+            b'{' | b'[' => depth = depth.saturating_add(1),
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+        i = i.saturating_add(1);
+    }
+    rest.len()
 }
 
 fn find_balanced_json_container(rest: &str) -> usize {
@@ -470,28 +605,65 @@ fn is_key_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-fn is_secret_key_name(key_lower: &str) -> bool {
-    if key_lower.is_empty() || key_lower.len() > MAX_KEY_NAME_BYTES {
+fn is_secret_key_name(key_raw: &str) -> bool {
+    if key_raw.is_empty() || key_raw.len() > MAX_KEY_NAME_BYTES {
         return false;
     }
-    let mut last_token = "";
+    let mut last_token = String::new();
     let mut has_key_qualifier = false;
-    for tok in key_lower.split(['_', '-']).filter(|t| !t.is_empty()) {
-        if DIRECT_SECRET_TOKENS.contains(&tok) {
+    let mut has_key_token = false;
+
+    for chunk in key_raw.split(['_', '-']).filter(|t| !t.is_empty()) {
+        let cb = chunk.as_bytes();
+        let mut start = 0usize;
+        for i in 1..cb.len() {
+            let prev = cb[i.saturating_sub(1)];
+            let cur = cb[i];
+            let next = cb.get(i.saturating_add(1)).copied();
+            let boundary = cur.is_ascii_uppercase()
+                && ((prev.is_ascii_lowercase() || prev.is_ascii_digit())
+                    || (prev.is_ascii_uppercase() && next.is_some_and(|n| n.is_ascii_lowercase())));
+            if boundary {
+                let tok = chunk[start..i].to_ascii_lowercase();
+                if DIRECT_SECRET_TOKENS.contains(&tok.as_str()) {
+                    return true;
+                }
+                if KEY_QUALIFIER_TOKENS.contains(&tok.as_str()) {
+                    has_key_qualifier = true;
+                }
+                if tok == "key" {
+                    has_key_token = true;
+                }
+                start = i;
+            }
+        }
+        let tok = chunk[start..].to_ascii_lowercase();
+        if DIRECT_SECRET_TOKENS.contains(&tok.as_str()) {
             return true;
         }
-        if KEY_QUALIFIER_TOKENS.contains(&tok) {
+        if KEY_QUALIFIER_TOKENS.contains(&tok.as_str()) {
             has_key_qualifier = true;
+        }
+        if tok == "key" {
+            has_key_token = true;
         }
         last_token = tok;
     }
-    last_token == "key" && has_key_qualifier
+
+    has_key_qualifier
+        && (last_token == "key"
+            || (has_key_token
+                && matches!(
+                    last_token.as_str(),
+                    "pem" | "b64" | "hex" | "bytes" | "val" | "value"
+                )))
 }
 
 fn is_entirely_redacted(val: &str) -> bool {
     let inner = val
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
+        .strip_prefix("\\\"")
+        .and_then(|s| s.strip_suffix("\\\""))
+        .or_else(|| val.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
         .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
         .unwrap_or(val);
     matches!(
@@ -516,11 +688,48 @@ fn kv_value_end(rest: &str) -> Option<(usize, bool)> {
         let span = find_balanced_json_container(rest);
         (span > 0).then_some((span, true))
     } else {
-        let len = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | '}' | ']' | '"'))
-            .unwrap_or(rest.len());
-        (len > 0).then_some((len, false))
+        let mut end = rest.len();
+        for (idx, ch) in rest.char_indices() {
+            if ch.is_whitespace() || matches!(ch, '&' | ',' | ';' | '}' | ']') {
+                end = idx;
+                break;
+            }
+            if ch == '"' {
+                let next = rest.as_bytes().get(idx.saturating_add(1)).copied();
+                let is_delim = next.is_none()
+                    || next.is_some_and(|b| {
+                        b.is_ascii_whitespace()
+                            || matches!(b, b'&' | b',' | b';' | b'}' | b']' | b')')
+                    });
+                if is_delim {
+                    end = idx;
+                    break;
+                }
+            }
+        }
+        (end > 0).then_some((end, false))
     }
+}
+
+fn auth_value_end(rest: &str, inside_double_quote: bool) -> usize {
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && inside_double_quote {
+            escaped = true;
+            continue;
+        }
+        if matches!(ch, '\r' | '\n' | '}' | ']') {
+            return idx;
+        }
+        if inside_double_quote && ch == '"' {
+            return idx;
+        }
+    }
+    rest.len()
 }
 
 fn redact_key_value_secrets(line: &str) -> String {
@@ -531,6 +740,61 @@ fn redact_key_value_secrets(line: &str) -> String {
     let mut pos = 0usize;
 
     while pos < bytes.len() {
+        // Escaped JSON form: \"<ident>\" \s* : \s* <val>
+        if bytes.get(pos..pos.saturating_add(2)) == Some(b"\\\"") {
+            let key_start = pos.saturating_add(2);
+            let mut key_end = key_start;
+            while bytes.get(key_end).copied().is_some_and(is_key_byte) {
+                key_end = key_end.saturating_add(1);
+            }
+            if key_end > key_start
+                && bytes.get(key_end..key_end.saturating_add(2)) == Some(b"\\\"")
+                && is_secret_key_name(&line[key_start..key_end])
+            {
+                let mut cur = key_end.saturating_add(2);
+                while matches!(bytes.get(cur), Some(b' ' | b'\t')) {
+                    cur = cur.saturating_add(1);
+                }
+                if bytes.get(cur) == Some(&b':') {
+                    cur = cur.saturating_add(1);
+                    while matches!(bytes.get(cur), Some(b' ' | b'\t')) {
+                        cur = cur.saturating_add(1);
+                    }
+                    let rest = &line[cur..];
+                    let span = if let Some(after_open) = rest.strip_prefix("\\\"") {
+                        Some(find_closing_escaped_quote(after_open).unwrap_or(rest.len()))
+                    } else if matches!(rest.chars().next(), Some('{' | '[')) {
+                        Some(find_balanced_escaped_json_container(rest))
+                    } else {
+                        let mut end = rest.len();
+                        let rb = rest.as_bytes();
+                        let mut i = 0usize;
+                        while i < rb.len() {
+                            if rb.get(i..i.saturating_add(2)) == Some(b"\\\"")
+                                || rb[i].is_ascii_whitespace()
+                                || matches!(rb[i], b',' | b'}' | b']' | b'"')
+                            {
+                                end = i;
+                                break;
+                            }
+                            i = i.saturating_add(1);
+                        }
+                        (end > 0).then_some(end)
+                    };
+                    if let Some(len) = span {
+                        let val_end = cur.saturating_add(len);
+                        if !is_entirely_redacted(&line[cur..val_end]) {
+                            out.push_str(&line[emitted..cur]);
+                            out.push_str("\\\"[REDACTED]\\\"");
+                            emitted = val_end;
+                        }
+                        pos = val_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
         // JSON form: "<ident>" \s* : \s* <val>
         if bytes[pos] == b'"' {
             let key_start = pos.saturating_add(1);
@@ -540,7 +804,7 @@ fn redact_key_value_secrets(line: &str) -> String {
             }
             if key_end > key_start
                 && bytes.get(key_end) == Some(&b'"')
-                && is_secret_key_name(&lower[key_start..key_end])
+                && is_secret_key_name(&line[key_start..key_end])
             {
                 let mut cur = key_end.saturating_add(1);
                 while matches!(bytes.get(cur), Some(b' ' | b'\t')) {
@@ -585,11 +849,11 @@ fn redact_key_value_secrets(line: &str) -> String {
             while bytes.get(key_end).copied().is_some_and(is_key_byte) {
                 key_end = key_end.saturating_add(1);
             }
-            let key_lower = &lower[pos..key_end];
-            if !is_secret_key_name(key_lower) {
+            if !is_secret_key_name(&line[pos..key_end]) {
                 pos = key_end;
                 continue;
             }
+            let key_lower = &lower[pos..key_end];
 
             let mut cur = key_end;
             while matches!(bytes.get(cur), Some(b' ' | b'\t')) {
@@ -634,6 +898,7 @@ fn redact_key_value_secrets(line: &str) -> String {
                             pos = cur.saturating_add(6);
                             continue;
                         }
+                        let inside_double_quote = pos > 0 && bytes[pos.saturating_sub(1)] == b'"';
                         let rest = &line[cur..];
                         let scheme_len = rest
                             .bytes()
@@ -646,7 +911,14 @@ fn redact_key_value_secrets(line: &str) -> String {
                             .count();
                         if scheme_len > 0 && ws_len > 0 {
                             let cred_start = after_scheme.saturating_add(ws_len);
-                            if let Some((len, quoted)) = kv_value_end(&line[cred_start..]) {
+                            let cred_rest = &line[cred_start..];
+                            let (len, quoted) =
+                                if cred_rest.starts_with('"') || cred_rest.starts_with('\'') {
+                                    kv_value_end(cred_rest).unwrap_or((cred_rest.len(), true))
+                                } else {
+                                    (auth_value_end(cred_rest, inside_double_quote), false)
+                                };
+                            if len > 0 {
                                 let cred_end = cred_start.saturating_add(len);
                                 if !is_entirely_redacted(&line[cred_start..cred_end]) {
                                     let rep = if quoted {
@@ -662,7 +934,12 @@ fn redact_key_value_secrets(line: &str) -> String {
                                 continue;
                             }
                         }
-                        if let Some((len, quoted)) = kv_value_end(rest) {
+                        let (len, quoted) = if rest.starts_with('"') || rest.starts_with('\'') {
+                            kv_value_end(rest).unwrap_or((rest.len(), true))
+                        } else {
+                            (auth_value_end(rest, inside_double_quote), false)
+                        };
+                        if len > 0 {
                             let val_end = cur.saturating_add(len);
                             if !is_entirely_redacted(&line[cur..val_end]) {
                                 let rep = if quoted {
@@ -920,5 +1197,83 @@ jwt= eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJhIn0.sigbytes\n";
             elapsed < Duration::from_secs(2),
             "sanitize_text took {elapsed:?} on 256 KiB input"
         );
+    }
+
+    #[test]
+    fn closes_dmesg_kmsg_pem_escaped_json_camelcase_long_keys_multitoken_auth_and_quotes() {
+        // 1. dmesg/pstore timestamps + raw /dev/kmsg headers across a 120-line PEM block (>80 lines).
+        let pem_begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let pem_end = concat!("-----END ", "PRIVATE KEY-----");
+        let mut dmesg_pem = format!("[   12.345678] {pem_begin}\n");
+        for i in 0..60 {
+            dmesg_pem.push_str(&format!("[   12.{i:06}] MIIEvA{i:04}abcd\n"));
+        }
+        for i in 60..120 {
+            dmesg_pem.push_str(&format!("3,{i},123456,-;MIIEvA{i:04}efgh\n"));
+        }
+        dmesg_pem.push_str(&format!("[   13.000001] {pem_end}\n"));
+        dmesg_pem.push_str("[   13.000002] kernel recovered cleanly\n");
+        let dmesg_clean = sanitize_text(&dmesg_pem);
+        assert!(dmesg_clean.contains("[REDACTED-PEM-PRIVATE-KEY]"));
+        assert!(!dmesg_clean.contains("MIIEvA"));
+        assert!(dmesg_clean.contains("kernel recovered cleanly"));
+
+        // Unclosed PEM exceeding new 256-line cap stops redacting afterward.
+        let mut over_cap = format!("{pem_begin}\n");
+        for i in 0..270 {
+            over_cap.push_str(&format!("L{i:04}AAAA\n"));
+        }
+        over_cap.push_str("tail-line-after-256-cap\n");
+        let over_clean = sanitize_text(&over_cap);
+        assert!(!over_clean.contains("L0000AAAA"));
+        assert!(over_clean.contains("tail-line-after-256-cap"));
+
+        // 2. Escaped JSON, camelCase, >64B key names, multi-token Authorization, and unquoted embedded quotes.
+        let long_key = format!(
+            "IBITUS_{}_PRIMARY_DATABASE_CONNECTION_PASSWORD",
+            "X".repeat(60)
+        );
+        assert!(long_key.len() > 64);
+        let complex = format!(
+            concat!(
+                "{{\\\"password\\\":\\\"s3cr3t\\\",\\\"dbApiKey\\\":\\\"k1\\\",\\\"nested\\\":{{\\\"a\\\":1}},\\\"ok\\\":true}}\n",
+                "dbPassword=camel_pw myApiKey=camel_api privateKeyPem=camel_pem xApiKey=camel_x\n",
+                "{long_key}=long_secret_val\n",
+                "Authorization: Digest username=\"alice\", nonce=\"n1\", response=\"deadbeef\"\n",
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIA123/2026/us/s3, Signature=cafebabe\n",
+                "\"Authorization: Digest username=\\\"bob\\\", response=\\\"feedface\\\"\"\n",
+                "password=foo\"bar ok=1\n",
+                "\"cfg password=hunter2\"\n",
+            ),
+            long_key = long_key
+        );
+        let cleaned = sanitize_text(&complex);
+        for leaked in [
+            "s3cr3t",
+            "k1",
+            "camel_pw",
+            "camel_api",
+            "camel_pem",
+            "camel_x",
+            "long_secret_val",
+            "deadbeef",
+            "cafebabe",
+            "feedface",
+            "foo\"bar",
+            "hunter2",
+        ] {
+            assert!(!cleaned.contains(leaked), "leaked {leaked}: {cleaned}");
+        }
+        assert!(cleaned.contains("\\\"ok\\\":true"));
+        assert!(cleaned.contains("Authorization: Digest [REDACTED]"));
+        assert!(cleaned.contains("Authorization: AWS4-HMAC-SHA256 [REDACTED]"));
+        assert!(cleaned.contains("password=[REDACTED] ok=1"));
+        assert!(cleaned.contains("\"cfg password=[REDACTED]\""));
+        assert_eq!(
+            sanitize_single_line("password=abc\nline2"),
+            "password=[REDACTED] line2"
+        );
+        assert_eq!(truncate_utf8("abé", 3), "ab");
+        assert_eq!(truncate_utf8("abé", 4), "abé");
     }
 }

@@ -338,6 +338,7 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
         }),
     );
 
+    let gw_state_ref = Arc::clone(&gw_state);
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let h_gw = serve_tcp(tcp, tls_cfg, gw_state).unwrap();
     let addr = h_gw.local_addr().unwrap().to_string();
@@ -988,6 +989,63 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     assert_eq!(
         wait_for_power_request(&power_req, "reboot-maintenance\n").await,
         "reboot-maintenance\n"
+    );
+
+    // Dynamic Cedar revocation of HardwareRead blocks ExportMetricsSnapshot, unfiltered/hardware
+    // WatchEvents, and host-wide GenerateSupportBundle fail-closed.
+    let revoked_eval = gw_state_ref
+        .active_evaluator()
+        .with_additional_policies(
+            "forbid (principal, action == Ibitus::Action::\"HardwareRead\", resource is Ibitus::Node);",
+        )
+        .unwrap();
+    *gw_state_ref.evaluator.write().unwrap() = Arc::new(revoked_eval);
+    assert_eq!(
+        inspect
+            .export_metrics_snapshot(quatiara::v0::ExportMetricsSnapshotRequest {
+                format: quatiara::v0::TelemetryFormat::Openmetrics as i32,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        inspect
+            .watch_events(quatiara::v0::WatchEventsRequest {
+                kinds: vec![],
+                cotis_id: String::new(),
+                follow: false,
+                tail_events: 1,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        inspect
+            .watch_events(quatiara::v0::WatchEventsRequest {
+                kinds: vec![quatiara::v0::NodeEventKind::HardwareAlert as i32],
+                cotis_id: String::new(),
+                follow: false,
+                tail_events: 1,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        inspect
+            .generate_support_bundle(GenerateSupportBundleRequest {
+                cotis_id: String::new(),
+                sanitize_secrets: true,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
     );
 
     h_gw.shutdown().await.unwrap();

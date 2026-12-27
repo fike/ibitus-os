@@ -917,6 +917,33 @@ impl OquenadInspectService {
     }
 }
 
+fn authz_workload_cotis_if_scoped(
+    state: &NodeState,
+    ext: &tonic::Extensions,
+    cotis_id: &str,
+) -> Result<(), Status> {
+    if cotis_id.trim().is_empty() {
+        return Ok(());
+    }
+    let target = canonicalize_cotis_target(cotis_id, &state.trust_domain);
+    if matches!(
+        target,
+        TargetResource::Cotis {
+            is_system_cotis: true,
+            ..
+        }
+    ) {
+        return Ok(());
+    }
+    authz_cotis(
+        state,
+        ext,
+        Action::CotisRead,
+        cotis_id,
+        RequestContext::none(),
+    )
+}
+
 #[tonic::async_trait]
 impl InspectService for OquenadInspectService {
     type StreamKernelLogsStream = LogProxyStream;
@@ -998,14 +1025,25 @@ impl InspectService for OquenadInspectService {
     ) -> Result<Response<Self::GenerateSupportBundleStream>, Status> {
         let req_ref = request.get_ref();
         let unsanitized = !req_ref.sanitize_secrets;
+        let host_wide = req_ref.cotis_id.trim().is_empty();
         if req_ref.sanitize_secrets {
             authz_node(&self.state, request.extensions(), Action::InspectRead)?;
-        } else if req_ref.cotis_id.trim().is_empty() {
+            if host_wide {
+                authz_node(&self.state, request.extensions(), Action::HardwareRead)?;
+            } else {
+                authz_workload_cotis_if_scoped(
+                    &self.state,
+                    request.extensions(),
+                    &req_ref.cotis_id,
+                )?;
+            }
+        } else if host_wide {
             authz_node(
                 &self.state,
                 request.extensions(),
                 Action::InspectExportUnsanitized,
             )?;
+            authz_node(&self.state, request.extensions(), Action::HardwareRead)?;
         } else {
             authz_cotis(
                 &self.state,
@@ -1031,7 +1069,19 @@ impl InspectService for OquenadInspectService {
         &self,
         request: Request<WatchEventsRequest>,
     ) -> Result<Response<Self::WatchEventsStream>, Status> {
+        let req_ref = request.get_ref();
         authz_node(&self.state, request.extensions(), Action::InspectRead)?;
+        let includes_hw = req_ref.kinds.is_empty()
+            || req_ref
+                .kinds
+                .contains(&(quatiara::v0::NodeEventKind::HardwareAlert as i32))
+            || req_ref
+                .kinds
+                .contains(&(quatiara::v0::NodeEventKind::CrashDumpCollected as i32));
+        if includes_hw {
+            authz_node(&self.state, request.extensions(), Action::HardwareRead)?;
+        }
+        authz_workload_cotis_if_scoped(&self.state, request.extensions(), &req_ref.cotis_id)?;
         let resp = self
             .client()
             .await?
@@ -1067,6 +1117,7 @@ impl InspectService for OquenadInspectService {
         request: Request<ExportMetricsSnapshotRequest>,
     ) -> Result<Response<ExportMetricsSnapshotResponse>, Status> {
         authz_node(&self.state, request.extensions(), Action::InspectRead)?;
+        authz_node(&self.state, request.extensions(), Action::HardwareRead)?;
         self.client()
             .await?
             .export_metrics_snapshot(request.into_inner())

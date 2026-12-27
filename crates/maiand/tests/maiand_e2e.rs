@@ -117,6 +117,7 @@ async fn maiand_streams_kmsg_lsm_events_and_sanitized_tar_bundle() {
         ntpd_status_path: dir.path().join("ntpd.json"),
         kmsg_path: kmsg_path.clone(),
         audit_log_path: audit_log,
+        trusted_gateway_uids: vec![rustix::process::geteuid().as_raw()],
         ..MaiandConfig::default()
     });
 
@@ -994,4 +995,207 @@ async fn otlp_push_once_delivers_metrics_over_pq_mtls_grpc() {
 
     let _ = done_tx.send(());
     let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn maiand_default_config_fails_closed_isolates_scoped_bundles_and_redacts_events() {
+    let dir = tempdir().unwrap();
+    let proc_root = dir.path().join("proc");
+    let pstore_dir = dir.path().join("pstore");
+    let state_dir = dir.path().join("state");
+    let kmsg_path = dir.path().join("kmsg");
+    let audit_log = dir.path().join("audit.jsonl");
+    let svid_path = dir.path().join("svid.json");
+
+    fs::create_dir_all(proc_root.join("10/fd")).unwrap();
+    fs::write(
+        proc_root.join("10/status"),
+        "Name:\tapp-one\nPPid:\t1\nVmRSS:\t1024 kB\n",
+    )
+    .unwrap();
+    fs::write(proc_root.join("10/cgroup"), "0::/workloads/app-01\n").unwrap();
+    fs::create_dir_all(proc_root.join("20/fd")).unwrap();
+    fs::write(
+        proc_root.join("20/status"),
+        "Name:\tapp-two\nPPid:\t1\nVmRSS:\t1024 kB\n",
+    )
+    .unwrap();
+    fs::write(proc_root.join("20/cgroup"), "0::/workloads/app-02\n").unwrap();
+
+    fs::create_dir_all(&pstore_dir).unwrap();
+    fs::write(pstore_dir.join("dmesg-ramoops-0"), "HOST_PSTORE_SECRET\n").unwrap();
+    fs::write(&kmsg_path, "6,1,100,-;HOST_KMSG_SECRET\n").unwrap();
+    fs::write(
+        &audit_log,
+        concat!(
+            "{\"timestamp_unix_ms\":10,\"cotis_id\":\"app-01\",\"hook\":\"oquenad.cedar\",\"action\":\"NodeAdmin\",\"allowed\":false,\"detail\":\"Bearer app1-secret\"}\n",
+            "{\"timestamp_unix_ms\":11,\"cotis_id\":\"app-02\",\"hook\":\"oquenad.cedar\",\"action\":\"NodeAdmin\",\"allowed\":false,\"detail\":\"app2-private-detail\"}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &svid_path,
+        format!(
+            r#"{{"spiffe_id":"spiffe://ibitus.internal/system/oquenad","not_after_unix_ms":{},"last_rotated_unix_ms":10,"renewal_error":"password=svid-secret"}}"#,
+            now_unix_ms().saturating_add(60_000)
+        ),
+    )
+    .unwrap();
+
+    // 1. Default config leaves trusted_gateway_uids empty (fail-closed against unsanitized header).
+    let default_cfg = Arc::new(MaiandConfig {
+        proc_root: proc_root.clone(),
+        cgroup_root: dir.path().join("cg"),
+        sys_root: dir.path().join("sys"),
+        pstore_dir: pstore_dir.clone(),
+        state_dir: state_dir.clone(),
+        slots_path: dir.path().join("slots.json"),
+        svid_status_path: svid_path.clone(),
+        ntpd_status_path: dir.path().join("ntpd.json"),
+        kmsg_path: kmsg_path.clone(),
+        audit_log_path: audit_log.clone(),
+        ..MaiandConfig::default()
+    });
+    assert!(default_cfg.trusted_gateway_uids.is_empty());
+
+    let uds_default = dir.path().join("maiand-default.sock");
+    let h_default = serve_uds_with_shutdown(
+        UnixListener::bind(&uds_default).unwrap(),
+        default_cfg,
+        std::future::pending(),
+    );
+    let mut cli_default = InspectServiceClient::new(connect_uds(uds_default).await);
+
+    let mut req = Request::new(GenerateSupportBundleRequest {
+        cotis_id: String::new(),
+        sanitize_secrets: false,
+    });
+    req.metadata_mut().insert(
+        "x-ibitus-allow-unsanitized",
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    let mut stream = cli_default
+        .generate_support_bundle(req)
+        .await
+        .unwrap()
+        .into_inner();
+    let mut tar = Vec::new();
+    while let Some(c) = stream.message().await.unwrap() {
+        tar.extend_from_slice(&c.data);
+    }
+    let tar_text = String::from_utf8_lossy(&tar);
+    assert!(!tar_text.contains("app1-secret"));
+
+    // StreamLsmEvents redacts audit.detail and rejects invalid cotis_id filter.
+    let mut lsm = cli_default
+        .stream_lsm_events(StreamLsmEventsRequest {
+            cotis_id: "app-01".to_owned(),
+            denied_only: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let ev = lsm.message().await.unwrap().unwrap();
+    assert!(!ev.detail.contains("app1-secret"));
+    assert!(ev.detail.contains("[REDACTED]"));
+    assert_eq!(
+        cli_default
+            .stream_lsm_events(StreamLsmEventsRequest {
+                cotis_id: "../bad".to_owned(),
+                denied_only: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    // WatchEvents redacts audit.detail/svid.renewal_error and isolates cotis_id="app-01".
+    let mut watch_app1 = cli_default
+        .watch_events(WatchEventsRequest {
+            kinds: vec![],
+            cotis_id: "app-01".to_owned(),
+            follow: false,
+            tail_events: 100,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut app1_events = Vec::new();
+    while let Some(item) = watch_app1.message().await.unwrap() {
+        app1_events.push(item);
+    }
+    assert!(!app1_events.is_empty());
+    assert!(app1_events.iter().all(|e| e.cotis_id == "app-01"));
+    assert!(
+        app1_events
+            .iter()
+            .all(|e| !e.summary.contains("app1-secret"))
+    );
+
+    let mut watch_all = cli_default
+        .watch_events(WatchEventsRequest {
+            kinds: vec![NodeEventKind::SvidExpiryWarning as i32],
+            cotis_id: String::new(),
+            follow: false,
+            tail_events: 10,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let svid_ev = watch_all.message().await.unwrap().unwrap();
+    assert!(!svid_ev.summary.contains("svid-secret"));
+    assert!(svid_ev.summary.contains("[REDACTED]"));
+    h_default.shutdown().await.unwrap();
+
+    // 2. Trusted gateway requesting Cotis-scoped unsanitized bundle omits host-wide kmsg & pstore.
+    let trusted_cfg = Arc::new(MaiandConfig {
+        proc_root,
+        cgroup_root: dir.path().join("cg"),
+        sys_root: dir.path().join("sys"),
+        pstore_dir,
+        state_dir,
+        slots_path: dir.path().join("slots.json"),
+        svid_status_path: svid_path,
+        ntpd_status_path: dir.path().join("ntpd.json"),
+        kmsg_path,
+        audit_log_path: audit_log,
+        trusted_gateway_uids: vec![rustix::process::geteuid().as_raw()],
+        ..MaiandConfig::default()
+    });
+    let uds_trusted = dir.path().join("maiand-trusted.sock");
+    let h_trusted = serve_uds_with_shutdown(
+        UnixListener::bind(&uds_trusted).unwrap(),
+        trusted_cfg,
+        std::future::pending(),
+    );
+    let mut cli_trusted = InspectServiceClient::new(connect_uds(uds_trusted).await);
+    let mut scoped_req = Request::new(GenerateSupportBundleRequest {
+        cotis_id: "app-01".to_owned(),
+        sanitize_secrets: false,
+    });
+    scoped_req.metadata_mut().insert(
+        "x-ibitus-allow-unsanitized",
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    let mut scoped_stream = cli_trusted
+        .generate_support_bundle(scoped_req)
+        .await
+        .unwrap()
+        .into_inner();
+    let mut scoped_tar = Vec::new();
+    while let Some(c) = scoped_stream.message().await.unwrap() {
+        scoped_tar.extend_from_slice(&c.data);
+    }
+    let scoped_text = String::from_utf8_lossy(&scoped_tar);
+    assert!(scoped_text.contains("ibitus-bundle/processes.json"));
+    assert!(scoped_text.contains("ibitus-bundle/lsm-audit.log"));
+    assert!(!scoped_text.contains("ibitus-bundle/kernel-kmsg.log"));
+    assert!(!scoped_text.contains("ibitus-bundle/pstore/"));
+    assert!(!scoped_text.contains("HOST_KMSG_SECRET"));
+    assert!(!scoped_text.contains("HOST_PSTORE_SECRET"));
+    assert!(!scoped_text.contains("app-two"));
+    assert!(!scoped_text.contains("app2-private-detail"));
+    assert!(scoped_text.contains("app-one"));
+    h_trusted.shutdown().await.unwrap();
 }

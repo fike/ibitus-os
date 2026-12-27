@@ -210,11 +210,12 @@ fn read_single_audit_file(
     path: &Path,
     cotis_filter: &str,
     denied_only: bool,
+    redact_detail: bool,
     events: &mut VecDeque<LsmEvent>,
 ) {
     let Ok(fd) = open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) else {
         return;
@@ -245,29 +246,52 @@ fn read_single_audit_file(
                 if events.len() >= MAX_AUDIT_EVENTS {
                     events.pop_front();
                 }
+                let detail = if redact_detail {
+                    crate::bundle::sanitize_single_line(&rec.detail)
+                } else {
+                    rec.detail
+                };
                 events.push_back(LsmEvent {
                     timestamp_unix_ms: rec.timestamp_unix_ms,
                     cotis_id: rec.cotis_id,
                     hook: rec.hook,
                     action: rec.action,
                     allowed: rec.allowed,
-                    detail: rec.detail,
+                    detail,
                 });
             }
         }
     }
 }
 
-/// Reads bounded persisted JSONL audit/LSM denial events recorded by `oquenad` / `ocad`,
-/// reading rotated `<path>.1` before `<path>` in chronological order while rejecting symlinks
-/// and non-regular files.
+/// Reads bounded persisted JSONL audit/LSM denial events with configurable secret redaction,
+/// reading rotated `<path>.1` before `<path>` while rejecting symlinks and non-regular files.
 #[must_use]
-pub fn read_audit_events(path: &Path, cotis_filter: &str, denied_only: bool) -> Vec<LsmEvent> {
+pub(crate) fn read_audit_events_with_redaction(
+    path: &Path,
+    cotis_filter: &str,
+    denied_only: bool,
+    redact_detail: bool,
+) -> Vec<LsmEvent> {
     let mut events = VecDeque::new();
     let rotated = PathBuf::from(format!("{}.1", path.display()));
-    read_single_audit_file(&rotated, cotis_filter, denied_only, &mut events);
-    read_single_audit_file(path, cotis_filter, denied_only, &mut events);
+    read_single_audit_file(
+        &rotated,
+        cotis_filter,
+        denied_only,
+        redact_detail,
+        &mut events,
+    );
+    read_single_audit_file(path, cotis_filter, denied_only, redact_detail, &mut events);
     events.into_iter().collect()
+}
+
+/// Reads bounded persisted JSONL audit/LSM denial events recorded by `oquenad` / `ocad` with
+/// fail-closed secret redaction applied to `detail`, reading rotated `<path>.1` before `<path>`
+/// in chronological order while rejecting symlinks and non-regular files.
+#[must_use]
+pub fn read_audit_events(path: &Path, cotis_filter: &str, denied_only: bool) -> Vec<LsmEvent> {
+    read_audit_events_with_redaction(path, cotis_filter, denied_only, true)
 }
 
 #[cfg(test)]
@@ -382,5 +406,18 @@ mod tests {
             clamped.last().unwrap().message,
             format!("m-{}", MAX_KMSG_TAIL_LINES + 50)
         );
+
+        // Audit detail redacts secrets fail-closed in StreamLsmEvents.
+        let secret_audit = dir.path().join("secret-audit.jsonl");
+        fs::write(
+            &secret_audit,
+            "{\"timestamp_unix_ms\":42,\"cotis_id\":\"app-01\",\"hook\":\"cedar\",\"action\":\"NodeAdmin\",\"allowed\":false,\"detail\":\"Bearer secret-tok password=hunter2\"}\n",
+        )
+        .unwrap();
+        let redacted = read_audit_events(&secret_audit, "", false);
+        assert_eq!(redacted.len(), 1);
+        assert!(!redacted[0].detail.contains("secret-tok"));
+        assert!(!redacted[0].detail.contains("hunter2"));
+        assert!(redacted[0].detail.contains("[REDACTED]"));
     }
 }

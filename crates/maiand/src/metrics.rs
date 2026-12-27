@@ -8,10 +8,12 @@ use std::future::Future;
 use std::io::Read as _;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ibitus_cotis_rt::now_unix_ms;
 use prost::Message;
 use quatiara::policy::{Action, PolicyEvaluator, RequestContext, TargetResource};
 use quatiara::spiffe::SpiffeId;
@@ -30,6 +32,7 @@ use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::version::TLS13;
 use rustls::{RootCertStore, ServerConfig};
+use serde::Deserialize;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -42,6 +45,7 @@ use x509_parser::extensions::GeneralName;
 use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
+use crate::bundle::truncate_utf8;
 use crate::hardware::{NvmeProbe, collect_hardware_health};
 use crate::procfs::{list_processes, read_cgroup_stats};
 use crate::service::MaiandConfig;
@@ -53,11 +57,27 @@ pub const OPENMETRICS_CONTENT_TYPE: &str =
 /// Standard OTLP protobuf payload content-type returned by `ExportMetricsSnapshot`.
 pub const OTLP_PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
 
+/// Maximum Cotis metric series emitted per telemetry snapshot.
+pub const MAX_METRICS_COTES: usize = 256;
+/// Maximum NVMe devices emitted per telemetry snapshot.
+pub const MAX_METRICS_NVME_DEVICES: usize = 64;
+/// Maximum EDAC controllers emitted per telemetry snapshot.
+pub const MAX_METRICS_EDAC_CONTROLLERS: usize = 64;
+/// Maximum thermal zones emitted per telemetry snapshot.
+pub const MAX_METRICS_THERMAL_ZONES: usize = 128;
+/// Maximum OpenMetrics exposition payload size in bytes (`2 MiB`).
+pub const MAX_OPENMETRICS_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum OTLP protobuf payload size in bytes (`2 MiB`).
+pub const MAX_OTLP_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+
+const MAX_METRIC_LABEL_BYTES: usize = 256;
+const MAX_POLICY_BUNDLE_BYTES: u64 = 512 * 1024;
 const MAX_PEM_BYTES: u64 = 1024 * 1024;
 const MAX_OPENMETRICS_HANDSHAKES: usize = 32;
 const MAX_OPENMETRICS_CONNECTIONS: usize = 64;
 const OPENMETRICS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const OPENMETRICS_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const OPENMETRICS_HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_REQUEST_BYTES: usize = 8 * 1024;
 
 /// Configuration for OpenMetrics HTTPS scrape and OTLP/gRPC mTLS push exporters.
@@ -222,276 +242,378 @@ pub fn collect_metrics_snapshot(
 
     let hw = collect_hardware_health(&cfg.sys_root, &cfg.state_dir, nvme_probe);
     let pstore_crash_count = u64::try_from(hw.pstore_entries.len()).unwrap_or(u64::MAX);
+    let mut cotes: Vec<CotisMetrics> = by_cotis.into_values().collect();
+    cotes.truncate(MAX_METRICS_COTES);
+    let mut nvme_devices = hw.nvme_devices;
+    nvme_devices.truncate(MAX_METRICS_NVME_DEVICES);
+    let mut edac_controllers = hw.edac_controllers;
+    edac_controllers.truncate(MAX_METRICS_EDAC_CONTROLLERS);
+    let mut thermal_zones = hw.thermal_zones;
+    thermal_zones.truncate(MAX_METRICS_THERMAL_ZONES);
 
     MetricsSnapshot {
         node_id: cfg.node_id.clone(),
         trust_domain: cfg.trust_domain.clone(),
         sampled_unix_ms: hw.sampled_unix_ms,
         uptime_seconds: started_at.elapsed().as_secs_f64(),
-        cotes: by_cotis.into_values().collect(),
-        nvme_devices: hw.nvme_devices,
-        edac_controllers: hw.edac_controllers,
-        thermal_zones: hw.thermal_zones,
+        cotes,
+        nvme_devices,
+        edac_controllers,
+        thermal_zones,
         pstore_crash_count,
     }
 }
 
-/// Encodes `snapshot` into an OpenMetrics 1.0 text exposition terminated by `# EOF\n`.
+fn push_bounded_line(out: &mut String, line: &str) -> bool {
+    const EOF_LEN: usize = 6; // "# EOF\n"
+    let budget = MAX_OPENMETRICS_PAYLOAD_BYTES.saturating_sub(EOF_LEN);
+    if out.len().saturating_add(line.len()) > budget {
+        return false;
+    }
+    out.push_str(line);
+    true
+}
+
+/// Encodes `snapshot` into an OpenMetrics 1.0 text exposition bounded by
+/// `MAX_OPENMETRICS_PAYLOAD_BYTES` and terminated by `# EOF\n`.
 #[must_use]
 pub fn encode_openmetrics(snapshot: &MetricsSnapshot) -> String {
     let mut out = String::with_capacity(2048);
     let node_lbl = escape_om_label(&snapshot.node_id);
     let td_lbl = escape_om_label(&snapshot.trust_domain);
+    let cotes: &[CotisMetrics] = &snapshot.cotes[..snapshot.cotes.len().min(MAX_METRICS_COTES)];
+    let nvme_devices: &[NvmeHealth] =
+        &snapshot.nvme_devices[..snapshot.nvme_devices.len().min(MAX_METRICS_NVME_DEVICES)];
+    let edac_controllers: &[EdacEccHealth] = &snapshot.edac_controllers[..snapshot
+        .edac_controllers
+        .len()
+        .min(MAX_METRICS_EDAC_CONTROLLERS)];
+    let thermal_zones: &[ThermalZoneReading] =
+        &snapshot.thermal_zones[..snapshot.thermal_zones.len().min(MAX_METRICS_THERMAL_ZONES)];
 
+    let mut line = String::new();
     let _ = writeln!(
-        out,
-        "# HELP ibitus_node_uptime_seconds Uptime of maiand observability daemon in seconds."
-    );
-    let _ = writeln!(out, "# TYPE ibitus_node_uptime_seconds gauge");
-    let _ = writeln!(
-        out,
-        "ibitus_node_uptime_seconds{{node_id=\"{node_lbl}\",trust_domain=\"{td_lbl}\"}} {:.3}",
+        line,
+        "# HELP ibitus_node_uptime_seconds Uptime of maiand observability daemon in seconds.\n# TYPE ibitus_node_uptime_seconds gauge\nibitus_node_uptime_seconds{{node_id=\"{node_lbl}\",trust_domain=\"{td_lbl}\"}} {:.3}",
         snapshot.uptime_seconds
     );
+    let _ = push_bounded_line(&mut out, &line);
 
+    line.clear();
     let _ = writeln!(
-        out,
-        "# HELP ibitus_pstore_crashes_archived Archived redacted kernel pstore crash entries."
-    );
-    let _ = writeln!(out, "# TYPE ibitus_pstore_crashes_archived gauge");
-    let _ = writeln!(
-        out,
-        "ibitus_pstore_crashes_archived{{node_id=\"{node_lbl}\"}} {}",
+        line,
+        "# HELP ibitus_pstore_crashes_archived Archived redacted kernel pstore crash entries.\n# TYPE ibitus_pstore_crashes_archived gauge\nibitus_pstore_crashes_archived{{node_id=\"{node_lbl}\"}} {}",
         snapshot.pstore_crash_count
     );
+    let _ = push_bounded_line(&mut out, &line);
 
-    if !snapshot.cotes.is_empty() {
-        let _ = writeln!(
-            out,
-            "# HELP ibitus_cotis_processes Running process count per Cotis."
+    let mut full = true;
+    if !cotes.is_empty() && full {
+        full &= push_bounded_line(
+            &mut out,
+            "# HELP ibitus_cotis_processes Running process count per Cotis.\n# TYPE ibitus_cotis_processes gauge\n",
         );
-        let _ = writeln!(out, "# TYPE ibitus_cotis_processes gauge");
-        for c in &snapshot.cotes {
+        for c in cotes {
+            if !full {
+                break;
+            }
             let lbl = escape_om_label(&c.cotis_id);
+            line.clear();
             let _ = writeln!(
-                out,
+                line,
                 "ibitus_cotis_processes{{cotis_id=\"{lbl}\"}} {}",
                 c.process_count
             );
+            full = push_bounded_line(&mut out, &line);
         }
 
-        let _ = writeln!(
-            out,
-            "# HELP ibitus_cotis_rss_bytes Summed resident memory (RSS) in bytes per Cotis."
-        );
-        let _ = writeln!(out, "# TYPE ibitus_cotis_rss_bytes gauge");
-        for c in &snapshot.cotes {
+        if full {
+            full &= push_bounded_line(
+                &mut out,
+                "# HELP ibitus_cotis_rss_bytes Summed resident memory (RSS) in bytes per Cotis.\n# TYPE ibitus_cotis_rss_bytes gauge\n",
+            );
+        }
+        for c in cotes {
+            if !full {
+                break;
+            }
             let lbl = escape_om_label(&c.cotis_id);
+            line.clear();
             let _ = writeln!(
-                out,
+                line,
                 "ibitus_cotis_rss_bytes{{cotis_id=\"{lbl}\"}} {}",
                 c.rss_bytes
             );
+            full = push_bounded_line(&mut out, &line);
         }
 
-        let _ = writeln!(
-            out,
-            "# HELP ibitus_cotis_open_fds Summed open file descriptors per Cotis."
-        );
-        let _ = writeln!(out, "# TYPE ibitus_cotis_open_fds gauge");
-        for c in &snapshot.cotes {
+        if full {
+            full &= push_bounded_line(
+                &mut out,
+                "# HELP ibitus_cotis_open_fds Summed open file descriptors per Cotis.\n# TYPE ibitus_cotis_open_fds gauge\n",
+            );
+        }
+        for c in cotes {
+            if !full {
+                break;
+            }
             let lbl = escape_om_label(&c.cotis_id);
+            line.clear();
             let _ = writeln!(
-                out,
+                line,
                 "ibitus_cotis_open_fds{{cotis_id=\"{lbl}\"}} {}",
                 c.open_fds
             );
+            full = push_bounded_line(&mut out, &line);
         }
 
-        let cgroup_cotes: Vec<&CotisMetrics> = snapshot
-            .cotes
+        let cgroup_cotes: Vec<&CotisMetrics> = cotes
             .iter()
             .filter(|c| c.memory_current_bytes.is_some())
             .collect();
-        if !cgroup_cotes.is_empty() {
-            let _ = writeln!(
-                out,
-                "# HELP ibitus_cotis_memory_current_bytes Cgroup v2 memory.current in bytes."
+        if !cgroup_cotes.is_empty() && full {
+            full &= push_bounded_line(
+                &mut out,
+                "# HELP ibitus_cotis_memory_current_bytes Cgroup v2 memory.current in bytes.\n# TYPE ibitus_cotis_memory_current_bytes gauge\n",
             );
-            let _ = writeln!(out, "# TYPE ibitus_cotis_memory_current_bytes gauge");
             for c in &cgroup_cotes {
+                if !full {
+                    break;
+                }
                 if let Some(mem) = c.memory_current_bytes {
                     let lbl = escape_om_label(&c.cotis_id);
+                    line.clear();
                     let _ = writeln!(
-                        out,
+                        line,
                         "ibitus_cotis_memory_current_bytes{{cotis_id=\"{lbl}\"}} {mem}"
                     );
+                    full = push_bounded_line(&mut out, &line);
                 }
             }
 
-            let _ = writeln!(
-                out,
-                "# HELP ibitus_cotis_cpu_usage_seconds Cgroup v2 cumulative CPU time in seconds."
-            );
-            let _ = writeln!(out, "# TYPE ibitus_cotis_cpu_usage_seconds counter");
+            if full {
+                full &= push_bounded_line(
+                    &mut out,
+                    "# HELP ibitus_cotis_cpu_usage_seconds Cgroup v2 cumulative CPU time in seconds.\n# TYPE ibitus_cotis_cpu_usage_seconds counter\n",
+                );
+            }
             for c in &cgroup_cotes {
+                if !full {
+                    break;
+                }
                 if let Some(us) = c.cpu_usage_micros {
                     let lbl = escape_om_label(&c.cotis_id);
                     let secs = (us as f64) / 1_000_000.0;
+                    line.clear();
                     let _ = writeln!(
-                        out,
+                        line,
                         "ibitus_cotis_cpu_usage_seconds_total{{cotis_id=\"{lbl}\"}} {secs:.6}"
                     );
+                    full = push_bounded_line(&mut out, &line);
                 }
             }
 
-            let _ = writeln!(
-                out,
-                "# HELP ibitus_cotis_pids_current Cgroup v2 active PIDs per Cotis."
-            );
-            let _ = writeln!(out, "# TYPE ibitus_cotis_pids_current gauge");
+            if full {
+                full &= push_bounded_line(
+                    &mut out,
+                    "# HELP ibitus_cotis_pids_current Cgroup v2 active PIDs per Cotis.\n# TYPE ibitus_cotis_pids_current gauge\n",
+                );
+            }
             for c in &cgroup_cotes {
+                if !full {
+                    break;
+                }
                 if let Some(pids) = c.pids_current {
                     let lbl = escape_om_label(&c.cotis_id);
+                    line.clear();
                     let _ = writeln!(
-                        out,
+                        line,
                         "ibitus_cotis_pids_current{{cotis_id=\"{lbl}\"}} {pids}"
                     );
+                    full = push_bounded_line(&mut out, &line);
                 }
             }
 
-            let _ = writeln!(
-                out,
-                "# HELP ibitus_cotis_oom_kills Cgroup v2 cumulative OOM kill count."
-            );
-            let _ = writeln!(out, "# TYPE ibitus_cotis_oom_kills counter");
+            if full {
+                full &= push_bounded_line(
+                    &mut out,
+                    "# HELP ibitus_cotis_oom_kills Cgroup v2 cumulative OOM kill count.\n# TYPE ibitus_cotis_oom_kills counter\n",
+                );
+            }
             for c in &cgroup_cotes {
+                if !full {
+                    break;
+                }
                 if let Some(oom) = c.oom_kills {
                     let lbl = escape_om_label(&c.cotis_id);
+                    line.clear();
                     let _ = writeln!(
-                        out,
+                        line,
                         "ibitus_cotis_oom_kills_total{{cotis_id=\"{lbl}\"}} {oom}"
                     );
+                    full = push_bounded_line(&mut out, &line);
                 }
             }
         }
     }
 
-    if !snapshot.nvme_devices.is_empty() {
-        let _ = writeln!(
-            out,
-            "# HELP ibitus_nvme_temperature_celsius NVMe controller composite temperature in Celsius."
+    if !nvme_devices.is_empty() && full {
+        full &= push_bounded_line(
+            &mut out,
+            "# HELP ibitus_nvme_temperature_celsius NVMe controller composite temperature in Celsius.\n# TYPE ibitus_nvme_temperature_celsius gauge\n",
         );
-        let _ = writeln!(out, "# TYPE ibitus_nvme_temperature_celsius gauge");
-        for d in &snapshot.nvme_devices {
+        for d in nvme_devices {
+            if !full {
+                break;
+            }
             let lbl = escape_om_label(&d.device_path);
+            line.clear();
             let _ = writeln!(
-                out,
+                line,
                 "ibitus_nvme_temperature_celsius{{device=\"{lbl}\"}} {}",
                 d.temperature_celsius
             );
+            full = push_bounded_line(&mut out, &line);
         }
 
-        let _ = writeln!(
-            out,
-            "# HELP ibitus_nvme_percentage_used NVMe SMART percentage used."
-        );
-        let _ = writeln!(out, "# TYPE ibitus_nvme_percentage_used gauge");
-        for d in &snapshot.nvme_devices {
+        if full {
+            full &= push_bounded_line(
+                &mut out,
+                "# HELP ibitus_nvme_percentage_used NVMe SMART percentage used.\n# TYPE ibitus_nvme_percentage_used gauge\n",
+            );
+        }
+        for d in nvme_devices {
+            if !full {
+                break;
+            }
             let lbl = escape_om_label(&d.device_path);
+            line.clear();
             let _ = writeln!(
-                out,
+                line,
                 "ibitus_nvme_percentage_used{{device=\"{lbl}\"}} {}",
                 d.percentage_used
             );
+            full = push_bounded_line(&mut out, &line);
         }
 
-        let _ = writeln!(
-            out,
-            "# HELP ibitus_nvme_available_spare_percent NVMe SMART available spare percentage."
-        );
-        let _ = writeln!(out, "# TYPE ibitus_nvme_available_spare_percent gauge");
-        for d in &snapshot.nvme_devices {
+        if full {
+            full &= push_bounded_line(
+                &mut out,
+                "# HELP ibitus_nvme_available_spare_percent NVMe SMART available spare percentage.\n# TYPE ibitus_nvme_available_spare_percent gauge\n",
+            );
+        }
+        for d in nvme_devices {
+            if !full {
+                break;
+            }
             let lbl = escape_om_label(&d.device_path);
+            line.clear();
             let _ = writeln!(
-                out,
+                line,
                 "ibitus_nvme_available_spare_percent{{device=\"{lbl}\"}} {}",
                 d.available_spare_percent
             );
+            full = push_bounded_line(&mut out, &line);
         }
 
-        let _ = writeln!(
-            out,
-            "# HELP ibitus_nvme_media_errors NVMe cumulative media/data integrity errors."
-        );
-        let _ = writeln!(out, "# TYPE ibitus_nvme_media_errors counter");
-        for d in &snapshot.nvme_devices {
+        if full {
+            full &= push_bounded_line(
+                &mut out,
+                "# HELP ibitus_nvme_media_errors NVMe cumulative media/data integrity errors.\n# TYPE ibitus_nvme_media_errors counter\n",
+            );
+        }
+        for d in nvme_devices {
+            if !full {
+                break;
+            }
             let lbl = escape_om_label(&d.device_path);
+            line.clear();
             let _ = writeln!(
-                out,
+                line,
                 "ibitus_nvme_media_errors_total{{device=\"{lbl}\"}} {}",
                 d.media_errors
             );
+            full = push_bounded_line(&mut out, &line);
         }
 
-        let _ = writeln!(
-            out,
-            "# HELP ibitus_nvme_critical_warning NVMe critical health warning flag (1=active)."
-        );
-        let _ = writeln!(out, "# TYPE ibitus_nvme_critical_warning gauge");
-        for d in &snapshot.nvme_devices {
+        if full {
+            full &= push_bounded_line(
+                &mut out,
+                "# HELP ibitus_nvme_critical_warning NVMe critical health warning flag (1=active).\n# TYPE ibitus_nvme_critical_warning gauge\n",
+            );
+        }
+        for d in nvme_devices {
+            if !full {
+                break;
+            }
             let lbl = escape_om_label(&d.device_path);
             let val = u8::from(d.critical_warning);
+            line.clear();
             let _ = writeln!(
-                out,
+                line,
                 "ibitus_nvme_critical_warning{{device=\"{lbl}\"}} {val}"
             );
+            full = push_bounded_line(&mut out, &line);
         }
     }
 
-    if !snapshot.edac_controllers.is_empty() {
-        let _ = writeln!(
-            out,
-            "# HELP ibitus_edac_corrected_errors EDAC corrected ECC memory errors."
+    if !edac_controllers.is_empty() && full {
+        full &= push_bounded_line(
+            &mut out,
+            "# HELP ibitus_edac_corrected_errors EDAC corrected ECC memory errors.\n# TYPE ibitus_edac_corrected_errors counter\n",
         );
-        let _ = writeln!(out, "# TYPE ibitus_edac_corrected_errors counter");
-        for mc in &snapshot.edac_controllers {
+        for mc in edac_controllers {
+            if !full {
+                break;
+            }
             let lbl = escape_om_label(&mc.controller_name);
+            line.clear();
             let _ = writeln!(
-                out,
+                line,
                 "ibitus_edac_corrected_errors_total{{controller=\"{lbl}\"}} {}",
                 mc.corrected_errors
             );
+            full = push_bounded_line(&mut out, &line);
         }
 
-        let _ = writeln!(
-            out,
-            "# HELP ibitus_edac_uncorrected_errors EDAC uncorrected ECC memory errors."
-        );
-        let _ = writeln!(out, "# TYPE ibitus_edac_uncorrected_errors counter");
-        for mc in &snapshot.edac_controllers {
+        if full {
+            full &= push_bounded_line(
+                &mut out,
+                "# HELP ibitus_edac_uncorrected_errors EDAC uncorrected ECC memory errors.\n# TYPE ibitus_edac_uncorrected_errors counter\n",
+            );
+        }
+        for mc in edac_controllers {
+            if !full {
+                break;
+            }
             let lbl = escape_om_label(&mc.controller_name);
+            line.clear();
             let _ = writeln!(
-                out,
+                line,
                 "ibitus_edac_uncorrected_errors_total{{controller=\"{lbl}\"}} {}",
                 mc.uncorrected_errors
             );
+            full = push_bounded_line(&mut out, &line);
         }
     }
 
-    if !snapshot.thermal_zones.is_empty() {
-        let _ = writeln!(
-            out,
-            "# HELP ibitus_thermal_zone_temperature_celsius Thermal zone temperature in Celsius."
+    if !thermal_zones.is_empty() && full {
+        full &= push_bounded_line(
+            &mut out,
+            "# HELP ibitus_thermal_zone_temperature_celsius Thermal zone temperature in Celsius.\n# TYPE ibitus_thermal_zone_temperature_celsius gauge\n",
         );
-        let _ = writeln!(out, "# TYPE ibitus_thermal_zone_temperature_celsius gauge");
-        for z in &snapshot.thermal_zones {
+        for z in thermal_zones {
+            if !full {
+                break;
+            }
             let lbl = escape_om_label(&z.zone_name);
             let deg_c = f64::from(z.temperature_millicelsius) / 1000.0;
+            line.clear();
             let _ = writeln!(
-                out,
+                line,
                 "ibitus_thermal_zone_temperature_celsius{{zone=\"{lbl}\"}} {deg_c:.3}"
             );
+            full = push_bounded_line(&mut out, &line);
         }
     }
 
@@ -500,15 +622,26 @@ pub fn encode_openmetrics(snapshot: &MetricsSnapshot) -> String {
 }
 
 fn escape_om_label(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            c if c.is_control() => out.push(' '),
-            c => out.push(c),
+    let clipped = truncate_utf8(raw, MAX_METRIC_LABEL_BYTES);
+    let mut out = String::with_capacity(clipped.len());
+    for ch in clipped.chars() {
+        let escaped = match ch {
+            '\\' => "\\\\",
+            '"' => "\\\"",
+            '\n' => "\\n",
+            c if c.is_control() => " ",
+            c => {
+                if out.len().saturating_add(c.len_utf8()) > MAX_METRIC_LABEL_BYTES {
+                    break;
+                }
+                out.push(c);
+                continue;
+            }
+        };
+        if out.len().saturating_add(escaped.len()) > MAX_METRIC_LABEL_BYTES {
+            break;
         }
+        out.push_str(escaped);
     }
     out
 }
@@ -709,7 +842,10 @@ fn str_kv(key: &str, val: &str) -> KeyValue {
     KeyValue {
         key: key.to_owned(),
         value: Some(AnyValue {
-            value: Some(any_value::Value::StringValue(val.to_owned())),
+            value: Some(any_value::Value::StringValue(truncate_utf8(
+                val,
+                MAX_METRIC_LABEL_BYTES,
+            ))),
         }),
     }
 }
@@ -768,11 +904,20 @@ fn dp_int(time_ns: u64, attrs: Vec<KeyValue>, val: u64) -> NumberDataPoint {
     }
 }
 
-/// Encodes `snapshot` into an OTLP [`ExportMetricsServiceRequest`].
+/// Encodes `snapshot` into an OTLP [`ExportMetricsServiceRequest`] with bounded cardinality.
 #[must_use]
 pub fn encode_otlp_request(snapshot: &MetricsSnapshot) -> ExportMetricsServiceRequest {
     let time_ns = snapshot.sampled_unix_ms.saturating_mul(1_000_000);
     let mut metrics = Vec::new();
+    let cotes: &[CotisMetrics] = &snapshot.cotes[..snapshot.cotes.len().min(MAX_METRICS_COTES)];
+    let nvme_devices: &[NvmeHealth] =
+        &snapshot.nvme_devices[..snapshot.nvme_devices.len().min(MAX_METRICS_NVME_DEVICES)];
+    let edac_controllers: &[EdacEccHealth] = &snapshot.edac_controllers[..snapshot
+        .edac_controllers
+        .len()
+        .min(MAX_METRICS_EDAC_CONTROLLERS)];
+    let thermal_zones: &[ThermalZoneReading] =
+        &snapshot.thermal_zones[..snapshot.thermal_zones.len().min(MAX_METRICS_THERMAL_ZONES)];
 
     metrics.push(gauge_metric(
         "ibitus.node.uptime",
@@ -787,16 +932,16 @@ pub fn encode_otlp_request(snapshot: &MetricsSnapshot) -> ExportMetricsServiceRe
         vec![dp_int(time_ns, Vec::new(), snapshot.pstore_crash_count)],
     ));
 
-    if !snapshot.cotes.is_empty() {
-        let mut proc_pts = Vec::with_capacity(snapshot.cotes.len());
-        let mut rss_pts = Vec::with_capacity(snapshot.cotes.len());
-        let mut fd_pts = Vec::with_capacity(snapshot.cotes.len());
+    if !cotes.is_empty() {
+        let mut proc_pts = Vec::with_capacity(cotes.len());
+        let mut rss_pts = Vec::with_capacity(cotes.len());
+        let mut fd_pts = Vec::with_capacity(cotes.len());
         let mut mem_pts = Vec::new();
         let mut cpu_pts = Vec::new();
         let mut pids_pts = Vec::new();
         let mut oom_pts = Vec::new();
 
-        for c in &snapshot.cotes {
+        for c in cotes {
             let attrs = vec![str_kv("cotis.id", &c.cotis_id)];
             proc_pts.push(dp_int(time_ns, attrs.clone(), c.process_count));
             rss_pts.push(dp_int(time_ns, attrs.clone(), c.rss_bytes));
@@ -867,14 +1012,14 @@ pub fn encode_otlp_request(snapshot: &MetricsSnapshot) -> ExportMetricsServiceRe
         }
     }
 
-    if !snapshot.nvme_devices.is_empty() {
-        let mut temp_pts = Vec::with_capacity(snapshot.nvme_devices.len());
-        let mut used_pts = Vec::with_capacity(snapshot.nvme_devices.len());
-        let mut spare_pts = Vec::with_capacity(snapshot.nvme_devices.len());
-        let mut err_pts = Vec::with_capacity(snapshot.nvme_devices.len());
-        let mut warn_pts = Vec::with_capacity(snapshot.nvme_devices.len());
+    if !nvme_devices.is_empty() {
+        let mut temp_pts = Vec::with_capacity(nvme_devices.len());
+        let mut used_pts = Vec::with_capacity(nvme_devices.len());
+        let mut spare_pts = Vec::with_capacity(nvme_devices.len());
+        let mut err_pts = Vec::with_capacity(nvme_devices.len());
+        let mut warn_pts = Vec::with_capacity(nvme_devices.len());
 
-        for d in &snapshot.nvme_devices {
+        for d in nvme_devices {
             let attrs = vec![str_kv("device.path", &d.device_path)];
             temp_pts.push(dp_double(
                 time_ns,
@@ -919,10 +1064,10 @@ pub fn encode_otlp_request(snapshot: &MetricsSnapshot) -> ExportMetricsServiceRe
         ));
     }
 
-    if !snapshot.edac_controllers.is_empty() {
-        let mut ce_pts = Vec::with_capacity(snapshot.edac_controllers.len());
-        let mut ue_pts = Vec::with_capacity(snapshot.edac_controllers.len());
-        for mc in &snapshot.edac_controllers {
+    if !edac_controllers.is_empty() {
+        let mut ce_pts = Vec::with_capacity(edac_controllers.len());
+        let mut ue_pts = Vec::with_capacity(edac_controllers.len());
+        for mc in edac_controllers {
             let attrs = vec![str_kv("edac.controller", &mc.controller_name)];
             ce_pts.push(dp_int(time_ns, attrs.clone(), mc.corrected_errors));
             ue_pts.push(dp_int(time_ns, attrs, mc.uncorrected_errors));
@@ -941,9 +1086,9 @@ pub fn encode_otlp_request(snapshot: &MetricsSnapshot) -> ExportMetricsServiceRe
         ));
     }
 
-    if !snapshot.thermal_zones.is_empty() {
-        let mut tz_pts = Vec::with_capacity(snapshot.thermal_zones.len());
-        for z in &snapshot.thermal_zones {
+    if !thermal_zones.is_empty() {
+        let mut tz_pts = Vec::with_capacity(thermal_zones.len());
+        for z in thermal_zones {
             tz_pts.push(dp_double(
                 time_ns,
                 vec![str_kv("thermal.zone", &z.zone_name)],
@@ -980,10 +1125,25 @@ pub fn encode_otlp_request(snapshot: &MetricsSnapshot) -> ExportMetricsServiceRe
     }
 }
 
-/// Encodes `snapshot` into OTLP protobuf wire bytes (`application/x-protobuf`).
+/// Encodes `snapshot` into OTLP protobuf wire bytes (`application/x-protobuf`) bounded by
+/// `MAX_OTLP_PAYLOAD_BYTES`.
 #[must_use]
 pub fn encode_otlp_bytes(snapshot: &MetricsSnapshot) -> Vec<u8> {
-    encode_otlp_request(snapshot).encode_to_vec()
+    let mut req = encode_otlp_request(snapshot);
+    while req.encoded_len() > MAX_OTLP_PAYLOAD_BYTES {
+        let Some(scope) = req
+            .resource_metrics
+            .first_mut()
+            .and_then(|rm| rm.scope_metrics.first_mut())
+        else {
+            break;
+        };
+        if scope.metrics.len() <= 2 {
+            break;
+        }
+        scope.metrics.pop();
+    }
+    req.encode_to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,10 +1208,19 @@ where
     let key_pem = Zeroizing::new(read_bounded_pem(key_path, "server key")?);
 
     let tls_cfg = build_pq_mtls_server_config(&ca_pem, &cert_pem, &key_pem)?;
-    let evaluator = Arc::new(
+    let baseline = Arc::new(
         PolicyEvaluator::for_trust_domain(&cfg.trust_domain)
             .map_err(|e| MetricsError::Policy(e.to_string()))?,
     );
+    let policy_bundle_path = cfg
+        .policy_bundle_path
+        .clone()
+        .unwrap_or_else(|| cfg.state_dir.join("oquenad/policy-bundle.json"));
+    let policy = Arc::new(DynamicPolicyCache {
+        baseline,
+        bundle_path: policy_bundle_path,
+        cached: Mutex::new(None),
+    });
 
     let acceptor = TlsAcceptor::from(tls_cfg);
     let handshake_sem = Arc::new(Semaphore::new(MAX_OPENMETRICS_HANDSHAKES));
@@ -1059,7 +1228,7 @@ where
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let ctx = Arc::new(OpenMetricsConnCtx {
         acceptor,
-        evaluator,
+        policy,
         cfg,
         started_at,
         nvme_probe,
@@ -1103,9 +1272,129 @@ where
     })
 }
 
+#[derive(Deserialize)]
+struct PersistedDynamicPolicy {
+    policy_cedar: String,
+    #[serde(default)]
+    expires_unix_ms: u64,
+}
+
+type PolicyFileSig = (u64, u64, u64, i64, i64);
+
+struct CachedPolicyBundle {
+    sig: PolicyFileSig,
+    expires_unix_ms: u64,
+    evaluator: Arc<PolicyEvaluator>,
+}
+
+struct DynamicPolicyCache {
+    baseline: Arc<PolicyEvaluator>,
+    bundle_path: PathBuf,
+    cached: Mutex<Option<CachedPolicyBundle>>,
+}
+
+impl DynamicPolicyCache {
+    fn active_evaluator(&self) -> Result<Arc<PolicyEvaluator>, MetricsError> {
+        let fd = match open(
+            &self.bundle_path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(err) if err == rustix::io::Errno::NOENT => {
+                let mut guard = match self.cached.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                *guard = None;
+                return Ok(Arc::clone(&self.baseline));
+            }
+            Err(err) => {
+                return Err(MetricsError::Policy(format!(
+                    "open dynamic policy bundle '{}': {err}",
+                    self.bundle_path.display()
+                )));
+            }
+        };
+
+        let file = std::fs::File::from(fd);
+        let meta = file
+            .metadata()
+            .map_err(|e| MetricsError::Policy(format!("stat dynamic policy bundle: {e}")))?;
+        if !meta.file_type().is_file() {
+            return Err(MetricsError::Policy(format!(
+                "dynamic policy bundle '{}' is not a regular file",
+                self.bundle_path.display()
+            )));
+        }
+        if meta.len() > MAX_POLICY_BUNDLE_BYTES {
+            return Err(MetricsError::Policy(format!(
+                "dynamic policy bundle '{}' exceeds {MAX_POLICY_BUNDLE_BYTES} bytes",
+                self.bundle_path.display()
+            )));
+        }
+        let sig: PolicyFileSig = (
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+        );
+        let now_ms = now_unix_ms();
+
+        {
+            let guard = match self.cached.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(entry) = guard.as_ref()
+                && entry.sig == sig
+            {
+                if entry.expires_unix_ms != 0 && now_ms >= entry.expires_unix_ms {
+                    return Ok(Arc::clone(&self.baseline));
+                }
+                return Ok(Arc::clone(&entry.evaluator));
+            }
+        }
+
+        let mut buf = Vec::new();
+        file.take(MAX_POLICY_BUNDLE_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| MetricsError::Policy(format!("read dynamic policy bundle: {e}")))?;
+        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_POLICY_BUNDLE_BYTES {
+            return Err(MetricsError::Policy(format!(
+                "dynamic policy bundle '{}' exceeds {MAX_POLICY_BUNDLE_BYTES} bytes",
+                self.bundle_path.display()
+            )));
+        }
+        let doc: PersistedDynamicPolicy = serde_json::from_slice(&buf)
+            .map_err(|e| MetricsError::Policy(format!("parse dynamic policy bundle: {e}")))?;
+
+        let eval = if doc.expires_unix_ms != 0 && now_ms >= doc.expires_unix_ms {
+            Arc::clone(&self.baseline)
+        } else {
+            Arc::new(
+                self.baseline
+                    .with_additional_policies(&doc.policy_cedar)
+                    .map_err(|e| MetricsError::Policy(e.to_string()))?,
+            )
+        };
+        let mut guard = match self.cached.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(CachedPolicyBundle {
+            sig,
+            expires_unix_ms: doc.expires_unix_ms,
+            evaluator: Arc::clone(&eval),
+        });
+        Ok(eval)
+    }
+}
+
 struct OpenMetricsConnCtx {
     acceptor: TlsAcceptor,
-    evaluator: Arc<PolicyEvaluator>,
+    policy: Arc<DynamicPolicyCache>,
     cfg: Arc<MaiandConfig>,
     started_at: Instant,
     nvme_probe: Option<Arc<dyn NvmeProbe>>,
@@ -1135,16 +1424,36 @@ async fn handle_openmetrics_conn(
         _ => return,
     };
 
-    let authorized = peer_spiffe.trust_domain() == ctx.cfg.trust_domain
-        && ctx
-            .evaluator
-            .authorize_spiffe_principal(
-                &peer_spiffe,
-                Action::InspectRead,
-                &TargetResource::node(&ctx.cfg.node_id, &ctx.cfg.trust_domain),
-                RequestContext::none(),
-            )
-            .is_ok_and(|d| d.allowed);
+    let target = TargetResource::node(&ctx.cfg.node_id, &ctx.cfg.trust_domain);
+    let authorized = if peer_spiffe.trust_domain() == ctx.cfg.trust_domain {
+        match ctx.policy.active_evaluator() {
+            Ok(evaluator) => {
+                let inspect_ok = evaluator
+                    .authorize_spiffe_principal(
+                        &peer_spiffe,
+                        Action::InspectRead,
+                        &target,
+                        RequestContext::none(),
+                    )
+                    .is_ok_and(|d| d.allowed);
+                let hw_ok = evaluator
+                    .authorize_spiffe_principal(
+                        &peer_spiffe,
+                        Action::HardwareRead,
+                        &target,
+                        RequestContext::none(),
+                    )
+                    .is_ok_and(|d| d.allowed);
+                inspect_ok && hw_ok
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failing closed on OpenMetrics dynamic Cedar reload error");
+                false
+            }
+        }
+    } else {
+        false
+    };
 
     let mut req_buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -1239,12 +1548,25 @@ async fn handle_openmetrics_conn(
     let cfg_clone = Arc::clone(&ctx.cfg);
     let started_at = ctx.started_at;
     let probe_clone = ctx.nvme_probe.clone();
-    let body = tokio::task::spawn_blocking(move || {
+    let body = match tokio::task::spawn_blocking(move || {
         let snap = collect_metrics_snapshot(&cfg_clone, started_at, probe_clone.as_deref());
         encode_openmetrics(&snap)
     })
     .await
-    .unwrap_or_else(|_| "# EOF\n".to_owned());
+    {
+        Ok(rendered) => rendered,
+        Err(err) => {
+            tracing::error!(error = %err, "OpenMetrics snapshot task failed");
+            let _ = write_http_response(
+                &mut tls_stream,
+                "500 Internal Server Error",
+                "text/plain; charset=utf-8",
+                b"internal metrics collection error\n",
+            )
+            .await;
+            return;
+        }
+    };
 
     let _ = write_http_response(
         &mut tls_stream,
@@ -1255,20 +1577,46 @@ async fn handle_openmetrics_conn(
     .await;
 }
 
+async fn write_http_response_with_timeout<IO: tokio::io::AsyncWrite + Unpin>(
+    io: &mut IO,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    tokio::time::timeout(timeout, async {
+        io.write_all(header.as_bytes()).await?;
+        io.write_all(body).await?;
+        io.flush().await?;
+        io.shutdown().await
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "HTTP response write timed out",
+        )
+    })?
+}
+
 async fn write_http_response<IO: tokio::io::AsyncWrite + Unpin>(
     io: &mut IO,
     status: &str,
     content_type: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
-    let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    io.write_all(header.as_bytes()).await?;
-    io.write_all(body).await?;
-    io.flush().await?;
-    io.shutdown().await
+    write_http_response_with_timeout(
+        io,
+        status,
+        content_type,
+        body,
+        OPENMETRICS_HTTP_WRITE_TIMEOUT,
+    )
+    .await
 }
 
 fn build_pq_mtls_server_config(
@@ -1898,5 +2246,217 @@ mod tests {
         assert!(r400.starts_with("HTTP/1.1 400 Bad Request"));
 
         handle.shutdown().await;
+    }
+
+    struct PanickingProbe;
+    impl NvmeProbe for PanickingProbe {
+        fn probe_smart(
+            &self,
+            _controller_name: &str,
+        ) -> Option<crate::hardware::NvmeSmartTelemetry> {
+            panic!("synthetic NVMe probe panic");
+        }
+    }
+
+    struct StalledWriter;
+    impl tokio::io::AsyncWrite for StalledWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn openmetrics_enforces_dynamic_cedar_500_on_panic_write_timeout_and_cardinality_caps() {
+        let dir = tempdir().unwrap();
+        let pki = TestPki::new();
+        let (srv_cert, srv_key) = pki.issue_server("spiffe://ibitus.internal/system/maiand");
+        let (aud_cert, aud_key) = pki.issue_client("spiffe://ibitus.internal/role/auditor/alice");
+
+        let ca_path = dir.path().join("ca.pem");
+        let cert_path = dir.path().join("srv.pem");
+        let key_path = dir.path().join("srv.key");
+        let state_dir = dir.path().join("state");
+        let bundle_dir = state_dir.join("oquenad");
+        let bundle_path = bundle_dir.join("policy-bundle.json");
+        fs::create_dir_all(&bundle_dir).unwrap();
+        fs::write(&ca_path, &pki.ca_pem).unwrap();
+        fs::write(&cert_path, &srv_cert).unwrap();
+        fs::write(&key_path, &srv_key).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = Arc::new(MaiandConfig {
+            proc_root: dir.path().join("proc"),
+            cgroup_root: dir.path().join("cg"),
+            sys_root: dir.path().join("sys"),
+            state_dir: state_dir.clone(),
+            telemetry: TelemetryExportConfig {
+                openmetrics_listen: Some(addr),
+                tls_ca_cert: Some(ca_path.clone()),
+                tls_cert: Some(cert_path.clone()),
+                tls_key: Some(key_path.clone()),
+                ..TelemetryExportConfig::default()
+            },
+            ..MaiandConfig::default()
+        });
+        let handle = spawn_openmetrics_https_server(
+            listener,
+            cfg,
+            Instant::now(),
+            None,
+            std::future::pending(),
+        )
+        .unwrap();
+
+        let scrape = |addr: SocketAddr| {
+            let ca = pki.ca_pem.clone();
+            let cert = aud_cert.clone();
+            let key = aud_key.clone();
+            async move {
+                let tls = build_http_client_tls(&ca, &cert, &key, true);
+                let mut stream = TlsConnector::from(tls)
+                    .connect(
+                        "localhost".try_into().unwrap(),
+                        TcpStream::connect(addr).await.unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                stream
+                    .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut resp = String::new();
+                stream.read_to_string(&mut resp).await.unwrap();
+                resp
+            }
+        };
+
+        // 1. Dynamic forbid revoking HardwareRead flips auditor from 200 -> 403.
+        assert!(scrape(addr).await.starts_with("HTTP/1.1 200 OK"));
+        let revoke_json = serde_json::json!({
+            "policy_cedar": "forbid (principal, action == Ibitus::Action::\"HardwareRead\", resource is Ibitus::Node);",
+            "expires_unix_ms": now_unix_ms().saturating_add(60_000)
+        });
+        fs::write(&bundle_path, serde_json::to_vec(&revoke_json).unwrap()).unwrap();
+        assert!(scrape(addr).await.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 2. Expired dynamic bundle reverts to baseline (200 OK).
+        let expired_json = serde_json::json!({
+            "policy_cedar": "forbid (principal, action == Ibitus::Action::\"HardwareRead\", resource is Ibitus::Node);",
+            "expires_unix_ms": 1u64
+        });
+        fs::write(&bundle_path, serde_json::to_vec(&expired_json).unwrap()).unwrap();
+        assert!(scrape(addr).await.starts_with("HTTP/1.1 200 OK"));
+
+        // 3. Corrupted and symlinked policy-bundle.json both fail closed (403 Forbidden).
+        fs::write(&bundle_path, b"{not-json").unwrap();
+        assert!(scrape(addr).await.starts_with("HTTP/1.1 403 Forbidden"));
+        fs::remove_file(&bundle_path).unwrap();
+        let outside = dir.path().join("outside-policy.json");
+        fs::write(&outside, serde_json::to_vec(&expired_json).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &bundle_path).unwrap();
+        assert!(scrape(addr).await.starts_with("HTTP/1.1 403 Forbidden"));
+
+        handle.shutdown().await;
+
+        // 4. Panicking probe yields 500 Internal Server Error (never 200 OK # EOF).
+        let sys_root = dir.path().join("sys-panic");
+        fs::create_dir_all(sys_root.join("class/nvme/nvme0")).unwrap();
+        let panic_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let panic_addr = panic_listener.local_addr().unwrap();
+        let panic_cfg = Arc::new(MaiandConfig {
+            proc_root: dir.path().join("proc-empty"),
+            cgroup_root: dir.path().join("cg-empty"),
+            sys_root,
+            state_dir: dir.path().join("state-empty"),
+            telemetry: TelemetryExportConfig {
+                openmetrics_listen: Some(panic_addr),
+                tls_ca_cert: Some(ca_path),
+                tls_cert: Some(cert_path),
+                tls_key: Some(key_path),
+                ..TelemetryExportConfig::default()
+            },
+            ..MaiandConfig::default()
+        });
+        let panic_handle = spawn_openmetrics_https_server(
+            panic_listener,
+            panic_cfg,
+            Instant::now(),
+            Some(Arc::new(PanickingProbe)),
+            std::future::pending(),
+        )
+        .unwrap();
+        let panic_resp = scrape(panic_addr).await;
+        assert!(
+            panic_resp.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "unexpected response: {panic_resp}"
+        );
+        panic_handle.shutdown().await;
+
+        // 5. write_http_response_with_timeout rejects stalled writers.
+        let mut stalled = StalledWriter;
+        let write_err = write_http_response_with_timeout(
+            &mut stalled,
+            "200 OK",
+            OPENMETRICS_CONTENT_TYPE,
+            b"# EOF\n",
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(write_err.kind(), std::io::ErrorKind::TimedOut);
+
+        // 6. Cardinality and label caps keep payloads bounded under MAX_*_PAYLOAD_BYTES.
+        let huge_label = "a".repeat(2048);
+        let cotes: Vec<CotisMetrics> = (0..(MAX_METRICS_COTES + 40))
+            .map(|i| CotisMetrics {
+                cotis_id: format!("c{i:04}-{huge_label}"),
+                process_count: 1,
+                rss_bytes: 1024,
+                open_fds: 2,
+                memory_current_bytes: Some(2048),
+                cpu_usage_micros: Some(10),
+                pids_current: Some(1),
+                oom_kills: Some(0),
+            })
+            .collect();
+        let snap = MetricsSnapshot {
+            node_id: "node-cap".to_owned(),
+            trust_domain: "ibitus.internal".to_owned(),
+            sampled_unix_ms: 1_700_000_000_000,
+            uptime_seconds: 1.0,
+            cotes,
+            nvme_devices: Vec::new(),
+            edac_controllers: Vec::new(),
+            thermal_zones: Vec::new(),
+            pstore_crash_count: 0,
+        };
+        let om = encode_openmetrics(&snap);
+        assert!(om.len() <= MAX_OPENMETRICS_PAYLOAD_BYTES);
+        assert!(om.ends_with("# EOF\n"));
+        assert_eq!(
+            om.matches("ibitus_cotis_processes{").count(),
+            MAX_METRICS_COTES
+        );
+        let otlp = encode_otlp_bytes(&snap);
+        assert!(otlp.len() <= MAX_OTLP_PAYLOAD_BYTES);
     }
 }
