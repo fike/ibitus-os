@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 490" role="img" aria-labelledby="tramp-title tramp-desc">
   <!-- SPDX-License-Identifier: Apache-2.0 -->
   <title id="tramp-title">Unsafe-Free Isolation: ocad Two-Stage Tier 1 Trampoline and ipisd --cotis-exec</title>
-  <desc id="tramp-desc">Two complementary unsafe-free isolation pipelines in IbitusOS v0.1.0: ocad's two-stage self-re-exec Tier 1 workload trampoline (#![forbid(unsafe_code)]) isolating namespaces, pivot_root, non-zero UID/GID, capability drop, PR_SET_NO_NEW_PRIVS, and a 40-syscall seccomp-BPF filter; and ipisd's --cotis-exec privilege dropper (#![deny(unsafe_code)]) scrubbing bounding/ambient caps against an 11-capability allowlist before launching System Cotes.</desc>
+  <desc id="tramp-desc">Two complementary unsafe-free isolation pipelines in IbitusOS v0.2.0: ocad's two-stage self-re-exec Tier 1 workload trampoline (#![forbid(unsafe_code)]) isolating namespaces, pivot_root, non-zero UID/GID, capability drop, PR_SET_NO_NEW_PRIVS, and a 40-syscall seccomp-BPF filter; and ipisd's --cotis-exec privilege dropper (#![deny(unsafe_code)]) scrubbing bounding/ambient caps against an 11-capability allowlist before launching System Cotes.</desc>
   <style>
     :root {
       --bg: #f4f3ef;

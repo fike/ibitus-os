@@ -12,7 +12,7 @@ This guide explains the core systems, security, and durability concepts behind *
 
 A **Cotis** is the atomic unit of resource allocation, private namespaces, cgroup v2 limits, and cryptographic identity in IbitusOS. Rather than treating every process equally under a global root user, IbitusOS separates compartments into three distinct kinds:
 
-| Cotis Kind | Supervisor | Cgroup v2 Path | Privilege Level | Lifetime | Current Isolation (`v0.1.0`) |
+| Cotis Kind | Supervisor | Cgroup v2 Path | Privilege Level | Lifetime | Current Isolation (`v0.2.0`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **System Cotis** (`oquenad`, `arond`, `pisasud`, `pisand`, `ocad`, `maiand`) | `ipisd` (PID 1) | `/sys/fs/cgroup/system/<name>` | Dropped UID/GID + explicit subset of **11 allowlisted caps** via `--cotis-exec` | Long-lived (restarted with exponential backoff) | Dedicated process, cgroup v2 caps, `PR_SET_NO_NEW_PRIVS`, hardened UDS (`SO_PEERCRED`) |
 | **Workload Cotis** (Tiers 1, 2A, 2B, 3) | `ocad` | `/sys/fs/cgroup/workloads/<cotis-id>` | Non-zero UID/GID (`0` rejected in Tier 1); zero ambient host authority | Operator / orchestrator managed | **Tier 1 Active:** 2-stage trampoline (6 NS + `pivot_root` + 40-syscall seccomp-BPF); **Tiers 2–3 Planned (Ph. 3)** |
@@ -100,7 +100,7 @@ A **Unified Kernel Image (UKI)** bundles the hardened Linux `6.12.121` kernel, E
 
 ### Compartmentalized Synchronous PID 1 (`init.scope` & `Kthread: 1` Exemption)
 
-Placing TLS, HTTP clients, or dynamic allocators inside PID 1 turns any leak into an unrecoverable node panic (Talos `#12822`). `ipisd` runs synchronously on `rustix` (`0.75–0.79 MiB` RSS) with a fixed 256-event ring buffer. Before delegating `+cpu +memory +io +pids` on cgroup v2, Linux requires the root cgroup to hold no regular processes; `ipisd` migrates itself into `init.scope` while explicitly exempting kernel threads marked `Kthread: 1` in `/proc/<pid>/status`.
+Placing TLS, HTTP clients, or dynamic allocators inside PID 1 turns any leak into an unrecoverable node panic (Talos `#12822`). `ipisd` runs synchronously on `rustix` (`1.28–1.39 MiB` RSS) with a fixed 256-event ring buffer. Before delegating `+cpu +memory +io +pids` on cgroup v2, Linux requires the root cgroup to hold no regular processes; `ipisd` migrates itself into `init.scope` while explicitly exempting kernel threads marked `Kthread: 1` in `/proc/<pid>/status`.
 
 ### Crash-Safe `tecus` Sagas (WAL v1) & Atomic A/B Slot Transitions
 
@@ -117,7 +117,7 @@ IbitusOS trades interactive SSH debugging for structured read-only APIs:
 
 ### Two-Horizon Kernel Evolution
 
-- **Horizon 1 (Production Foundation — `v0.1.0` Verified):** Hardened Linux `6.12+` LTS (`KSPP`, `lockdown=integrity`, `kernel.io_uring_disabled = 2`, pure cgroup v2) delivers datacenter driver support, KVM hypervisors, and `dm-verity` today.
+- **Horizon 1 (Production Foundation — `v0.2.0` Verified):** Hardened Linux `6.12+` LTS (`KSPP`, `lockdown=integrity`, `kernel.io_uring_disabled = 2`, pure cgroup v2) delivers datacenter driver support, KVM hypervisors, and `dm-verity` today.
 - **Horizon 2 (Research Path — Phase 4):** Because `quatiara` contracts and typed RPC boundaries remain decoupled from kernel internals, IbitusOS preserves an additive migration path toward a memory-safe **Rust Framekernel** (referencing `Asterinas` / `OSTD`, isolating `unsafe` hardware primitives inside a compact OS framework crate — ~14% of Asterinas's VM-scope kernel LOC in the USENIX ATC 2025 evaluation). See [Horizon 2: Rust Framekernel Evolution](./horizon-2-framekernel.md) for the exact `v0.1.0` crate coupling audit, incremental stages, and Go/No-Go gates.
 
 ---

@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 490" role="img" aria-labelledby="rpc-ab-title rpc-ab-desc">
   <!-- SPDX-License-Identifier: Apache-2.0 -->
   <title id="rpc-ab-title">End-to-End RPC Request Lifecycle and pisasud A/B Slot State Machine</title>
-  <desc id="rpc-ab-desc">Two operational flows in IbitusOS v0.1.0: the 6-hop zero-trust RPC lifecycle from ibctl or boasaba through oquenad PQ-TLS 1.3, single-SAN SPIFFE and Cedar PEP, ibitus-cotis-rt SO_PEERCRED UDS, System Cotis plus tecus WAL v1, and typed Protobuf reply; and the pisasud A/B slot state machine persisted in /var/lib/ibitus/pisasu/slots.json across StageUpdate, CommitUpdate, ConfirmBootHealth, and RollbackUpdate, noting planned Phase 1-2 UEFI 3-fail auto-fallback and TUF downloads.</desc>
+  <desc id="rpc-ab-desc">Two operational flows in IbitusOS v0.2.0: the 6-hop zero-trust RPC lifecycle from ibctl or boasaba through oquenad PQ-TLS 1.3, single-SAN SPIFFE and Cedar PEP, ibitus-cotis-rt SO_PEERCRED UDS, System Cotis plus tecus WAL v1, and typed Protobuf reply; and the pisasud A/B slot state machine persisted in /var/lib/ibitus/pisasu/slots.json across StageUpdate, CommitUpdate, ConfirmBootHealth, and RollbackUpdate, noting planned Phase 1-2 UEFI 3-fail auto-fallback and TUF downloads.</desc>
   <style>
     :root {
       --bg: #f4f3ef;

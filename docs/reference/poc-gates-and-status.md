@@ -12,16 +12,16 @@ Executed via `monangar/scripts/run-poc1-functional.sh` on Ubuntu `x86_64` with Q
 
 | PoC-1 Criterion | Threshold Gate | Measured Result | Verification Mechanism | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **Cold boot to PQ-mTLS RPC** | `< 10.0 s` | **`6.211 s`** (PoC-1) · **`6.163 s`** (Dogfood 6-Cotis) | Timed monotonic clock from QEMU launch until `ibctl node info` TLS 1.3 handshake + RPC reply | **PASS** |
-| **`ipisd` PID 1 memory (`VmRSS`)** | `< 8.00 MiB` | **`0.75 MiB`** (PoC-1) · **`0.79 MiB`** (Dogfood 6-Cotis) | Live `/proc/1/status` read reported via `ibctl node health` (`ipisd_rss_bytes`) | **PASS** |
+| **Cold boot to PQ-mTLS RPC** | `< 10.0 s` | **`5.723 s`** (PoC-1) · **`5.475 s`** (Dogfood 6-Cotis) | Timed monotonic clock from QEMU launch until `ibctl node info` TLS 1.3 handshake + RPC reply | **PASS** |
+| **`ipisd` PID 1 memory (`VmRSS`)** | `< 8.00 MiB` | **`1.28 MiB`** (PoC-1) · **`1.39 MiB`** (Dogfood 6-Cotis) | Live `/proc/1/status` read reported via `ibctl node health` (`ipisd_rss_bytes`) | **PASS** |
 | **Hardened KSPP kernel substrate** | Linux `6.12+`, KSPP, zero DRM/SND/Cgroup v1 | **`6.12.121` (`x86_64`)** | Built from kernel.org SHA-256 verified tarball + verified `.config` & zero panics | **PASS** |
 | **Read-only EROFS + `dm-verity`** | `dm_verity_enforced = true`, zero shells/SUID | **`true`** (`verity-root` `/dev/dm-0`) | `mountinfo` + `/sys/block/dm-0/{dev,ro,dm/name}` + `mkfs.erofs` pre-flight check | **PASS** |
 | **TPM 2.0 CRB availability** | `tpm_ready = true` | **`true`** (`/dev/tpmrm0`) | Live `/dev/tpmrm0` probe inside `oquenad` | **PASS** |
 | **Default-deny Cedar over mTLS** | Untrusted SPIFFE SAN denied | **`PermissionDenied`** | Live call with `spiffe://ibitus.internal/workload/untrusted` client cert | **PASS** |
 | **Supervisor fault containment** | `1,000` forced `oquenad` restarts, bounded heap | **`1,000` restarts, `256` ring cap, `0` peer drops** | In-process `ipisd` supervisor unit test | **PASS** |
 | **TLS hot cert rotation** | Zero failed handshakes across continuous rotation | **`100` consecutive rotations (`0` errors)** | `oquenad` integration test with atomic `ReloadableCertResolver` | **PASS** |
-| **6-Cotis Dogfood + cross-reboot `ext4` + Tier 1 Cotis** | All 6 System Cotes live; persistent state across `ibctl node reboot`; Tier 1 execution & support bundle | **`6/6` Cotes, `tier1_pid=102`, `dogfood-vol` + `boot_confirmed=true` post-reboot** | `monangar/scripts/run-dogfood-e2e.sh` on `/dev/vda6` (`ext4`) + live `ibctl` suite | **PASS** |
-| **100k RPC soak + 24 h TLS rotation + UEFI 3-fail TUF rollback** | 100,000 RPC soak + 24 h zero FD/heap growth; TUF A/B UEFI fallback | *(`pisasud` durable `slots.json` + WAL active; UEFI boot counter, remote TUF & 24 h soak open)* | `tecus` crash recovery & `pisasud` warm-reboot slots verified; extended soaks & UEFI counter next | **In Progress** |
+| **6-Cotis Dogfood + cross-reboot `ext4` + Tier 1 Cotis** | All 6 System Cotes live; persistent state across `ibctl node reboot`; Tier 1 execution & support bundle | **`6/6` Cotes, `tier1_pid=110`, `dogfood-vol` + `boot_confirmed=true` post-reboot** | `monangar/scripts/run-dogfood-e2e.sh` on `/dev/vda6` (`ext4`) + live `ibctl` suite | **PASS** |
+| **100k RPC soak + 24 h TLS rotation + UEFI 3-fail TUF rollback** | 100,000 RPC soak + 24 h zero FD/heap growth; TUF A/B UEFI fallback | *(3-fail UEFI auto-fallback verified in `run-v020-substrate-e2e.sh`; `pisasud` durable `slots.json` + WAL active; remote TUF & 24 h soak open)* | `tecus` crash recovery, `pisasud` warm-reboot slots & `run-v020-substrate-e2e.sh` verified; extended soaks next | **In Progress** |
 
 ## Planned & Partially Exercised PoC-2 to PoC-5 Matrix
 

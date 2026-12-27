@@ -28,10 +28,10 @@
 
 ![IbitusOS Empirical Validation Telemetry vs Go/No-Go Gates](./docs/assets/poc1-empirical-gates.svg)
 
-- **Cold Boot to PQ-mTLS RPC (`monangar/scripts/run-poc1-functional.sh` & `run-dogfood-e2e.sh`):** **`5.445 s`** (PoC-1) and **`5.510 s`** (6-Cotis Dogfood E2E, gate `< 10.0 s`) in QEMU/KVM + OVMF UEFI + `swtpm` TPM 2.0 on hardened Linux `6.12.121` (`x86_64`, `dm_verity_enforced = true`, `tpm_ready = true`).
-- **PID 1 Memory Footprint (`ipisd`):** **`1.35 MiB`** (PoC-1) / **`1.38 MiB`** (6-Cotis Dogfood `VmRSS`, gate `< 8.00 MiB`), surviving `1,000` forced `oquenad` restarts in bounded ring-buffer tests (`256` events) with zero peer disruption.
+- **Cold Boot to PQ-mTLS RPC (`monangar/scripts/run-poc1-functional.sh` & `run-dogfood-e2e.sh`):** **`5.723 s`** (PoC-1) and **`5.475 s`** (6-Cotis Dogfood E2E, gate `< 10.0 s`) in QEMU/KVM + OVMF UEFI + `swtpm` TPM 2.0 on hardened Linux `6.12.121` (`x86_64`, `dm_verity_enforced = true`, `tpm_ready = true`).
+- **PID 1 Memory Footprint (`ipisd`):** **`1.28 MiB`** (PoC-1) / **`1.39 MiB`** (6-Cotis Dogfood `VmRSS`, gate `< 8.00 MiB`), surviving `1,000` forced `oquenad` restarts in bounded ring-buffer tests (`256` events) with zero peer disruption.
 - **Cross-Reboot Persistence & Tier 1 Isolation (`run-dogfood-e2e.sh`):** `6/6` compartmentalized System Cotes live, `/dev/vda6` (`ext4`) persistent volume `dogfood-vol` + `boot_confirmed = true` verified across a live `ibctl node reboot`, Tier 1 `ibitus-cotis-probe` execution, and redacted POSIX `ustar` forensic support bundle download.
-- **Verification Floor (`v0.2.0`):** **`83.05%`** `ibitus-os` statement line coverage (`92.98%` on `boasaba`), **`cargo-mutants`** scores (`ocad/src/policy.rs`: `86/86`, `quatiara`: `161/172`, `boasaba`: `181/221`, `tecus`: `123/179`), plus **`0` findings** in `uirapia scan .`. See [PoC Gates & Status](./docs/reference/poc-gates-and-status.md).
+- **Verification Floor (`v0.2.0`):** **`82.71%`** `ibitus-os` statement line coverage (`93.43%` on `boasaba`), **`cargo-mutants`** scores (`ocad/src/policy.rs`: `86/86`, `quatiara`: `161/172`, `boasaba`: `181/221`, `tecus`: `123/179`), plus **`0` findings** in `uirapia scan .`. See [PoC Gates & Status](./docs/reference/poc-gates-and-status.md).
 
 ---
 

@@ -55,7 +55,7 @@ What the pipeline executes automatically:
 A reference run measured on Linux `x86_64` produces output matching:
 
 ```text
-PASS [PoC-1 JSON gates]: boot=6.211s (<10s), kernel=6.12.121, tpm_ready=True, dm_verity_enforced=True, ipisd_rss=0.75 MiB (<8 MiB), oquenad_pid=82, saga_id=01M9R8VDFQ19B5SFDN86WKM07G
+PASS [PoC-1 JSON gates]: boot=5.723s (<10s), kernel=6.12.121, tpm_ready=True, dm_verity_enforced=True, ipisd_rss=1.28 MiB (<8 MiB), oquenad_pid=82, saga_id=01M9R8VDFQ19B5SFDN86WKM07G
 PASS [PoC-1 negative authz]: untrusted SPIFFE ID denied -> ibctl error: gRPC error: code: 'The caller does not have permission to execute the specified operation', message: "SPIFFE principal 'spiffe://ibitus.internal/workload/untrusted' denied by Cedar policy"
 PASS [PoC-1 serial log]: clean PID 1 + oquenad boot with zero kernel panics.
 PASS: Full PoC-1 end-to-end functional test succeeded!
@@ -84,7 +84,7 @@ cd monangar
 ./scripts/run-dogfood-e2e.sh
 ```
 
-A reference run boots cleanly in `6.163 s` (`< 10 s`), holds `ipisd` at `0.79 MiB` RSS (`< 8 MiB`), verifies `6/6` running System Cotes, and confirms `dogfood-vol` and `boot_confirmed = true` survive a warm QEMU reboot.
+A reference run boots cleanly in `5.475 s` (`< 10 s`), holds `ipisd` at `1.39 MiB` RSS (`< 8 MiB`), verifies `6/6` running System Cotes, and confirms `dogfood-vol` and `boot_confirmed = true` survive a warm QEMU reboot.
 
 ## Next Steps
 
