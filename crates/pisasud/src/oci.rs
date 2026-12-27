@@ -89,11 +89,17 @@ pub fn resolve_effective_cosign_policy(
                     .to_owned(),
             ));
         }
-        if !min.trusted_public_key_pem.is_empty()
-            && req.trusted_public_key_pem != min.trusted_public_key_pem
-        {
+        if !min.trusted_public_key_pem.is_empty() {
+            if req.trusted_public_key_pem != min.trusted_public_key_pem {
+                return Err(StateError::PreconditionFailed(
+                    "caller trusted_public_key_pem does not match daemon-pinned Cosign key"
+                        .to_owned(),
+                ));
+            }
+        } else if !req.trusted_public_key_pem.is_empty() {
             return Err(StateError::PreconditionFailed(
-                "caller trusted_public_key_pem does not match daemon-pinned Cosign key".to_owned(),
+                "caller cannot supply trusted_public_key_pem when daemon enforces keyless Cosign verification"
+                    .to_owned(),
             ));
         }
         if !min.certificate_oidc_issuer.is_empty()
@@ -2424,6 +2430,44 @@ mod tests {
         );
         assert!(
             resolve_effective_cosign_policy(min_trust.min_policy.as_ref(), Some(&policy)).is_ok()
+        );
+
+        // Static-key minimum policy rejects empty caller key as well as mismatched key.
+        assert!(
+            resolve_effective_cosign_policy(
+                min_trust.min_policy.as_ref(),
+                Some(&CosignVerificationPolicy {
+                    trusted_public_key_pem: Vec::new(),
+                    ..policy.clone()
+                }),
+            )
+            .is_err()
+        );
+
+        // Keyless minimum policy must reject any caller-supplied static public key so Fulcio
+        // CA chain, OIDC issuer, and identity regexp pinning cannot be bypassed.
+        let keyless_min = CosignVerificationPolicy {
+            required: true,
+            trusted_public_key_pem: Vec::new(),
+            certificate_oidc_issuer: "https://token.actions.githubusercontent.com".to_owned(),
+            certificate_identity_regexp: "^https://github\\.com/fike/.*".to_owned(),
+            require_rekor_tlog: true,
+        };
+        assert!(
+            resolve_effective_cosign_policy(Some(&keyless_min), Some(&keyless_min)).is_ok(),
+            "matching keyless caller policy must be accepted"
+        );
+        assert!(
+            resolve_effective_cosign_policy(
+                Some(&keyless_min),
+                Some(&CosignVerificationPolicy {
+                    trusted_public_key_pem:
+                        b"-----BEGIN PUBLIC KEY-----\nfake\n-----END PUBLIC KEY-----\n".to_vec(),
+                    ..keyless_min.clone()
+                }),
+            )
+            .is_err(),
+            "keyless minimum policy must reject caller-supplied static key"
         );
 
         // Reject > 64 layers manifest.
