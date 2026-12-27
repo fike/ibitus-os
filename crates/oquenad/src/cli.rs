@@ -69,6 +69,11 @@ pub struct OquenadArgs {
     #[arg(long)]
     pub policy_trust_anchors: Option<PathBuf>,
 
+    /// Optional dedicated JSON keyring file mapping `key_id` to Ed25519 verifying keys
+    /// exclusively for M-of-N `BreakGlassOverride` operator approvals.
+    #[arg(long)]
+    pub break_glass_trust_anchors: Option<PathBuf>,
+
     /// Optional raw LUKS2 state partition device or image erased during `ResetNode`.
     #[arg(long)]
     pub luks_device: Option<PathBuf>,
@@ -281,7 +286,18 @@ async fn start_listeners(
         let anchors = PolicyTrustAnchors::load_from_path(anchors_path)?;
         node_state = node_state.with_policy_trust_anchors(anchors);
     }
+    if let Some(bg_path) = &args.break_glass_trust_anchors {
+        let bg_approvers = PolicyTrustAnchors::load_break_glass_from_path(bg_path)?;
+        let merged = node_state
+            .policy_trust_anchors
+            .clone()
+            .with_break_glass_approvers(bg_approvers);
+        node_state = node_state.with_policy_trust_anchors(merged);
+    }
     let state = Arc::new(node_state);
+    if let Err(err) = state.sync_policy_revision_floor() {
+        tracing::warn!(error = %err, "failed loading persisted policy revision floor on startup");
+    }
     match state.recover_incomplete_sagas() {
         Ok(report) => {
             if !report.recovered.is_empty() || !report.failed.is_empty() {
@@ -818,5 +834,95 @@ mod tests {
 
         let _ = stop_tx.send(());
         srv_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn loads_separate_break_glass_trust_anchors_and_preserves_revision_floor_on_startup() {
+        let dir = tempdir().unwrap();
+        let (ca, cert, key, _) = write_test_pki(dir.path(), "bgcli");
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(state_dir.join("oquenad")).unwrap();
+        fs::write(
+            state_dir.join("oquenad/policy-revision.json"),
+            r#"{"min_revision":7}"#,
+        )
+        .unwrap();
+        fs::write(
+            state_dir.join("oquenad/policy-bundle.json"),
+            r#"{"corrupt":true}"#,
+        )
+        .unwrap();
+
+        let pol_anchors = dir.path().join("policy-anchors.json");
+        let bg_anchors = dir.path().join("bg-anchors.json");
+        let pol_key_b64 = crate::node_config::encode_base64_standard(&[0x11u8; 32]);
+        let bg_key_b64 = crate::node_config::encode_base64_standard(&[0x22u8; 32]);
+        fs::write(
+            &pol_anchors,
+            serde_json::json!({ "signers": { "pol-1": pol_key_b64 } }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &bg_anchors,
+            serde_json::json!({ "break_glass_approvers": { "op-1": bg_key_b64 } }).to_string(),
+        )
+        .unwrap();
+
+        let wal = state_dir.join("tecus/oquenad.jsonl");
+        let args = OquenadArgs::try_parse_from([
+            "oquenad",
+            "--listen",
+            "127.0.0.1:0",
+            "--ca-cert",
+            ca.to_str().unwrap(),
+            "--server-cert",
+            cert.to_str().unwrap(),
+            "--server-key",
+            key.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--wal-path",
+            wal.to_str().unwrap(),
+            "--policy-trust-anchors",
+            pol_anchors.to_str().unwrap(),
+            "--break-glass-trust-anchors",
+            bg_anchors.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(
+            args.break_glass_trust_anchors.as_deref(),
+            Some(bg_anchors.as_path())
+        );
+
+        let (handles, _tls) = start_listeners(&args).await.unwrap();
+        for handle in handles {
+            handle.shutdown().await.unwrap();
+        }
+
+        // Confirm CLI-loaded keyrings and floor preservation directly on NodeState.
+        let mut st = NodeState::new_synthetic(
+            "node-cli",
+            "ibitus.internal",
+            SagaRunner::new(Arc::new(tecus::InMemorySagaStore::new())),
+        )
+        .unwrap()
+        .with_state_dir(&state_dir)
+        .with_policy_trust_anchors(
+            PolicyTrustAnchors::load_from_path(&pol_anchors)
+                .unwrap()
+                .with_break_glass_approvers(
+                    PolicyTrustAnchors::load_break_glass_from_path(&bg_anchors).unwrap(),
+                ),
+        );
+        assert_eq!(st.policy_trust_anchors.signers.len(), 1);
+        assert_eq!(st.policy_trust_anchors.break_glass_approvers.len(), 1);
+        assert!(st.reload_persisted_policy_bundle().is_err());
+        assert_eq!(
+            st.active_policy_revision
+                .load(std::sync::atomic::Ordering::SeqCst),
+            7
+        );
+        st.policy_trust_anchors = PolicyTrustAnchors::default();
+        assert_eq!(st.sync_policy_revision_floor().unwrap(), 7);
     }
 }

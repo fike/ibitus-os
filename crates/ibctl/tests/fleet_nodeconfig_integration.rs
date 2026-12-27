@@ -712,7 +712,16 @@ async fn declarative_diff_apply_and_install_policy_end_to_end() {
     let policy_cedar = "permit(principal, action == Ibitus::Action::\"NodeRead\", resource);";
     let now_ms = now_unix_secs() * 1000;
     let expires_ms = now_ms + 600_000;
-    let msg_rev1 = canonical_policy_bundle_signing_message(1, policy_cedar, now_ms, expires_ms);
+    let msg_rev1 = canonical_policy_bundle_signing_message(
+        "ibitus.internal",
+        "node-cfg",
+        1,
+        policy_cedar,
+        now_ms,
+        expires_ms,
+        false,
+    )
+    .unwrap();
     let sig_rev1_b64 = STANDARD.encode(pol_kp.sign(&msg_rev1).as_ref());
 
     let manifest_toml = dir.path().join("node-config.toml");
@@ -877,7 +886,16 @@ expires_unix_ms = {expires_ms}
     assert_eq!(diff_after["in_sync"], true);
 
     // 5. `ibctl node install-policy --file` (JSON manifest, revision 2).
-    let msg_rev2 = canonical_policy_bundle_signing_message(2, policy_cedar, now_ms, expires_ms);
+    let msg_rev2 = canonical_policy_bundle_signing_message(
+        "ibitus.internal",
+        "node-cfg",
+        2,
+        policy_cedar,
+        now_ms,
+        expires_ms,
+        false,
+    )
+    .unwrap();
     let sig_rev2_b64 = STANDARD.encode(pol_kp.sign(&msg_rev2).as_ref());
     let bundle_json = dir.path().join("policy-rev2.json");
     fs::write(

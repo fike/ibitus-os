@@ -88,6 +88,25 @@ pub(crate) fn record_cedar_denial(
     action: Action,
     detail: &str,
 ) {
+    record_cedar_decision(audit_log, target, action, false, detail);
+}
+
+pub(crate) fn record_cedar_allow(
+    audit_log: Option<&Path>,
+    target: &TargetResource,
+    action: Action,
+    detail: &str,
+) {
+    record_cedar_decision(audit_log, target, action, true, detail);
+}
+
+pub(crate) fn record_cedar_decision(
+    audit_log: Option<&Path>,
+    target: &TargetResource,
+    action: Action,
+    allowed: bool,
+    detail: &str,
+) {
     let Some(path) = audit_log else {
         return;
     };
@@ -99,7 +118,7 @@ pub(crate) fn record_cedar_denial(
         cotis_id: target_id,
         hook: "oquenad.cedar",
         action: format!("{action:?}"),
-        allowed: false,
+        allowed,
         detail,
     };
     match serde_json::to_string(&rec) {
@@ -108,12 +127,13 @@ pub(crate) fn record_cedar_denial(
                 tracing::error!(
                     path = %path.display(),
                     error = %err,
-                    "failed writing Cedar denial audit log entry"
+                    allowed,
+                    "failed writing Cedar audit log entry"
                 );
             }
         }
         Err(err) => {
-            tracing::error!(error = %err, "failed serializing Cedar denial audit log entry");
+            tracing::error!(error = %err, allowed, "failed serializing Cedar audit log entry");
         }
     }
 }

@@ -19,7 +19,7 @@ pub mod tls;
 pub use auth::{authorize_request, authorize_request_with_context};
 pub use backend::BackendEndpoints;
 pub use node_config::{
-    PolicyTrustAnchors, canonical_break_glass_signing_message,
+    BreakGlassSigningInput, PolicyTrustAnchors, canonical_break_glass_signing_message,
     canonical_policy_bundle_signing_message, validate_sysctl_entry,
 };
 pub use reset::{

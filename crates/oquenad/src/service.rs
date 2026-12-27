@@ -384,6 +384,8 @@ pub struct NodeState {
     pub boot_confirmed: AtomicBool,
     /// Transactional saga runner for A/B and lifecycle operations.
     pub saga_runner: SagaRunner,
+    /// Immutable baseline default-deny Cedar evaluator restored when a dynamic policy expires.
+    pub(crate) baseline_evaluator: Arc<PolicyEvaluator>,
     /// Validated default-deny Cedar evaluator (atomically swappable on policy bundle updates).
     pub evaluator: Arc<RwLock<Arc<PolicyEvaluator>>>,
     /// Persistent state directory root (default `/var/lib/ibitus`).
@@ -392,6 +394,10 @@ pub struct NodeState {
     pub policy_trust_anchors: crate::node_config::PolicyTrustAnchors,
     /// Monotonically increasing revision of the currently active `SignedPolicyBundle` (`0` = baseline).
     pub active_policy_revision: AtomicU64,
+    /// Expiry timestamp (`unix_ms`) of the currently active dynamic policy bundle (`0` = no expiry).
+    pub active_policy_expires_unix_ms: AtomicU64,
+    /// Serializes `ApplyNodeConfig` and `InstallPolicyBundle` mutations end-to-end.
+    pub config_mutation_lock: Arc<tokio::sync::Mutex<()>>,
     /// Start instant for reporting uptime.
     pub started_at: Instant,
     /// Fallback baseline status snapshot of compartmentalized System Cotes.
@@ -491,13 +497,48 @@ impl NodeState {
         self
     }
 
-    /// Returns a handle to the currently active default-deny Cedar [`PolicyEvaluator`].
+    /// Returns a handle to the currently active default-deny Cedar [`PolicyEvaluator`],
+    /// lazily reverting expired dynamic policy bundles to the baseline evaluator while
+    /// preserving the monotonic revision floor.
     #[must_use]
     pub fn active_evaluator(&self) -> Arc<PolicyEvaluator> {
+        self.active_evaluator_at(ibitus_cotis_rt::now_unix_ms())
+    }
+
+    /// Returns the active [`PolicyEvaluator`] evaluated at `now_ms`, reverting expired dynamic
+    /// policy bundles to `baseline_evaluator` while preserving `active_policy_revision`.
+    #[must_use]
+    pub(crate) fn active_evaluator_at(&self, now_ms: u64) -> Arc<PolicyEvaluator> {
+        let expires_ms = self.active_policy_expires_unix_ms.load(Ordering::SeqCst);
+        if expires_ms != 0 && now_ms >= expires_ms {
+            let mut guard = match self.evaluator.write() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let current_expires = self.active_policy_expires_unix_ms.load(Ordering::SeqCst);
+            if current_expires != 0 && now_ms >= current_expires {
+                *guard = Arc::clone(&self.baseline_evaluator);
+                self.active_policy_expires_unix_ms
+                    .store(0, Ordering::SeqCst);
+                let rev = self.active_policy_revision.load(Ordering::SeqCst);
+                tracing::info!(
+                    revision = rev,
+                    expired_unix_ms = current_expires,
+                    now_unix_ms = now_ms,
+                    "active dynamic Cedar policy bundle expired; reverted to baseline evaluator while preserving revision floor"
+                );
+            }
+            return Arc::clone(&guard);
+        }
         match self.evaluator.read() {
             Ok(guard) => Arc::clone(&guard),
             Err(poisoned) => Arc::clone(&poisoned.into_inner()),
         }
+    }
+
+    /// Synchronizes `active_policy_revision` from `<state_dir>/oquenad/policy-revision.json`.
+    pub fn sync_policy_revision_floor(&self) -> Result<u64, String> {
+        crate::node_config::sync_policy_revision_floor_for_state(self)
     }
 
     /// Reloads `<state_dir>/oquenad/policy-bundle.json` if present and valid under `policy_trust_anchors`.
@@ -544,7 +585,9 @@ impl NodeState {
         let s_shutdown = LifecycleIntentStep {
             name: "record_shutdown_intent",
         };
-        let s_sysctls = crate::node_config::SysctlRecoveryStep;
+        let s_sysctls = crate::node_config::SysctlRecoveryStep {
+            sysroot: &self.telemetry_sysroot,
+        };
         let s_ifaces = crate::node_config::BackendStepRecovery {
             step_name: "reconcile_interfaces",
         };
@@ -582,9 +625,8 @@ impl NodeState {
         backends: BackendEndpoints,
     ) -> Result<Self, quatiara::policy::PolicyError> {
         let trust_domain = trust_domain.into();
-        let evaluator = Arc::new(RwLock::new(Arc::new(PolicyEvaluator::for_trust_domain(
-            &trust_domain,
-        )?)));
+        let baseline_evaluator = Arc::new(PolicyEvaluator::for_trust_domain(&trust_domain)?);
+        let evaluator = Arc::new(RwLock::new(Arc::clone(&baseline_evaluator)));
         let system_cotes = ["arond", "oquenad", "ocad", "pisand", "maiand", "pisasud"]
             .into_iter()
             .map(|name| SystemCotisStatus {
@@ -611,10 +653,13 @@ impl NodeState {
             active_slot: SlotId::A,
             boot_confirmed: AtomicBool::new(false),
             saga_runner,
+            baseline_evaluator,
             evaluator,
             state_dir: PathBuf::from(crate::reset::DEFAULT_STATE_DIR),
             policy_trust_anchors: crate::node_config::PolicyTrustAnchors::default(),
             active_policy_revision: AtomicU64::new(0),
+            active_policy_expires_unix_ms: AtomicU64::new(0),
+            config_mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
             started_at: Instant::now(),
             system_cotes,
             telemetry_mode,
@@ -658,7 +703,7 @@ impl NodeState {
         TargetResource::node(&self.node_id, &self.trust_domain)
     }
 
-    fn authorize_node(
+    pub(crate) fn authorize_node(
         &self,
         ext: &tonic::Extensions,
         action: Action,
@@ -967,7 +1012,18 @@ impl NodeService for OquenadNodeService {
     ) -> Result<Response<DiffNodeConfigResponse>, Status> {
         self.state
             .authorize_node(request.extensions(), Action::NodeRead)?;
-        let resp = crate::node_config::diff_node_config(&self.state, request.into_inner()).await?;
+        if let Some(desired) = request.get_ref().desired.as_ref() {
+            if !desired.interfaces.is_empty() || !desired.wireguard_peers.is_empty() {
+                self.state
+                    .authorize_node(request.extensions(), Action::PisanRead)?;
+            }
+            if !desired.volumes.is_empty() {
+                self.state
+                    .authorize_node(request.extensions(), Action::StorageRead)?;
+            }
+        }
+        let (_meta, ext, req) = request.into_parts();
+        let resp = crate::node_config::diff_node_config(&self.state, &ext, req).await?;
         Ok(Response::new(resp))
     }
 
@@ -977,15 +1033,19 @@ impl NodeService for OquenadNodeService {
     ) -> Result<Response<ApplyNodeConfigResponse>, Status> {
         self.state
             .authorize_node(request.extensions(), Action::NodeConfigApply)?;
-        if request
-            .get_ref()
-            .desired
-            .as_ref()
-            .and_then(|d| d.policy_bundle.as_ref())
-            .is_some()
-        {
-            self.state
-                .authorize_node(request.extensions(), Action::PolicyBundleInstall)?;
+        if let Some(desired) = request.get_ref().desired.as_ref() {
+            if !desired.interfaces.is_empty() || !desired.wireguard_peers.is_empty() {
+                self.state
+                    .authorize_node(request.extensions(), Action::PisanManage)?;
+            }
+            if !desired.volumes.is_empty() {
+                self.state
+                    .authorize_node(request.extensions(), Action::StorageManage)?;
+            }
+            if desired.policy_bundle.is_some() {
+                self.state
+                    .authorize_node(request.extensions(), Action::PolicyBundleInstall)?;
+            }
         }
         let (meta, ext, req) = request.into_parts();
         let _ = meta;
