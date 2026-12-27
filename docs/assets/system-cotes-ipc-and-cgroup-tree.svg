@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" role="img" aria-labelledby="cotes-ipc-title cotes-ipc-desc">
   <!-- SPDX-License-Identifier: Apache-2.0 -->
   <title id="cotes-ipc-title">System Cotes Runtime Topology, Cgroup v2 Hierarchy and SO_PEERCRED UDS Mesh</title>
-  <desc id="cotes-ipc-desc">Runtime view of IbitusOS v0.1.0 showing the cgroup v2 hierarchy (init.scope for ipisd PID 1, /system for the six compartmentalized System Cotes, and /workloads for ocad-managed Tier 1 Cotes) alongside the hardened ibitus-cotis-rt Unix Domain Socket mesh enforcing SO_PEERCRED UID and cgroup v2 PeerAuthPolicy between oquenad and arond, pisasud, pisand, ocad, and maiand, plus controlled reboot signaling via /run/ibitus/power.request.</desc>
+  <desc id="cotes-ipc-desc">Runtime view of IbitusOS v0.2.0 showing the cgroup v2 hierarchy (init.scope for ipisd PID 1, /system for the six compartmentalized System Cotes, and /workloads for ocad-managed Tier 1 Cotes) alongside the hardened ibitus-cotis-rt Unix Domain Socket mesh enforcing SO_PEERCRED UID and cgroup v2 PeerAuthPolicy between oquenad and arond, pisasud, pisand, ocad, and maiand, plus controlled reboot signaling via /run/ibitus/power.request.</desc>
   <style>
     :root {
       --bg: #f4f3ef;
@@ -61,7 +61,7 @@
   <!-- init.scope -->
   <rect x="38" y="96" width="292" height="148" class="box-signal"/>
   <text x="50" y="117" class="h2-sig">init.scope · PID 1</text>
-  <text x="50" y="136" class="label">ipisd (0.79 MiB RSS)</text>
+  <text x="50" y="136" class="label">ipisd (1.39 MiB RSS)</text>
   <text x="50" y="152" class="mono-sub">#![deny(unsafe_code)] · rustix</text>
   <line x1="50" y1="163" x2="318" y2="163" stroke="var(--rule)" stroke-width="1"/>
   <text x="50" y="180" class="sub">• Exempts Kthread: 1 from migration</text>

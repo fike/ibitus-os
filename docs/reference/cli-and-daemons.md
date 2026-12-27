@@ -58,7 +58,7 @@ Replaces interactive SSH sessions and local shells. Connects exclusively over TL
 | `ibctl cotis {start,stop,freeze,thaw,free,get,list}` | `CotisService/*` | `stop --grace <SECS>` (default `2 s`) |
 | `ibctl cotis snapshot --id <ID> --snapshot-id <SID>` / `restore --id <ID> --snapshot-id <SID> [--allow-dirty-disk-restore]` | `CotisService/{Snapshot,Restore}Cotis` | Dirty-disk guard defaults `false` per ADR-0006 (Phase 3 runtime) |
 | `ibctl cotis hotplug --id <ID> [--memory-mb <N>] [--pids-max <N>] [--cpu-quota-micros <N>] [--cpu-period-micros <N>] [--io-weight <N>]` | `CotisService/HotplugResources` | Updates only provided limits |
-| `ibctl cotis debug --target <ID> --image <IMG> --ttl <1..=900> [--ebpf-profile <P>...] [--interactive] [--cols <N>] [--rows <N>]` / `debug-session --id <ID> --ttl <1..=900> [--cols <N>] [--rows <N>]` | `CotisService/{AttachDebugCotis,OpenDebugSession}` | Ephemeral Debug Cotis auto-reaped after TTL expiry; isolated `pivot_root` (`v0.2.0` PR `#131`) |
+| `ibctl cotis debug --target <ID> --image <IMG> --ttl <1..=900> [--ebpf-profile <P>...] [--interactive] [--cols <N>] [--rows <N>]` / `debug-session --id <ID> --ttl <1..=900> [--cols <N>] [--rows <N>]` | `CotisService/{AttachDebugCotis,OpenDebugSession}` | Ephemeral Debug Cotis auto-reaped after TTL expiry; isolated `pivot_root` (`v0.2.0`) |
 | `ibctl inspect processes [--cotis-id <ID>]` / `cgroup --cotis-id <ID>` / `hardware` | `InspectService/*` | `/proc`, cgroup v2 stats, NVMe/EDAC/thermal/`pstore` hardware telemetry |
 | `ibctl inspect kmsg [--tail <N>] [--follow]` / `lsm [--cotis-id <ID>] [--denied-only [true\|false] \| --all]` | `InspectService/*` | Default `--tail 25`, `--denied-only true` |
 | `ibctl inspect watch [--kind <K>...] [--cotis-id <ID>] [--tail <N>] [--follow]` / `metrics [--format openmetrics\|otlp-grpc] [--raw]` / `telemetry-config` | `InspectService/*` | Structured lifecycle/Cedar/slot/SVID/hardware events and OpenMetrics/OTLP export |
@@ -121,7 +121,7 @@ Runs synchronously on `rustix` (`#![deny(unsafe_code)]`) with **zero async runti
 | `--day0-seed <PATH>` / `--day0-anchors <PATH>` | *(default EFI/trust paths)* | Signed Day-0 bootstrap seed and Ed25519 anchor keyring |
 | `--watchdog-device <PATH>` / `--require-watchdog` | `/dev/watchdog0` / `false` | Hardware watchdog feeder device and fail-closed startup enforcement |
 | `--require-luks2` / `--luks-sealed-blob <PATH>` | `false` / *(default sealed blob)* | Enforces TPM2-sealed LUKS2 unlock before mounting `/var/lib/ibitus` |
-| `--pisasud-uid <UID>` *(v0.2.0 PR `#130`)* | *(from manifest)* | Authorizes explicit `pisasud` UID for `/run/ibitus/power.request` alongside `0` and manifest `oquenad`/`pisasud` |
+| `--pisasud-uid <UID>` *(v0.2.0)* | *(from manifest)* | Authorizes explicit `pisasud` UID for `/run/ibitus/power.request` alongside `0` and manifest `oquenad`/`pisasud` |
 | `--dry-run`, `--validate-manifest` | `false` | Validates zero-shell paths, caps, and limits, then exits without requiring PID 1 |
 | `--cotis-exec [--uid <N>] [--gid <N>] [--sup-gid <N>]... [--cap <NAME>]... -- <EXEC> [ARGS...]` | *(internal submode)* | Drops bounding/ambient caps against the 11-cap allowlist, transitions UID/GID/groups with `PR_SET_KEEPCAPS`, sets `PR_SET_NO_NEW_PRIVS`, and `exec`s the System Cotis |
 
@@ -190,10 +190,10 @@ Persists `pisasu/slots.json` and writes durable WAL events to `<state-dir>/tecus
 | `--state-dir <PATH>` | `/var/lib/ibitus` | Persistent node state root directory |
 | `--os-version <STR>` | `CARGO_PKG_VERSION` | Immutable OS release string reported for the active slot |
 | `--verity-root-hash <HEX>` | `auto` | Active rootfs `dm-verity` hash recorded for Slot A (`auto` reads `/proc/cmdline`) |
-| `--sysext-root <PATH>` / `--sysext-trust-anchors <PATH>` *(v0.2.0 PR `#130`)* | *(none)* | Confinement root and Ed25519 trust anchors for signed EROFS `sysext` images |
+| `--sysext-root <PATH>` / `--sysext-trust-anchors <PATH>` *(v0.2.0)* | *(none)* | Confinement root and Ed25519 trust anchors for signed EROFS `sysext` images |
 | `--luks-device <PATH>` / `--luks-unlock-keyfile <PATH>` | *(none)* | Optional raw LUKS2 device and unlock keyfile for recovery keyslot 1 enrollment |
 | `--fulcio-ca-bundle <PATH>` / `--rekor-pubkey <PATH>` / `--require-cosign` / `--cosign-pubkey <PATH>` / `--cosign-identity-regexp <RE>` / `--cosign-oidc-issuer <URL>` / `--cosign-require-rekor` | *(optional / `false`)* | Daemon-enforced minimum Cosign static/keyless verification policy |
-| `--ota-trust-anchors <PATH>` / `--ota-file-root <PATH>` / `--slot-{a,b}-{root,verity}` / `--esp-linux-dir <PATH>` / `--oci-tls-{ca,cert,key}` / `--power-request-path <PATH>` / `--booted-slot <SLOT>` *(v0.2.0 PR `#130`)* | *(optional / `auto`)* | Streaming OTA verification, A/B slot device paths, OCI mTLS client materials, reboot trigger, and booted-slot reconciliation |
+| `--ota-trust-anchors <PATH>` / `--ota-file-root <PATH>` / `--slot-{a,b}-{root,verity}` / `--esp-linux-dir <PATH>` / `--oci-tls-{ca,cert,key}` / `--power-request-path <PATH>` / `--booted-slot <SLOT>` *(v0.2.0)* | *(optional / `auto`)* | Streaming OTA verification, A/B slot device paths, OCI mTLS client materials, reboot trigger, and booted-slot reconciliation |
 | `--allowed-peer-uid <UID>` / `--allowed-peer-cgroup <PATH>` | *(current UID)* / `[]` | Repeatable `SO_PEERCRED` UID and cgroup v2 path allowlists |
 | `--socket-mode <MODE>` | `0600` | Hardened UDS mode (`0600` or `0660`) |
 
@@ -210,7 +210,7 @@ Speaks `NETLINK_ROUTE` via safe `rustix::net`, reads `/sys/class/net` & `/proc/n
 
 ### `ocad` (+ `ibitus-cotis-probe`) — Multi-Tier Cotis Runtime (`crates/ocad/src/server.rs`)
 
-Writes saga state to `<state-dir>/tecus/ocad.jsonl`. Also provides self-re-exec trampoline entrypoints (`ocad --cotis-trampoline --config-stdin`, `ocad --cotis-trampoline-stage2 --config-stdin`, and `ocad --debug-exec-trampoline[-stage2]` with `--rootfs-dir` `pivot_root` isolation in `v0.2.0` PR `#131`) accepting validated config with an empty pre-isolation environment, enforcing 6 Linux namespaces (plus optional `CLONE_NEWUSER`), `pivot_root`, allowlisted bind mounts, non-zero UID/GID, capability drop, `PR_SET_NO_NEW_PRIVS`, and a `seccompiler` BPF `EPERM` deny filter.
+Writes saga state to `<state-dir>/tecus/ocad.jsonl`. Also provides self-re-exec trampoline entrypoints (`ocad --cotis-trampoline --config-stdin`, `ocad --cotis-trampoline-stage2 --config-stdin`, and `ocad --debug-exec-trampoline[-stage2]` with `--rootfs-dir` `pivot_root` isolation in `v0.2.0`) accepting validated config with an empty pre-isolation environment, enforcing 6 Linux namespaces (plus optional `CLONE_NEWUSER`), `pivot_root`, allowlisted bind mounts, non-zero UID/GID, capability drop, `PR_SET_NO_NEW_PRIVS`, and a `seccompiler` BPF `EPERM` deny filter.
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -219,7 +219,7 @@ Writes saga state to `<state-dir>/tecus/ocad.jsonl`. Also provides self-re-exec 
 | `--cgroup-root <PATH>` | `/sys/fs/cgroup` | Cgroup v2 filesystem root |
 | `--audit-log <PATH>` | `/run/ibitus/audit-events.jsonl` | Bounded rotating JSONL audit log read by `maiand::StreamLsmEvents` |
 | `--isolate-namespaces` | `true` | Enables Linux namespace unsharing + `pivot_root` inside Tier 1 and debug trampolines |
-| `--trust-attestation-anchors <PATH>` / `--trust-attestation-scope <STR>` / `--require-trust-attestation` *(v0.2.0 PR `#131`)* | *(none)* / `false` | Ed25519 trust anchor keyring and scope pinning for `CotisSpec.trust_attestation` (fails closed without anchors) |
+| `--trust-attestation-anchors <PATH>` / `--trust-attestation-scope <STR>` / `--require-trust-attestation` *(v0.2.0)* | *(none)* / `false` | Ed25519 trust anchor keyring and scope pinning for `CotisSpec.trust_attestation` (fails closed without anchors) |
 | `--allowed-peer-uid <UID>` / `--allowed-peer-cgroup <PATH>` | *(current UID)* / `[]` | Repeatable `SO_PEERCRED` UID and cgroup v2 path allowlists |
 | `--socket-mode <MODE>` | `0600` | Hardened UDS mode (`0600` or `0660`) |
 

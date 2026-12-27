@@ -87,7 +87,7 @@
   <!-- ipisd PID 1 -->
   <rect x="308" y="102" width="234" height="262" class="box-signal"/>
   <text x="322" y="124" class="h2-sig">PID 1 · init.scope</text>
-  <text x="322" y="144" class="label">ipisd (0.79 MiB RSS)</text>
+  <text x="322" y="144" class="label">ipisd (1.39 MiB RSS)</text>
   <text x="322" y="162" class="sub">Synchronous rustix loop</text>
   <text x="322" y="178" class="sub">Zero tokio · Zero TLS · Zero RPC</text>
   <line x1="322" y1="192" x2="528" y2="192" stroke="var(--rule)" stroke-width="1"/>

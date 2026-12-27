@@ -23,8 +23,8 @@ Deliver an immutable, API-first, zero-root distributed server operating system s
 
 ## Positioning
 
-- **Minimalist Synchronous PID 1 (`1.35–1.38 MiB` RSS):** `ipisd` runs without `tokio`, TLS, or Protobuf, isolating all 6 compartmentalized System Cotes under cgroup v2 (`init.scope` leaf enforcement) and mounting `/var/lib/ibitus` (`ext4`) cleanly so control-plane failures never panic PID 1 (Talos `#12822` class eliminated).
-- **Verified Zero-Shell Boot (`5.445 s` PoC-1 / `5.510 s` 6-Cotis Dogfood E2E):** `monangar` packs hardened Linux `6.12.121` + static-pie `musl` daemons into deterministic EROFS + `dm-verity` (`/dev/dm-0` read-only root without initramfs) and a signed UEFI UKI booting cleanly in QEMU/KVM + OVMF + `swtpm`, persisting state across live `ibctl node reboot`.
+- **Minimalist Synchronous PID 1 (`1.28–1.39 MiB` RSS):** `ipisd` runs without `tokio`, TLS, or Protobuf, isolating all 6 compartmentalized System Cotes under cgroup v2 (`init.scope` leaf enforcement) and mounting `/var/lib/ibitus` (`ext4`) cleanly so control-plane failures never panic PID 1 (Talos `#12822` class eliminated).
+- **Verified Zero-Shell Boot (`5.723 s` PoC-1 / `5.475 s` 6-Cotis Dogfood E2E):** `monangar` packs hardened Linux `6.12.121` + static-pie `musl` daemons into deterministic EROFS + `dm-verity` (`/dev/dm-0` read-only root without initramfs) and a signed UEFI UKI booting cleanly in QEMU/KVM + OVMF + `swtpm`, persisting state across live `ibctl node reboot`.
 - **Mandatory Post-Quantum TLS 1.3 mTLS + Cedar PEP:** `oquenad` extracts single `spiffe://` SAN URIs via `x509-parser`, evaluates `quatiara` Cedar default-deny policies across all 7 `ibitus.v0` services, supports 100+ consecutive atomic TLS rotations, and commits lifecycle/boot health via `tecus` durable JSONL WAL sagas.
 - **Compiler- & Mutant-Verified Rust 2024:** `#![forbid(unsafe_code)]` across `quatiara`, `tecus`, `ibitus-cotis-rt`, `oquenad`, `pisasud`, `arond`, `pisand`, `ocad`, `maiand`, `ibctl`, and `boasaba` (`#![deny(unsafe_code)]` in `ipisd`), verified `v0.2.0` `cargo-mutants` scores (`ocad/src/policy.rs`: `86/86`, `quatiara`: `161/172`, `boasaba`: `181/221`, `tecus`: `123/179`), and `0` Uirapia findings.
 
@@ -36,6 +36,6 @@ Deliver an immutable, API-first, zero-root distributed server operating system s
 
 ## Evidence on Hand
 
-- Real QEMU/KVM + OVMF + `swtpm` PoC-1 (`5.445 s` boot, `1.35 MiB` RSS) and 6-Cotis Dogfood E2E (`5.510 s` boot, `1.38 MiB` RSS, `6/6` running System Cotes, Tier 1 `ibitus-cotis-probe`, `/dev/vda6` `ext4` persistence across live `ibctl node reboot`, Cedar denial logging, and `ustar` support bundle) runs.
-- Workspace test/mutation/coverage runs for `v0.2.0` (`ibitus-os` `83.05%` statement coverage; `boasaba` `92.98%`; `cargo-mutants`: `ocad/src/policy.rs` `86/86`, `quatiara` `161/172`, `boasaba` `181/221`, `tecus` `123/179`; and `0` `uirapia` findings).
+- Real QEMU/KVM + OVMF + `swtpm` PoC-1 (`5.723 s` boot, `1.28 MiB` RSS) and 6-Cotis Dogfood E2E (`5.475 s` boot, `1.39 MiB` RSS, `6/6` running System Cotes, Tier 1 `ibitus-cotis-probe`, `/dev/vda6` `ext4` persistence across live `ibctl node reboot`, Cedar denial logging, and `ustar` support bundle) runs.
+- Workspace test/mutation/coverage runs for `v0.2.0` (`ibitus-os` `82.71%` statement coverage; `boasaba` `93.43%`; `quatiara` `96.16%`; `cargo-mutants`: `ocad/src/policy.rs` `86/86`, `quatiara` `161/172`, `boasaba` `181/221`, `tecus` `123/179`; and `0` `uirapia` findings).
 - **Explicit Absences (Do Not Fabricate):** No commercial pricing tiers, no hosted cloud control plane, no GA production SLA claims; Firecracker / Cloud Hypervisor MicroVMs, Wasmtime WASI 0.3 runtime, `raicus` kernel eBPF programs, `asoium` L4 mTLS proxy, dual-SPIRE HA server clusters, LUKS2 TPM PCR sealing, and remote TUF download automation remain Planned (Phases 2–4) and must never be presented as already shipped production engines.

@@ -7,7 +7,7 @@
 - [x] `ipisd` synchronous `rustix` PID 1 supervisor, cgroup v2 `init.scope`, bounded event loop
 - [x] `oquenad` PQ-TLS 1.3 mTLS gateway (UDS + TCP), hot cert reload, Cedar PEP, all 7 `ibitus.v0` services
 - [x] `ibctl` mTLS CLI over `unix://` and `https://` (contexts, fleet fan-out, `apply`/`diff`, `doctor`, `completions`, `escrow-key`, `sysext`, `capture --pcap-out`)
-- [x] PoC-1 (`5.445 s` boot, `1.35 MiB` `ipisd` RSS) & 6-Cotis Dogfood E2E (`5.510 s` boot, `1.38 MiB` `ipisd` RSS), `pisasud` streaming OTA & signed detached-verity `sysext`
+- [x] PoC-1 (`5.723 s` boot, `1.28 MiB` `ipisd` RSS) & 6-Cotis Dogfood E2E (`5.475 s` boot, `1.39 MiB` `ipisd` RSS), `pisasud` streaming OTA & signed detached-verity `sysext`
 - [ ] Full 24h TLS rotation soak and automated UEFI 3-failure counter integration
 
 ## Phase 2 — Zero-Root Identity (`arond`) & L4 Datapath (`pisand`, `raicus`, `asoium`)

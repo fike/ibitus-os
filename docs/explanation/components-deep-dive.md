@@ -4,7 +4,7 @@
 
 IbitusOS replaces the traditional monolithic server OS stack (mutable package manager, `systemd`-sized PID 1, SSH daemon, interactive shells, global `root`) with small, single-purpose Rust components backed by strict contracts in [`quatiara`](../reference/contracts-quatiara.md). Every daemon runs inside its own cgroup v2 leaf, communicates over typed gRPC/Protobuf, and drops privileges before serving requests.
 
-> **Implementation honesty (`v0.1.0`):** All **10 `ibitus-os` workspace crates** (`ipisd`, `ibitus-cotis-rt`, `tecus`, `oquenad`, `arond`, `pisasud`, `pisand`, `ocad` + `ibitus-cotis-probe`, `maiand`, `ibctl`), **`quatiara`**, **`monangar`**, and **`boasaba`** (`TierMapper`, `DefaultCriTranslator`, and live mTLS `BoasabaClient`) are implemented and verified in PoC-1 / Dogfood MVP. Capabilities marked **Planned (Phases 2–4)**—dual-SPIRE HA server clusters, `raicus` kernel eBPF programs, `asoium` L4 proxy, Tier 2 Firecracker/Cloud Hypervisor VMMs, `ocad-guest`, Tier 3 Wasmtime WASI 0.3, remote TUF download automation, UEFI 3-fail auto-fallback, LUKS2 TPM PCR state sealing, and Horizon 2 Asterinas/OSTD—are explicitly labeled throughout.
+> **Implementation honesty (`v0.2.0`):** All **10 `ibitus-os` workspace crates** (`ipisd`, `ibitus-cotis-rt`, `tecus`, `oquenad`, `arond`, `pisasud`, `pisand`, `ocad` + `ibitus-cotis-probe`, `maiand`, `ibctl`), **`quatiara`**, **`monangar`**, and **`boasaba`** (`TierMapper`, `DefaultCriTranslator`, and live mTLS `BoasabaClient`) are implemented and verified in PoC-1 / Dogfood MVP (with LUKS2 TPM 2.0 unseal, streaming OTA, signed detached-verity `sysext`, and 3-fail UEFI A/B rollback shipped in `v0.2.0`). Capabilities marked **Planned (Phases 2–4)**—dual-SPIRE HA server clusters, `raicus` kernel eBPF programs, `asoium` L4 proxy, Tier 2 Firecracker/Cloud Hypervisor VMMs, `ocad-guest`, Tier 3 Wasmtime WASI 0.3, full remote TUF metadata orchestration, and Horizon 2 Asterinas/OSTD—are explicitly labeled throughout.
 
 ![System Cotes Runtime Topology, Cgroup v2 Hierarchy and SO_PEERCRED UDS Mesh](../assets/system-cotes-ipc-and-cgroup-tree.svg)
 
@@ -23,7 +23,7 @@ IbitusOS replaces the traditional monolithic server OS stack (mutable package ma
   4. Migrates PID 1 into `/sys/fs/cgroup/init.scope` (exempting Linux kernel threads reporting `Kthread: 1` in `/proc/<pid>/status`), initializes `/sys/fs/cgroup/workloads`, and delegates `+cpu +memory +io +pids`.
   5. Spawns every System Cotis inside `/sys/fs/cgroup/system/<name>` via `--cotis-exec` privilege dropping (11-capability allowlist, UID/GID/supplementary GID transition, `PR_SET_NO_NEW_PRIVS`).
   6. Supervises children inside a fixed **256-event ring buffer** (`MAX_EVENTS = 256`) with capped exponential backoff (`50 ms * 2^(n-1)`, max `5,000 ms`), reaps orphans, and polls `/run/ibitus/power.request` every `50 ms` to trigger graceful `SIGTERM` shutdown, state unmount, and `reboot(2)`.
-- **Measured footprint:** **`0.75 MiB`** (PoC-1) / **`0.79 MiB`** (6-Cotis Dogfood) `VmRSS`, surviving `1,000` forced `oquenad` restarts in unit tests with zero peer disruption.
+- **Measured footprint:** **`1.28 MiB`** (PoC-1) / **`1.39 MiB`** (6-Cotis Dogfood) `VmRSS`, surviving `1,000` forced `oquenad` restarts in unit tests with zero peer disruption.
 
 ### `ibitus-cotis-rt` · Shared Hardened System Cotis Runtime
 

@@ -15,7 +15,7 @@ Run the deterministic gate scripts (requires a sibling checkout of `../quatiara`
 
 # Pre-release parity gate (adds >=80% coverage, workflow SHA/injection audit,
 # DCO commit history, Markdown link checks, tag parity, SARIF/SBOM, and repo launch dry-run):
-./scripts/release-check.sh --tag v0.1.0
+./scripts/release-check.sh --tag v0.2.0
 ```
 
 ## Mutation Testing with `cargo-mutants`

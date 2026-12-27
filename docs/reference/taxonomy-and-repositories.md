@@ -10,7 +10,7 @@
 | :--- | :--- | :--- | :--- |
 | **`quatiara`** | `quatiara` (`#![forbid(unsafe_code)]`), `proto/`, `wit/`, `policy/cedar/`, `fuzz/` | Contract standard library, SPIFFE parser, Cedar PEP, ADRs, Threat Model | **Phase 0 Complete** |
 | **`ibitus-os`** | `tecus`, `ibitus-cotis-rt`, `ipisd`, `pisasud`, `arond`, `pisand`, `ocad` (+ `ibitus-cotis-probe`), `maiand`, `oquenad`, `ibctl`, `ebpf/raicus` (isolated), `fuzz/`, `site/`, `docs/` | Host control/data plane (10 workspace crates) sharing one `Cargo.lock`; consumes `quatiara` | **Dogfood MVP Verified** (`ipisd` + `ibitus-cotis-rt` + all 6 System Cotes + `tecus` + `ibctl`); VMM/WASI/eBPF Phases 2–3 |
-| **`monangar`** | `kernel/`, `image/`, `toolchain/`, `scripts/`, `benchmarks/` | Reproducible Linux 6.12 KSPP kernel, EROFS + `dm-verity` + signed UKI A/B + `ext4` pipeline & QEMU harness | **PoC-1 (`6.211 s` / `0.75 MiB`) & Dogfood E2E (`6.163 s` / `0.79 MiB`) Verified** |
+| **`monangar`** | `kernel/`, `image/`, `toolchain/`, `scripts/`, `benchmarks/` | Reproducible Linux 6.12 KSPP kernel, EROFS + `dm-verity` + signed UKI A/B + `ext4`/LUKS2 pipeline & QEMU harness | **PoC-1 (`5.723 s` / `1.28 MiB`) & Dogfood E2E (`5.475 s` / `1.39 MiB`) Verified** |
 | **`boasaba`** | `boasaba` (`#![forbid(unsafe_code)]`), `fuzz/` | Optional external orchestrator bridge (CRI/Nomad) importing **only** `quatiara` | **Tier Mapper, Fuzz & Live mTLS `BoasabaClient` Verified** (`92.77%` cov, `0` missed) |
 
 ## Component Taxonomy (Old Tupi Roots)

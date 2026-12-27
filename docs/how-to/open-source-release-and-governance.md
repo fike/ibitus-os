@@ -18,7 +18,7 @@ Run the unified pre-PR and pre-release gates per repository:
 ```bash
 # In quatiara, ibitus-os, monangar, and boasaba:
 ./scripts/verify.sh --strict
-./scripts/release-check.sh --tag v0.1.0
+./scripts/release-check.sh --tag v0.2.0
 ```
 
 Look up per-check details in `AGENTS.md` and `.sumex/pipeline.ts` (`pre_pr` -> `release` -> `scheduled` stages).
@@ -65,7 +65,7 @@ When executed, `./scripts/bootstrap-github-repos.sh --execute` configures the fo
 2. Run the unified pre-release parity gate (validates `verify.sh --strict`, OpenSSF files, workflow pinning/injection, DCO commit history, relative links, SemVer/tag parity, coverage `>= 80%`, `uirapia >= 0.3.0` SARIF 2.1.0 via `uirapia scan . --git-history=auto --format sarif`, `uirapia advisories status`, CycloneDX 1.6 `--with-vex` SBOM, and OpenVEX v0.2.0 triage):
 
    ```bash
-   ./scripts/release-check.sh --tag v0.1.0
+   ./scripts/release-check.sh --tag v0.2.0
    ```
 
    To sync live OSV/EPSS/KEV advisories and inspect a standalone CycloneDX 1.6 SBOM with VEX directly (requires `uirapia >= 0.3.0`):
@@ -78,8 +78,8 @@ When executed, `./scripts/bootstrap-github-repos.sh --execute` configures the fo
 3. Tag and push the SemVer release (`vX.Y.Z`) in dependency order (`quatiara` first when bumping contracts):
 
    ```bash
-   git tag -a v0.1.0 -m "IbitusOS v0.1.0"
-   git push origin v0.1.0
+   git tag -a v0.2.0 -m "IbitusOS v0.2.0"
+   git push origin v0.2.0
    ```
 
 4. Wait for `.github/workflows/release.yml` to publish the deterministic release archive, CycloneDX 1.6 SBOM (`<repo>-vX.Y.Z.cdx.json`), `SHA256SUMS.txt`, GitHub **SLSA Build Provenance** attestation, and keyless **Sigstore Cosign** bundle (`SHA256SUMS.txt.sigstore.json`, with automatic failover to Sigstore Rekor v2 + TSA). Verify downloaded artifacts locally:
