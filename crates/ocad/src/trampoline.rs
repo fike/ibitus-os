@@ -592,10 +592,7 @@ pub fn open_and_validate_workload_exec_with_policy(
         ));
     }
     if policy.require_root_owner && st.st_uid != 0 {
-        return Err(format!(
-            "exec target '{exec_path}' must be owned by root (uid={})",
-            st.st_uid
-        ));
+        return Err(format!("exec target '{exec_path}' must be owned by root"));
     }
 
     let mut magic = [0u8; 4];
@@ -806,22 +803,6 @@ fn forward_signal_to_stage2(pid: u32, pidfd: Option<&OwnedFd>, sig: Signal) {
     }
 }
 
-pub(crate) fn unshare_tier1_namespaces(use_user_namespace: bool) -> Result<(), String> {
-    let mut flags = UnshareFlags::NEWPID
-        | UnshareFlags::NEWNET
-        | UnshareFlags::NEWCGROUP
-        | UnshareFlags::NEWIPC
-        | UnshareFlags::NEWUTS
-        | UnshareFlags::NEWNS;
-    if use_user_namespace {
-        flags |= UnshareFlags::NEWUSER;
-    }
-
-    // Safe: single-threaded pre-exec trampoline before spawning any child.
-    #[allow(deprecated)]
-    unshare(flags).map_err(|e| format!("unshare Tier 1 namespaces: {e}"))
-}
-
 fn run_trampoline_stage1_from_bytes(raw: &[u8]) -> Result<(), String> {
     let cfg = parse_trampoline_config_json(raw)?;
 
@@ -838,14 +819,39 @@ fn run_trampoline_stage1_from_bytes(raw: &[u8]) -> Result<(), String> {
     let outer_uid = getuid().as_raw();
     let outer_gid = getgid().as_raw();
     unshare_tier1_namespaces(cfg.use_user_namespace)?;
+    finish_trampoline_stage1(raw, &cfg, outer_uid, outer_gid)
+}
 
+pub(crate) fn unshare_tier1_namespaces(use_user_namespace: bool) -> Result<(), String> {
+    let mut flags = UnshareFlags::NEWPID
+        | UnshareFlags::NEWNET
+        | UnshareFlags::NEWCGROUP
+        | UnshareFlags::NEWIPC
+        | UnshareFlags::NEWUTS
+        | UnshareFlags::NEWNS;
+    if use_user_namespace {
+        flags |= UnshareFlags::NEWUSER;
+    }
+
+    // Safe: single-threaded pre-exec trampoline before spawning any child.
+    #[allow(deprecated)]
+    unshare(flags).map_err(|e| format!("unshare Tier 1 namespaces: {e}"))?;
+    Ok(())
+}
+
+fn finish_trampoline_stage1(
+    raw: &[u8],
+    cfg: &TrampolineConfig,
+    outer_uid: u32,
+    outer_gid: u32,
+) -> Result<(), String> {
     if cfg.use_user_namespace {
         match fs::write("/proc/self/setgroups", "deny") {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(format!("write setgroups: {err}")),
         }
-        let (uid_map, gid_map) = userns_id_maps(outer_uid, outer_gid, &cfg);
+        let (uid_map, gid_map) = userns_id_maps(outer_uid, outer_gid, cfg);
         fs::write("/proc/self/uid_map", uid_map).map_err(|e| format!("write uid_map: {e}"))?;
         fs::write("/proc/self/gid_map", gid_map).map_err(|e| format!("write gid_map: {e}"))?;
     }
@@ -1205,10 +1211,10 @@ pub(crate) fn drop_privileges_to_uid_gid(
         set_thread_groups(&[]).map_err(|e| format!("setgroups([]): {e}"))?;
         let target_gid = Gid::from_raw(gid);
         set_thread_res_gid(target_gid, target_gid, target_gid)
-            .map_err(|e| format!("setresgid({gid}): {e}"))?;
+            .map_err(|e| format!("setresgid failed: {e}"))?;
         let target_uid = Uid::from_raw(uid);
         set_thread_res_uid(target_uid, target_uid, target_uid)
-            .map_err(|e| format!("setresuid({uid}): {e}"))?;
+            .map_err(|e| format!("setresuid failed: {e}"))?;
 
         let (ruid, euid, rgid, egid) = (
             getuid().as_raw(),
@@ -1217,9 +1223,10 @@ pub(crate) fn drop_privileges_to_uid_gid(
             getegid().as_raw(),
         );
         if ruid != uid || euid != uid || rgid != gid || egid != gid || ruid == 0 || rgid == 0 {
-            return Err(format!(
-                "post-drop UID/GID assertion failed (expected {uid}:{gid}, got real={ruid}:{rgid} eff={euid}:{egid})"
-            ));
+            return Err(
+                "post-drop UID/GID verification failed: process credentials did not match target non-root identity"
+                    .to_owned(),
+            );
         }
     } else if !use_user_namespace {
         let (ruid, euid, rgid, egid) = (
@@ -1229,9 +1236,10 @@ pub(crate) fn drop_privileges_to_uid_gid(
             getegid().as_raw(),
         );
         if ruid == 0 || euid == 0 || rgid == 0 || egid == 0 {
-            return Err(format!(
-                "refusing privileged execution without drop (real={ruid}:{rgid} eff={euid}:{egid})"
-            ));
+            return Err(
+                "refusing privileged execution without privilege drop (root credential active)"
+                    .to_owned(),
+            );
         }
     }
 
