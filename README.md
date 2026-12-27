@@ -2,18 +2,18 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-**IbitusOS** *(from Old Tupi **ybytu** — **"wind"**)* is an immutable, API-first, zero-root distributed server operating system written in **Rust 2024** under **Apache-2.0**, synthesizing **Aurae**'s Rust control plane and SPIFFE mTLS security with **Plan 9** private namespaces and compartmentalized execution (**Cotes**).
+**IbitusOS** *(from Old Tupi **ybytu** — **"wind"**)* is an **immutable, zero-SSH, zero-root Linux server operating system** written in **Rust 2024** under **Apache-2.0**. There is no `/bin/sh`, `sshd`, `sudo`, or mutable package manager—every node boots a signed read-only image and is managed remotely via `ibctl` over encrypted gRPC (synthesizing **Aurae**'s control plane and SPIFFE mTLS with **Plan 9** private namespaces called **Cotes**).
 
 - **Website:** [https://fike.github.io/ibitus-os/](https://fike.github.io/ibitus-os/) · **Docs Portal:** [https://fike.github.io/ibitus-os/docs/](https://fike.github.io/ibitus-os/docs/)
-- **New to Cotes, Bottom Turtle SPIFFE, or Two-Horizon Framekernels?** Start with [Core Concepts & Glossary](./docs/explanation/concepts-and-glossary.md) and [Component Architecture: What Each Component Does](./docs/explanation/components-deep-dive.md).
+- **New here?** Start with [IbitusOS in 5 Minutes](./docs/tutorials/ibitusos-in-5-minutes.md) (plain-English overview, comparison vs. Talos/Bottlerocket/Debian, and Old Tupi name cheat sheet), then try [Quickstart: PoC-1 in QEMU/KVM](./docs/tutorials/quickstart-poc1.md) or [Day-2 Node Operations](./docs/how-to/day2-node-operations.md).
 
 ---
 
 ## Why IbitusOS
 
-- **Minimalist Synchronous PID 1 (`1.38 MiB` RSS):** `ipisd` runs synchronously on `rustix` (`#![deny(unsafe_code)]`) with zero async runtimes, zero TLS libraries, and zero Protobuf parsers—isolating compartmentalized System Cotes under cgroup v2 (`init.scope` leaf enforcement with kernel-thread exemption) so control-plane failures cannot panic PID 1.
-- **Zero Host Shells, Zero SSH, Zero Global `root`:** Immutable `zstd` EROFS + `dm-verity` (`/dev/dm-0` read-only root without initramfs) and signed Unified Kernel Images (`monangar`) remove `/bin/sh`, `sshd`, `sudo`, SUID binaries, and desktop/sound drivers at image build time.
-- **Mandatory Post-Quantum TLS 1.3 mTLS + Cedar PEP (`oquenad` + `tecus`):** Enforces PQ-TLS 1.3 via `aws_lc_rs`, extracts single `spiffe://` SAN URIs (`x509-parser`), evaluates Cedar *default-deny* RBAC policies from `quatiara`, supports `100` consecutive hot certificate rotations cleanly, and records lifecycle/boot confirmations via crash-safe `tecus` WAL sagas (`#![forbid(unsafe_code)]`).
+- **Minimalist Synchronous PID 1 (`1.28–1.39 MiB` RSS):** `ipisd` (PID 1 supervisor) runs synchronously on `rustix` (`#![deny(unsafe_code)]`) with zero async runtimes, TLS libraries, or Protobuf parsers—isolating compartmentalized System Cotes under cgroup v2 (`init.scope`) so control-plane failures cannot panic PID 1.
+- **Zero Host Shells, Zero SSH, Zero Global `root`:** Immutable `zstd` EROFS + `dm-verity` (`/dev/dm-0` read-only root without initramfs), `systemd-boot` 3-fail A/B rollback, and signed Unified Kernel Images (`monangar`, the OS image factory) remove `/bin/sh`, `sshd`, `sudo`, SUID binaries, and desktop/sound drivers at build time.
+- **Mandatory Post-Quantum TLS 1.3 mTLS + Cedar PEP (`oquenad` + `tecus`):** `oquenad` (API gateway) enforces PQ-TLS 1.3 (`aws_lc_rs`), extracts single `spiffe://` SAN URIs, evaluates Cedar *default-deny* policies plus pinned `immutable-forbid.cedar` rules from `quatiara` (contracts & policy), supports hot `SignedPolicyBundle` swaps and `100` consecutive cert rotations, and commits sagas via `tecus` (crash-safe WAL + bidirectional migrations).
 - **Two-Horizon Substrate Strategy:** Anchors production immediately on hardened Linux `6.12+` LTS (Horizon 1) while maintaining strict ABI/RPC boundaries in `quatiara` toward a future memory-safe Rust Framekernel (`Asterinas`/`OSTD`, Horizon 2).
 
 ---
@@ -39,23 +39,23 @@
 
 | Component | Purpose | Safety Boundary | Status |
 | :--- | :--- | :--- | :--- |
-| [`tecus`](./crates/tecus) | Transactional saga engine with durable schema-v1 JSONL WAL | `#![forbid(unsafe_code)]` | **PoC-1 & Dogfood Verified** |
-| [`ibitus-cotis-rt`](./crates/ibitus-cotis-rt) | Shared hardened UDS (`0600`/`0660`), kernel `SO_PEERCRED` UID/cgroup policy, `SIGTERM`/`SIGINT` & 4 MiB rotating `flock(2)` JSONL logging | `#![forbid(unsafe_code)]` | **Dogfood MVP Verified** |
-| [`ipisd`](./crates/ipisd) | Minimalist synchronous PID 1 supervisor (`rustix`, `init.scope`, `efivarfs` ro, `ext4` mount, `--cotis-exec`, poweroff/reboot) | `#![deny(unsafe_code)]`, zero async runtime | **PoC-1 & Dogfood Verified** |
-| [`oquenad`](./crates/oquenad) | API Gateway System Cotis (PQ-TLS 1.3 mTLS, `--require-pq`, `SIGHUP` reload, Cedar PEP + 7-service routing) | `#![forbid(unsafe_code)]` | **PoC-1 & Dogfood Verified** |
-| [`pisasud`](./crates/pisasud) | Durable A/B slot state machine, `tecus` WAL sagas, `statvfs` volumes & image registry | `#![forbid(unsafe_code)]` | **Dogfood MVP Verified** *(TUF/UEFI 3-fail Phase 1–2)* |
-| [`arond`](./crates/arond) | Pure-Rust `/dev/tpmrm0` CRB client + SRK sealing, `adjtimex(2)` clock gate, `tpm2-srk-aead` ES256 Factotum JWT signer (+ optional JWKS) | `#![forbid(unsafe_code)]` | **Dogfood MVP Verified** *(dual-SPIRE HA Phase 2)* |
-| [`pisand`](./crates/pisand) | Pure-Rust `NETLINK_ROUTE` (`rustix::net`), sysfs/`/proc/net/dev` & WireGuard peer persistence | `#![forbid(unsafe_code)]` | **Dogfood MVP Verified** *(eBPF loader Phase 2)* |
-| [`ocad`](./crates/ocad) | Fail-closed `CotisSpec` policy, 2-stage Tier 1 trampoline (6 NS, `pivot_root`, 40-syscall seccomp-BPF, `ibitus-cotis-probe`) & Debug TTL | `#![forbid(unsafe_code)]` | **Dogfood MVP Verified** *(Firecracker/CH/WASI Phase 3)* |
-| [`maiand`](./crates/maiand) | Zero-SSH `/proc`/cgroup/`/dev/kmsg`/LSM JSONL telemetry & redacted POSIX `ustar` support bundles | `#![forbid(unsafe_code)]` | **Dogfood MVP Verified** *(KRSI/USDT eBPF Phase 3)* |
-| [`ibctl`](./crates/ibctl) | Remote operator CLI across all 7 service groups over `unix://` and `https://` mTLS endpoints | `#![forbid(unsafe_code)]` | **PoC-1 & Dogfood Verified** |
+| [`tecus`](./crates/tecus) | Transactional saga engine: WAL v1, bidirectional migrations & CRC32C rollback snapshots | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** |
+| [`ibitus-cotis-rt`](./crates/ibitus-cotis-rt) | Shared hardened UDS (`0600`/`0660`), kernel `SO_PEERCRED` UID/cgroup policy, `SIGTERM`/`SIGINT` & 4 MiB rotating `flock(2)` JSONL logging | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** |
+| [`ipisd`](./crates/ipisd) | Synchronous PID 1 supervisor (Day-0 Ed25519 seed, TPM2 LUKS2 unseal, `/dev/watchdog0`, `--cotis-exec` 12-cap drop, `--pisasud-uid`) | `#![deny(unsafe_code)]`, zero async runtime | **Shipped (`v0.2.0`)** |
+| [`oquenad`](./crates/oquenad) | API Gateway & Cedar PEP (PQ-TLS 1.3, `NodeConfig`, `SignedPolicyBundle`, M-of-N break-glass, `ResetNode`, 7-service routing) | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** |
+| [`pisasud`](./crates/pisasud) | Streaming HTTP OTA, OCI v2 Cosign keyless pull, detached-verity `sysext`, 3-fail UEFI A/B rollback & LUKS2 recovery escrow | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** *(remote TUF repo Ph. 2)* |
+| [`arond`](./crates/arond) | `/dev/tpmrm0` CRB, encrypted HMAC `TPM2_Unseal`, `GetAttestationQuote`, `ntpd-rs` NTS clock gate, ES256 Factotum & auto SVID rotation | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** *(dual-SPIRE HA Ph. 2)* |
+| [`pisand`](./crates/pisand) | `NETLINK_ROUTE`, live WireGuard Generic Netlink, DHCPv4 / RFC 4861 SLAAC / DNS | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** *(eBPF loader Ph. 2)* |
+| [`ocad`](./crates/ocad) | `CotisSpec` policy, Ed25519 trust attestation, 2-stage Tier 1 trampoline (6 NS, `pivot_root`, 51-syscall seccomp-BPF) & interactive Debug PTY | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** *(Firecracker/CH/WASI Ph. 3)* |
+| [`maiand`](./crates/maiand) | Zero-SSH `/proc`/cgroup/`/dev/kmsg`/`pstore`/NVMe/EDAC/thermal telemetry, `WatchEvents`, OpenMetrics/OTLP & redacted `ustar` bundles | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** *(KRSI/USDT eBPF Ph. 3)* |
+| [`ibctl`](./crates/ibctl) | Remote operator CLI (contexts, `--nodes` fleet fan-out, `doctor`, `apply`/`diff`, `completions`, `aron quote`, `escrow-key`, `sysext`) | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** |
 | [`ebpf/raicus`](./ebpf/raicus), `asoium` | Nightly `aya` eBPF (`sockmap`, KRSI) & transparent L4 mTLS proxy | Excluded from default workspace members | **Planned (Phases 2–3)** |
 
 ---
 
 ## Quick Start
 
-Requires sibling checkouts (`../quatiara`, `../monangar`) and `protoc`:
+`cargo test --workspace --locked` builds standalone (`quatiara` is pinned by git `rev` in `Cargo.toml`) and needs only `protoc` + `cmake`; live QEMU/KVM image tests require a sibling `../monangar` checkout:
 
 ```bash
 # Run workspace unit + integration + Cedar/mTLS tests and security scan
@@ -77,10 +77,10 @@ All CI/CD DAG steps live in [`.sumex/pipeline.ts`](./.sumex/pipeline.ts) with Ap
 
 | Quadrant | Guides |
 | :--- | :--- |
-| **Tutorial** | [Quickstart: Boot IbitusOS PoC-1 in QEMU/KVM](./docs/tutorials/quickstart-poc1.md) |
-| **How-To Guides** | [PQ-mTLS & Cedar Authorization](./docs/how-to/cedar-spiffe-authorization.md) · [Reproducible UKI, EROFS & `dm-verity` Images](./docs/how-to/reproducible-uki-erofs-images.md) · [Mutation Testing, Fuzzing & Quality Gates](./docs/how-to/verification-mutation-and-fuzzing.md) · [External Orchestrators via Boasaba](./docs/how-to/external-orchestrators-boasaba.md) · [OSS Governance & Public Repo Launch](./docs/how-to/open-source-release-and-governance.md) |
+| **Tutorial** | [Start Here: IbitusOS in 5 Minutes](./docs/tutorials/ibitusos-in-5-minutes.md) · [Quickstart: Boot IbitusOS PoC-1 in QEMU/KVM](./docs/tutorials/quickstart-poc1.md) |
+| **How-To Guides** | [Day-2 Node Operations (`v0.2.0`)](./docs/how-to/day2-node-operations.md) · [PQ-mTLS & Cedar Authorization](./docs/how-to/cedar-spiffe-authorization.md) · [Reproducible UKI, EROFS & `dm-verity` Images](./docs/how-to/reproducible-uki-erofs-images.md) · [Mutation Testing, Fuzzing & Quality Gates](./docs/how-to/verification-mutation-and-fuzzing.md) · [External Orchestrators via Boasaba](./docs/how-to/external-orchestrators-boasaba.md) · [OSS Governance & Public Repo Launch](./docs/how-to/open-source-release-and-governance.md) |
 | **Reference** | [CLI, PID 1 & All 6 System Cotes](./docs/reference/cli-and-daemons.md) · [Quatiara Contracts, WIT, Cedar & Tecus WAL](./docs/reference/contracts-quatiara.md) · [Taxonomy & Four Repositories](./docs/reference/taxonomy-and-repositories.md) · [PoC Gates & Measured Status](./docs/reference/poc-gates-and-status.md) |
-| **Explanation** | [Core Concepts & Glossary](./docs/explanation/concepts-and-glossary.md) · [Component Architecture](./docs/explanation/components-deep-dive.md) · [Architecture & Two-Horizon Strategy](./docs/explanation/architecture-and-two-horizons.md) · [Horizon 2 Framekernel](./docs/explanation/horizon-2-framekernel.md) · [Empirical Precedents & Benchmark Protocol](./docs/explanation/benchmarks-and-precedents.md) · [Phased Roadmap (Phases 0–4)](./docs/explanation/roadmap.md) · [ADRs (`0001–0007`)](./docs/adr/README.md) |
+| **Explanation** | [Core Concepts & Glossary](./docs/explanation/concepts-and-glossary.md) · [Component Architecture](./docs/explanation/components-deep-dive.md) · [Architecture & Two-Horizon Strategy](./docs/explanation/architecture-and-two-horizons.md) · [Horizon 2 Framekernel](./docs/explanation/horizon-2-framekernel.md) · [Empirical Precedents & Benchmark Protocol](./docs/explanation/benchmarks-and-precedents.md) · [Phased Roadmap (Phases 0–4)](./docs/explanation/roadmap.md) · [ADRs (`0001–0008`)](./docs/adr/README.md) |
 | **Security & Governance** | [Assurance Case](./docs/security/assurance-case.md) · [STRIDE Threat Model](./docs/security/threat-model.md) · [Security Policy](./SECURITY.md) · [Product Context](./PRODUCT.md) · [Design System](./DESIGN.md) · [Governance](./GOVERNANCE.md) · [Contributing](./CONTRIBUTING.md) · [Agents Harness](./AGENTS.md) |
 
 Full index: [`docs/README.md`](./docs/README.md).

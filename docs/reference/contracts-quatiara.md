@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-**Quatiara** (`../quatiara`) acts as the stable architectural boundary between IbitusOS's kernel/userspace substrate and external control planes.
+**Quatiara** (`fike/quatiara`, pinned by git `rev` in `Cargo.toml`) acts as the stable architectural boundary between IbitusOS's kernel/userspace substrate and external control planes.
 
 ![IbitusOS Four-Repository Architecture and Least-Awareness Boundaries](../assets/four-repo-topology.svg)
 
@@ -13,13 +13,13 @@ All RPC contracts obey the **Principle of Least Awareness**: every message model
 | Protobuf File | Service Name | Defined RPC Methods / Shared Types |
 | :--- | :--- | :--- |
 | `common.proto` | *(shared types)* | `SpiffeId`, `ResourceLimits`, `CotisTier`, `CotisState`, `DiskCacheMode`, `SlotId`, `HealthState`, `HealthStatus`, `SystemCotisStatus` |
-| `node.proto` | `NodeService` | `GetNodeInfo`, `GetHealth`, `ListSystemCotes`, `Reboot`, `Shutdown` |
-| `cotis.proto` | `CotisService` | `AllocateCotis`, `StartCotis`, `StopCotis`, `FreezeCotis`, `ThawCotis`, `FreeCotis`, `GetCotis`, `ListCotes`, `SnapshotCotis`, `RestoreCotis`, `HotplugResources`, `AttachDebugCotis` *(uses `PrivateMount`)* |
-| `aron.proto` | `AronService` | `GetTrustBundle`, `GetAttestationStatus`, `MintJwtSvid`, `GetClockReadiness` |
-| `pisan.proto` | `PisanService` | `ListInterfaces`, `ConfigureInterface`, `ConfigureWireGuardPeer`, `GetMeshStatus`, `GetDatapathStats` |
-| `inspect.proto` | `InspectService` | `ListProcesses`, `GetCgroupStats`, `StreamKernelLogs`, `StreamLsmEvents`, `StartPacketCapture`, `GenerateSupportBundle` |
-| `pisasu.proto` | `PisasuService` | `GetSlotStatus`, `StageUpdate`, `CommitUpdate`, `RollbackUpdate`, `ConfirmBootHealth`, `GetSagaStatus` |
-| `storage.proto` | `StorageService` | `GetStatePartitionStatus`, `PullImage`, `ListImages`, `PruneImages`, `CreateVolume`, `DeleteVolume`, `ListVolumes` |
+| `node.proto` | `NodeService` | `GetNodeInfo`, `GetHealth`, `ListSystemCotes`, `Reboot`, `Shutdown`, `GetDay0SeedStatus`, `DiffNodeConfig`, `ApplyNodeConfig`, `InstallPolicyBundle`, `ResetNode` |
+| `cotis.proto` | `CotisService` | `AllocateCotis`, `StartCotis`, `StopCotis`, `FreezeCotis`, `ThawCotis`, `FreeCotis`, `GetCotis`, `ListCotes`, `SnapshotCotis`, `RestoreCotis`, `HotplugResources`, `AttachDebugCotis`, `OpenDebugSession` *(uses `PrivateMount` & `CotisSpec.trust_attestation`)* |
+| `aron.proto` | `AronService` | `GetTrustBundle`, `GetAttestationStatus`, `MintJwtSvid`, `GetClockReadiness`, `GetAttestationQuote` |
+| `pisan.proto` | `PisanService` | `ListInterfaces`, `ConfigureInterface`, `ConfigureWireGuardPeer`, `RemoveWireGuardPeer`, `GetMeshStatus`, `GetDatapathStats` |
+| `inspect.proto` | `InspectService` | `ListProcesses`, `GetCgroupStats`, `StreamKernelLogs`, `StreamLsmEvents`, `WatchEvents`, `GetHardwareHealth`, `GetTelemetryExportConfig`, `ExportMetricsSnapshot`, `StartPacketCapture`, `GenerateSupportBundle` |
+| `pisasu.proto` | `PisasuService` | `GetSlotStatus`, `StageUpdate`, `CommitUpdate`, `RollbackUpdate`, `ConfirmBootHealth`, `GetSagaStatus`, `ListSysexts`, `MountSysext`, `UnmountSysext` |
+| `storage.proto` | `StorageService` | `GetStatePartitionStatus`, `PullImage`, `ListImages`, `PruneImages`, `CreateVolume`, `DeleteVolume`, `ListVolumes`, `EscrowRecoveryKey` |
 
 ## 2. WASI 0.3 Capability Contract (`wit/ibitus-cotis/world.wit`)
 
@@ -33,11 +33,12 @@ Tier 3 Capability Cotes target `package ibitus:cotis@0.1.0;` (`world workload-co
 ## 3. Cedar Schema (`policy/cedar/ibitus.cedarschema`)
 
 - **Principals (`Ibitus::Principal`):** `spiffe_id: String`, `trust_domain: String`, `roles: Set<String>`.
-- **Resources (`Ibitus::Node`, `Ibitus::Cotis`):** `is_system_cotis: Bool`, `is_host_root: Bool`.
-- **Context:** `{ ttl_seconds: Long }`.
-- **Actions:** `NodeRead`, `NodeAdmin`, `AronRead`, `AronMintJwt`, `PisanManage`, `InspectRead`, `PisasuRead`, `PisasuUpdate`, `StorageManage`, `CotisManage`, `CotisDebug`.
+- **Resources (`Ibitus::Node`, `Ibitus::Cotis`):** `trust_domain: String`, `is_system_cotis: Bool`, `is_host_root: Bool`.
+- **Context:** `{ ttl_seconds: Long, break_glass_approvals: Long, break_glass_quorum: Long }`.
+- **Actions (`24` total):** Baseline (`NodeRead`, `NodeAdmin`, `AronRead`, `AronMintJwt`, `PisanManage`, `InspectRead`, `PisasuRead`, `PisasuUpdate`, `StorageManage`, `CotisManage`, `CotisDebug`) plus `v0.2.0` (`NodeReset`, `NodeConfigApply`, `PolicyBundleInstall`, `BreakGlassOverride`, `HardwareRead`, `AronAttest`, `PisanRead`, `PisasuSysextManage`, `StorageRead`, `StorageRecoveryEscrow`, `CotisRead`, `InspectExportUnsanitized`, `InspectCapture`).
+- **Pinned invariants (`immutable-forbid.cedar` + `quatiara::validation`):** Compiled-in forbids always override hot-swapped `SignedPolicyBundle` rules (cross-trust-domain deny, System Cotis/host-root debug deny, `CotisDebug` & `BreakGlassOverride` TTL `1..=900 s`, M-of-N `quorum >= 2`).
 
-## 4. `tecus` Durable WAL (`crates/tecus`, `SCHEMA_VERSION = 1`)
+## 4. `tecus` Durable WAL & Bidirectional Migrations (`crates/tecus`, `SCHEMA_VERSION = 1`)
 
 ![IbitusOS Durable tecus Saga Recovery and Zero-SSH Diagnostics Pipeline](../assets/tecus-saga-and-zero-ssh-debug.svg)
 
@@ -45,3 +46,4 @@ Tier 3 Capability Cotes target `package ibitus:cotis@0.1.0;` (`world workload-co
 - Append-only JSON Lines events flushed via `File::sync_data()`: `Started`, `StepSucceeded`, `StepFailed`, `CompensateSucceeded`, `CompensateFailed`, `Finished`.
 - State machine: `Running` -> `Completed` | `Compensating` -> `Compensated` | `Failed`.
 - On `JsonlSagaStore::open(path)`, uncommitted trailing torn lines (missing terminating `\n`) are truncated automatically so cross-A/B crash replay never concatenates corrupted tails onto new events, while mid-file corruption or unknown schema versions fail closed.
+- **`v0.2.0` Migrations & Snapshots (`tecus::migration`):** `MigrationRegistry` runs forward and reverse `SchemaMigrationStep` transitions while `StateSnapshotManifest` (`SNAPSHOT_MANIFEST_SCHEMA_VERSION = 1`, `FORWARD_EXTENSIONS_KEY`) verifies CRC32C checksums for safe A/B rollbacks.

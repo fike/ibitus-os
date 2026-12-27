@@ -131,6 +131,7 @@
               </span>
             </div>
             <div class="install-console-foot">
+              <a href="./docs/tutorials/ibitusos-in-5-minutes.html">IbitusOS in 5 Minutes</a>
               <a href="./docs/tutorials/quickstart-poc1.html">QEMU/KVM PoC-1 Tutorial</a>
               <a href="./docs/reference/contracts-quatiara.html">Quatiara gRPC &amp; WIT</a>
               <a href="./docs/security/assurance-case.html">Security Assurance</a>
@@ -166,7 +167,7 @@
 
               <rect x="188" y="90" width="166" height="56" fill="none" stroke="var(--signal)" stroke-width="1.6"/>
               <text x="271" y="112" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600" fill="var(--signal)">ipisd (PID 1)</text>
-              <text x="271" y="131" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">1.38 MiB · init.scope</text>
+              <text x="271" y="131" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">1.39 MiB · init.scope</text>
 
               <path d="M354 47h24M354 118h24" stroke="currentColor" stroke-width="1.4" fill="none"/>
 
@@ -207,7 +208,7 @@
           </ul>
 
           <div class="plate-footer">
-            <span>Dogfood Boot: <strong>5.510 s</strong></span>
+            <span>Dogfood Boot: <strong>5.475 s</strong></span>
             <span>PoC-1 Boot: <strong>5.723 s</strong></span>
           </div>
         </aside>
@@ -259,7 +260,7 @@
                   </span>
                 </div>
                 <pre><code id="code-tab-poc1">cd monangar &amp;&amp; ./scripts/run-dogfood-e2e.sh</code></pre>
-                <pre class="panel-code-output"><span class="code-ok">PASS [Dogfood 6-Cotis E2E]</span>: boot=5.510s (&lt;10s), ipisd_rss=1.38 MiB (&lt;8 MiB),
+                <pre class="panel-code-output"><span class="code-ok">PASS [Dogfood 6-Cotis E2E]</span>: boot=5.475s (&lt;10s), ipisd_rss=1.39 MiB (&lt;8 MiB),
   system_cotes=6/6 running, tier1_pid=102, lsm_denials=4,
   ext4_cross_reboot_persistence=VERIFIED!</pre>
               </div>
@@ -476,10 +477,10 @@
                 <span class="chart-row-label">quatiara (161/172 mutants)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" x="0" y="0" width="93.60" height="18"/>
+                    <rect class="bar-fill-accent" x="0" y="0" width="96.16" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">161/172 caught</span>
+                <span class="chart-row-val delta-good">96.16% lines</span>
               </li>
               <li class="chart-row">
                 <span class="chart-row-label">ibitus-os (tecus 123/179)</span>
@@ -523,7 +524,7 @@
                 <th scope="row">PoC-1 + Dogfood MVP</th>
                 <td data-label="Components"><code>monangar</code> + <code>ipisd</code> + 6 System Cotes + <code>tecus</code> + <code>ibctl</code></td>
                 <td data-label="Gate" class="mono delta-good">PoC-1 5.723 s / 1.28 MiB · Dogfood 5.475 s / 1.39 MiB (&lt;10 s / &lt;8 MiB)</td>
-                <td data-label="Status">PoC-1 &amp; 6-Cotis Dogfood PASS (TUF remote &amp; UEFI 3-fail Phase 1–2)</td>
+                <td data-label="Status">PoC-1, 6-Cotis Dogfood &amp; 3-Fail UEFI Rollback PASS (28.662 s; remote TUF Ph. 2)</td>
               </tr>
               <tr>
                 <th scope="row">PoC-2</th>
@@ -654,7 +655,7 @@
               <tr>
                 <th scope="row"><a href="https://github.com/fike/quatiara">quatiara</a></th>
                 <td data-label="Root"><em>kuatiara</em> (writings)</td>
-                <td data-label="Owned Artifacts">8 <code>.proto</code> specs, WIT <code>world.wit</code>, Cedar schema/policy, ADRs <code>0001–0007</code>, Threat Model</td>
+                <td data-label="Owned Artifacts">8 <code>.proto</code> specs, WIT <code>world.wit</code>, Cedar schema/policy, ADRs <code>0001–0008</code>, Threat Model</td>
                 <td data-label="Boundary">Zero dependency on node internals; zero orchestrator schemas</td>
               </tr>
               <tr class="row-baseline">
@@ -686,7 +687,7 @@
         <div class="close-band">
           <div>
             <h2 id="close-heading">Explore the full Di&aacute;taxis documentation</h2>
-            <p>Step-by-step QEMU/KVM PoC-1 bring-up, Cedar + SPIFFE authorization rules, Quatiara Protobuf/WIT catalogs, security assurance records, and ADRs <code>0001–0007</code>.</p>
+            <p>Step-by-step QEMU/KVM PoC-1 bring-up, Cedar + SPIFFE authorization rules, Quatiara Protobuf/WIT catalogs, security assurance records, and ADRs <code>0001–0008</code>.</p>
           </div>
           <div class="hero-actions">
             <a class="btn-primary" href="./docs/">Open Documentation Portal</a>

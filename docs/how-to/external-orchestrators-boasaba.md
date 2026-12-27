@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-In strict compliance with the **Principle of Least Awareness** (ADR-0001), node components in `ibitus-os` and `quatiara` know nothing about Kubernetes, Nomad, or cluster schedulers. Orchestrator integration lives solely in the sibling repository `boasaba`, which imports **only** `quatiara` (plus `serde` and `thiserror`) under `#![forbid(unsafe_code)]`.
+If you run Kubernetes or Nomad, **Boasaba** translates your cluster's pod/sandbox specs into IbitusOS **Cotis** (isolated compartment) RPC calls sent over PQ-mTLS to `oquenad` (API gateway) → `ocad` (workload runtime). In strict compliance with the **Principle of Least Awareness** (ADR-0001), `ibitus-os` and `quatiara` know nothing about cluster schedulers. Orchestrator integration lives solely in the sibling repository [`boasaba`](https://github.com/fike/boasaba), which depends on **zero `ibitus-os` crates** (using `quatiara` plus TLS/gRPC/crypto crates under `#![forbid(unsafe_code)]`).
 
 ![IbitusOS Fail-Closed Multi-Tier Cotis Admission and Isolation Architecture](../assets/multi-tier-cotis-isolation.svg)
 
@@ -20,9 +20,9 @@ In strict compliance with the **Principle of Least Awareness** (ADR-0001), node 
 
 ## Eliminating 9P at the Translation Boundary
 
-`boasaba::cri::DefaultCriTranslator::translate_allocate` validates `sandbox_id`, `image_ref`, resource caps (`memory_max_bytes > 0`, `pids_max > 0`), and optional workload SPIFFE URIs (`SpiffeId::parse`), and translates `ExternalMount` requests into private-namespace `quatiara::v0::PrivateMount` entries:
+`boasaba::cri::DefaultCriTranslator::translate_allocate` validates `sandbox_id`, `image_ref`, resource caps (`memory_max_bytes > 0`, `pids_max > 0`), shared `quatiara::validation` command/env/mount rules, optional workload SPIFFE URIs (`SpiffeId::parse`), and Ed25519 **`CotisSpec.trust_attestation` v2** envelopes (`TRUST_ATTESTATION_DOMAIN_V2`, byte-for-byte parity with `ibitus-os/crates/ocad`), and translates `ExternalMount` requests into private-namespace `quatiara::v0::PrivateMount` entries:
 
 - `virtio_fs_dax` is enabled **only** when `m.read_only && m.virtio_fs_dax` holds (`read_only = false` forces `virtio_fs_dax = false`).
 - Legacy 9P transport is never selected.
 
-> **Current scope note:** `boasaba` provides the `#![forbid(unsafe_code)]` fail-closed `TierMapper`, `DefaultCriTranslator`, LibFuzzer target, and live **TLS 1.3 mTLS** `BoasabaClient` (`src/client.rs`, `92.77%` line coverage, `22` mutants tested / `0` missed) driving `quatiara.v0.CotisService` on `oquenad`/`ocad`. Tier 2 Firecracker/Cloud Hypervisor VMMs and Tier 3 WASI 0.3 execution inside `ocad` remain scheduled for Phases 2–3.
+> **Current scope note (`v0.2.0`):** `boasaba` provides the `#![forbid(unsafe_code)]` fail-closed `TierMapper`, `DefaultCriTranslator`, LibFuzzer target, and live **TLS 1.3 mTLS** `BoasabaClient` (`src/client.rs`, `93.43%` line coverage, `181/221` mutants caught) driving `quatiara.v0.CotisService` on `oquenad`/`ocad`. Tier 2 Firecracker/Cloud Hypervisor VMMs and Tier 3 WASI 0.3 execution inside `ocad` remain scheduled for Phase 3.

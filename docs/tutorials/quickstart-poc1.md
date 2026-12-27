@@ -4,7 +4,9 @@
 
 This tutorial walks through running the complete Phase 1 / PoC-1 pipeline on an Ubuntu `x86_64` host: compiling a hardened Linux `6.12.121` kernel, building `static-pie` `musl` binaries of `ipisd` and `oquenad`, packing a deterministic zero-shell EROFS + `dm-verity` root filesystem inside a signed Unified Kernel Image (UKI), booting it under QEMU/KVM + OVMF UEFI + `swtpm` TPM 2.0, and executing authenticated `ibctl` calls over post-quantum TLS 1.3 mTLS.
 
-![IbitusOS Measured Immutable Boot Chain and 5 GiB GPT A/B Layout](../assets/boot-chain-immutable-ab.svg)
+![IbitusOS Measured Immutable Boot Chain and 8 GiB GPT A/B Layout](../assets/boot-chain-immutable-ab.svg)
+
+> **New to IbitusOS?** Read [IbitusOS in 5 Minutes](./ibitusos-in-5-minutes.md) first if you only want the plain-English architecture. This tutorial builds Linux `6.12.121` from source (~10–15 min cold, cached afterward), uses ~10 GiB disk, and boots a live QEMU/KVM VM (`/dev/kvm` required; falls back to TCG if unavailable).
 
 ## Prerequisites
 
@@ -47,7 +49,7 @@ What the pipeline executes automatically:
 1. **Kernel build (`scripts/build-kernel.sh`):** Downloads Linux `6.12.121` from `cdn.kernel.org`, verifies its SHA-256 digest against `sha256sums.asc`, merges `x86_64_defconfig` with `kernel/linux-6.12-kspp.config`, asserts critical KSPP flags (`CONFIG_DM_INIT=y`, `CONFIG_EROFS_FS=y`, `CONFIG_DM_VERITY=y`, `CONFIG_CGROUP_SCHED=y`, `# CONFIG_DRM is not set`, `# CONFIG_CGROUP_V1 is not set`), and builds `cache/vmlinuz-6.12.121-ibitus` (cached on subsequent runs).
 2. **Static musl daemons + host CLI:** Builds `ipisd` and `oquenad` in `../ibitus-os` targeting `x86_64-unknown-linux-musl` (`CC_x86_64_unknown_linux_musl=musl-gcc`) so the guest rootfs needs zero dynamic shared libraries, and builds host `ibctl`.
 3. **Ephemeral PKI + zero-shell staging:** Generates an ephemeral EC P-256 CA, `oquenad` server SVID, authorized operator SVID, untrusted workload SVID, and UEFI dev signing key under `out/poc1-pki/`. Stages binaries, `/usr/lib/ibitus/certs/*`, `/etc/ibitus/system-cotes.toml`, and empty mount directories (`/proc`, `/sys`, `/dev`, `/run`, `/etc`, `/tmp`, `/var`).
-4. **EROFS + `dm-verity` + signed UKI + GPT A/B disk (`scripts/build-erofs-verity.sh`, `scripts/build-uki-disk.sh`):** Verifies zero SUID/SGID bits and zero forbidden shells (`/bin/sh`, `sshd`, `sudo`), creates deterministic `zstd` EROFS + SHA-256 `dm-verity` Merkle tree, embeds `dm-mod.create="verity-root,..."` in the UKI `.cmdline`, signs with `sbsign`/`sbverify`, and writes `ESP`, `root-a`, and `verity-a` rootlessly into `out/ibitus-disk.img`.
+4. **EROFS + `dm-verity` + signed UKI + GPT A/B disk (`scripts/build-erofs-verity.sh`, `scripts/build-uki-disk.sh`):** Verifies zero SUID/SGID bits, zero private keys, and zero forbidden shells (`/bin/sh`, `sshd`, `sudo`), creates deterministic `zstd` EROFS + SHA-256 `dm-verity` Merkle tree, embeds `PARTUUID`-pinned `dm-mod.waitfor` + `dm-mod.create="verity-root,... 1 restart_on_corruption"` in signed Slot A/B UKIs + `systemd-boot`, and writes the 8 GiB GPT disk rootlessly into `out/ibitus-disk.img` (seeding `server.key` exclusively onto the `state` partition, never inside EROFS, with default manifest `/usr/lib/ibitus/system-cotes.toml`).
 5. **QEMU/KVM + OVMF + `swtpm` boot + verification (`scripts/run-qemu-poc1.sh`):** Boots QEMU (`q35,smm=on,accel=kvm`), forwards host `127.0.0.1:17443` to guest `:7443`, polls `ibctl` over HTTPS PQ-mTLS, asserts PoC-1 gates, checks `pisasu confirm-boot`, verifies Cedar denies the untrusted SPIFFE ID, and inspects serial logs (`out/poc1-serial.log`).
 
 ## Observed Reference Output
@@ -86,7 +88,17 @@ cd monangar
 
 A reference run boots cleanly in `5.475 s` (`< 10 s`), holds `ipisd` at `1.39 MiB` RSS (`< 8 MiB`), verifies `6/6` running System Cotes, and confirms `dogfood-vol` and `boot_confirmed = true` survive a warm QEMU reboot.
 
+## Additional `v0.2.0` End-to-End Suites
+
+```bash
+cd monangar
+./scripts/run-v020-substrate-e2e.sh  # ntpd-rs 1.9.0, Day-0 seed, watchdog, LUKS2 & 3-fail UEFI rollback (28.662 s)
+./scripts/run-sysext-e2e.sh          # Signed EROFS + detached dm-verity v1 sysext & CMS .ko verification
+```
+
 ## Next Steps
+
+- Try [Day-2 Node Operations (`v0.2.0`)](../how-to/day2-node-operations.md) for contexts, `NodeConfig`, attestation quotes, `sysext`, and Debug PTY sessions.
 
 - Review [PQ-mTLS & Cedar Authorization](../how-to/cedar-spiffe-authorization.md) to see how `oquenad` extracts SPIFFE IDs and evaluates Cedar policies.
 - Read [Architecture & Two-Horizon Evolution](../explanation/architecture-and-two-horizons.md) to understand why `ipisd` runs without async runtimes or TLS stacks.

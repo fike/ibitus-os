@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-Canonical architecture decisions `ADR-0001` through `ADR-0007` are maintained in [`quatiara`](https://github.com/fike/quatiara/tree/main/docs/adr). `ADR-0007` is also mirrored locally below so the `mdBook` portal documents website and Diátaxis governance alongside the codebase.
+Canonical architecture decisions `ADR-0001` through `ADR-0008` are maintained in [`quatiara`](https://github.com/fike/quatiara/tree/main/docs/adr). `ADR-0007` is also mirrored locally below so the `mdBook` portal documents website and Diátaxis governance alongside the codebase.
 
 | ID | Title | Scope | Canonical Location |
 | :--- | :--- | :--- | :--- |
@@ -13,3 +13,4 @@ Canonical architecture decisions `ADR-0001` through `ADR-0007` are maintained in
 | **ADR-0005** | Encrypted State Partition, Storage Contract, and `tecus` Durable WAL | Schema-versioned JSONL WAL with `sync_data()`, torn-tail recovery, and compensation undo | [`quatiara` ADR-0005](https://github.com/fike/quatiara/blob/main/docs/adr/ADR-0005-encrypted-state-partition-storage-and-tecus-wal.md) |
 | **ADR-0006** | MicroVM Guest Init Agent and Snapshot Integrity Guardrails | Mandatory `Writeback`+ durability, monotonic clock resync, and no post-crash snapshot reuse | [`quatiara` ADR-0006](https://github.com/fike/quatiara/blob/main/docs/adr/ADR-0006-microvm-guest-init-and-snapshot-safety.md) |
 | **[ADR-0007](./ADR-0007-static-website-mdbook-and-tech-writer.md)** | Static Website, Zero-Duplication `mdBook` Portal, and Tech Writer Harness | Standards-based `site/`, custom-themed `/docs/`, zero-CDN JS, and synchronized multi-agent writer docs | Local & [`quatiara` ADR-0007](https://github.com/fike/quatiara/blob/main/docs/adr/ADR-0007-static-website-mdbook-and-tech-writer.md) |
+| **ADR-0008** | `v0.2.0` Contracts, Dynamic Policy Bundles & Debug Sessions | `NodeConfig`, `SignedPolicyBundle`, `immutable-forbid.cedar`, M-of-N break-glass, `OpenDebugSession`, quotes, `sysext`, and `ResetNode` | [`quatiara` ADR-0008](https://github.com/fike/quatiara/blob/main/docs/adr/ADR-0008-v020-contracts-dynamic-policy-and-debug-sessions.md) |

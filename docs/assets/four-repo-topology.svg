@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 410" role="img" aria-labelledby="topo-title topo-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 510" width="1120" height="510" role="img" aria-labelledby="four-repo-title four-repo-desc">
   <!-- SPDX-License-Identifier: Apache-2.0 -->
-  <title id="topo-title">IbitusOS Four-Repository Topology and Dependency Boundary</title>
-  <desc id="topo-desc">Enforced Principle of Least Awareness across four sibling repositories: boasaba depends strictly on quatiara with zero coupling to ibitus-os internals; ibitus-os implements quatiara contracts across ten Rust crates without cluster scheduling knowledge; monangar compiles the KSPP kernel and packages static musl ELFs from ibitus-os into EROFS dm-verity signed UKI GPT images.</desc>
+  <title id="four-repo-title">Four-Repository Topology &amp; Principle of Least Awareness</title>
+  <desc id="four-repo-desc">Physical Cargo separation across quatiara (contracts, Cedar immutable-forbid, ADRs 0001-0008), boasaba (external CRI/Nomad bridge), ibitus-os (10 sovereign node crates), and monangar (8 GiB GPT A/B, systemd-boot, EROFS, dm-verity, LUKS2, sysext image factory). boasaba communicates with ibitus-os strictly over PQ-mTLS gRPC.</desc>
   <style>
     :root {
       --bg: #f4f3ef;
@@ -10,11 +10,15 @@
       --ink: #14181f;
       --ink-muted: #3f4956;
       --rule: #c8c6bd;
+      --control: #646f7e;
       --rule-strong: #18202c;
       --accent: #0d5c75;
       --accent-tint: #dff1f7;
       --signal: #a63a14;
       --signal-tint: #f8e5dc;
+      --badge-ink: #ffffff;
+      --track: #dfddd5;
+      --grid: #dcd9cf;
     }
     @media (prefers-color-scheme: dark) {
       :root {
@@ -24,94 +28,179 @@
         --ink: #edf0f5;
         --ink-muted: #9aa7b8;
         --rule: #273142;
+        --control: #63738a;
         --rule-strong: #ced6e2;
         --accent: #48c6e8;
         --accent-tint: #0e2a36;
         --signal: #f59669;
         --signal-tint: #2e1912;
+        --badge-ink: #06161d;
+        --track: #202837;
+        --grid: #1d2534;
       }
     }
     .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
-    .band { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
-    .box { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; }
-    .box-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.6; }
-    .box-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.5; }
-    .h1 { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 16px; font-weight: 700; fill: var(--ink); }
-    .h2 { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
-    .h2-sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
-    .label { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 700; fill: var(--ink); }
-    .sub { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 11px; fill: var(--ink-muted); }
-    .wire { stroke: var(--rule-strong); stroke-width: 1.5; fill: none; }
-    .wire-accent { stroke: var(--accent); stroke-width: 1.7; fill: none; }
-    .wire-signal { stroke: var(--signal); stroke-width: 1.5; stroke-dasharray: 5 3; fill: none; }
+    .hdr-bg { fill: var(--surface-alt); }
+    .ftr-bg { fill: var(--surface-alt); }
+    .band { fill: var(--bg); stroke: var(--rule); stroke-width: 1; }
+    .band-grid { fill: url(#bp-grid); }
+    .band-planned { fill: var(--bg); stroke: var(--control); stroke-width: 1.1; stroke-dasharray: 5 3; }
+    .card { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .card-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.4; }
+    .card-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.4; }
+    .card-planned { fill: var(--surface); stroke: var(--control); stroke-width: 1.25; stroke-dasharray: 5 3; }
+    .card-sub { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .stripe-accent { fill: var(--accent); }
+    .stripe-signal { fill: var(--signal); }
+    .stripe-muted { fill: var(--control); }
+    .chip-accent { fill: var(--accent); }
+    .chip-signal { fill: var(--signal); }
+    .chip-muted { fill: var(--surface-alt); stroke: var(--control); stroke-width: 1; }
+    .pill-bg-accent { fill: var(--accent); }
+    .pill-bg-signal { fill: var(--signal); }
+    .pill-bg-wash { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1; }
+    .pill-bg-sigwash { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1; }
+    .pill-bg-plan { fill: var(--surface); stroke: var(--control); stroke-width: 1; stroke-dasharray: 3 2; }
+    .pill-wire { fill: var(--surface); stroke: var(--rule); stroke-width: 1; }
+    .title { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 16.5px; font-weight: 700; fill: var(--ink); letter-spacing: -0.015em; }
+    .subtitle { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11px; font-weight: 400; fill: var(--ink-muted); }
+    .sec { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .sec-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .sec-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--ink-muted); }
+    .ct { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 12.5px; font-weight: 700; fill: var(--ink); }
+    .ct-sm { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11.5px; font-weight: 700; fill: var(--ink); }
+    .role { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--accent); }
+    .role-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--signal); }
+    .role-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--ink-muted); }
+    .body { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 10px; fill: var(--ink-muted); }
+    .body-ink { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 10px; font-weight: 600; fill: var(--ink); }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; fill: var(--ink-muted); font-variant-numeric: tabular-nums; }
+    .mono-ink { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--ink); font-variant-numeric: tabular-nums; }
+    .mono-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--accent); font-variant-numeric: tabular-nums; }
+    .mono-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--signal); font-variant-numeric: tabular-nums; }
+    .metric-big { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; font-weight: 700; fill: var(--ink); font-variant-numeric: tabular-nums; }
+    .pill-txt { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--badge-ink); }
+    .pill-txt-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--accent); }
+    .pill-txt-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--signal); }
+    .pill-txt-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--ink-muted); }
+    .rule { stroke: var(--rule); stroke-width: 1; }
+    .rule-strong { stroke: var(--rule-strong); stroke-width: 1.25; }
+    .w-acc { stroke: var(--accent); stroke-width: 1.5; fill: none; }
+    .w-sig { stroke: var(--signal); stroke-width: 1.5; fill: none; }
+    .w-ink { stroke: var(--rule-strong); stroke-width: 1.35; fill: none; }
+    .w-mut { stroke: var(--control); stroke-width: 1.3; fill: none; stroke-dasharray: 4 3; }
+    .w-sig-d { stroke: var(--signal); stroke-width: 1.4; fill: none; stroke-dasharray: 4 3; }
+    .track { fill: var(--track); }
+    .bar-acc { fill: var(--accent); }
+    .bar-sig { fill: var(--signal); }
+    .gate { stroke: var(--signal); stroke-width: 1.8; stroke-dasharray: 4 3; }
+    .ic { fill: none; stroke: var(--accent); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
+    .ic-sig { fill: none; stroke: var(--signal); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
+    .ic-mut { fill: none; stroke: var(--control); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
   </style>
-
-  <rect x="1" y="1" width="1078" height="408" class="canvas"/>
-
-  <!-- Header -->
-  <rect x="1" y="1" width="1078" height="44" class="band"/>
-  <text x="24" y="28" class="h1">Four-Repository Boundary &amp; Principle of Least Awareness</text>
-  <text x="1056" y="28" text-anchor="end" class="h2">ADR-0001 · PHYSICAL CARGO BOUNDARY</text>
-
-  <!-- Boasaba (Left) -->
-  <rect x="28" y="68" width="276" height="178" class="box"/>
-  <text x="42" y="92" class="label">boasaba (Bridge)</text>
-  <text x="42" y="110" class="sub">CRI / Nomad External Orchestrator</text>
-  <text x="42" y="128" class="sub">• TierMapper + DefaultCriTranslator</text>
-  <text x="42" y="145" class="sub">• Live BoasabaClient (PQ-TLS 1.3 mTLS)</text>
-  <text x="42" y="162" class="sub">• Cluster-aware translation stays here</text>
-  <rect x="42" y="182" width="248" height="50" class="box-signal"/>
-  <text x="54" y="203" class="h2-sig">ZERO IB-OS CRATE IMPORTS</text>
-  <text x="54" y="220" class="sub">Only calls CotisService over TLS/gRPC</text>
-
-  <!-- Arrow boasaba -> quatiara -->
-  <path d="M304 134h64" class="wire-accent"/>
-  <polygon points="368,134 360,129 360,139" fill="var(--accent)"/>
-  <text x="336" y="122" text-anchor="middle" class="sub">imports</text>
-
-  <!-- Blocked wire / mTLS RPC note from boasaba -> ibitus-os (routed under quatiara) -->
-  <path d="M166 246v18h750v-18" class="wire-signal"/>
-  <polygon points="916,246 911,254 921,254" fill="var(--signal)"/>
-  <text x="540" y="260" text-anchor="middle" class="h2-sig">NETWORK / UDS PQ-MTLS ONLY (QUATIARA.V0 WIRE — ZERO RUST COUPLING)</text>
-
-  <!-- Quatiara (Center Hub) -->
-  <rect x="368" y="68" width="344" height="178" class="box-accent"/>
-  <text x="382" y="92" class="label">quatiara (Standard Library)</text>
-  <text x="382" y="110" class="sub">kuatiara · Sovereign Node Contracts</text>
-  <text x="382" y="128" class="sub">• 8 .proto files (7 gRPC v0 services)</text>
-  <text x="382" y="145" class="sub">• WASI 0.3 world.wit (ibitus:cotis@0.1.0)</text>
-  <text x="382" y="162" class="sub">• Cedar schema + default-deny policy</text>
-  <text x="382" y="179" class="sub">• SpiffeId::parse + PolicyEvaluator</text>
-  <text x="382" y="196" class="sub">• ADRs 0001–0007 + STRIDE Threat Model</text>
-  <text x="382" y="232" class="h2">CI BOOTSTRAP ORDER: REPO #1 (FIRST)</text>
-
-  <!-- Arrow ibitus-os -> quatiara -->
-  <path d="M776 134h-64" class="wire-accent"/>
-  <polygon points="712,134 720,129 720,139" fill="var(--accent)"/>
-  <text x="744" y="122" text-anchor="middle" class="sub">consumes</text>
-
-  <!-- Ibitus-OS (Right) -->
-  <rect x="776" y="68" width="276" height="178" class="box"/>
-  <text x="790" y="92" class="label">ibitus-os (Sovereign OS)</text>
-  <text x="790" y="110" class="sub">ybytu · 10 Workspace Crates</text>
-  <text x="790" y="127" class="sub">• ipisd PID 1 (init.scope, ext4)</text>
-  <text x="790" y="143" class="sub">• 6 System Cotes + ibitus-cotis-rt</text>
-  <text x="790" y="159" class="sub">• tecus WAL + ibctl remote CLI</text>
-  <text x="790" y="175" class="sub">• Static Portal &amp; Diataxis mdBook Docs</text>
-  <text x="790" y="191" class="sub">• Isolated ebpf/raicus &amp; fuzz/</text>
-  <text x="790" y="232" class="h2">ZERO CLUSTER SCHEDULER AWARENESS</text>
-
-  <!-- Arrow ibitus-os -> monangar -->
-  <path d="M916 246v86h-82" class="wire"/>
-  <polygon points="834,332 842,327 842,337" fill="var(--rule-strong)"/>
-  <text x="954" y="294" text-anchor="middle" class="sub">static-pie</text>
-  <text x="954" y="309" text-anchor="middle" class="sub">musl ELFs</text>
-
-  <!-- Monangar (Bottom Center) -->
-  <rect x="246" y="280" width="588" height="112" class="band"/>
-  <rect x="258" y="292" width="564" height="88" class="box"/>
-  <text x="272" y="314" class="label">monangar (Reproducible Image Factory &amp; QEMU Harness)</text>
-  <text x="272" y="333" class="sub">monhangara · Hardened Linux 6.12.121 KSPP · Deterministic zstd EROFS + SHA-256 dm-verity</text>
-  <text x="272" y="350" class="sub">Signed UKI (BOOTX64.EFI) · Rootless 5 GiB GPT A/B + ext4 state · run-poc1-functional &amp; run-dogfood-e2e</text>
-  <text x="272" y="369" class="h2">REJECTS /6000 SUID BITS &amp; FORBIDDEN SHELLS BEFORE DISK PACKAGING</text>
+  <defs>
+    <pattern id="bp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.7" fill="var(--grid)"/>
+    </pattern>
+    <marker id="arr-acc" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="arr-sig" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--signal)"/>
+    </marker>
+    <marker id="arr-ink" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--rule-strong)"/>
+    </marker>
+    <marker id="arr-mut" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--control)"/>
+    </marker>
+  </defs>
+  <rect x="0.75" y="0.75" width="1118.5" height="508.5" class="canvas"/>
+  <rect x="1.5" y="1.5" width="1117" height="55" class="hdr-bg"/>
+  <rect x="1.5" y="1.5" width="4" height="55" class="stripe-accent"/>
+  <line x1="1.5" y1="56.5" x2="1118.5" y2="56.5" class="rule"/>
+  <text x="22" y="26" class="title">Four-Repository Topology &amp; Principle of Least Awareness</text>
+  <text x="22" y="44" class="subtitle">Physical Cargo workspace boundaries prevent cluster schedulers from leaking into the sovereign node OS (ADR-0001)</text>
+  <rect x="980.0" y="19" width="116.0" height="20" class="pill-bg-accent"/>
+  <text x="1038.0" y="32" text-anchor="middle" class="pill-txt">v0.2.0 VERIFIED</text>
+  <rect x="24" y="78" width="310" height="192" class="card"/>
+  <rect x="24" y="78" width="3" height="192" class="stripe-accent"/>
+  <g transform="translate(36,87)" class="ic"><circle cx="7" cy="2.6" r="1.4"/><circle cx="2.6" cy="11.2" r="1.4"/><circle cx="11.4" cy="11.2" r="1.4"/><path d="M7 4v3.2M7 7.2L3.5 10M7 7.2L10.5 10"/></g>
+  <rect x="278.8" y="87.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="301.9" y="97.6" text-anchor="middle" class="pill-txt-acc">v0.2.0</text>
+  <text x="56" y="100" class="ct-sm">boasaba</text>
+  <text x="36" y="113.5" class="role">External Orchestrator Bridge (CRI / Nomad)</text>
+  <line x1="36" y1="119.5" x2="322" y2="119.5" class="rule"/>
+  <text x="36" y="133.0" class="body">Fail-closed TierMapper + DefaultCriTranslator</text>
+  <text x="36" y="149.5" class="body">Ed25519 trust_attestation v2 forwarding</text>
+  <text x="36" y="166.0" class="body">Live PQ-mTLS BoasabaClient (CotisService)</text>
+  <text x="36" y="182.5" class="mono">LibFuzzer target · 93.43% line coverage</text>
+  <text x="36" y="199.0" class="body"></text>
+  <text x="36" y="215.5" class="mono-sig">ZERO ibitus-os Cargo dependencies</text>
+  <rect x="405" y="78" width="310" height="192" class="card-accent"/>
+  <rect x="405" y="78" width="3" height="192" class="stripe-accent"/>
+  <g transform="translate(417,87)" class="ic"><rect x="2" y="1.8" width="10" height="10.4"/><line x1="4.2" y1="4.8" x2="9.8" y2="4.8"/><line x1="4.2" y1="7.2" x2="9.8" y2="7.2"/><line x1="4.2" y1="9.6" x2="7.5" y2="9.6"/></g>
+  <rect x="648.4" y="87.0" width="57.6" height="15" class="pill-bg-wash"/>
+  <text x="677.2" y="97.6" text-anchor="middle" class="pill-txt-acc">ROOT DEP</text>
+  <text x="437" y="100" class="ct-sm">quatiara</text>
+  <text x="417" y="113.5" class="role">Contract Standard Library &amp; Policy</text>
+  <line x1="417" y1="119.5" x2="703" y2="119.5" class="rule"/>
+  <text x="417" y="133.0" class="body">8 .proto files · 7 ibitus.v0 gRPC services</text>
+  <text x="417" y="149.5" class="body">WASI 0.3 world.wit (ibitus:cotis@0.1.0)</text>
+  <text x="417" y="166.0" class="body">Cedar schema + default-deny + immutable-forbid</text>
+  <text x="417" y="182.5" class="body">SpiffeId parser + shared validation helpers</text>
+  <text x="417" y="199.0" class="mono">ADRs 0001–0008 · 96.16% line coverage</text>
+  <text x="417" y="215.5" class="mono-acc">BUILD ORDER #1 · pinned by git rev (292d5ce)</text>
+  <rect x="786" y="78" width="310" height="192" class="card"/>
+  <rect x="786" y="78" width="3" height="192" class="stripe-accent"/>
+  <g transform="translate(798,87)" class="ic"><path d="M7 1.5L12.5 4.5v5L7 12.5 1.5 9.5v-5L7 1.5z"/><path d="M1.5 4.5L7 7.5l5.5-3M7 7.5v5"/></g>
+  <rect x="1040.8" y="87.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="1063.9" y="97.6" text-anchor="middle" class="pill-txt-acc">v0.2.0</text>
+  <text x="818" y="100" class="ct-sm">ibitus-os</text>
+  <text x="798" y="113.5" class="role">Sovereign Node OS (10 Workspace Crates)</text>
+  <line x1="798" y1="119.5" x2="1084" y2="119.5" class="rule"/>
+  <text x="798" y="133.0" class="body">ipisd (PID 1), ibitus-cotis-rt, tecus, ibctl</text>
+  <text x="798" y="149.5" class="body">6 System Cotes: oquenad, arond, pisasud,</text>
+  <text x="798" y="166.0" class="body">pisand, ocad (+ probe), maiand</text>
+  <text x="798" y="182.5" class="body">Diataxis docs + zero-CDN site/ (mdBook)</text>
+  <text x="798" y="199.0" class="mono">Isolated ebpf/raicus &amp; fuzz/ · 82.71% cov</text>
+  <text x="798" y="215.5" class="mono-sig">ZERO cluster-scheduler awareness</text>
+  <path d="M334 162 H403" class="w-acc" marker-end="url(#arr-acc)"/>
+  <rect x="348.5" y="135.5" width="42.0" height="17" class="pill-wire"/>
+  <text x="369.5" y="147.2" text-anchor="middle" class="mono-acc">Cargo</text>
+  <path d="M786 162 H717" class="w-acc" marker-end="url(#arr-acc)"/>
+  <rect x="729.5" y="135.5" width="42.0" height="17" class="pill-wire"/>
+  <text x="750.5" y="147.2" text-anchor="middle" class="mono-acc">Cargo</text>
+  <path d="M179 270 V302 H860 V272" class="w-sig-d" marker-end="url(#arr-sig)"/>
+  <rect x="353.4" y="293.5" width="333.2" height="17" class="pill-wire"/>
+  <text x="520.0" y="305.2" text-anchor="middle" class="mono-sig">PQ-mTLS gRPC ONLY (quatiara.v0 wire — zero Rust coupling)</text>
+  <path d="M996 270 V394 H926" class="w-ink" marker-end="url(#arr-ink)"/>
+  <rect x="963.8" y="327.5" width="64.4" height="17" class="pill-wire"/>
+  <text x="996.0" y="339.2" text-anchor="middle" class="mono-ink">musl ELFs</text>
+  <rect x="180" y="334" width="744" height="126" class="card"/>
+  <rect x="180" y="334" width="3" height="126" class="stripe-signal"/>
+  <g transform="translate(192,343)" class="ic-sig"><rect x="1.5" y="2.5" width="11" height="9"/><line x1="1.5" y1="8.2" x2="12.5" y2="8.2"/><circle cx="10" cy="10" r="0.6" fill="currentColor"/></g>
+  <rect x="868.8" y="343.0" width="46.2" height="15" class="pill-bg-sigwash"/>
+  <text x="891.9" y="353.6" text-anchor="middle" class="pill-txt-sig">v0.2.0</text>
+  <text x="212" y="356" class="ct-sm">monangar</text>
+  <text x="192" y="369.5" class="role-sig">Reproducible OS Image Factory &amp; QEMU/KVM Test Harness</text>
+  <line x1="192" y1="375.5" x2="912" y2="375.5" class="rule"/>
+  <text x="192" y="389.0" class="body">Hardened Linux 6.12.121 KSPP (PGP + SHA-256 verified) · static musl ntpd-rs 1.9.0</text>
+  <text x="192" y="405.5" class="body">Deterministic zstd EROFS + dm-verity · signed systemd-boot + Slot A/B UKIs + detached-verity sysext</text>
+  <text x="192" y="422.0" class="mono">Rootless 8 GiB GPT A/B (ext4 or TPM2 LUKS2, optional Day-0 seed) · E2E: poc1, dogfood, v020-substrate, sysext</text>
+  <text x="192" y="438.5" class="mono-sig">FAIL-CLOSED PRE-PACK: Rejects SUID (/6000), shells, private keys &amp; unsigned .ko before disk assembly</text>
+  <rect x="1.5" y="475" width="1117" height="33.5" class="ftr-bg"/>
+  <line x1="1.5" y1="475" x2="1118.5" y2="475" class="rule"/>
+  <rect x="22" y="486" width="14" height="10" class="card-accent"/>
+  <rect x="22" y="486" width="3" height="10" class="stripe-accent"/>
+  <text x="43" y="495" class="body">Shipped v0.2.0 · verified</text>
+  <rect x="192" y="486" width="14" height="10" class="card-signal"/>
+  <rect x="192" y="486" width="3" height="10" class="stripe-signal"/>
+  <text x="213" y="495" class="body">PID 1 / security boundary / gate</text>
+  <rect x="408" y="486" width="14" height="10" class="card-planned"/>
+  <text x="429" y="495" class="body">Planned (Phases 2–4)</text>
+  <rect x="556" y="485" width="18" height="12" class="chip-accent"/>
+  <text x="565" y="494" text-anchor="middle" class="pill-txt">01</text>
+  <text x="581" y="495" class="body">Step sequence</text>
+  <text x="1096" y="495" text-anchor="end" class="mono">All 4 repos release independently via SHA-pinned Cosign + SLSA</text>
 </svg>
