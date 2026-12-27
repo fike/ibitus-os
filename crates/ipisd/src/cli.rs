@@ -55,6 +55,7 @@ struct CliConfig {
     require_watchdog: bool,
     require_luks2: bool,
     luks_sealed_blob: PathBuf,
+    pisasud_uid: Option<u32>,
     dry_run: bool,
     allow_ephemeral_state: bool,
 }
@@ -86,6 +87,7 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
     let mut require_watchdog = false;
     let mut require_luks2 = false;
     let mut luks_sealed_blob = PathBuf::from(DEFAULT_LUKS_SEALED_BLOB_PATH);
+    let mut pisasud_uid: Option<u32> = None;
     let mut dry_run = false;
     let mut allow_ephemeral_state = false;
 
@@ -132,6 +134,15 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
                     .ok_or_else(|| "--watchdog-device requires a device path".to_owned())?;
                 watchdog_device = PathBuf::from(raw);
             }
+            "--pisasud-uid" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--pisasud-uid requires a numeric UID".to_owned())?;
+                let parsed = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --pisasud-uid '{raw}'"))?;
+                pisasud_uid = Some(parsed);
+            }
             other => return Err(format!("unknown flag '{other}'")),
         }
     }
@@ -146,6 +157,7 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
         require_watchdog,
         require_luks2,
         luks_sealed_blob,
+        pisasud_uid,
         dry_run,
         allow_ephemeral_state,
     })
@@ -290,16 +302,7 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     println!("ipisd: cgroup v2 init.scope ready");
 
-    let mut power_allowed_uids = vec![0u32];
-    if let Some(oq_uid) = manifest
-        .cotes
-        .iter()
-        .find(|s| s.name == "oquenad")
-        .and_then(|s| s.uid)
-        && !power_allowed_uids.contains(&oq_uid)
-    {
-        power_allowed_uids.push(oq_uid);
-    }
+    let power_allowed_uids = resolve_power_allowed_uids(&manifest.cotes, cfg.pisasud_uid);
 
     let cote_count = manifest.cotes.len();
     let mut supervisor = Supervisor::new(
@@ -351,6 +354,26 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+fn resolve_power_allowed_uids(
+    cotes: &[crate::SystemCotisSpec],
+    explicit_pisasud_uid: Option<u32>,
+) -> Vec<u32> {
+    let mut allowed = vec![0u32];
+    for name in ["oquenad", "pisasud"] {
+        if let Some(uid) = cotes.iter().find(|s| s.name == name).and_then(|s| s.uid)
+            && !allowed.contains(&uid)
+        {
+            allowed.push(uid);
+        }
+    }
+    if let Some(uid) = explicit_pisasud_uid
+        && !allowed.contains(&uid)
+    {
+        allowed.push(uid);
+    }
+    allowed
 }
 
 fn parse_cotis_exec_args(args: &[String]) -> Result<CotisExecConfig, String> {
@@ -679,6 +702,55 @@ mod tests {
         assert_eq!(
             w2c3.luks_sealed_blob,
             PathBuf::from("/boot/efi/EFI/ibitus/custom.sealed")
+        );
+        assert_eq!(w2c3.pisasud_uid, None);
+
+        let with_pisasud_uid = parse_cli_args(
+            &[s("ipisd"), s("--pisasud-uid"), s("1003")],
+            &primary,
+            &fallback,
+        )
+        .unwrap();
+        assert_eq!(with_pisasud_uid.pisasud_uid, Some(1003));
+        assert!(parse_cli_args(&[s("ipisd"), s("--pisasud-uid")], &primary, &fallback).is_err());
+        assert!(
+            parse_cli_args(
+                &[s("ipisd"), s("--pisasud-uid"), s("bad")],
+                &primary,
+                &fallback
+            )
+            .is_err()
+        );
+
+        let manifest = SystemManifest::from_toml_str(
+            r#"
+schema_version = 1
+[[cotes]]
+name = "oquenad"
+exec_path = "/usr/libexec/ibitus/oquenad"
+uid = 1001
+memory_max_bytes = 67108864
+pids_max = 64
+[[cotes]]
+name = "pisasud"
+exec_path = "/usr/libexec/ibitus/pisasud"
+uid = 1002
+memory_max_bytes = 67108864
+pids_max = 64
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_power_allowed_uids(&manifest.cotes, None),
+            vec![0, 1001, 1002]
+        );
+        assert_eq!(
+            resolve_power_allowed_uids(&manifest.cotes, Some(1002)),
+            vec![0, 1001, 1002]
+        );
+        assert_eq!(
+            resolve_power_allowed_uids(&manifest.cotes, Some(1009)),
+            vec![0, 1001, 1002, 1009]
         );
     }
 

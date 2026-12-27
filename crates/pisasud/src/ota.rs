@@ -296,20 +296,16 @@ async fn stage_and_verify_uri_to_file(
     }
 
     if spec.src_uri.starts_with("https://") || spec.src_uri.starts_with("http://") {
-        let bytes = client
-            .get_url_bounded(spec.src_uri, spec.max_bytes, &[])
+        let (_bytes_written, actual) = client
+            .get_url_to_hashed_file(spec.src_uri, spec.max_bytes, &[], &staged_path)
             .await?;
-        let actual = sha256_hex_lower(&bytes);
         if actual != want {
+            let _ = fs::remove_file(&staged_path);
             return Err(StateError::InvalidDigest(format!(
                 "OTA artifact SHA-256 mismatch for '{}': expected {want}, got {actual}",
                 spec.src_uri
             )));
         }
-        let staged_clone = staged_path.clone();
-        tokio::task::spawn_blocking(move || atomic_write_bytes(&staged_clone, &bytes))
-            .await
-            .map_err(|e| StateError::Io(e.to_string()))??;
         return Ok(staged_path);
     }
 
@@ -387,21 +383,27 @@ pub async fn stage_ota_bundle_to_slot(
         }
     };
 
-    let commit_res = (|| -> Result<PathBuf, StateError> {
-        write_verified_file_to_target(&staged_root, root_dst)?;
-        write_verified_file_to_target(&staged_verity, verity_dst)?;
-        stage_uki_from_file_with_boot_tries(
-            &ota_cfg.slot_targets.esp_linux_dir,
-            target_slot,
-            &staged_uki,
-            DEFAULT_BOOT_TRIES,
-        )
-    })();
-
-    let _ = fs::remove_file(&staged_root);
-    let _ = fs::remove_file(&staged_verity);
-    let _ = fs::remove_file(&staged_uki);
-    commit_res
+    let root_dst_owned = root_dst.clone();
+    let verity_dst_owned = verity_dst.clone();
+    let esp_dir_owned = ota_cfg.slot_targets.esp_linux_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<PathBuf, StateError> {
+        let commit_res = (|| -> Result<PathBuf, StateError> {
+            write_verified_file_to_target(&staged_root, &root_dst_owned)?;
+            write_verified_file_to_target(&staged_verity, &verity_dst_owned)?;
+            stage_uki_from_file_with_boot_tries(
+                &esp_dir_owned,
+                target_slot,
+                &staged_uki,
+                DEFAULT_BOOT_TRIES,
+            )
+        })();
+        let _ = fs::remove_file(&staged_root);
+        let _ = fs::remove_file(&staged_verity);
+        let _ = fs::remove_file(&staged_uki);
+        commit_res
+    })
+    .await
+    .map_err(|e| StateError::Io(e.to_string()))?
 }
 
 /// Atomically writes `ibitus-slot-{a|b}+{tries}.efi` FIRST, then removes prior boot-count
@@ -1015,5 +1017,93 @@ mod tests {
             .unwrap();
         assert!(promoted.ends_with("ibitus-slot-b.efi"));
         assert_eq!(fs::read(&promoted).unwrap(), b"uki-binary");
+
+        // Streaming HTTP(S) OTA stages directly to disk, rejects digest mismatch, and enforces split timeouts.
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        let payload = b"streamed-http-ota-payload".to_vec();
+        let good_sha = sha256_hex_lower(&payload);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_payload = payload.clone();
+        let srv = tokio::spawn(async move {
+            for idx in 0..3u8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                if idx == 2 {
+                    // Stall past short idle_timeout while sending headers only.
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        srv_payload.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&srv_payload).await;
+                }
+            }
+        });
+        let http_uri = format!("http://{addr}/ota.bin");
+        let client = OciHttpClient::default().with_timeouts(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(120),
+            std::time::Duration::from_secs(5),
+        );
+        let ok_staged = stage_and_verify_uri_to_file(
+            &StagingArtifactSpec {
+                src_uri: &http_uri,
+                expected_sha256: &good_sha,
+                allowed_file_root: None,
+                staging_dir: &staging_dir,
+                max_bytes: 1024,
+            },
+            &client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&ok_staged).unwrap(), payload);
+        let _ = fs::remove_file(&ok_staged);
+
+        // Digest mismatch removes staged temp file.
+        assert!(
+            stage_and_verify_uri_to_file(
+                &StagingArtifactSpec {
+                    src_uri: &http_uri,
+                    expected_sha256: &"0".repeat(64),
+                    allowed_file_root: None,
+                    staging_dir: &staging_dir,
+                    max_bytes: 1024,
+                },
+                &client,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(&staging_dir).unwrap().count(), 0);
+
+        // Stalled body hits idle timeout cleanly and removes temp file.
+        let stall_err = stage_and_verify_uri_to_file(
+            &StagingArtifactSpec {
+                src_uri: &http_uri,
+                expected_sha256: &good_sha,
+                allowed_file_root: None,
+                staging_dir: &staging_dir,
+                max_bytes: 1024,
+            },
+            &client,
+        )
+        .await
+        .unwrap_err();
+        assert!(stall_err.to_string().contains("idle timeout"));
+        assert_eq!(fs::read_dir(&staging_dir).unwrap().count(), 0);
+        srv.abort();
     }
 }

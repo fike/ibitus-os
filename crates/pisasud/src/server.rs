@@ -95,6 +95,58 @@ pub struct PisasudArgs {
     /// Require Rekor transparency log verification in the daemon minimum Cosign policy.
     #[arg(long, default_value_t = false)]
     pub cosign_require_rekor: bool,
+
+    /// Optional JSON keyring of trusted Ed25519 OTA manifest signing public keys.
+    #[arg(long)]
+    pub ota_trust_anchors: Option<PathBuf>,
+
+    /// Optional confinement root directory for `file://` OTA manifests and artifacts.
+    #[arg(long)]
+    pub ota_file_root: Option<PathBuf>,
+
+    /// Optional override for Slot A rootfs EROFS device/image path.
+    #[arg(long)]
+    pub slot_a_root: Option<PathBuf>,
+
+    /// Optional override for Slot A `dm-verity` hash tree device/image path.
+    #[arg(long)]
+    pub slot_a_verity: Option<PathBuf>,
+
+    /// Optional override for Slot B rootfs EROFS device/image path.
+    #[arg(long)]
+    pub slot_b_root: Option<PathBuf>,
+
+    /// Optional override for Slot B `dm-verity` hash tree device/image path.
+    #[arg(long)]
+    pub slot_b_verity: Option<PathBuf>,
+
+    /// Optional override for ESP `EFI/Linux` directory storing signed UKIs.
+    #[arg(long)]
+    pub esp_linux_dir: Option<PathBuf>,
+
+    /// Optional PEM-encoded CA bundle for HTTPS OCI registry and OTA artifact pulls.
+    #[arg(long)]
+    pub oci_tls_ca: Option<PathBuf>,
+
+    /// Optional PEM-encoded client certificate for mTLS OCI/OTA pulls.
+    #[arg(long)]
+    pub oci_tls_cert: Option<PathBuf>,
+
+    /// Optional PEM-encoded client private key for mTLS OCI/OTA pulls.
+    #[arg(long)]
+    pub oci_tls_key: Option<PathBuf>,
+
+    /// Optional JSON keyring of trusted Ed25519 `sysext` signing public keys.
+    #[arg(long)]
+    pub sysext_trust_anchors: Option<PathBuf>,
+
+    /// Optional host power request path written when `CommitUpdate { reboot_immediately: true }`.
+    #[arg(long)]
+    pub power_request_path: Option<PathBuf>,
+
+    /// Booted A/B slot (`auto`, `a`, or `b`) reconciled against `slots.json` on startup.
+    #[arg(long, default_value = "auto")]
+    pub booted_slot: String,
 }
 
 /// Handle controlling a background `pisasud` UDS server.
@@ -221,6 +273,108 @@ pub(crate) fn build_cosign_trust_config(
     Ok(cosign_trust)
 }
 
+/// Builds `OtaConfig` from CLI flags, falling back to `OtaSlotTargets::default()`.
+pub(crate) fn build_ota_config(args: &PisasudArgs) -> crate::ota::OtaConfig {
+    let mut slot_targets = crate::ota::OtaSlotTargets::default();
+    if let Some(p) = &args.slot_a_root {
+        slot_targets.root_a = p.clone();
+    }
+    if let Some(p) = &args.slot_a_verity {
+        slot_targets.verity_a = p.clone();
+    }
+    if let Some(p) = &args.slot_b_root {
+        slot_targets.root_b = p.clone();
+    }
+    if let Some(p) = &args.slot_b_verity {
+        slot_targets.verity_b = p.clone();
+    }
+    if let Some(p) = &args.esp_linux_dir {
+        slot_targets.esp_linux_dir = p.clone();
+    }
+    crate::ota::OtaConfig {
+        trust_anchors_path: args.ota_trust_anchors.clone(),
+        slot_targets,
+        allowed_file_root: args.ota_file_root.clone(),
+    }
+}
+
+/// Builds `OciHttpClient` from optional TLS/mTLS CLI flags, failing closed on partial mTLS.
+pub(crate) fn build_oci_http_client(
+    args: &PisasudArgs,
+) -> Result<crate::oci::OciHttpClient, String> {
+    match (&args.oci_tls_ca, &args.oci_tls_cert, &args.oci_tls_key) {
+        (None, None, None) => Ok(crate::oci::OciHttpClient::default()),
+        (None, _, _) => Err(
+            "--oci-tls-cert/--oci-tls-key require --oci-tls-ca for TLS 1.3 registry verification"
+                .to_owned(),
+        ),
+        (Some(ca_path), cert_opt, key_opt) => {
+            let ca_pem =
+                crate::ota::read_regular_bounded(ca_path, 256 * 1024).map_err(|e| e.to_string())?;
+            let (cert_pem, key_pem) = match (cert_opt, key_opt) {
+                (Some(cp), Some(kp)) => (
+                    Some(
+                        crate::ota::read_regular_bounded(cp, 256 * 1024)
+                            .map_err(|e| e.to_string())?,
+                    ),
+                    Some(
+                        crate::ota::read_regular_bounded(kp, 64 * 1024)
+                            .map_err(|e| e.to_string())?,
+                    ),
+                ),
+                (None, None) => (None, None),
+                _ => {
+                    return Err(
+                        "mTLS OCI/OTA configuration requires both --oci-tls-cert and --oci-tls-key"
+                            .to_owned(),
+                    );
+                }
+            };
+            crate::oci::OciHttpClient::with_tls_pem(
+                &ca_pem,
+                cert_pem.as_deref(),
+                key_pem.as_deref(),
+            )
+            .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Detects the booted A/B slot from `--booted-slot` (`auto`, `a`, or `b`) and kernel cmdline.
+pub(crate) fn detect_booted_slot(
+    configured: &str,
+    cmdline_path: &Path,
+) -> Result<Option<i32>, String> {
+    match configured.trim().to_ascii_lowercase().as_str() {
+        "a" => Ok(Some(quatiara::v0::SlotId::A as i32)),
+        "b" => Ok(Some(quatiara::v0::SlotId::B as i32)),
+        "auto" => {
+            let Ok(raw) = fs::read_to_string(cmdline_path) else {
+                return Ok(None);
+            };
+            for tok in raw.split_whitespace() {
+                if let Some(slot) = tok.strip_prefix("ibitus.slot=") {
+                    return match slot.to_ascii_lowercase().as_str() {
+                        "a" => Ok(Some(quatiara::v0::SlotId::A as i32)),
+                        "b" => Ok(Some(quatiara::v0::SlotId::B as i32)),
+                        _ => Err(format!("invalid ibitus.slot value '{slot}' in cmdline")),
+                    };
+                }
+            }
+            if raw.contains("/dev/vda2") {
+                Ok(Some(quatiara::v0::SlotId::A as i32))
+            } else if raw.contains("/dev/vda4") {
+                Ok(Some(quatiara::v0::SlotId::B as i32))
+            } else {
+                Ok(None)
+            }
+        }
+        other => Err(format!(
+            "invalid --booted-slot '{other}' (expected 'auto', 'a', or 'b')"
+        )),
+    }
+}
+
 /// Initializes state directories and runs `pisasud` until `SIGTERM` or `SIGINT`.
 pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
     let (sock_mode, parent_mode) =
@@ -234,6 +388,13 @@ pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
         resolve_verity_root_hash(&args.verity_root_hash, Path::new("/proc/cmdline"));
 
     let cosign_trust = build_cosign_trust_config(&args)?;
+    let ota_cfg = build_ota_config(&args);
+    let http_client = build_oci_http_client(&args)?;
+    let sysext_anchors = match &args.sysext_trust_anchors {
+        Some(p) => crate::ota::load_ota_trust_anchors(p).map_err(|e| e.to_string())?,
+        None => crate::ota::OtaTrustAnchors::default(),
+    };
+    let booted_slot = detect_booted_slot(&args.booted_slot, Path::new("/proc/cmdline"))?;
 
     let wal_path = args.state_dir.join("tecus/pisasud.jsonl");
     let store = Arc::new(JsonlSagaStore::open(&wal_path).map_err(|e| e.to_string())?);
@@ -244,9 +405,15 @@ pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
         &verity_root_hash,
     )
     .map_err(|e| e.to_string())?
+    .with_ota_config(ota_cfg)
+    .with_http_client(http_client)
+    .with_sysext_anchors(sysext_anchors)
     .with_cosign_trust(cosign_trust);
     if let Some(sysext_root) = &args.sysext_root {
         pisasu_state = pisasu_state.with_sysext_allowed_root(sysext_root);
+    }
+    if let Some(power_path) = &args.power_request_path {
+        pisasu_state = pisasu_state.with_power_request_path(power_path);
     }
     if let (Some(luks_dev), Some(keyfile)) = (&args.luks_device, &args.luks_unlock_keyfile) {
         pisasu_state = pisasu_state.with_recovery_key_enroller(Arc::new(
@@ -266,6 +433,21 @@ pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
         }
         Err(err) => {
             tracing::warn!(error = %err, "pisasud startup tecus saga recovery failed");
+        }
+    }
+    if let Some(slot) = booted_slot {
+        match state.reconcile_booted_slot(slot) {
+            Ok(Some(report)) => {
+                tracing::warn!(
+                    booted_slot = slot,
+                    downgraded = report.downgraded_files.len(),
+                    "pisasud reconciled fallback boot and downgraded state schemas"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(booted_slot = slot, error = %err, "pisasud reconcile_booted_slot failed");
+            }
         }
     }
 
@@ -336,6 +518,19 @@ mod tests {
             cosign_identity_regexp: String::new(),
             cosign_oidc_issuer: String::new(),
             cosign_require_rekor: false,
+            ota_trust_anchors: None,
+            ota_file_root: None,
+            slot_a_root: None,
+            slot_a_verity: None,
+            slot_b_root: None,
+            slot_b_verity: None,
+            esp_linux_dir: None,
+            oci_tls_ca: None,
+            oci_tls_cert: None,
+            oci_tls_key: None,
+            sysext_trust_anchors: None,
+            power_request_path: None,
+            booted_slot: "auto".to_owned(),
         };
         let err = run_cli(bad).await.unwrap_err();
         assert!(err.contains("--uds"));
@@ -358,6 +553,19 @@ mod tests {
             cosign_identity_regexp: String::new(),
             cosign_oidc_issuer: String::new(),
             cosign_require_rekor: false,
+            ota_trust_anchors: None,
+            ota_file_root: None,
+            slot_a_root: None,
+            slot_a_verity: None,
+            slot_b_root: None,
+            slot_b_verity: None,
+            esp_linux_dir: None,
+            oci_tls_ca: None,
+            oci_tls_cert: None,
+            oci_tls_key: None,
+            sysext_trust_anchors: None,
+            power_request_path: None,
+            booted_slot: "auto".to_owned(),
         };
         assert!(run_cli(bad_mode).await.is_err());
 
@@ -427,6 +635,19 @@ mod tests {
             cosign_identity_regexp: String::new(),
             cosign_oidc_issuer: String::new(),
             cosign_require_rekor: false,
+            ota_trust_anchors: None,
+            ota_file_root: None,
+            slot_a_root: None,
+            slot_a_verity: None,
+            slot_b_root: None,
+            slot_b_verity: None,
+            esp_linux_dir: None,
+            oci_tls_ca: None,
+            oci_tls_cert: None,
+            oci_tls_key: None,
+            sysext_trust_anchors: None,
+            power_request_path: None,
+            booted_slot: "auto".to_owned(),
         };
 
         // Bare --require-cosign rejected.
@@ -491,5 +712,108 @@ mod tests {
         assert!(min.required);
         assert!(min.trusted_public_key_pem.is_empty());
         assert!(min.require_rekor_tlog);
+    }
+
+    #[test]
+    fn builds_ota_config_http_tls_client_and_detects_booted_slot() {
+        let dir = tempdir().unwrap();
+        let parsed = PisasudArgs::try_parse_from([
+            "pisasud",
+            "--ota-trust-anchors",
+            "/etc/ibitus/ota.json",
+            "--ota-file-root",
+            "/var/lib/ibitus/ota",
+            "--slot-a-root",
+            "/dev/sda2",
+            "--slot-a-verity",
+            "/dev/sda3",
+            "--slot-b-root",
+            "/dev/sda4",
+            "--slot-b-verity",
+            "/dev/sda5",
+            "--esp-linux-dir",
+            "/efi/EFI/Linux",
+            "--sysext-trust-anchors",
+            "/etc/ibitus/sysext.json",
+            "--power-request-path",
+            "/run/ibitus/power/power.request",
+            "--booted-slot",
+            "b",
+        ])
+        .unwrap();
+        let ota_cfg = build_ota_config(&parsed);
+        assert_eq!(
+            ota_cfg.trust_anchors_path,
+            Some(PathBuf::from("/etc/ibitus/ota.json"))
+        );
+        assert_eq!(
+            ota_cfg.allowed_file_root,
+            Some(PathBuf::from("/var/lib/ibitus/ota"))
+        );
+        assert_eq!(ota_cfg.slot_targets.root_a, PathBuf::from("/dev/sda2"));
+        assert_eq!(ota_cfg.slot_targets.verity_a, PathBuf::from("/dev/sda3"));
+        assert_eq!(ota_cfg.slot_targets.root_b, PathBuf::from("/dev/sda4"));
+        assert_eq!(ota_cfg.slot_targets.verity_b, PathBuf::from("/dev/sda5"));
+        assert_eq!(
+            ota_cfg.slot_targets.esp_linux_dir,
+            PathBuf::from("/efi/EFI/Linux")
+        );
+        assert!(build_oci_http_client(&parsed).is_ok());
+
+        let ca_path = dir.path().join("ca.pem");
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+        let with_ca =
+            PisasudArgs::try_parse_from(["pisasud", "--oci-tls-ca", ca_path.to_str().unwrap()])
+                .unwrap();
+        assert!(build_oci_http_client(&with_ca).is_ok());
+
+        let orphan_cert =
+            PisasudArgs::try_parse_from(["pisasud", "--oci-tls-cert", ca_path.to_str().unwrap()])
+                .unwrap();
+        assert!(build_oci_http_client(&orphan_cert).is_err());
+
+        let partial_mtls = PisasudArgs::try_parse_from([
+            "pisasud",
+            "--oci-tls-ca",
+            ca_path.to_str().unwrap(),
+            "--oci-tls-cert",
+            ca_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(build_oci_http_client(&partial_mtls).is_err());
+
+        let cmdline_a = dir.path().join("cmdline-a");
+        fs::write(&cmdline_a, "dm-mod.create=\"root,/dev/vda2,/dev/vda3\"").unwrap();
+        let cmdline_b = dir.path().join("cmdline-b");
+        fs::write(&cmdline_b, "ibitus.slot=b quiet").unwrap();
+        let cmdline_bad = dir.path().join("cmdline-bad");
+        fs::write(&cmdline_bad, "ibitus.slot=z").unwrap();
+        let cmdline_empty = dir.path().join("cmdline-empty");
+        fs::write(&cmdline_empty, "quiet").unwrap();
+
+        assert_eq!(
+            detect_booted_slot("a", &cmdline_empty).unwrap(),
+            Some(quatiara::v0::SlotId::A as i32)
+        );
+        assert_eq!(
+            detect_booted_slot("b", &cmdline_empty).unwrap(),
+            Some(quatiara::v0::SlotId::B as i32)
+        );
+        assert_eq!(
+            detect_booted_slot("auto", &cmdline_a).unwrap(),
+            Some(quatiara::v0::SlotId::A as i32)
+        );
+        assert_eq!(
+            detect_booted_slot("auto", &cmdline_b).unwrap(),
+            Some(quatiara::v0::SlotId::B as i32)
+        );
+        assert_eq!(detect_booted_slot("auto", &cmdline_empty).unwrap(), None);
+        assert!(detect_booted_slot("auto", &cmdline_bad).is_err());
+        assert!(detect_booted_slot("c", &cmdline_empty).is_err());
     }
 }
