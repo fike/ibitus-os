@@ -993,12 +993,7 @@ pub(super) async fn exec_pisasu(
                 verity_hash,
                 signature,
             } => {
-                let sig_bytes = std::fs::read(&signature).map_err(|e| {
-                    IbctlError::InvalidArgument(format!(
-                        "read sysext signature '{}': {e}",
-                        signature.display()
-                    ))
-                })?;
+                let sig_bytes = read_bounded_signature_file(&signature)?;
                 let r = client
                     .mount_sysext(quatiara::v0::MountSysextRequest {
                         name,
@@ -1043,6 +1038,53 @@ pub(super) async fn exec_pisasu(
             }
         },
     }
+}
+
+const MAX_SYSEXT_SIGNATURE_BYTES: usize = 4 * 1024;
+
+fn read_bounded_signature_file(path: &Path) -> Result<Vec<u8>, IbctlError> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read as _;
+
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        IbctlError::InvalidArgument(format!("open sysext signature '{}': {e}", path.display()))
+    })?;
+    let mut file = fs::File::from(fd);
+    let meta = file.metadata().map_err(|e| {
+        IbctlError::InvalidArgument(format!("stat sysext signature '{}': {e}", path.display()))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(IbctlError::InvalidArgument(format!(
+            "sysext signature '{}' must be a regular file",
+            path.display()
+        )));
+    }
+    let max_u64 = u64::try_from(MAX_SYSEXT_SIGNATURE_BYTES).unwrap_or(4096);
+    if meta.len() > max_u64 {
+        return Err(IbctlError::InvalidArgument(format!(
+            "sysext signature '{}' exceeds maximum {MAX_SYSEXT_SIGNATURE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(max_u64.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            IbctlError::InvalidArgument(format!("read sysext signature '{}': {e}", path.display()))
+        })?;
+    if buf.is_empty() || buf.len() > MAX_SYSEXT_SIGNATURE_BYTES {
+        return Err(IbctlError::InvalidArgument(format!(
+            "sysext signature '{}' must be 1..={MAX_SYSEXT_SIGNATURE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    Ok(buf)
 }
 
 pub(super) async fn exec_aron(
@@ -1347,5 +1389,22 @@ expires_unix_ms = 90
         let sym_path = dir.path().join("sym.toml");
         symlink(&bundle_path, &sym_path).unwrap();
         assert!(load_policy_bundle_manifest(&sym_path).is_err());
+
+        // Bounded sysext signature reader rejects symlink, empty, and > 4 KiB files.
+        let sig_ok = dir.path().join("ok.sig");
+        fs::write(&sig_ok, [0x42u8; 64]).unwrap();
+        assert_eq!(read_bounded_signature_file(&sig_ok).unwrap().len(), 64);
+
+        let sig_sym = dir.path().join("sym.sig");
+        symlink(&sig_ok, &sig_sym).unwrap();
+        assert!(read_bounded_signature_file(&sig_sym).is_err());
+
+        let sig_empty = dir.path().join("empty.sig");
+        fs::write(&sig_empty, []).unwrap();
+        assert!(read_bounded_signature_file(&sig_empty).is_err());
+
+        let sig_big = dir.path().join("big.sig");
+        fs::write(&sig_big, vec![0xAAu8; MAX_SYSEXT_SIGNATURE_BYTES + 1]).unwrap();
+        assert!(read_bounded_signature_file(&sig_big).is_err());
     }
 }

@@ -198,6 +198,8 @@ async fn open_debug_session_interactive_commands_resize_audit_and_security_guard
             target_cotis_id: "app-dbg-01".to_owned(),
             debug_image_ref: "oci://local/nettrace".to_owned(),
             expires_unix_ms: now_unix_ms().saturating_sub(5000),
+            creator_spiffe_id: None,
+            attached: false,
         },
     );
     let err_expired = client
@@ -228,6 +230,8 @@ async fn open_debug_session_interactive_commands_resize_audit_and_security_guard
                 target_cotis_id: "app-dbg-01".to_owned(),
                 debug_image_ref: bad_image.to_owned(),
                 expires_unix_ms: now_unix_ms() + 60_000,
+                creator_spiffe_id: None,
+                attached: false,
             },
         );
         let err_shell = client
@@ -339,6 +343,8 @@ async fn open_debug_session_interactive_commands_resize_audit_and_security_guard
             target_cotis_id: "app-dbg-01".to_owned(),
             debug_image_ref: "oci://local/nettrace".to_owned(),
             expires_unix_ms: now_unix_ms() + 300,
+            creator_spiffe_id: None,
+            attached: false,
         },
     );
     let (_ttl_in_tx, ttl_in_rx) = mpsc::channel::<DebugSessionInput>(4);
@@ -383,6 +389,8 @@ async fn open_debug_session_interactive_commands_resize_audit_and_security_guard
             target_cotis_id: "app-dbg-01".to_owned(),
             debug_image_ref: probe_bin.display().to_string(),
             expires_unix_ms: now_unix_ms() + 30_000,
+            creator_spiffe_id: None,
+            attached: false,
         },
     );
     let (bin_tx, bin_rx) = mpsc::channel::<DebugSessionInput>(8);
@@ -451,6 +459,8 @@ async fn open_debug_session_interactive_commands_resize_audit_and_security_guard
             target_cotis_id: "app-dbg-01".to_owned(),
             debug_image_ref: probe_bin.display().to_string(),
             expires_unix_ms: now_unix_ms() + 350,
+            creator_spiffe_id: None,
+            attached: false,
         },
     );
     let mut half_close_stream = client
@@ -495,6 +505,8 @@ async fn open_debug_session_interactive_commands_resize_audit_and_security_guard
             target_cotis_id: "app-dbg-01".to_owned(),
             debug_image_ref: "oci://local/nettrace".to_owned(),
             expires_unix_ms: now_unix_ms() + 30_000,
+            creator_spiffe_id: None,
+            attached: false,
         },
     );
     let mut disconnect_client = CotisServiceClient::new(connect_uds(uds).await.unwrap());
@@ -527,5 +539,175 @@ async fn open_debug_session_interactive_commands_resize_audit_and_security_guard
         })
         .await
         .unwrap();
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn debug_session_enforces_creator_spiffe_single_attach_revocation_and_stdin_redaction() {
+    let ocad_bin = PathBuf::from(env!("CARGO_BIN_EXE_ocad"));
+    let raw_probe_bin = PathBuf::from(env!("CARGO_BIN_EXE_ibitus-cotis-probe"));
+    let dir = tempdir().unwrap();
+    let probe_bin = dir.path().join("ibitus-cotis-probe");
+    fs::copy(&raw_probe_bin, &probe_bin).unwrap();
+    fs::set_permissions(&probe_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let wal = dir.path().join("tecus/ocad.jsonl");
+    let cg_root = dir.path().join("cgroup");
+    fs::create_dir_all(cg_root.join("workloads")).unwrap();
+    let audit_log = dir.path().join("audit-events.jsonl");
+
+    let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
+    let runtime = Arc::new(
+        OcadRuntime::new(
+            dir.path(),
+            &cg_root,
+            ocad_bin,
+            false,
+            Some(audit_log.clone()),
+            SagaRunner::new(store),
+        )
+        .unwrap(),
+    );
+
+    let uds = dir.path().join("ocad-dbg-sec.sock");
+    let listener = UnixListener::bind(&uds).unwrap();
+    let handle = serve_uds_with_shutdown(listener, runtime.clone(), std::future::pending());
+    let mut client = CotisServiceClient::new(connect_uds(uds).await.unwrap());
+
+    client
+        .allocate_cotis(AllocateCotisRequest {
+            spec: Some(CotisSpec {
+                cotis_id: "app-sec-01".to_owned(),
+                tier: CotisTier::Oci as i32,
+                image_ref: "oci://local/probe".to_owned(),
+                command: vec![probe_bin.display().to_string()],
+                trusted_workload: true,
+                limits: Some(ResourceLimits {
+                    memory_max_bytes: 32 * 1024 * 1024,
+                    cpu_quota_micros: 100_000,
+                    cpu_period_micros: 100_000,
+                    pids_max: 16,
+                    io_weight: 100,
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+    // Attach as alice.
+    let mut attach_req = tonic::Request::new(AttachDebugCotisRequest {
+        target_cotis_id: "app-sec-01".to_owned(),
+        debug_image_ref: "oci://local/nettrace".to_owned(),
+        ttl_seconds: 60,
+        ebpf_profiles: vec![],
+    });
+    attach_req.metadata_mut().insert(
+        "x-ibitus-attested-caller",
+        "spiffe://ibitus.internal/role/debugger/alice"
+            .parse()
+            .unwrap(),
+    );
+    let attached = client
+        .attach_debug_cotis(attach_req)
+        .await
+        .unwrap()
+        .into_inner();
+
+    // Bob attempting to hijack alice's session must fail PermissionDenied.
+    let mut hijack_req = tonic::Request::new(tokio_stream::iter(vec![open_frame(
+        &attached.debug_cotis_id,
+        30,
+        80,
+        24,
+    )]));
+    hijack_req.metadata_mut().insert(
+        "x-ibitus-attested-caller",
+        "spiffe://ibitus.internal/role/debugger/bob"
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(
+        client
+            .open_debug_session(hijack_req)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    // Alice attaches cleanly.
+    let (tx1, rx1) = mpsc::channel::<DebugSessionInput>(128);
+    tx1.send(open_frame(&attached.debug_cotis_id, 60, 80, 24))
+        .await
+        .unwrap();
+    let mut open1 = tonic::Request::new(ReceiverStream::new(rx1));
+    open1.metadata_mut().insert(
+        "x-ibitus-attested-caller",
+        "spiffe://ibitus.internal/role/debugger/alice"
+            .parse()
+            .unwrap(),
+    );
+    let mut stream1 = client.open_debug_session(open1).await.unwrap().into_inner();
+    let first = stream1.message().await.unwrap().unwrap();
+    assert!(matches!(
+        first.frame,
+        Some(debug_session_output::Frame::AuditEventId(_))
+    ));
+
+    // Second concurrent attach by alice must fail FailedPrecondition (single-attach guard).
+    let mut open2 = tonic::Request::new(tokio_stream::iter(vec![open_frame(
+        &attached.debug_cotis_id,
+        30,
+        80,
+        24,
+    )]));
+    open2.metadata_mut().insert(
+        "x-ibitus-attested-caller",
+        "spiffe://ibitus.internal/role/debugger/alice"
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(
+        client.open_debug_session(open2).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+
+    // Send secret stdin + > 64 frames to verify redaction and rate limiting.
+    tx1.send(stdin_frame(b"echo API_SECRET=topsecret999\n"))
+        .await
+        .unwrap();
+    for i in 0..70 {
+        tx1.send(stdin_frame(format!("echo line-{i}\n").as_bytes()))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Revoking target Cotis (as FreeCotis does) terminates the live stream promptly.
+    client
+        .free_cotis(quatiara::v0::FreeCotisRequest {
+            cotis_id: "app-sec-01".to_owned(),
+        })
+        .await
+        .unwrap();
+    let mut saw_revoked = false;
+    let wait_rev = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(msg) = stream1.message().await.unwrap() {
+            if let Some(debug_session_output::Frame::Stderr(b)) = msg.frame
+                && String::from_utf8_lossy(&b).contains("revoked")
+            {
+                saw_revoked = true;
+            }
+        }
+    })
+    .await;
+    assert!(wait_rev.is_ok(), "FreeCotis must terminate active stream");
+    assert!(saw_revoked);
+
+    let audit_text = fs::read_to_string(&audit_log).unwrap();
+    assert!(audit_text.contains("caller=spiffe://ibitus.internal/role/debugger/alice"));
+    assert!(!audit_text.contains("topsecret999"));
+    assert!(audit_text.contains("stdin_audit_rate_limited=true"));
+
     handle.shutdown().await.unwrap();
 }

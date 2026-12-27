@@ -111,6 +111,16 @@ fn authz_cotis(
     cotis_id: &str,
     ctx: RequestContext,
 ) -> Result<(), Status> {
+    authz_cotis_peer(state, ext, action, cotis_id, ctx).map(|_| ())
+}
+
+fn authz_cotis_peer(
+    state: &NodeState,
+    ext: &tonic::Extensions,
+    action: Action,
+    cotis_id: &str,
+    ctx: RequestContext,
+) -> Result<PeerIdentity, Status> {
     let evaluator = state.active_evaluator();
     let target = canonicalize_cotis_target(cotis_id, &state.trust_domain);
     authorize_request_with_context(
@@ -121,7 +131,15 @@ fn authz_cotis(
         ctx,
         state.backends.audit_log.as_deref(),
     )
-    .map(|_| ())
+}
+
+fn encode_attested_caller_metadata(
+    peer: &PeerIdentity,
+) -> Result<tonic::metadata::MetadataValue<tonic::metadata::Ascii>, Status> {
+    tonic::metadata::MetadataValue::try_from(peer.spiffe_id.to_string()).map_err(|err| {
+        tracing::error!(error = %err, "failed encoding x-ibitus-attested-caller metadata");
+        Status::internal("failed encoding attested caller identity")
+    })
 }
 
 fn is_crockford_base32(b: u8) -> bool {
@@ -746,18 +764,21 @@ impl CotisService for OquenadCotisService {
         &self,
         request: Request<AttachDebugCotisRequest>,
     ) -> Result<Response<AttachDebugCotisResponse>, Status> {
-        let req = request.get_ref();
-        authz_cotis(
-            &self.state,
-            request.extensions(),
-            Action::CotisDebug,
-            &req.target_cotis_id,
-            RequestContext::with_ttl(i64::from(req.ttl_seconds)),
-        )?;
-        self.client()
-            .await?
-            .attach_debug_cotis(request.into_inner())
-            .await
+        let peer = {
+            let req = request.get_ref();
+            authz_cotis_peer(
+                &self.state,
+                request.extensions(),
+                Action::CotisDebug,
+                &req.target_cotis_id,
+                RequestContext::with_ttl(i64::from(req.ttl_seconds)),
+            )?
+        };
+        let caller_val = encode_attested_caller_metadata(&peer)?;
+        let mut fwd = Request::new(request.into_inner());
+        fwd.metadata_mut()
+            .insert("x-ibitus-attested-caller", caller_val);
+        self.client().await?.attach_debug_cotis(fwd).await
     }
 
     async fn open_debug_session(
@@ -786,13 +807,14 @@ impl CotisService for OquenadCotisService {
         quatiara::validation::validate_debug_ttl_seconds(open.ttl_seconds)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
-        authz_cotis(
+        let peer = authz_cotis_peer(
             &self.state,
             &ext,
             Action::CotisDebug,
             target_cotis_id,
             RequestContext::with_ttl(i64::from(open.ttl_seconds)),
         )?;
+        let caller_val = encode_attested_caller_metadata(&peer)?;
 
         let ttl_duration = Duration::from_secs(u64::from(open.ttl_seconds.min(900)));
         let deadline = tokio::time::Instant::now() + ttl_duration;
@@ -835,12 +857,11 @@ impl CotisService for OquenadCotisService {
             }
         });
 
-        let upstream_resp = match client
-            .open_debug_session(Request::new(tokio_stream::wrappers::ReceiverStream::new(
-                fwd_rx,
-            )))
-            .await
-        {
+        let mut upstream_req = Request::new(tokio_stream::wrappers::ReceiverStream::new(fwd_rx));
+        upstream_req
+            .metadata_mut()
+            .insert("x-ibitus-attested-caller", caller_val);
+        let upstream_resp = match client.open_debug_session(upstream_req).await {
             Ok(resp) => resp,
             Err(status) => {
                 fwd_task.abort();

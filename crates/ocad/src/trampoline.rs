@@ -12,13 +12,13 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags, fstat, mkdirat, openat2};
-use rustix::io::Errno;
+use rustix::io::{Errno, pread};
 use rustix::mount::{
     MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_bind, mount_bind_recursive,
     mount_change, mount_remount, unmount,
 };
 use rustix::process::{
-    Gid, Pid, PidfdFlags, Signal, Uid, geteuid, getgid, getuid, kill_process, pidfd_open,
+    Gid, Pid, PidfdFlags, Signal, Uid, getegid, geteuid, getgid, getuid, kill_process, pidfd_open,
     pidfd_send_signal, pivot_root, set_parent_process_death_signal,
 };
 use rustix::stdio::dup2_stdin;
@@ -36,7 +36,7 @@ use seccompiler::{
 use serde::{Deserialize, Serialize};
 
 use crate::policy::{
-    ALLOWED_MOUNT_SOURCE_PREFIXES, validate_executable_path, validate_private_mount,
+    ALLOWED_MOUNT_SOURCE_PREFIXES, validate_executable_path_with_policy, validate_private_mount,
 };
 
 /// Maximum JSON config payload accepted over trampoline `stdin` (64 KiB).
@@ -118,7 +118,8 @@ pub fn parse_trampoline_config_json(bytes: &[u8]) -> Result<TrampolineConfig, St
     let Some(exec_bin) = cfg.command.first() else {
         return Err("missing workload executable in trampoline command".to_owned());
     };
-    validate_executable_path(exec_bin).map_err(|e| e.to_string())?;
+    validate_executable_path_with_policy(exec_bin, cfg.isolate_namespaces)
+        .map_err(|e| e.to_string())?;
     if cfg.command.iter().any(|arg| arg.contains('\0')) {
         return Err("command argument contains NUL byte".to_owned());
     }
@@ -512,10 +513,53 @@ pub fn prepare_and_open_bind_target_fd(
     }
 }
 
-/// Opens and validates a Tier 1 executable via `openat2` (`NO_SYMLINKS | NO_MAGICLINKS`), checking
-/// regular-file, executable-bit, non-writable-by-group/other, and canonical resolved path policy.
+/// Executable verification strictness enforced by [`open_and_validate_workload_exec_with_policy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecValidationPolicy {
+    /// Require the path and resolved canonical path to start with an immutable allowlisted prefix.
+    pub require_allowlisted_prefix: bool,
+    /// Require the binary inode to be owned by root (`st_uid == 0`).
+    pub require_root_owner: bool,
+}
+
+impl ExecValidationPolicy {
+    /// Fail-closed production policy (root-owned ELF under immutable prefixes).
+    pub const STRICT: Self = Self {
+        require_allowlisted_prefix: true,
+        require_root_owner: true,
+    };
+
+    /// Policy strictly for unprivileged non-isolated host tests (`isolate_namespaces = false`).
+    pub const UNPRIVILEGED_TEST: Self = Self {
+        require_allowlisted_prefix: false,
+        require_root_owner: false,
+    };
+
+    /// Selects [`Self::STRICT`] for isolated production runs and [`Self::UNPRIVILEGED_TEST`] otherwise.
+    #[must_use]
+    pub const fn for_isolate_namespaces(isolate_namespaces: bool) -> Self {
+        if isolate_namespaces {
+            Self::STRICT
+        } else {
+            Self::UNPRIVILEGED_TEST
+        }
+    }
+}
+
+/// Opens and validates a Tier 1 executable under [`ExecValidationPolicy::STRICT`].
 pub fn open_and_validate_workload_exec(exec_path: &str) -> Result<OwnedFd, String> {
-    validate_executable_path(exec_path).map_err(|e| e.to_string())?;
+    open_and_validate_workload_exec_with_policy(exec_path, ExecValidationPolicy::STRICT)
+}
+
+/// Opens and validates a Tier 1 executable via `openat2` (`NO_SYMLINKS | NO_MAGICLINKS`), checking
+/// regular-file, executable-bit, non-writable-by-group/other, no setuid/setgid, `st_nlink == 1`,
+/// optional root ownership, ELF magic header (rejecting `#!` scripts), and canonical resolved path.
+pub fn open_and_validate_workload_exec_with_policy(
+    exec_path: &str,
+    policy: ExecValidationPolicy,
+) -> Result<OwnedFd, String> {
+    validate_executable_path_with_policy(exec_path, policy.require_allowlisted_prefix)
+        .map_err(|e| e.to_string())?;
     let fd = openat2(
         CWD,
         exec_path,
@@ -536,12 +580,47 @@ pub fn open_and_validate_workload_exec(exec_path: &str) -> Result<OwnedFd, Strin
             "exec target '{exec_path}' must not be group- or world-writable"
         ));
     }
+    if (st.st_mode & 0o6000) != 0 {
+        return Err(format!(
+            "exec target '{exec_path}' must not carry setuid or setgid bits"
+        ));
+    }
+    if st.st_nlink > 1 {
+        return Err(format!(
+            "exec target '{exec_path}' must not be hardlinked (nlink={})",
+            st.st_nlink
+        ));
+    }
+    if policy.require_root_owner && st.st_uid != 0 {
+        return Err(format!("exec target '{exec_path}' must be owned by root"));
+    }
+
+    let mut magic = [0u8; 4];
+    let mut read_total = 0usize;
+    while read_total < magic.len() {
+        let Some(dst) = magic.get_mut(read_total..) else {
+            break;
+        };
+        let n = pread(&fd, dst, u64::try_from(read_total).unwrap_or(0))
+            .map_err(|e| format!("read ELF header of '{exec_path}': {e}"))?;
+        if n == 0 {
+            break;
+        }
+        read_total = read_total.saturating_add(n);
+    }
+    if read_total < 4 || magic != [0x7f, b'E', b'L', b'F'] {
+        return Err(format!(
+            "exec target '{exec_path}' is not a valid ELF binary (shebang scripts rejected)"
+        ));
+    }
+
     let resolved = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
         .map_err(|e| format!("resolve exec target '{exec_path}': {e}"))?;
     let resolved_str = resolved
         .to_str()
         .ok_or_else(|| format!("non-UTF-8 resolved exec path for '{exec_path}'"))?;
-    validate_executable_path(resolved_str).map_err(|e| e.to_string())?;
+    validate_executable_path_with_policy(resolved_str, policy.require_allowlisted_prefix)
+        .map_err(|e| e.to_string())?;
     Ok(fd)
 }
 
@@ -739,27 +818,40 @@ fn run_trampoline_stage1_from_bytes(raw: &[u8]) -> Result<(), String> {
 
     let outer_uid = getuid().as_raw();
     let outer_gid = getgid().as_raw();
+    unshare_tier1_namespaces(cfg.use_user_namespace)?;
+    finish_trampoline_stage1(raw, &cfg, outer_uid, outer_gid)
+}
+
+pub(crate) fn unshare_tier1_namespaces(use_user_namespace: bool) -> Result<(), String> {
     let mut flags = UnshareFlags::NEWPID
         | UnshareFlags::NEWNET
         | UnshareFlags::NEWCGROUP
         | UnshareFlags::NEWIPC
         | UnshareFlags::NEWUTS
         | UnshareFlags::NEWNS;
-    if cfg.use_user_namespace {
+    if use_user_namespace {
         flags |= UnshareFlags::NEWUSER;
     }
 
     // Safe: single-threaded pre-exec trampoline before spawning any child.
     #[allow(deprecated)]
     unshare(flags).map_err(|e| format!("unshare Tier 1 namespaces: {e}"))?;
+    Ok(())
+}
 
+fn finish_trampoline_stage1(
+    raw: &[u8],
+    cfg: &TrampolineConfig,
+    outer_uid: u32,
+    outer_gid: u32,
+) -> Result<(), String> {
     if cfg.use_user_namespace {
         match fs::write("/proc/self/setgroups", "deny") {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(format!("write setgroups: {err}")),
         }
-        let (uid_map, gid_map) = userns_id_maps(outer_uid, outer_gid, &cfg);
+        let (uid_map, gid_map) = userns_id_maps(outer_uid, outer_gid, cfg);
         fs::write("/proc/self/uid_map", uid_map).map_err(|e| format!("write uid_map: {e}"))?;
         fs::write("/proc/self/gid_map", gid_map).map_err(|e| format!("write gid_map: {e}"))?;
     }
@@ -815,7 +907,10 @@ fn execute_stage2(cfg: &TrampolineConfig) -> Result<(), String> {
         return Err("missing workload executable in trampoline command".to_owned());
     };
     let rest = cfg.command.get(1..).unwrap_or(&[]);
-    let exec_fd = open_and_validate_workload_exec(exec_bin)?;
+    let exec_fd = open_and_validate_workload_exec_with_policy(
+        exec_bin,
+        ExecValidationPolicy::for_isolate_namespaces(cfg.isolate_namespaces),
+    )?;
 
     // Production Tier 1 workloads always run with `isolate_namespaces = true` under `ipisd`,
     // which guarantees clean stdio-only FDs. Unprivileged host dev/test runs (`false`) may
@@ -948,7 +1043,10 @@ fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<(), String>
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
     );
     if matches!(already_exists, Err(Errno::NOENT)) {
-        let cmd_fd = open_and_validate_workload_exec(exec_bin)?;
+        let cmd_fd = open_and_validate_workload_exec_with_policy(
+            exec_bin,
+            ExecValidationPolicy::for_isolate_namespaces(cfg.isolate_namespaces),
+        )?;
         let dst_cmd_fd = prepare_and_open_bind_target_fd(&rootfs_fd, cmd_rel, false)?;
         let src_cmd = format!("/proc/self/fd/{}", cmd_fd.as_raw_fd());
         let dst_cmd = format!("/proc/self/fd/{}", dst_cmd_fd.as_raw_fd());
@@ -1064,54 +1162,85 @@ fn harden_proc_mounts() -> Result<(), String> {
 }
 
 fn drop_privileges_and_capabilities(cfg: &TrampolineConfig) -> Result<(), String> {
-    drop_privileges_to_uid_gid(cfg.uid, cfg.gid, cfg.use_user_namespace)
+    drop_privileges_to_uid_gid(
+        cfg.uid,
+        cfg.gid,
+        cfg.use_user_namespace,
+        cfg.isolate_namespaces,
+    )
 }
 
 pub(crate) fn drop_privileges_to_uid_gid(
     uid: u32,
     gid: u32,
     use_user_namespace: bool,
+    strict_uid_drop: bool,
 ) -> Result<(), String> {
+    if !use_user_namespace && (uid == 0 || gid == 0) {
+        return Err("refusing to drop into UID/GID 0".to_owned());
+    }
+
     let last_cap = read_cap_last_cap(Path::new(CAP_LAST_CAP_PATH));
     clear_ambient_capability_set().map_err(|e| format!("clear ambient caps: {e}"))?;
 
-    let sets = capabilities(None).ok();
-    let has_setpcap = sets
-        .as_ref()
-        .is_some_and(|s| s.effective.contains(CapabilitySet::SETPCAP));
-    if has_setpcap {
+    let sets = capabilities(None).map_err(|e| format!("query capabilities: {e}"))?;
+    let is_any_root = getuid().as_raw() == 0
+        || geteuid().as_raw() == 0
+        || getgid().as_raw() == 0
+        || getegid().as_raw() == 0;
+    let must_enforce_drop = strict_uid_drop || is_any_root;
+
+    if must_enforce_drop || sets.effective.contains(CapabilitySet::SETPCAP) {
         for cap in iter_cap_bits(last_cap) {
-            if capability_is_in_bounding_set(cap).unwrap_or(false) {
+            if capability_is_in_bounding_set(cap).map_err(|e| format!("query bounding cap: {e}"))? {
                 remove_capability_from_bounding_set(cap)
                     .map_err(|e| format!("drop bounding cap: {e}"))?;
             }
         }
         let target_secbits =
             CapabilitiesSecureBits::NO_ROOT | CapabilitiesSecureBits::NO_ROOT_LOCKED;
-        let cur_secbits = capabilities_secure_bits().unwrap_or(CapabilitiesSecureBits::empty());
+        let cur_secbits =
+            capabilities_secure_bits().map_err(|e| format!("query securebits: {e}"))?;
         if (cur_secbits & target_secbits) != target_secbits {
             set_capabilities_secure_bits(cur_secbits | target_secbits)
                 .map_err(|e| format!("set securebits NO_ROOT|NO_ROOT_LOCKED: {e}"))?;
         }
     }
 
-    let is_root = geteuid().as_raw() == 0;
-    let can_switch_ids = is_root
-        || sets.as_ref().is_some_and(|s| {
-            s.effective
-                .contains(CapabilitySet::SETUID | CapabilitySet::SETGID)
-        });
-    if can_switch_ids && !use_user_namespace {
-        if uid == 0 || gid == 0 {
-            return Err("refusing to drop into UID/GID 0".to_owned());
-        }
+    if must_enforce_drop && !use_user_namespace {
         set_thread_groups(&[]).map_err(|e| format!("setgroups([]): {e}"))?;
         let target_gid = Gid::from_raw(gid);
         set_thread_res_gid(target_gid, target_gid, target_gid)
-            .map_err(|e| format!("setresgid({gid}): {e}"))?;
+            .map_err(|e| format!("setresgid failed: {e}"))?;
         let target_uid = Uid::from_raw(uid);
         set_thread_res_uid(target_uid, target_uid, target_uid)
-            .map_err(|e| format!("setresuid({uid}): {e}"))?;
+            .map_err(|e| format!("setresuid failed: {e}"))?;
+
+        let (ruid, euid, rgid, egid) = (
+            getuid().as_raw(),
+            geteuid().as_raw(),
+            getgid().as_raw(),
+            getegid().as_raw(),
+        );
+        if ruid != uid || euid != uid || rgid != gid || egid != gid || ruid == 0 || rgid == 0 {
+            return Err(
+                "post-drop UID/GID verification failed: process credentials did not match target non-root identity"
+                    .to_owned(),
+            );
+        }
+    } else if !use_user_namespace {
+        let (ruid, euid, rgid, egid) = (
+            getuid().as_raw(),
+            geteuid().as_raw(),
+            getgid().as_raw(),
+            getegid().as_raw(),
+        );
+        if ruid == 0 || euid == 0 || rgid == 0 || egid == 0 {
+            return Err(
+                "refusing privileged execution without privilege drop (root credential active)"
+                    .to_owned(),
+            );
+        }
     }
 
     let cap_res = set_capabilities(
@@ -1122,13 +1251,21 @@ pub(crate) fn drop_privileges_to_uid_gid(
             inheritable: CapabilitySet::empty(),
         },
     );
-    if can_switch_ids || has_setpcap {
+    if must_enforce_drop {
         cap_res.map_err(|e| format!("clear capabilities: {e}"))?;
     } else if let Err(err) = cap_res {
         let cur = capabilities(None).map_err(|e| format!("query capabilities: {e}"))?;
         if !cur.effective.is_empty() || !cur.permitted.is_empty() || !cur.inheritable.is_empty() {
             return Err(format!("non-empty capabilities remain after drop: {err}"));
         }
+    }
+
+    let post_caps = capabilities(None).map_err(|e| format!("verify cleared capabilities: {e}"))?;
+    if !post_caps.effective.is_empty()
+        || !post_caps.permitted.is_empty()
+        || !post_caps.inheritable.is_empty()
+    {
+        return Err("post-drop capabilities assertion failed: non-empty sets remain".to_owned());
     }
     Ok(())
 }
@@ -1454,36 +1591,109 @@ mod tests {
             prepare_and_open_bind_target_fd(&rootfs_fd, Path::new("sym_final"), false).is_err()
         );
 
-        // Executable validation.
+        // Executable validation (ELF magic, no shebangs, no hardlinks, no setuid, strict prefix/root).
         let good_bin = dir.path().join("probe");
-        fs::write(&good_bin, b"elf").unwrap();
+        fs::write(&good_bin, b"\x7fELF\x02\x01\x01\x00").unwrap();
         fs::set_permissions(&good_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(open_and_validate_workload_exec(good_bin.to_str().unwrap()).is_ok());
+        assert!(
+            open_and_validate_workload_exec_with_policy(
+                good_bin.to_str().unwrap(),
+                ExecValidationPolicy::UNPRIVILEGED_TEST,
+            )
+            .is_ok()
+        );
+        // STRICT mode rejects non-allowlisted prefix and (when unprivileged) non-root owner.
+        assert!(open_and_validate_workload_exec(good_bin.to_str().unwrap()).is_err());
+
+        let shebang_bin = dir.path().join("script-probe");
+        fs::write(&shebang_bin, b"#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&shebang_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            open_and_validate_workload_exec_with_policy(
+                shebang_bin.to_str().unwrap(),
+                ExecValidationPolicy::UNPRIVILEGED_TEST,
+            )
+            .is_err()
+        );
+
+        let non_elf = dir.path().join("plain-probe");
+        fs::write(&non_elf, b"not-an-elf").unwrap();
+        fs::set_permissions(&non_elf, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            open_and_validate_workload_exec_with_policy(
+                non_elf.to_str().unwrap(),
+                ExecValidationPolicy::UNPRIVILEGED_TEST,
+            )
+            .is_err()
+        );
+
+        let hard_orig = dir.path().join("hard-orig");
+        let hard_alias = dir.path().join("hard-alias");
+        fs::write(&hard_orig, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        fs::set_permissions(&hard_orig, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::hard_link(&hard_orig, &hard_alias).unwrap();
+        assert!(
+            open_and_validate_workload_exec_with_policy(
+                hard_alias.to_str().unwrap(),
+                ExecValidationPolicy::UNPRIVILEGED_TEST,
+            )
+            .is_err()
+        );
 
         let sym_bin = dir.path().join("probe-link");
         std::os::unix::fs::symlink(&good_bin, &sym_bin).unwrap();
-        assert!(open_and_validate_workload_exec(sym_bin.to_str().unwrap()).is_err());
+        assert!(
+            open_and_validate_workload_exec_with_policy(
+                sym_bin.to_str().unwrap(),
+                ExecValidationPolicy::UNPRIVILEGED_TEST,
+            )
+            .is_err()
+        );
 
         let noexec_bin = dir.path().join("probe-noexec");
-        fs::write(&noexec_bin, b"elf").unwrap();
+        fs::write(&noexec_bin, b"\x7fELF\x02\x01\x01\x00").unwrap();
         fs::set_permissions(&noexec_bin, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(open_and_validate_workload_exec(noexec_bin.to_str().unwrap()).is_err());
+        assert!(
+            open_and_validate_workload_exec_with_policy(
+                noexec_bin.to_str().unwrap(),
+                ExecValidationPolicy::UNPRIVILEGED_TEST,
+            )
+            .is_err()
+        );
 
         for mode in [0o775, 0o757] {
             let writable = dir.path().join(format!("probe-{mode:o}"));
-            fs::write(&writable, b"elf").unwrap();
+            fs::write(&writable, b"\x7fELF\x02\x01\x01\x00").unwrap();
             fs::set_permissions(&writable, fs::Permissions::from_mode(mode)).unwrap();
-            assert!(open_and_validate_workload_exec(writable.to_str().unwrap()).is_err());
+            assert!(
+                open_and_validate_workload_exec_with_policy(
+                    writable.to_str().unwrap(),
+                    ExecValidationPolicy::UNPRIVILEGED_TEST,
+                )
+                .is_err()
+            );
         }
 
         let sh_bin = dir.path().join("sh");
-        fs::write(&sh_bin, b"elf").unwrap();
+        fs::write(&sh_bin, b"\x7fELF\x02\x01\x01\x00").unwrap();
         fs::set_permissions(&sh_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(open_and_validate_workload_exec(sh_bin.to_str().unwrap()).is_err());
+        assert!(
+            open_and_validate_workload_exec_with_policy(
+                sh_bin.to_str().unwrap(),
+                ExecValidationPolicy::UNPRIVILEGED_TEST,
+            )
+            .is_err()
+        );
 
         let dir_bin = dir.path().join("dir-bin");
         fs::create_dir_all(&dir_bin).unwrap();
-        assert!(open_and_validate_workload_exec(dir_bin.to_str().unwrap()).is_err());
+        assert!(
+            open_and_validate_workload_exec_with_policy(
+                dir_bin.to_str().unwrap(),
+                ExecValidationPolicy::UNPRIVILEGED_TEST,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1602,8 +1812,13 @@ mod tests {
             ]
         );
 
-        let cfg = valid_config();
+        let mut cfg = valid_config();
+        cfg.isolate_namespaces = false;
         assert!(drop_privileges_and_capabilities(&cfg).is_ok());
+        assert!(drop_privileges_to_uid_gid(0, 65534, false, true).is_err());
+        if geteuid().as_raw() != 0 {
+            assert!(drop_privileges_to_uid_gid(65534, 65534, false, true).is_err());
+        }
 
         let mut empty_cmd = valid_config();
         empty_cmd.command.clear();

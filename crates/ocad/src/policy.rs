@@ -32,13 +32,46 @@ pub const FORBIDDEN_EXECUTABLES: &[&str] = &[
     "/usr/bin/su",
 ];
 
+/// Immutable host prefixes allowed for Cotis workload and approved debug executables.
+pub const ALLOWED_EXECUTABLE_PREFIXES: &[&str] = &[
+    "/usr/libexec/ibitus/",
+    "/usr/lib/ibitus/bin/",
+    "/var/lib/ibitus/images/",
+];
+
 /// Executable basenames unconditionally prohibited inside Cotis commands regardless of path prefix.
 pub const FORBIDDEN_BASENAMES: &[&str] = &[
     "sh", "bash", "ash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox", "toybox", "env",
     "ssh", "sshd", "sudo", "su", "doas", "pkexec", "chroot", "unshare", "nsenter", "setpriv",
     "mount", "umount", "kmod", "insmod", "modprobe", "kexec", "python", "python3", "perl", "ruby",
-    "nc", "ncat", "socat",
+    "lua", "node", "nodejs", "php", "pwsh", "awk", "gawk", "mawk", "nawk", "sed", "tclsh", "wish",
+    "expect", "gdb", "lldb", "strace", "ltrace", "ld.so", "ld-linux", "nc", "ncat", "socat",
 ];
+
+const VERSIONED_FORBIDDEN_PREFIXES: &[&str] = &[
+    "python", "perl", "ruby", "lua", "node", "php", "bash", "zsh", "ksh", "csh", "tcsh", "dash",
+    "ash", "fish", "busybox", "toybox", "ld-linux", "ld.so", "awk", "gawk", "mawk", "nawk", "pwsh",
+    "tclsh",
+];
+
+/// Returns `true` if `basename` matches a forbidden shell, interpreter, escalation tool, or a
+/// versioned/suffixed interpreter binary (e.g. `python3.12`, `perl5.38`, `sh.distrib`).
+#[must_use]
+pub(crate) fn is_forbidden_executable_basename(basename: &str) -> bool {
+    let lower = basename.to_ascii_lowercase();
+    if FORBIDDEN_BASENAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    if lower.starts_with("sh.") || lower.starts_with("sh-") {
+        return true;
+    }
+    VERSIONED_FORBIDDEN_PREFIXES.iter().any(|prefix| {
+        lower
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.bytes().next())
+            .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
+    })
+}
 
 /// Host source directory prefixes allowed for Tier 1 private bind mounts.
 pub const ALLOWED_MOUNT_SOURCE_PREFIXES: &[&str] = &[
@@ -160,8 +193,18 @@ pub fn validate_resource_limits(limits: &ResourceLimits) -> Result<(), PolicyVal
     Ok(())
 }
 
-/// Validates a workload `CotisSpec` enforcing ADR-0005/ADR-0006 invariants fail-closed.
+/// Validates a workload `CotisSpec` enforcing ADR-0005/ADR-0006 invariants and strict immutable
+/// executable prefixes fail-closed.
 pub fn validate_cotis_spec(spec: &CotisSpec) -> Result<(), PolicyValidationError> {
+    validate_cotis_spec_with_policy(spec, true)
+}
+
+/// Validates a workload `CotisSpec`, requiring [`ALLOWED_EXECUTABLE_PREFIXES`] when
+/// `require_allowlisted_exec_prefix` is `true` (always `true` in production isolated mode).
+pub fn validate_cotis_spec_with_policy(
+    spec: &CotisSpec,
+    require_allowlisted_exec_prefix: bool,
+) -> Result<(), PolicyValidationError> {
     let normalized_id = spec.cotis_id.to_ascii_lowercase();
     if !is_valid_cotis_id(&spec.cotis_id) || SYSTEM_COTIS_NAMES.contains(&normalized_id.as_str()) {
         return Err(PolicyValidationError::InvalidCotisId(spec.cotis_id.clone()));
@@ -200,7 +243,7 @@ pub fn validate_cotis_spec(spec: &CotisSpec) -> Result<(), PolicyValidationError
     let Some(bin) = spec.command.first() else {
         return Err(PolicyValidationError::InvalidCommand("<empty>".to_owned()));
     };
-    validate_executable_path(bin)?;
+    validate_executable_path_with_policy(bin, require_allowlisted_exec_prefix)?;
 
     for mount in &spec.mounts {
         validate_private_mount(
@@ -228,16 +271,32 @@ fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     path == trimmed || path.starts_with(&format!("{trimmed}/"))
 }
 
-/// Validates a Cotis entrypoint executable path, blocking canonicalization bypasses and forbidden shells/interpreters.
+/// Validates a Cotis entrypoint executable path under strict immutable prefix enforcement,
+/// blocking canonicalization bypasses, forbidden shells/interpreters, and versioned interpreters.
 pub fn validate_executable_path(bin: &str) -> Result<(), PolicyValidationError> {
+    validate_executable_path_with_policy(bin, true)
+}
+
+/// Validates a Cotis entrypoint executable path, requiring [`ALLOWED_EXECUTABLE_PREFIXES`] when
+/// `require_allowlisted_prefix` is `true`.
+pub fn validate_executable_path_with_policy(
+    bin: &str,
+    require_allowlisted_prefix: bool,
+) -> Result<(), PolicyValidationError> {
     if is_invalid_nonroot_path(bin) || FORBIDDEN_EXECUTABLES.contains(&bin) {
         return Err(PolicyValidationError::InvalidCommand(bin.to_owned()));
     }
     let Some(basename) = Path::new(bin).file_name().and_then(|s| s.to_str()) else {
         return Err(PolicyValidationError::InvalidCommand(bin.to_owned()));
     };
-    let lower = basename.to_ascii_lowercase();
-    if FORBIDDEN_BASENAMES.contains(&lower.as_str()) {
+    if is_forbidden_executable_basename(basename) {
+        return Err(PolicyValidationError::InvalidCommand(bin.to_owned()));
+    }
+    if require_allowlisted_prefix
+        && !ALLOWED_EXECUTABLE_PREFIXES
+            .iter()
+            .any(|prefix| bin.starts_with(prefix))
+    {
         return Err(PolicyValidationError::InvalidCommand(bin.to_owned()));
     }
     Ok(())
@@ -369,6 +428,30 @@ mod tests {
             validate_cotis_spec(&shell),
             Err(PolicyValidationError::InvalidCommand(_))
         ));
+
+        for bad_exec in [
+            "/tmp/probe",
+            "/usr/bin/cat",
+            "/usr/libexec/ibitus/python3.12",
+            "/usr/libexec/ibitus/python3.11-dbg",
+            "/usr/libexec/ibitus/perl5.38",
+            "/usr/libexec/ibitus/ruby3.2",
+            "/usr/libexec/ibitus/bash5",
+            "/usr/libexec/ibitus/lua5.4",
+            "/usr/libexec/ibitus/node20",
+            "/usr/libexec/ibitus/php8.3",
+            "/usr/libexec/ibitus/sh.distrib",
+            "/usr/libexec/ibitus/ld-linux-x86-64.so.2",
+        ] {
+            assert!(
+                validate_executable_path(bad_exec).is_err(),
+                "strict executable policy must reject {bad_exec}"
+            );
+        }
+        assert!(validate_executable_path("/usr/libexec/ibitus/ibitus-cotis-probe").is_ok());
+        assert!(validate_executable_path("/usr/lib/ibitus/bin/custom-tool").is_ok());
+        assert!(validate_executable_path("/var/lib/ibitus/images/app/bin/server").is_ok());
+        assert!(validate_executable_path_with_policy("/tmp/probe", false).is_ok());
 
         let mut rw_dax = valid_oci_spec();
         rw_dax.mounts.push(PrivateMount {
