@@ -405,7 +405,7 @@ impl PisasuState {
             http_client: crate::oci::OciHttpClient::default(),
             sysext_anchors: crate::ota::OtaTrustAnchors::default(),
             sysext_allowed_root,
-            sysext_mounter: Arc::new(crate::sysext::LinuxSysextMounter),
+            sysext_mounter: Arc::new(crate::sysext::LinuxSysextMounter::default()),
             recovery_key_enroller: Arc::new(crate::escrow::LinuxLuksKeyslotEnroller::unconfigured()),
             cosign_trust: crate::oci::CosignTrustConfig::default(),
         })
@@ -1242,6 +1242,9 @@ impl PisasuState {
             expected_verity_root_hash,
             &mount_path,
         ) {
+            if let Some(ref vp) = verified.staged_verity_path {
+                let _ = fs::remove_file(vp);
+            }
             let _ = fs::remove_file(&verified.staged_image_path);
             return Err(err);
         }
@@ -1252,6 +1255,11 @@ impl PisasuState {
             verity_root_hash: expected_verity_root_hash.to_ascii_lowercase(),
             image_path: image_path.display().to_string(),
             staged_image_path: verified.staged_image_path.display().to_string(),
+            staged_verity_path: verified
+                .staged_verity_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
             mount_path: mount_path.display().to_string(),
             verified: true,
             mounted: true,
@@ -1277,6 +1285,9 @@ impl PisasuState {
         })();
         if let Err(err) = persist_res {
             let _ = self.sysext_mounter.unmount(name, &mount_path);
+            if let Some(ref vp) = verified.staged_verity_path {
+                let _ = fs::remove_file(vp);
+            }
             let _ = fs::remove_file(&verified.staged_image_path);
             return Err(err);
         }
@@ -1302,7 +1313,13 @@ impl PisasuState {
             self.sysext_mounter.unmount(name, &canonical_mount)?;
             entry.mounted = false;
         }
+        if !entry.staged_verity_path.is_empty() {
+            let _ = fs::remove_file(&entry.staged_verity_path);
+            entry.staged_verity_path.clear();
+        }
         if !entry.staged_image_path.is_empty() {
+            let fallback_verity = format!("{}.verity", entry.staged_image_path);
+            let _ = fs::remove_file(&fallback_verity);
             let _ = fs::remove_file(&entry.staged_image_path);
             entry.staged_image_path.clear();
         }
@@ -2381,5 +2398,131 @@ mod tests {
         assert_eq!(report.recovered, vec![saga_id]);
         assert!(report.failed.is_empty());
         assert!(!snap_path.exists());
+    }
+
+    #[test]
+    fn mounts_seals_cleans_up_and_rolls_back_detached_sysext_verity() {
+        use aws_lc_rs::digest;
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct VerityCheckingMounter {
+            saw_verity_0400: AtomicBool,
+            fail_mount: AtomicBool,
+        }
+
+        impl crate::sysext::SysextMounter for VerityCheckingMounter {
+            fn mount_erofs_ro(
+                &self,
+                _name: &str,
+                verified_image: &Path,
+                _verity_root_hash: &str,
+                _mount_path: &Path,
+            ) -> Result<(), StateError> {
+                let verity = PathBuf::from(format!("{}.verity", verified_image.display()));
+                assert!(verity.is_file());
+                assert_eq!(
+                    fs::metadata(&verity).unwrap().permissions().mode() & 0o777,
+                    0o400
+                );
+                self.saw_verity_0400.store(true, Ordering::SeqCst);
+                if self.fail_mount.load(Ordering::SeqCst) {
+                    return Err(StateError::Io("injected mount failure".to_owned()));
+                }
+                Ok(())
+            }
+
+            fn unmount(&self, _name: &str, _mount_path: &Path) -> Result<(), StateError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let allowed = dir.path().join("allowed");
+        fs::create_dir_all(&allowed).unwrap();
+        let mut erofs = vec![0x12u8; 4_096];
+        erofs[crate::sysext::EROFS_SUPER_OFFSET..crate::sysext::EROFS_SUPER_OFFSET + 4]
+            .copy_from_slice(&crate::sysext::EROFS_SUPER_MAGIC_LE);
+        let img_path = allowed.join("gpu-det.erofs");
+        let verity_path = allowed.join("gpu-det.verity");
+        fs::write(&img_path, &erofs).unwrap();
+
+        let salt = [0x11u8; 32];
+        let mut sb = vec![0u8; 4_096];
+        sb[0..8].copy_from_slice(crate::sysext::DM_VERITY_SUPER_MAGIC);
+        sb[8..12].copy_from_slice(&1u32.to_le_bytes());
+        sb[12..16].copy_from_slice(&1u32.to_le_bytes());
+        sb[32..38].copy_from_slice(b"sha256");
+        sb[64..68].copy_from_slice(&4_096u32.to_le_bytes());
+        sb[68..72].copy_from_slice(&4_096u32.to_le_bytes());
+        sb[72..80].copy_from_slice(&1u64.to_le_bytes());
+        sb[80..82].copy_from_slice(&32u16.to_le_bytes());
+        sb[88..120].copy_from_slice(&salt);
+        fs::write(&verity_path, &sb).unwrap();
+
+        let mut root_ctx = digest::Context::new(&digest::SHA256);
+        root_ctx.update(&salt);
+        root_ctx.update(&erofs);
+        let root_digest = root_ctx.finish();
+        let mut root_hex = String::with_capacity(64);
+        for b in root_digest.as_ref() {
+            root_hex.push_str(&format!("{b:02x}"));
+        }
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut signers = BTreeMap::new();
+        signers.insert(
+            "det-1".to_owned(),
+            STANDARD.encode(kp.public_key().as_ref()),
+        );
+        let img_digest = digest::digest(&digest::SHA256, &erofs);
+        let msg = crate::sysext::canonical_sysext_signing_message(
+            "gpu-det",
+            &root_hex,
+            img_digest.as_ref(),
+        );
+        let sig = kp.sign(&msg);
+
+        let mounter = Arc::new(VerityCheckingMounter {
+            saw_verity_0400: AtomicBool::new(false),
+            fail_mount: AtomicBool::new(true),
+        });
+        let state = PisasuState::open(
+            dir.path().join("state"),
+            SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+            "0.1.0",
+            &"1".repeat(64),
+        )
+        .unwrap()
+        .with_sysext_anchors(crate::ota::OtaTrustAnchors { signers })
+        .with_sysext_allowed_root(&allowed)
+        .with_sysext_mounter(mounter.clone());
+
+        // Rollback removes BOTH staged .erofs and .erofs.verity on mount failure.
+        assert!(
+            state
+                .mount_sysext_verified("gpu-det", &img_path, &root_hex, sig.as_ref())
+                .is_err()
+        );
+        assert!(mounter.saw_verity_0400.load(Ordering::SeqCst));
+        let staged_dir = dir.path().join("state/pisasu/sysexts-verified");
+        assert_eq!(fs::read_dir(&staged_dir).unwrap().count(), 0);
+
+        // Successful mount persists both paths; unmount removes both files.
+        mounter.fail_mount.store(false, Ordering::SeqCst);
+        let entry = state
+            .mount_sysext_verified("gpu-det", &img_path, &root_hex, sig.as_ref())
+            .unwrap();
+        assert!(Path::new(&entry.staged_image_path).is_file());
+        assert!(Path::new(&entry.staged_verity_path).is_file());
+        assert!(state.unmount_sysext_entry("gpu-det").unwrap());
+        assert!(!Path::new(&entry.staged_image_path).exists());
+        assert!(!Path::new(&entry.staged_verity_path).exists());
     }
 }
