@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 440" role="img" aria-labelledby="ops-title ops-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 540" width="1120" height="540" role="img" aria-labelledby="tecus-obs-title tecus-obs-desc">
   <!-- SPDX-License-Identifier: Apache-2.0 -->
-  <title id="ops-title">tecus Durable Sagas and maiand Zero-SSH Observability and Debug Cotes</title>
-  <desc id="ops-desc">Left panel shows the tecus schema-v1 append-only JSONL Write-Ahead Log state machine with reverse compensation and startup torn-tail truncation healing. Right panel shows maiand zero-SSH telemetry, LSM audit streaming, redacted POSIX ustar support bundles, and ocad bounded-TTL (1..900 s) Debug Cotes guarded by Cedar forbid rules.</desc>
+  <title id="tecus-obs-title">Crash-Safe Sagas (tecus) &amp; Zero-SSH Diagnostics (maiand + ocad)</title>
+  <desc id="tecus-obs-desc">Left: tecus durable WAL v1 saga engine with forward execution, StepFailed reverse compensation, torn-tail recovery, bidirectional MigrationRegistry, and CRC32C rollback snapshots. Right: Cedar-gated zero-SSH observability in maiand (processes, cgroups, hardware health, pstore, kmsg, LSM, WatchEvents, OpenMetrics/OTLP, redacted ustar bundles) and ephemeral Debug Cotes plus interactive pivot_root PTY sessions in ocad.</desc>
   <style>
     :root {
       --bg: #f4f3ef;
@@ -10,11 +10,15 @@
       --ink: #14181f;
       --ink-muted: #3f4956;
       --rule: #c8c6bd;
+      --control: #646f7e;
       --rule-strong: #18202c;
       --accent: #0d5c75;
       --accent-tint: #dff1f7;
       --signal: #a63a14;
       --signal-tint: #f8e5dc;
+      --badge-ink: #ffffff;
+      --track: #dfddd5;
+      --grid: #dcd9cf;
     }
     @media (prefers-color-scheme: dark) {
       :root {
@@ -24,120 +28,236 @@
         --ink: #edf0f5;
         --ink-muted: #9aa7b8;
         --rule: #273142;
+        --control: #63738a;
         --rule-strong: #ced6e2;
         --accent: #48c6e8;
         --accent-tint: #0e2a36;
         --signal: #f59669;
         --signal-tint: #2e1912;
+        --badge-ink: #06161d;
+        --track: #202837;
+        --grid: #1d2534;
       }
     }
     .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
-    .band { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
-    .box { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; }
-    .box-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.5; }
-    .box-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.5; }
-    .box-planned { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; stroke-dasharray: 5 3; }
-    .h1 { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 16px; font-weight: 700; fill: var(--ink); }
-    .h2 { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
-    .h2-sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
-    .label { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 600; fill: var(--ink); }
-    .sub { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 11px; fill: var(--ink-muted); }
-    .wire-accent { stroke: var(--accent); stroke-width: 1.6; fill: none; }
-    .wire-signal { stroke: var(--signal); stroke-width: 1.6; fill: none; }
+    .hdr-bg { fill: var(--surface-alt); }
+    .ftr-bg { fill: var(--surface-alt); }
+    .band { fill: var(--bg); stroke: var(--rule); stroke-width: 1; }
+    .band-grid { fill: url(#bp-grid); }
+    .band-planned { fill: var(--bg); stroke: var(--control); stroke-width: 1.1; stroke-dasharray: 5 3; }
+    .card { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .card-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.4; }
+    .card-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.4; }
+    .card-planned { fill: var(--surface); stroke: var(--control); stroke-width: 1.25; stroke-dasharray: 5 3; }
+    .card-sub { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .stripe-accent { fill: var(--accent); }
+    .stripe-signal { fill: var(--signal); }
+    .stripe-muted { fill: var(--control); }
+    .chip-accent { fill: var(--accent); }
+    .chip-signal { fill: var(--signal); }
+    .chip-muted { fill: var(--surface-alt); stroke: var(--control); stroke-width: 1; }
+    .pill-bg-accent { fill: var(--accent); }
+    .pill-bg-signal { fill: var(--signal); }
+    .pill-bg-wash { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1; }
+    .pill-bg-sigwash { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1; }
+    .pill-bg-plan { fill: var(--surface); stroke: var(--control); stroke-width: 1; stroke-dasharray: 3 2; }
+    .pill-wire { fill: var(--surface); stroke: var(--rule); stroke-width: 1; }
+    .title { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 16.5px; font-weight: 700; fill: var(--ink); letter-spacing: -0.015em; }
+    .subtitle { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11px; font-weight: 400; fill: var(--ink-muted); }
+    .sec { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .sec-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .sec-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--ink-muted); }
+    .ct { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 12.5px; font-weight: 700; fill: var(--ink); }
+    .ct-sm { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11.5px; font-weight: 700; fill: var(--ink); }
+    .role { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--accent); }
+    .role-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--signal); }
+    .role-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--ink-muted); }
+    .body { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 10px; fill: var(--ink-muted); }
+    .body-ink { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 10px; font-weight: 600; fill: var(--ink); }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; fill: var(--ink-muted); font-variant-numeric: tabular-nums; }
+    .mono-ink { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--ink); font-variant-numeric: tabular-nums; }
+    .mono-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--accent); font-variant-numeric: tabular-nums; }
+    .mono-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--signal); font-variant-numeric: tabular-nums; }
+    .metric-big { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; font-weight: 700; fill: var(--ink); font-variant-numeric: tabular-nums; }
+    .pill-txt { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--badge-ink); }
+    .pill-txt-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--accent); }
+    .pill-txt-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--signal); }
+    .pill-txt-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--ink-muted); }
+    .rule { stroke: var(--rule); stroke-width: 1; }
+    .rule-strong { stroke: var(--rule-strong); stroke-width: 1.25; }
+    .w-acc { stroke: var(--accent); stroke-width: 1.5; fill: none; }
+    .w-sig { stroke: var(--signal); stroke-width: 1.5; fill: none; }
+    .w-ink { stroke: var(--rule-strong); stroke-width: 1.35; fill: none; }
+    .w-mut { stroke: var(--control); stroke-width: 1.3; fill: none; stroke-dasharray: 4 3; }
+    .w-sig-d { stroke: var(--signal); stroke-width: 1.4; fill: none; stroke-dasharray: 4 3; }
+    .track { fill: var(--track); }
+    .bar-acc { fill: var(--accent); }
+    .bar-sig { fill: var(--signal); }
+    .gate { stroke: var(--signal); stroke-width: 1.8; stroke-dasharray: 4 3; }
+    .ic { fill: none; stroke: var(--accent); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
+    .ic-sig { fill: none; stroke: var(--signal); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
+    .ic-mut { fill: none; stroke: var(--control); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
   </style>
-
-  <rect x="1" y="1" width="1078" height="438" class="canvas"/>
-
-  <!-- Header -->
-  <rect x="1" y="1" width="1078" height="44" class="band"/>
-  <text x="24" y="28" class="h1">tecus Durable Sagas &amp; maiand Zero-SSH Observability / Debug Cotes</text>
-  <text x="1056" y="28" text-anchor="end" class="h2">CRASH RECOVERY · SANITIZED USTAR BUNDLES</text>
-
-  <!-- Left Panel: tecus Durable Saga Engine -->
-  <rect x="24" y="62" width="498" height="356" class="band"/>
-  <text x="38" y="83" class="h2">1. TECUS TRANSACTIONAL SAGA WAL (SCHEMA V1)</text>
-
-  <!-- Forward track -->
-  <rect x="38" y="102" width="120" height="54" class="box"/>
-  <text x="50" y="123" class="label">1. Started</text>
-  <text x="50" y="140" class="sub">ULID SagaId</text>
-
-  <path d="M158 129h22" class="wire-accent"/>
-  <polygon points="180,129 172,124 172,134" fill="var(--accent)"/>
-
-  <rect x="180" y="102" width="150" height="54" class="box-accent"/>
-  <text x="192" y="123" class="label">2. Forward Steps</text>
-  <text x="192" y="140" class="sub">StepSucceeded WAL</text>
-
-  <path d="M330 129h24" class="wire-accent"/>
-  <polygon points="354,129 346,124 346,134" fill="var(--accent)"/>
-
-  <rect x="354" y="102" width="154" height="54" class="box-accent"/>
-  <text x="366" y="123" class="label">3. Completed</text>
-  <text x="366" y="140" class="sub">Durable sync_data()</text>
-
-  <!-- Compensation branch -->
-  <path d="M255 156v34" class="wire-signal"/>
-  <polygon points="255,190 250,182 260,182" fill="var(--signal)"/>
-  <text x="266" y="178" class="h2-sig">on StepFailed -&gt; reverse undo</text>
-
-  <rect x="38" y="190" width="222" height="58" class="box-signal"/>
-  <text x="50" y="211" class="label">Compensating (Undo N..1)</text>
-  <text x="50" y="229" class="sub">Reverse-order CompensateSucceeded</text>
-
-  <path d="M260 219h34" class="wire-signal"/>
-  <polygon points="294,219 286,214 286,224" fill="var(--signal)"/>
-
-  <rect x="294" y="190" width="214" height="58" class="box"/>
-  <text x="306" y="211" class="label">Compensated / Failed</text>
-  <text x="306" y="229" class="sub">SagaOutcome checks failure_cause</text>
-
-  <!-- Recovery invariants box -->
-  <rect x="38" y="266" width="470" height="136" class="box"/>
-  <text x="50" y="289" class="label">Crash &amp; A/B Reboot Recovery Invariants (teko)</text>
-  <text x="50" y="310" class="sub">• Every state transition appends a schema-v1 JSONL event with File::sync_data().</text>
-  <text x="50" y="330" class="sub">• On JsonlSagaStore::open(), trailing torn lines without '\n' are truncated cleanly.</text>
-  <text x="50" y="350" class="sub">• Mid-file JSON corruption or unknown schema_version fails closed on boot.</text>
-  <text x="50" y="370" class="sub">• Drives ConfirmBootHealth, Stage/Commit/RollbackUpdate, Node Reboot/Shutdown.</text>
-  <text x="50" y="390" class="h2">IN-FLIGHT REPLAY SAFELY COMPENSATES ON RECOVERY</text>
-
-  <!-- Right Panel: Zero-SSH Observability & Debug Cotes -->
-  <rect x="546" y="62" width="510" height="356" class="band"/>
-  <text x="560" y="83" class="h2">2. ZERO-SSH OBSERVABILITY (MAIAND) &amp; EPHEMERAL DEBUG COTES</text>
-
-  <rect x="560" y="102" width="482" height="60" class="box-accent"/>
-  <text x="572" y="123" class="label">ibctl inspect / cotis debug -&gt; oquenad Cedar PEP</text>
-  <text x="572" y="141" class="sub">Single SPIFFE role check (auditor/debugger/operator) · Forbids System Cotes, host root, TTL &gt; 900s</text>
-
-  <path d="M680 162v22" class="wire-accent"/>
-  <polygon points="680,184 675,176 685,176" fill="var(--accent)"/>
-  <path d="M920 162v22" class="wire-signal"/>
-  <polygon points="920,184 915,176 925,176" fill="var(--signal)"/>
-
-  <!-- maiand inspect branch -->
-  <rect x="560" y="184" width="234" height="218" class="box"/>
-  <text x="572" y="206" class="label">maiand (InspectService)</text>
-  <text x="572" y="226" class="sub">Live Zero-SSH Endpoints:</text>
-  <text x="572" y="244" class="sub">• ListProcesses (/proc RSS, FDs)</text>
-  <text x="572" y="262" class="sub">• GetCgroupStats (mem, pids, CPU)</text>
-  <text x="572" y="280" class="sub">• StreamKernelLogs (/dev/kmsg)</text>
-  <text x="572" y="298" class="sub">• StreamLsmEvents (Cedar JSONL)</text>
-  <text x="572" y="316" class="sub">• GenerateSupportBundle (.tar)</text>
-  <rect x="572" y="330" width="210" height="60" class="box-accent"/>
-  <text x="582" y="349" class="label">Sanitized ustar Export</text>
-  <text x="582" y="366" class="sub">Cursor-safe scrubbing strips PEM keys,</text>
-  <text x="582" y="381" class="sub">JWTs, Bearer tokens &amp; secret= k/v</text>
-
-  <!-- ocad Debug Cotis branch -->
-  <rect x="808" y="184" width="234" height="218" class="box"/>
-  <text x="820" y="206" class="label">ocad (AttachDebugCotis)</text>
-  <text x="820" y="226" class="sub">No Bottlerocket sheltie root shell:</text>
-  <text x="820" y="244" class="sub">• Targets 1 Workload Cotis only</text>
-  <text x="820" y="262" class="sub">• Bounded TTL (1..=900 s)</text>
-  <text x="820" y="280" class="sub">• Auto-reaps on TTL expiry</text>
-  <text x="820" y="298" class="sub">• Hard-blocked on System Cotes</text>
-  <rect x="820" y="330" width="210" height="60" class="box-planned"/>
-  <text x="830" y="349" class="label">raicus KRSI / USDT (Ph. 3)</text>
-  <text x="830" y="366" class="sub">eBPF LSM hooks, flow drops &amp;</text>
-  <text x="830" y="381" class="sub">per-Cotis packet capture streams</text>
+  <defs>
+    <pattern id="bp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.7" fill="var(--grid)"/>
+    </pattern>
+    <marker id="arr-acc" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="arr-sig" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--signal)"/>
+    </marker>
+    <marker id="arr-ink" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--rule-strong)"/>
+    </marker>
+    <marker id="arr-mut" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--control)"/>
+    </marker>
+  </defs>
+  <rect x="0.75" y="0.75" width="1118.5" height="538.5" class="canvas"/>
+  <rect x="1.5" y="1.5" width="1117" height="55" class="hdr-bg"/>
+  <rect x="1.5" y="1.5" width="4" height="55" class="stripe-accent"/>
+  <line x1="1.5" y1="56.5" x2="1118.5" y2="56.5" class="rule"/>
+  <text x="22" y="26" class="title">Crash-Safe Sagas (tecus) &amp; Zero-SSH Diagnostics (maiand + ocad)</text>
+  <text x="22" y="44" class="subtitle">How multi-step state mutations recover safely across crashes, and how operators debug live nodes without SSH or shells</text>
+  <rect x="986.4" y="19" width="109.6" height="20" class="pill-bg-wash"/>
+  <text x="1041.2" y="32" text-anchor="middle" class="pill-txt-acc">v0.2.0 + PH. 3</text>
+  <rect x="24" y="72" width="520" height="422" class="band"/>
+  <rect x="25" y="73" width="518" height="420" class="band-grid"/>
+  <text x="38" y="90" class="sec">01 · TECUS · CRASH-SAFE SAGA WAL &amp; STATE MIGRATIONS</text>
+  <rect x="40" y="106" width="146" height="76" class="card"/>
+  <rect x="40" y="106" width="3" height="76" class="stripe-accent"/>
+  <rect x="52" y="115" width="22" height="15" class="chip-accent"/>
+  <text x="63" y="125.5" text-anchor="middle" class="pill-txt">01</text>
+  <text x="52" y="146" class="ct-sm">Started</text>
+  <text x="52" y="159.5" class="role">ULID + schema v1</text>
+  <line x1="52" y1="165.5" x2="174" y2="165.5" class="rule"/>
+  <text x="52" y="179.0" class="body">Logged before step 1</text>
+  <path d="M186 144 H209" class="w-acc" marker-end="url(#arr-acc)"/>
+  <rect x="211" y="106" width="146" height="76" class="card"/>
+  <rect x="211" y="106" width="3" height="76" class="stripe-accent"/>
+  <rect x="223" y="115" width="22" height="15" class="chip-accent"/>
+  <text x="234" y="125.5" text-anchor="middle" class="pill-txt">02</text>
+  <text x="223" y="146" class="ct-sm">Forward Steps</text>
+  <text x="223" y="159.5" class="role">1..N mutations</text>
+  <line x1="223" y1="165.5" x2="345" y2="165.5" class="rule"/>
+  <text x="223" y="179.0" class="body">sync_data() per event</text>
+  <path d="M357 144 H380" class="w-acc" marker-end="url(#arr-acc)"/>
+  <rect x="382" y="106" width="146" height="76" class="card-accent"/>
+  <rect x="382" y="106" width="3" height="76" class="stripe-accent"/>
+  <rect x="394" y="115" width="22" height="15" class="chip-accent"/>
+  <text x="405" y="125.5" text-anchor="middle" class="pill-txt">03</text>
+  <text x="394" y="146" class="ct-sm">Completed</text>
+  <text x="394" y="159.5" class="role">Committed state</text>
+  <line x1="394" y1="165.5" x2="516" y2="165.5" class="rule"/>
+  <text x="394" y="179.0" class="body">Durable on /var/lib</text>
+  <path d="M284 182 V222" class="w-sig" marker-end="url(#arr-sig)"/>
+  <rect x="249.0" y="193.5" width="70.0" height="17" class="pill-wire"/>
+  <text x="284.0" y="205.2" text-anchor="middle" class="mono-sig">StepFailed</text>
+  <rect x="130" y="224" width="180" height="72" class="card-signal"/>
+  <rect x="130" y="224" width="3" height="72" class="stripe-signal"/>
+  <text x="142" y="246" class="ct-sm">Compensating (N..1)</text>
+  <text x="142" y="259.5" class="role-sig">Reverse-order undo</text>
+  <line x1="142" y1="265.5" x2="298" y2="265.5" class="rule"/>
+  <text x="142" y="279.0" class="body">Runs each undo closure</text>
+  <path d="M310 260 H336" class="w-sig" marker-end="url(#arr-sig)"/>
+  <rect x="338" y="224" width="190" height="72" class="card"/>
+  <rect x="338" y="224" width="3" height="72" class="stripe-signal"/>
+  <text x="350" y="246" class="ct-sm">Compensated / Failed</text>
+  <text x="350" y="259.5" class="role-sig">Clean safe state</text>
+  <line x1="350" y1="265.5" x2="516" y2="265.5" class="rule"/>
+  <text x="350" y="279.0" class="body">No half-applied update</text>
+  <rect x="40" y="314" width="488" height="76" class="card"/>
+  <rect x="40" y="314" width="3" height="76" class="stripe-accent"/>
+  <g transform="translate(52,323)" class="ic"><rect x="2" y="1.8" width="10" height="10.4"/><line x1="4.2" y1="4.8" x2="9.8" y2="4.8"/><line x1="4.2" y1="7.2" x2="9.8" y2="7.2"/><line x1="4.2" y1="9.6" x2="7.5" y2="9.6"/></g>
+  <rect x="472.8" y="323.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="495.9" y="333.6" text-anchor="middle" class="pill-txt-acc">v0.2.0</text>
+  <text x="72" y="336" class="ct-sm">Crash &amp; Torn-Tail Recovery</text>
+  <text x="52" y="349.5" class="role">Append-only JSONL · flock(2) serialized</text>
+  <line x1="52" y1="355.5" x2="516" y2="355.5" class="rule"/>
+  <text x="52" y="369.0" class="body">Truncates partial trailing line missing &#x27;\n&#x27; after sudden power loss</text>
+  <text x="52" y="383.5" class="mono">Fails closed on mid-file corruption · replays pending undo on reopen</text>
+  <rect x="40" y="402" width="488" height="76" class="card"/>
+  <rect x="40" y="402" width="3" height="76" class="stripe-accent"/>
+  <g transform="translate(52,411)" class="ic"><rect x="1.5" y="2.5" width="11" height="9"/><line x1="1.5" y1="8.2" x2="12.5" y2="8.2"/><circle cx="10" cy="10" r="0.6" fill="currentColor"/></g>
+  <rect x="472.8" y="411.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="495.9" y="421.6" text-anchor="middle" class="pill-txt-acc">v0.2.0</text>
+  <text x="72" y="424" class="ct-sm">Bidirectional Migrations &amp; Snapshots</text>
+  <text x="52" y="437.5" class="role">Protects A/B upgrades &amp; rollbacks</text>
+  <line x1="52" y1="443.5" x2="516" y2="443.5" class="rule"/>
+  <text x="52" y="457.0" class="body">MigrationRegistry executes forward &amp; reverse SchemaMigrationStep</text>
+  <text x="52" y="471.5" class="mono-acc">CRC32C-verified StateSnapshotManifest taken before destructive upgrades</text>
+  <rect x="564" y="72" width="532" height="422" class="band"/>
+  <rect x="565" y="73" width="530" height="420" class="band-grid"/>
+  <text x="578" y="90" class="sec">02 · ZERO-SSH OBSERVABILITY &amp; BOUNDED DEBUG COTES</text>
+  <rect x="580" y="106" width="500" height="76" class="card"/>
+  <rect x="580" y="106" width="3" height="76" class="stripe-signal"/>
+  <g transform="translate(592,115)" class="ic-sig"><path d="M7 1.2L12.2 3v4.2c0 3.1-2.2 5-5.2 5.9C4 12.2 1.8 10.3 1.8 7.2V3L7 1.2z"/></g>
+  <rect x="1024.8" y="115.0" width="46.2" height="15" class="pill-bg-sigwash"/>
+  <text x="1047.9" y="125.6" text-anchor="middle" class="pill-txt-sig">FORBID</text>
+  <text x="612" y="128" class="ct-sm">ibctl inspect / cotis debug -&gt; oquenad · Cedar PEP</text>
+  <text x="592" y="141.5" class="role-sig">Roles: auditor / debugger / operator</text>
+  <line x1="592" y1="147.5" x2="1068" y2="147.5" class="rule"/>
+  <text x="592" y="161.0" class="mono-sig">immutable-forbid: no System Cotes · no host root · TTL 1..=900 s</text>
+  <path d="M706 182 V204" class="w-acc" marker-end="url(#arr-acc)"/>
+  <path d="M954 182 V204" class="w-acc" marker-end="url(#arr-acc)"/>
+  <rect x="580" y="206" width="244" height="194" class="card"/>
+  <rect x="580" y="206" width="3" height="194" class="stripe-accent"/>
+  <g transform="translate(592,215)" class="ic"><path d="M1.2 7S3.7 2.8 7 2.8 12.8 7 12.8 7 10.3 11.2 7 11.2 1.2 7 1.2 7z"/><circle cx="7" cy="7" r="1.8"/></g>
+  <rect x="768.8" y="215.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="791.9" y="225.6" text-anchor="middle" class="pill-txt-acc">v0.2.0</text>
+  <text x="612" y="228" class="ct-sm">maiand</text>
+  <text x="592" y="241.5" class="role">Zero-SSH Observability</text>
+  <line x1="592" y1="247.5" x2="812" y2="247.5" class="rule"/>
+  <text x="592" y="261.0" class="body">ListProcesses &amp; GetCgroupStats</text>
+  <text x="592" y="276.5" class="body">GetHardwareHealth (NVMe, EDAC,</text>
+  <text x="592" y="292.0" class="body">thermal, pstore crash logs)</text>
+  <text x="592" y="307.5" class="body">StreamKernelLogs &amp; LsmEvents</text>
+  <text x="592" y="323.0" class="body">WatchNodeEvents structured stream</text>
+  <text x="592" y="338.5" class="mono-acc">OpenMetrics / OTLP PQ-mTLS export</text>
+  <text x="592" y="354.0" class="mono">4 MiB rotating audit-events.jsonl</text>
+  <rect x="580" y="410" width="244" height="68" class="card-accent"/>
+  <rect x="580" y="410" width="3" height="68" class="stripe-accent"/>
+  <g transform="translate(592,419)" class="ic"><rect x="2.6" y="6.4" width="8.8" height="6.2"/><path d="M4.5 6.4V4.5a2.5 2.5 0 0 1 5 0v1.9"/></g>
+  <text x="612" y="432" class="ct-sm">Redacted ustar .tar Bundles</text>
+  <text x="592" y="445.5" class="role">32 KiB chunks · 32 MiB cap</text>
+  <line x1="592" y1="451.5" x2="812" y2="451.5" class="rule"/>
+  <text x="592" y="465.0" class="mono">Strips PEM, JWT, Bearer, secret=</text>
+  <rect x="836" y="206" width="244" height="194" class="card"/>
+  <rect x="836" y="206" width="3" height="194" class="stripe-accent"/>
+  <g transform="translate(848,215)" class="ic"><rect x="1.5" y="2.2" width="11" height="9.6"/><path d="M3.8 5.2L6.2 7 3.8 8.8M7.2 8.8h3"/></g>
+  <rect x="1024.8" y="215.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="1047.9" y="225.6" text-anchor="middle" class="pill-txt-acc">v0.2.0</text>
+  <text x="868" y="228" class="ct-sm">ocad · Debug</text>
+  <text x="848" y="241.5" class="role">Ephemeral Debug Compartments</text>
+  <line x1="848" y1="247.5" x2="1068" y2="247.5" class="rule"/>
+  <text x="848" y="261.0" class="body">AttachDebugCotis (1 target only)</text>
+  <text x="848" y="276.5" class="body">Auto-reaped on TTL (1..=900 s)</text>
+  <text x="848" y="292.0" class="body-ink">OpenDebugSession Interactive PTY:</text>
+  <text x="848" y="307.5" class="body">• --rootfs-dir pivot_root isolation</text>
+  <text x="848" y="323.0" class="body">• 8 MiB stdout cap + stdin audit</text>
+  <text x="848" y="338.5" class="mono-acc">• Zero host shell / SSH daemon</text>
+  <text x="848" y="354.0" class="mono">• Full Cedar + JSONL event trail</text>
+  <rect x="836" y="410" width="244" height="68" class="card-planned"/>
+  <rect x="1029.0" y="419.0" width="42.0" height="15" class="pill-bg-plan"/>
+  <text x="1050.0" y="429.6" text-anchor="middle" class="pill-txt-mut">PH. 3</text>
+  <text x="848" y="432" class="ct-sm">raicus eBPF Probes</text>
+  <text x="848" y="445.5" class="role-mut">KRSI / LSM / USDT</text>
+  <line x1="848" y1="451.5" x2="1068" y2="451.5" class="rule"/>
+  <text x="848" y="465.0" class="body">Dynamic runtime kernel probes</text>
+  <rect x="1.5" y="505" width="1117" height="33.5" class="ftr-bg"/>
+  <line x1="1.5" y1="505" x2="1118.5" y2="505" class="rule"/>
+  <rect x="22" y="516" width="14" height="10" class="card-accent"/>
+  <rect x="22" y="516" width="3" height="10" class="stripe-accent"/>
+  <text x="43" y="525" class="body">Shipped v0.2.0 · verified</text>
+  <rect x="192" y="516" width="14" height="10" class="card-signal"/>
+  <rect x="192" y="516" width="3" height="10" class="stripe-signal"/>
+  <text x="213" y="525" class="body">PID 1 / security boundary / gate</text>
+  <rect x="408" y="516" width="14" height="10" class="card-planned"/>
+  <text x="429" y="525" class="body">Planned (Phases 2–4)</text>
+  <rect x="556" y="515" width="18" height="12" class="chip-accent"/>
+  <text x="565" y="524" text-anchor="middle" class="pill-txt">01</text>
+  <text x="581" y="525" class="body">Step sequence</text>
+  <text x="1096" y="525" text-anchor="end" class="mono">All observability endpoints require PQ-TLS 1.3 mTLS + Cedar approval</text>
 </svg>

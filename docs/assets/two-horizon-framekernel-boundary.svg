@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 580" role="img" aria-labelledby="h2-title h2-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="1120" height="620" role="img" aria-labelledby="two-horizon-title two-horizon-desc">
   <!-- SPDX-License-Identifier: Apache-2.0 -->
-  <title id="h2-title">Two-Horizon Kernel Strategy: Coupling Surface and Ring-0 TCB Cutaway</title>
-  <desc id="h2-desc">Three-layer cutaway comparing Horizon 1 hardened Linux 6.12.121 LTS KSPP against Planned Phase 4 Horizon 2 Rust Framekernel (Asterinas / OSTD model). Top layer shows the invariant node-sovereign control contract (quatiara, ibctl, boasaba, tecus). Middle layer audits actual ibitus-os v0.1.0 coupling: 4 existing OS-facing traits, hard-wired Linux ABI/procfs/sysfs surfaces without traits yet, and heavy datacenter bottlenecks (ocad, monangar, raicus). Bottom layer contrasts Linux's monolithic C Ring-0 TCB against a Framekernel splitting Ring 0 inside one address space into safe Rust services/drivers and a compact soundness-audited OSTD unsafe framework.</desc>
+  <title id="two-horizon-title">Two-Horizon Kernel Strategy: v0.2.0 Coupling Audit &amp; Ring-0 TCB</title>
+  <desc id="two-horizon-desc">Three-layer view comparing Horizon 1 hardened Linux 6.12.121 LTS KSPP against planned Phase 4 Horizon 2 Rust Framekernel (Asterinas/OSTD model). Layer 1 keeps quatiara, ibctl, boasaba, and tecus invariant. Layer 2 shows the v0.2.0 crate coupling audit (14 OS/HW traits today vs 4 in v0.1.0, hard-wired Linux ABI surfaces, and heavy datacenter bottlenecks including 51-syscall seccomp-BPF). Layer 3 contrasts monolithic C Ring-0 against split safe-Rust / compact unsafe OSTD.</desc>
   <style>
     :root {
       --bg: #f4f3ef;
@@ -10,11 +10,15 @@
       --ink: #14181f;
       --ink-muted: #3f4956;
       --rule: #c8c6bd;
+      --control: #646f7e;
       --rule-strong: #18202c;
       --accent: #0d5c75;
       --accent-tint: #dff1f7;
       --signal: #a63a14;
       --signal-tint: #f8e5dc;
+      --badge-ink: #ffffff;
+      --track: #dfddd5;
+      --grid: #dcd9cf;
     }
     @media (prefers-color-scheme: dark) {
       :root {
@@ -24,125 +28,197 @@
         --ink: #edf0f5;
         --ink-muted: #9aa7b8;
         --rule: #273142;
+        --control: #63738a;
         --rule-strong: #ced6e2;
         --accent: #48c6e8;
         --accent-tint: #0e2a36;
         --signal: #f59669;
         --signal-tint: #2e1912;
+        --badge-ink: #06161d;
+        --track: #202837;
+        --grid: #1d2534;
       }
     }
     .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
-    .band { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
-    .band-planned { fill: var(--surface-alt); stroke: var(--rule-strong); stroke-width: 1.1; stroke-dasharray: 5 3; }
-    .box { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; }
-    .box-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.5; }
-    .box-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.5; }
-    .box-accent-planned { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.4; stroke-dasharray: 5 3; }
-    .box-signal-planned { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.4; stroke-dasharray: 5 3; }
-    .box-planned { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; stroke-dasharray: 5 3; }
-    .h1 { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 16px; font-weight: 700; fill: var(--ink); }
-    .h2 { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
-    .h2-sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
-    .label { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.3px; font-weight: 600; fill: var(--ink); }
-    .sub { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 10.6px; fill: var(--ink-muted); }
-    .mono-sub { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; fill: var(--ink-muted); }
-    .wire { stroke: var(--rule-strong); stroke-width: 1.4; fill: none; }
-    .wire-accent { stroke: var(--accent); stroke-width: 1.6; fill: none; }
-    .wire-planned { stroke: var(--signal); stroke-width: 1.5; stroke-dasharray: 4 3; fill: none; }
+    .hdr-bg { fill: var(--surface-alt); }
+    .ftr-bg { fill: var(--surface-alt); }
+    .band { fill: var(--bg); stroke: var(--rule); stroke-width: 1; }
+    .band-grid { fill: url(#bp-grid); }
+    .band-planned { fill: var(--bg); stroke: var(--control); stroke-width: 1.1; stroke-dasharray: 5 3; }
+    .card { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .card-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.4; }
+    .card-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.4; }
+    .card-planned { fill: var(--surface); stroke: var(--control); stroke-width: 1.25; stroke-dasharray: 5 3; }
+    .card-sub { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .stripe-accent { fill: var(--accent); }
+    .stripe-signal { fill: var(--signal); }
+    .stripe-muted { fill: var(--control); }
+    .chip-accent { fill: var(--accent); }
+    .chip-signal { fill: var(--signal); }
+    .chip-muted { fill: var(--surface-alt); stroke: var(--control); stroke-width: 1; }
+    .pill-bg-accent { fill: var(--accent); }
+    .pill-bg-signal { fill: var(--signal); }
+    .pill-bg-wash { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1; }
+    .pill-bg-sigwash { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1; }
+    .pill-bg-plan { fill: var(--surface); stroke: var(--control); stroke-width: 1; stroke-dasharray: 3 2; }
+    .pill-wire { fill: var(--surface); stroke: var(--rule); stroke-width: 1; }
+    .title { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 16.5px; font-weight: 700; fill: var(--ink); letter-spacing: -0.015em; }
+    .subtitle { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11px; font-weight: 400; fill: var(--ink-muted); }
+    .sec { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .sec-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .sec-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--ink-muted); }
+    .ct { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 12.5px; font-weight: 700; fill: var(--ink); }
+    .ct-sm { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11.5px; font-weight: 700; fill: var(--ink); }
+    .role { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--accent); }
+    .role-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--signal); }
+    .role-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--ink-muted); }
+    .body { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 10px; fill: var(--ink-muted); }
+    .body-ink { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 10px; font-weight: 600; fill: var(--ink); }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; fill: var(--ink-muted); font-variant-numeric: tabular-nums; }
+    .mono-ink { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--ink); font-variant-numeric: tabular-nums; }
+    .mono-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--accent); font-variant-numeric: tabular-nums; }
+    .mono-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--signal); font-variant-numeric: tabular-nums; }
+    .metric-big { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; font-weight: 700; fill: var(--ink); font-variant-numeric: tabular-nums; }
+    .pill-txt { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--badge-ink); }
+    .pill-txt-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--accent); }
+    .pill-txt-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--signal); }
+    .pill-txt-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--ink-muted); }
+    .rule { stroke: var(--rule); stroke-width: 1; }
+    .rule-strong { stroke: var(--rule-strong); stroke-width: 1.25; }
+    .w-acc { stroke: var(--accent); stroke-width: 1.5; fill: none; }
+    .w-sig { stroke: var(--signal); stroke-width: 1.5; fill: none; }
+    .w-ink { stroke: var(--rule-strong); stroke-width: 1.35; fill: none; }
+    .w-mut { stroke: var(--control); stroke-width: 1.3; fill: none; stroke-dasharray: 4 3; }
+    .w-sig-d { stroke: var(--signal); stroke-width: 1.4; fill: none; stroke-dasharray: 4 3; }
+    .track { fill: var(--track); }
+    .bar-acc { fill: var(--accent); }
+    .bar-sig { fill: var(--signal); }
+    .gate { stroke: var(--signal); stroke-width: 1.8; stroke-dasharray: 4 3; }
+    .ic { fill: none; stroke: var(--accent); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
+    .ic-sig { fill: none; stroke: var(--signal); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
+    .ic-mut { fill: none; stroke: var(--control); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
   </style>
-
-  <rect x="1" y="1" width="1118" height="578" class="canvas"/>
-
-  <!-- Header -->
-  <rect x="1" y="1" width="1118" height="44" class="band"/>
-  <text x="24" y="28" class="h1">Two-Horizon Kernel Strategy: Coupling Surface &amp; Ring-0 TCB Cutaway</text>
-  <text x="1096" y="28" text-anchor="end" class="h2">HYPOTHESIS H1 · ADDITIVE EVOLUTION</text>
-
-  <!-- Layer 1: Shared Invariant Control Contract -->
-  <rect x="24" y="58" width="1072" height="78" class="band"/>
-  <rect x="38" y="68" width="1044" height="58" class="box-accent"/>
-  <text x="560" y="87" text-anchor="middle" class="label">Shared Node-Sovereign Control Contract (Unchanged Across Horizon 1 &amp; Horizon 2)</text>
-  <text x="560" y="104" text-anchor="middle" class="sub">quatiara (7 ibitus.v0 gRPC services, WIT ibitus:cotis@0.1.0, Cedar default-deny PEP) · ibctl · boasaba · tecus (WAL v1 sync_data())</text>
-  <text x="560" y="119" text-anchor="middle" class="mono-sub">Caveat: Linux-named v0 fields (dm_verity_enforced, raicus_sockmap_loaded, GetCgroupStats) map semantically or generalize additively in v1.</text>
-
-  <!-- Connectors Layer 1 -> Layer 2 -->
-  <path d="M206 136v18" class="wire-accent"/>
-  <polygon points="206,154 201,146 211,146" fill="var(--accent)"/>
-  <path d="M560 136v18" class="wire"/>
-  <polygon points="560,154 555,146 565,146" fill="var(--rule-strong)"/>
-  <path d="M914 136v18" class="wire-accent"/>
-  <polygon points="914,154 909,146 919,146" fill="var(--accent)"/>
-
-  <!-- Layer 2: Actual Crate Coupling Audit (3 Columns) -->
-  <rect x="24" y="154" width="1072" height="170" class="band"/>
-  <text x="38" y="174" class="h2">ACTUAL CRATE COUPLING AUDIT IN IBITUS-OS V0.1.0 (SOLID = VERIFIED CODE)</text>
-
-  <!-- Col 1: Trait-Abstracted Today -->
-  <rect x="38" y="185" width="336" height="126" class="box-accent"/>
-  <text x="50" y="205" class="label">1. Trait-Abstracted Today (4 traits)</text>
-  <text x="50" y="223" class="mono-sub">• ProcessDriver (ipisd::supervisor)</text>
-  <text x="50" y="239" class="mono-sub">• TpmBackend (arond::tpm, /dev/tpmrm0)</text>
-  <text x="50" y="255" class="mono-sub">• ClockProbe (arond::clock, adjtimex)</text>
-  <text x="50" y="271" class="mono-sub">• NetlinkDriver (pisand::netlink)</text>
-  <line x1="50" y1="281" x2="362" y2="281" stroke="var(--rule)" stroke-width="1"/>
-  <text x="50" y="298" class="sub">Pure: oquenad::{tls,auth}, ocad::policy, bundle</text>
-
-  <!-- Col 2: Hard-Wired Linux ABI (No Trait Yet) -->
-  <rect x="392" y="185" width="336" height="126" class="box"/>
-  <text x="404" y="205" class="label">2. Hard-Wired Linux ABI (No Trait Yet)</text>
-  <text x="404" y="223" class="sub">• ipisd: mounts, 6 req. sysctls, CgroupV2Manager,</text>
-  <text x="404" y="238" class="sub">  --cotis-exec (41 caps), Kthread: 1 exemption</text>
-  <text x="404" y="255" class="sub">• ibitus-cotis-rt: SO_PEERCRED, /proc cgroup, flock</text>
-  <text x="404" y="271" class="sub">• oquenad / pisasud: /proc, dm-*, efivars, statvfs</text>
-  <text x="404" y="287" class="sub">• maiand / pisand: /dev/kmsg, sysfs · musl PIE ELFs</text>
-
-  <!-- Col 3: Heavy Datacenter Bottlenecks -->
-  <rect x="746" y="185" width="336" height="126" class="box-signal"/>
-  <text x="758" y="205" class="label">3. Heavy Datacenter Bottlenecks</text>
-  <text x="758" y="223" class="sub">• ocad: 6 NS + CLONE_NEWUSER + pivot_root</text>
-  <text x="758" y="238" class="sub">  + 40-syscall seccomp-BPF + /dev/kvm &amp; VFIO (Ph. 3)</text>
-  <text x="758" y="255" class="sub">• monangar: initramfs-free dm-mod.create dm-verity,</text>
-  <text x="758" y="270" class="sub">  zstd EROFS, signed UKI, LUKS2 PCR (Ph. 2)</text>
-  <text x="758" y="287" class="sub">• raicus: eBPF sockmap / KRSI / TC / XDP (Ph. 2–3)</text>
-
-  <!-- Connectors Layer 2 -> Layer 3 -->
-  <path d="M273 324v18" class="wire"/>
-  <polygon points="273,342 268,334 278,334" fill="var(--rule-strong)"/>
-  <path d="M817 324v18" class="wire-planned"/>
-  <polygon points="817,342 812,334 822,334" fill="var(--signal)"/>
-
-  <!-- Layer 3 Left: Horizon 1 Linux 6.12.121 LTS KSPP -->
-  <rect x="24" y="342" width="498" height="176" class="band"/>
-  <text x="38" y="362" class="h2">HORIZON 1 · LINUX 6.12.121 LTS KSPP (VERIFIED)</text>
-  <rect x="38" y="372" width="470" height="132" class="box-signal"/>
-  <text x="50" y="393" class="label">Production Foundation — Monolithic C Ring-0 TCB</text>
-  <text x="50" y="411" class="sub">Millions of LOC in C sharing one privileged address space:</text>
-  <text x="50" y="430" class="sub">• VFS (EROFS / ext4 / dm-verity), TCP/IP, NETLINK_ROUTE</text>
-  <text x="50" y="447" class="sub">• Namespaces, cgroup v2, seccomp-BPF, eBPF verifier/JIT</text>
-  <text x="50" y="464" class="sub">• KVM / VFIO hypervisors &amp; bare-metal NVMe / NIC drivers</text>
-  <line x1="50" y1="476" x2="496" y2="476" stroke="var(--rule)" stroke-width="1"/>
-  <text x="50" y="492" class="mono-sub">Memory safety mitigated by hardening — permanent H1 fallback.</text>
-
-  <!-- Bridge connector H1 <-> H2 -->
-  <path d="M522 430h16" class="wire-planned"/>
-
-  <!-- Layer 3 Right: Horizon 2 Rust Framekernel -->
-  <rect x="538" y="342" width="558" height="176" class="band-planned"/>
-  <text x="552" y="362" class="h2-sig">HORIZON 2 · RUST FRAMEKERNEL (PLANNED PHASE 4)</text>
-
-  <!-- Upper sub-layer: Safe Rust Services & Drivers -->
-  <rect x="552" y="372" width="530" height="68" class="box-accent-planned"/>
-  <text x="564" y="392" class="label">Safe Rust Kernel Services &amp; Drivers (#![deny(unsafe_code)])</text>
-  <text x="564" y="409" class="sub">VFS (EROFS/ext4) · Net · Declarative Safe-Rust Hooks · Cgroups/NS · Virtio</text>
-  <text x="564" y="426" class="mono-sub">Same address space (zero microkernel IPC tax) · ~86% VM-scope (ATC '25)</text>
-
-  <!-- Lower sub-layer: Compact OSTD unsafe TCB -->
-  <rect x="552" y="448" width="530" height="56" class="box-signal-planned"/>
-  <text x="564" y="467" class="label">Compact Privileged Framework (OSTD unsafe TCB)</text>
-  <text x="564" y="483" class="sub">MMU/Page Tables · Traps/Context Switch · DMA/IOMMU · CPU/VMX (~14% VM-scope)</text>
-  <text x="564" y="497" class="mono-sub">Grows on bare metal; safe-API soundness audits matter more than raw % LOC.</text>
-
-  <!-- Bottom Incremental Entry Banner -->
-  <rect x="24" y="528" width="1072" height="38" class="box-planned"/>
-  <text x="560" y="551" text-anchor="middle" class="mono-sub">Step 2.1a: MicroVM guest (ocad-guest on H1 KVM/TEE)  -&gt;  2.1b: Lab/WASI host  -&gt;  2.2: PoC-1 parity  -&gt;  2.3: Hybrid H1+H2 fleet</text>
+  <defs>
+    <pattern id="bp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.7" fill="var(--grid)"/>
+    </pattern>
+    <marker id="arr-acc" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="arr-sig" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--signal)"/>
+    </marker>
+    <marker id="arr-ink" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--rule-strong)"/>
+    </marker>
+    <marker id="arr-mut" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--control)"/>
+    </marker>
+  </defs>
+  <rect x="0.75" y="0.75" width="1118.5" height="618.5" class="canvas"/>
+  <rect x="1.5" y="1.5" width="1117" height="55" class="hdr-bg"/>
+  <rect x="1.5" y="1.5" width="4" height="55" class="stripe-accent"/>
+  <line x1="1.5" y1="56.5" x2="1118.5" y2="56.5" class="rule"/>
+  <text x="22" y="26" class="title">Two-Horizon Kernel Strategy: v0.2.0 Coupling Audit &amp; Ring-0 TCB</text>
+  <text x="22" y="44" class="subtitle">Production runs on hardened Linux 6.12 LTS today while clean API and trait seams preserve an additive path to a Rust Framekernel</text>
+  <rect x="986.4" y="19" width="109.6" height="20" class="pill-bg-wash"/>
+  <text x="1041.2" y="32" text-anchor="middle" class="pill-txt-acc">v0.2.0 + PH. 4</text>
+  <rect x="24" y="70" width="1072" height="74" class="card-accent"/>
+  <rect x="24" y="70" width="3" height="74" class="stripe-accent"/>
+  <g transform="translate(36,79)" class="ic"><rect x="2" y="1.8" width="10" height="10.4"/><line x1="4.2" y1="4.8" x2="9.8" y2="4.8"/><line x1="4.2" y1="7.2" x2="9.8" y2="7.2"/><line x1="4.2" y1="9.6" x2="7.5" y2="9.6"/></g>
+  <rect x="1023.7" y="79.0" width="63.3" height="15" class="pill-bg-wash"/>
+  <text x="1055.4" y="89.6" text-anchor="middle" class="pill-txt-acc">INVARIANT</text>
+  <text x="56" y="92" class="ct-sm">SHARED NODE-SOVEREIGN CONTRACT (UNCHANGED ACROSS HORIZON 1 &amp; HORIZON 2)</text>
+  <text x="36" y="105.5" class="role">quatiara · ibctl · boasaba · tecus (WAL v1 + migrations)</text>
+  <line x1="36" y1="111.5" x2="1084" y2="111.5" class="rule"/>
+  <text x="36" y="125.0" class="body">7 ibitus.v0 gRPC services · WASI 0.3 world.wit · Cedar + immutable-forbid · SpiffeId + validation · Linux-named v0 fields generalize additively in v1</text>
+  <rect x="24" y="160" width="1072" height="190" class="band"/>
+  <rect x="25" y="161" width="1070" height="188" class="band-grid"/>
+  <text x="38" y="178" class="sec">ACTUAL CRATE COUPLING AUDIT IN IBITUS-OS v0.2.0 (GREW FROM 4 TRAITS IN v0.1.0 TO 14 OS/HW TRAITS)</text>
+  <rect x="40" y="188" width="336" height="146" class="card"/>
+  <rect x="40" y="188" width="3" height="146" class="stripe-accent"/>
+  <g transform="translate(52,197)" class="ic"><rect x="3.5" y="3.5" width="7" height="7"/><path d="M5.5 1v2.5M8.5 1v2.5M5.5 10.5V13M8.5 10.5V13M1 5.5h2.5M1 8.5h2.5M10.5 5.5H13M10.5 8.5H13"/></g>
+  <rect x="303.7" y="197.0" width="63.3" height="15" class="pill-bg-wash"/>
+  <text x="335.3" y="207.6" text-anchor="middle" class="pill-txt-acc">14 TRAITS</text>
+  <text x="72" y="210" class="ct-sm">14 OS / HW Traits Today</text>
+  <text x="52" y="223.5" class="role">Swappable seams tested via mocks</text>
+  <line x1="52" y1="229.5" x2="364" y2="229.5" class="rule"/>
+  <text x="52" y="243.0" class="body">• ipisd (5): Process, Watchdog, LUKS,</text>
+  <text x="52" y="257.2" class="mono">TpmWireTransport, TpmUnsealBackend</text>
+  <text x="52" y="271.4" class="body">• pisand (4): Netlink, WG, DHCP, SLAAC</text>
+  <text x="52" y="285.6" class="body">• arond (2+1): Tpm, Clock (+ SvidAuth)</text>
+  <text x="52" y="299.8" class="body">• pisasud (2): Sysext, RecoveryEscrow</text>
+  <text x="52" y="314.0" class="body">• maiand (1): NvmeProbe + pure crates</text>
+  <rect x="392" y="188" width="336" height="146" class="card-sub"/>
+  <g transform="translate(404,197)" class="ic"><rect x="1.5" y="2.5" width="11" height="9"/><line x1="1.5" y1="8.2" x2="12.5" y2="8.2"/><circle cx="10" cy="10" r="0.6" fill="currentColor"/></g>
+  <rect x="661.4" y="197.0" width="57.6" height="15" class="pill-bg-wash"/>
+  <text x="690.2" y="207.6" text-anchor="middle" class="pill-txt-acc">ABI SEAM</text>
+  <text x="424" y="210" class="ct-sm">Hard-Wired Linux ABI</text>
+  <text x="404" y="223.5" class="role">Direct /proc, /sys, syscalls (no trait yet)</text>
+  <line x1="404" y1="229.5" x2="716" y2="229.5" class="rule"/>
+  <text x="404" y="243.0" class="body">• ipisd: mounts, 6 req sysctls, cgroup v2,</text>
+  <text x="404" y="257.2" class="mono">--cotis-exec (12 caps, cap_last&lt;=63)</text>
+  <text x="404" y="271.4" class="body">• ibitus-cotis-rt: SO_PEERCRED, flock</text>
+  <text x="404" y="285.6" class="body">• oquenad/pisasud: dm-*, efivars, statvfs</text>
+  <text x="404" y="299.8" class="body">• maiand/pisand: /dev/kmsg, pstore, sysfs</text>
+  <text x="404" y="314.0" class="mono">• All guests: static-pie musl ELFs</text>
+  <rect x="744" y="188" width="336" height="146" class="card"/>
+  <rect x="744" y="188" width="3" height="146" class="stripe-signal"/>
+  <g transform="translate(756,197)" class="ic-sig"><path d="M7 1.2L12.2 3v4.2c0 3.1-2.2 5-5.2 5.9C4 12.2 1.8 10.3 1.8 7.2V3L7 1.2z"/></g>
+  <rect x="1002.0" y="197.0" width="69.0" height="15" class="pill-bg-sigwash"/>
+  <text x="1036.5" y="207.6" text-anchor="middle" class="pill-txt-sig">BOTTLENECK</text>
+  <text x="776" y="210" class="ct-sm">Heavy Datacenter Bottlenecks</text>
+  <text x="756" y="223.5" class="role-sig">Deep kernel-specific surfaces</text>
+  <line x1="756" y1="229.5" x2="1068" y2="229.5" class="rule"/>
+  <text x="756" y="243.0" class="body">• ocad: 6 NS, pivot_root, 51-syscall</text>
+  <text x="756" y="257.2" class="mono">seccomp-BPF + clone/x32; KVM (Ph. 3)</text>
+  <text x="756" y="271.4" class="body">• monangar: dm-mod.create dm-verity,</text>
+  <text x="756" y="285.6" class="mono">EROFS, systemd-boot UKI, LUKS2, sysext</text>
+  <text x="756" y="299.8" class="body">• raicus: eBPF sockmap / KRSI / XDP</text>
+  <text x="756" y="314.0" class="mono-sig">(optional safe-Rust hooks in H2)</text>
+  <rect x="24" y="366" width="492" height="166" class="band"/>
+  <rect x="25" y="367" width="490" height="164" class="band-grid"/>
+  <text x="38" y="384" class="sec">HORIZON 1 · LINUX 6.12.121 LTS KSPP (PRODUCTION)</text>
+  <rect x="455.8" y="374.0" width="46.2" height="15" class="pill-bg-accent"/>
+  <text x="478.9" y="384.6" text-anchor="middle" class="pill-txt">ACTIVE</text>
+  <rect x="40" y="396" width="460" height="120" class="card"/>
+  <rect x="40" y="396" width="3" height="120" class="stripe-accent"/>
+  <g transform="translate(52,405)" class="ic"><rect x="3.5" y="3.5" width="7" height="7"/><path d="M5.5 1v2.5M8.5 1v2.5M5.5 10.5V13M8.5 10.5V13M1 5.5h2.5M1 8.5h2.5M10.5 5.5H13M10.5 8.5H13"/></g>
+  <text x="72" y="418" class="ct-sm">Monolithic C Ring-0 TCB (Millions of LOC)</text>
+  <text x="52" y="431.5" class="role">Permanent, complete production fallback</text>
+  <line x1="52" y1="437.5" x2="488" y2="437.5" class="rule"/>
+  <text x="52" y="451.0" class="body">VFS (EROFS / ext4) · Net (TCP / Netlink / WireGuard)</text>
+  <text x="52" y="466.0" class="body">Cgroups v2 · Namespaces · seccomp-BPF · eBPF · LSMs</text>
+  <text x="52" y="481.0" class="body">KVM / VFIO · NVMe / NIC / IOMMU / ACPI / NUMA drivers</text>
+  <text x="52" y="496.0" class="mono-sig">Hardening contains bugs; cannot prove C memory safety</text>
+  <path d="M516 449 H596" class="w-mut" marker-start="url(#arr-mut)" marker-end="url(#arr-mut)"/>
+  <rect x="521.0" y="421.5" width="70.0" height="17" class="pill-wire"/>
+  <text x="556.0" y="433.2" text-anchor="middle" class="mono-ink">ABI parity</text>
+  <rect x="596" y="366" width="500" height="166" class="band-planned"/>
+  <text x="610" y="384" class="sec-mut">HORIZON 2 · RUST FRAMEKERNEL (ASTERINAS / OSTD MODEL)</text>
+  <rect x="1040.0" y="374.0" width="42.0" height="15" class="pill-bg-plan"/>
+  <text x="1061.0" y="384.6" text-anchor="middle" class="pill-txt-mut">PH. 4</text>
+  <rect x="612" y="396" width="468" height="64" class="card-accent" stroke-dasharray="5 3"/>
+  <text x="626" y="418" class="ct-sm">Safe Rust Services &amp; Drivers (~86% VM-scope)</text>
+  <text x="626" y="436" class="mono-acc">#![deny(unsafe_code)] · VFS, Net, Syscalls, Sched · zero IPC tax</text>
+  <text x="626" y="451" class="body">Single Ring-0 address space — compile-time isolation</text>
+  <rect x="612" y="468" width="468" height="48" class="card-signal" stroke-dasharray="5 3"/>
+  <text x="626" y="489" class="ct-sm">Compact OSTD unsafe Framework (~14% VM-scope)</text>
+  <text x="626" y="505" class="mono-sig">MMU · Traps · DMA · VMX/TEE · Soundness-audited TCB</text>
+  <rect x="24" y="544" width="1072" height="28" class="card-planned"/>
+  <text x="560" y="562" text-anchor="middle" class="mono-ink">Additive Adoption: 2.1a Tier 2 MicroVM guest (ocad-guest on H1 KVM)  -&gt;  2.1b Lab/WASI host  -&gt;  2.2 PoC-1 parity  -&gt;  2.3 Hybrid H1 + H2 fleet</text>
+  <rect x="1.5" y="585" width="1117" height="33.5" class="ftr-bg"/>
+  <line x1="1.5" y1="585" x2="1118.5" y2="585" class="rule"/>
+  <rect x="22" y="596" width="14" height="10" class="card-accent"/>
+  <rect x="22" y="596" width="3" height="10" class="stripe-accent"/>
+  <text x="43" y="605" class="body">Shipped v0.2.0 · verified</text>
+  <rect x="192" y="596" width="14" height="10" class="card-signal"/>
+  <rect x="192" y="596" width="3" height="10" class="stripe-signal"/>
+  <text x="213" y="605" class="body">PID 1 / security boundary / gate</text>
+  <rect x="408" y="596" width="14" height="10" class="card-planned"/>
+  <text x="429" y="605" class="body">Planned (Phases 2–4)</text>
+  <rect x="556" y="595" width="18" height="12" class="chip-accent"/>
+  <text x="565" y="604" text-anchor="middle" class="pill-txt">01</text>
+  <text x="581" y="605" class="body">Step sequence</text>
+  <text x="1096" y="605" text-anchor="end" class="mono">H1 stays permanent production OS · H2 promoted only via Go/No-Go gates</text>
 </svg>

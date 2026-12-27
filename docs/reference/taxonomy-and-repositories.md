@@ -11,7 +11,7 @@
 | **`quatiara`** | `quatiara` (`#![forbid(unsafe_code)]`), `proto/`, `wit/`, `policy/cedar/`, `fuzz/` | Contract standard library, SPIFFE parser, Cedar PEP, ADRs, Threat Model | **Phase 0 Complete** |
 | **`ibitus-os`** | `tecus`, `ibitus-cotis-rt`, `ipisd`, `pisasud`, `arond`, `pisand`, `ocad` (+ `ibitus-cotis-probe`), `maiand`, `oquenad`, `ibctl`, `ebpf/raicus` (isolated), `fuzz/`, `site/`, `docs/` | Host control/data plane (10 workspace crates) sharing one `Cargo.lock`; consumes `quatiara` | **Dogfood MVP Verified** (`ipisd` + `ibitus-cotis-rt` + all 6 System Cotes + `tecus` + `ibctl`); VMM/WASI/eBPF Phases 2–3 |
 | **`monangar`** | `kernel/`, `image/`, `toolchain/`, `scripts/`, `benchmarks/` | Reproducible Linux 6.12 KSPP kernel, EROFS + `dm-verity` + signed UKI A/B + `ext4`/LUKS2 pipeline & QEMU harness | **PoC-1 (`5.723 s` / `1.28 MiB`) & Dogfood E2E (`5.475 s` / `1.39 MiB`) Verified** |
-| **`boasaba`** | `boasaba` (`#![forbid(unsafe_code)]`), `fuzz/` | Optional external orchestrator bridge (CRI/Nomad) importing **only** `quatiara` | **Tier Mapper, Fuzz & Live mTLS `BoasabaClient` Verified** (`92.77%` cov, `0` missed) |
+| **`boasaba`** | `boasaba` (`#![forbid(unsafe_code)]`), `fuzz/` | Optional external orchestrator bridge (CRI/Nomad) with zero `ibitus-os` dependencies | **Tier Mapper, Fuzz & Live mTLS `BoasabaClient` Verified** (`93.43%` cov, `181/221` mutants) |
 
 ## Component Taxonomy (Old Tupi Roots)
 
@@ -29,10 +29,10 @@ Every first-party IbitusOS component carries a cohesive Latinized Old Tupi name 
 | **ibctl** | *(IbitusOS)* | Remote CLI | PQ-mTLS operator CLI across all 7 service groups replacing SSH and shells | **Implemented & Verified** |
 | **monangar** | *monhangara* | Maker, builder | Reproducible kernel + UKI + EROFS + `dm-verity` + `ext4` image pipeline | **Implemented & Verified** |
 | **boasaba** | *boasaba* | Bridge | Fail-closed CRI/Nomad orchestrator adapter + mTLS `BoasabaClient` on `quatiara` | **Implemented & Verified** |
-| **pisasud** | *pysasu* | New | Durable A/B slot state machine, `tecus` WAL sagas, `statvfs` storage volumes & image index | **Dogfood MVP Verified**; TUF download + UEFI 3-fail fallback Phase 1–2 |
-| **arond** | *arõ* | Watch, guard | Pure-Rust `/dev/tpmrm0` CRB client + SRK sealing, fail-closed `adjtimex(2)` clock gate, `tpm2-srk-aead` ES256 Factotum JWT signer (+ optional JWKS) | **Dogfood MVP Verified**; dual-SPIRE HA server cluster & `SO_PEERCRED` Phase 2 |
-| **ocad** | *oka* | House | Workload Cotis lifecycle, 2-stage Tier 1 trampoline (6 NS, `pivot_root`, 40-syscall seccomp-BPF, `ibitus-cotis-probe`) & Debug TTL | **Dogfood MVP Verified** (Tier 1); Firecracker/Cloud Hypervisor/WASI 0.3 Phase 3 |
-| **pisand** | *pysã* | Net | Pure-Rust `NETLINK_ROUTE` client, sysfs/`/proc/net/dev` telemetry & WireGuard peer persistence | **Dogfood MVP Verified**; live WireGuard netlink + `raicus` loader Phase 2 |
-| **maiand** | *maîána* | Watcher, guard | `/proc`/cgroup/`/dev/kmsg` telemetry, LSM JSONL stream & redacted `ustar` support bundles | **Dogfood MVP Verified**; live `raicus` KRSI/USDT probes Phase 3 |
+| **pisasud** | *pysasu* | New | Streaming HTTP OTA, Cosign keyless pull, detached-verity `sysext`, 3-fail UEFI A/B rollback, `tecus` migrations, LUKS2 escrow & volumes | **Shipped (`v0.2.0`)**; full remote TUF repo Phase 2 |
+| **arond** | *arõ* | Watch, guard | `/dev/tpmrm0` CRB, encrypted HMAC `TPM2_Unseal`, `GetAttestationQuote`, `ntpd-rs` NTS clock gate, ES256 Factotum & auto SVID rotation | **Shipped (`v0.2.0`)**; dual-SPIRE HA server cluster Phase 2 |
+| **ocad** | *oka* | House | `CotisSpec` policy, Ed25519 trust attestation, 2-stage Tier 1 trampoline (6 NS, `pivot_root`, 51-syscall seccomp-BPF) & interactive Debug PTY | **Shipped (`v0.2.0`)** (Tier 1); Firecracker/CH/WASI 0.3 Phase 3 |
+| **pisand** | *pysã* | Net | `NETLINK_ROUTE`, live WireGuard Generic Netlink, DHCPv4 / RFC 4861 SLAAC / DNS & sysfs telemetry | **Shipped (`v0.2.0`)**; `raicus` eBPF loader Phase 2 |
+| **maiand** | *maîána* | Watcher, guard | `/proc`/cgroup/`/dev/kmsg`/`pstore`/NVMe/EDAC/thermal telemetry, `WatchEvents`, OpenMetrics/OTLP & redacted `ustar` bundles | **Shipped (`v0.2.0`)**; live `raicus` KRSI/USDT probes Phase 3 |
 | **asoium** | *aso'í* | Cover | Transparent per-node L4 mTLS proxy | Planned (Phase 2) |
 | **raicus** | *raíka* | Nerve, vein | Nightly Rust `aya` eBPF suite (`sockmap`, `sk_msg`, `connect*`, LSM) | Skeleton (`ebpf/raicus/README.md`) |

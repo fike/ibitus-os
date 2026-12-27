@@ -8,6 +8,7 @@ Rather than layering hardening scripts onto a general-purpose POSIX Linux distri
 
 | Reference System | Key Strength Adopted | Real Limitation / Failure Explicitly Avoided |
 | :--- | :--- | :--- |
+| **Hardened Debian / Ubuntu** *(Baseline)* | Broad hardware/driver compatibility & familiar tooling | Mutable packages, interactive SSH/`sudo` attack surface, configuration drift, large `systemd` PID 1. |
 | **Aurae** | Rust control plane, `.proto` contracts, SPIFFE mTLS over UDS, *Principle of Least Awareness*, Cotes | Embedding Deno JavaScript runtime directly on the host raises attack surface; keep interpreters off host. |
 | **Plan 9** | Private per-process namespaces (`rfork`, `bind`), `factotum(4)` key separation, no distributed `root` | Synchronous lockstep `9P2000.L` (217.4 s vs 4.83 s `virtio-fs` in 1,500-file SQLite/WAL benchmarks) and untyped `/dev/ctl` files. |
 | **Talos Linux** | Deterministic UKI + A/B boot, zero-SSH API diagnostics (`talosctl`) | Kubernetes coupling; reconciliation memory/goroutine leaks inside PID 1 (`machined` `#12822`). |

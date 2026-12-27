@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" role="img" aria-labelledby="cotes-ipc-title cotes-ipc-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="1120" height="620" role="img" aria-labelledby="cotes-ipc-title cotes-ipc-desc">
   <!-- SPDX-License-Identifier: Apache-2.0 -->
-  <title id="cotes-ipc-title">System Cotes Runtime Topology, Cgroup v2 Hierarchy and SO_PEERCRED UDS Mesh</title>
-  <desc id="cotes-ipc-desc">Runtime view of IbitusOS v0.2.0 showing the cgroup v2 hierarchy (init.scope for ipisd PID 1, /system for the six compartmentalized System Cotes, and /workloads for ocad-managed Tier 1 Cotes) alongside the hardened ibitus-cotis-rt Unix Domain Socket mesh enforcing SO_PEERCRED UID and cgroup v2 PeerAuthPolicy between oquenad and arond, pisasud, pisand, ocad, and maiand, plus controlled reboot signaling via /run/ibitus/power.request.</desc>
+  <title id="cotes-ipc-title">Runtime Isolation Tree (Cgroup v2) &amp; Hardened Local IPC Mesh</title>
+  <desc id="cotes-ipc-desc">Left: cgroup v2 hierarchy separating ipisd PID 1 (init.scope), six System Cotes (/system/&lt;name&gt;), and ocad-managed workloads (/workloads/&lt;cotis-id&gt;). Right: ibitus-cotis-rt SO_PEERCRED UDS mesh connecting oquenad to arond, pisasud, pisand, ocad, and maiand with accurate v0.2.0 capabilities and controlled power requests via oquenad or pisasud (--pisasud-uid).</desc>
   <style>
     :root {
       --bg: #f4f3ef;
@@ -10,11 +10,15 @@
       --ink: #14181f;
       --ink-muted: #3f4956;
       --rule: #c8c6bd;
+      --control: #646f7e;
       --rule-strong: #18202c;
       --accent: #0d5c75;
       --accent-tint: #dff1f7;
       --signal: #a63a14;
       --signal-tint: #f8e5dc;
+      --badge-ink: #ffffff;
+      --track: #dfddd5;
+      --grid: #dcd9cf;
     }
     @media (prefers-color-scheme: dark) {
       :root {
@@ -24,173 +28,253 @@
         --ink: #edf0f5;
         --ink-muted: #9aa7b8;
         --rule: #273142;
+        --control: #63738a;
         --rule-strong: #ced6e2;
         --accent: #48c6e8;
         --accent-tint: #0e2a36;
         --signal: #f59669;
         --signal-tint: #2e1912;
+        --badge-ink: #06161d;
+        --track: #202837;
+        --grid: #1d2534;
       }
     }
     .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
-    .band { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
-    .box { fill: var(--bg); stroke: var(--rule-strong); stroke-width: 1.25; }
-    .box-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.5; }
-    .box-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.5; }
-    .h1 { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 16px; font-weight: 700; fill: var(--ink); }
-    .h2 { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
-    .h2-sig { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
-    .label { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 600; fill: var(--ink); }
-    .sub { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 11px; fill: var(--ink-muted); }
-    .mono-sub { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; fill: var(--ink-muted); }
-    .wire { stroke: var(--rule-strong); stroke-width: 1.4; fill: none; }
-    .wire-accent { stroke: var(--accent); stroke-width: 1.6; fill: none; }
-    .wire-signal { stroke: var(--signal); stroke-width: 1.5; fill: none; }
+    .hdr-bg { fill: var(--surface-alt); }
+    .ftr-bg { fill: var(--surface-alt); }
+    .band { fill: var(--bg); stroke: var(--rule); stroke-width: 1; }
+    .band-grid { fill: url(#bp-grid); }
+    .band-planned { fill: var(--bg); stroke: var(--control); stroke-width: 1.1; stroke-dasharray: 5 3; }
+    .card { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .card-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.4; }
+    .card-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.4; }
+    .card-planned { fill: var(--surface); stroke: var(--control); stroke-width: 1.25; stroke-dasharray: 5 3; }
+    .card-sub { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .stripe-accent { fill: var(--accent); }
+    .stripe-signal { fill: var(--signal); }
+    .stripe-muted { fill: var(--control); }
+    .chip-accent { fill: var(--accent); }
+    .chip-signal { fill: var(--signal); }
+    .chip-muted { fill: var(--surface-alt); stroke: var(--control); stroke-width: 1; }
+    .pill-bg-accent { fill: var(--accent); }
+    .pill-bg-signal { fill: var(--signal); }
+    .pill-bg-wash { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1; }
+    .pill-bg-sigwash { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1; }
+    .pill-bg-plan { fill: var(--surface); stroke: var(--control); stroke-width: 1; stroke-dasharray: 3 2; }
+    .pill-wire { fill: var(--surface); stroke: var(--rule); stroke-width: 1; }
+    .title { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 16.5px; font-weight: 700; fill: var(--ink); letter-spacing: -0.015em; }
+    .subtitle { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11px; font-weight: 400; fill: var(--ink-muted); }
+    .sec { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .sec-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .sec-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--ink-muted); }
+    .ct { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 12.5px; font-weight: 700; fill: var(--ink); }
+    .ct-sm { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11.5px; font-weight: 700; fill: var(--ink); }
+    .role { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--accent); }
+    .role-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--signal); }
+    .role-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--ink-muted); }
+    .body { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 10px; fill: var(--ink-muted); }
+    .body-ink { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 10px; font-weight: 600; fill: var(--ink); }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; fill: var(--ink-muted); font-variant-numeric: tabular-nums; }
+    .mono-ink { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--ink); font-variant-numeric: tabular-nums; }
+    .mono-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--accent); font-variant-numeric: tabular-nums; }
+    .mono-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--signal); font-variant-numeric: tabular-nums; }
+    .metric-big { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; font-weight: 700; fill: var(--ink); font-variant-numeric: tabular-nums; }
+    .pill-txt { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--badge-ink); }
+    .pill-txt-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--accent); }
+    .pill-txt-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--signal); }
+    .pill-txt-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--ink-muted); }
+    .rule { stroke: var(--rule); stroke-width: 1; }
+    .rule-strong { stroke: var(--rule-strong); stroke-width: 1.25; }
+    .w-acc { stroke: var(--accent); stroke-width: 1.5; fill: none; }
+    .w-sig { stroke: var(--signal); stroke-width: 1.5; fill: none; }
+    .w-ink { stroke: var(--rule-strong); stroke-width: 1.35; fill: none; }
+    .w-mut { stroke: var(--control); stroke-width: 1.3; fill: none; stroke-dasharray: 4 3; }
+    .w-sig-d { stroke: var(--signal); stroke-width: 1.4; fill: none; stroke-dasharray: 4 3; }
+    .track { fill: var(--track); }
+    .bar-acc { fill: var(--accent); }
+    .bar-sig { fill: var(--signal); }
+    .gate { stroke: var(--signal); stroke-width: 1.8; stroke-dasharray: 4 3; }
+    .ic { fill: none; stroke: var(--accent); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
+    .ic-sig { fill: none; stroke: var(--signal); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
+    .ic-mut { fill: none; stroke: var(--control); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
   </style>
-
-  <rect x="1" y="1" width="1118" height="558" class="canvas"/>
-
-  <!-- Header -->
-  <rect x="1" y="1" width="1118" height="44" class="band"/>
-  <text x="24" y="28" class="h1">System Cotes Runtime Topology, Cgroup v2 Hierarchy &amp; SO_PEERCRED UDS Mesh</text>
-  <text x="1096" y="28" text-anchor="end" class="h2">10 WORKSPACE CRATES · UDS + CGROUP V2</text>
-
-  <!-- Left Column: Cgroup v2 Hierarchy -->
-  <rect x="24" y="62" width="320" height="480" class="band"/>
-  <text x="38" y="83" class="h2">CGROUP V2 TREE · /sys/fs/cgroup</text>
-
-  <!-- init.scope -->
-  <rect x="38" y="96" width="292" height="148" class="box-signal"/>
-  <text x="50" y="117" class="h2-sig">init.scope · PID 1</text>
-  <text x="50" y="136" class="label">ipisd (1.39 MiB RSS)</text>
-  <text x="50" y="152" class="mono-sub">#![deny(unsafe_code)] · rustix</text>
-  <line x1="50" y1="163" x2="318" y2="163" stroke="var(--rule)" stroke-width="1"/>
-  <text x="50" y="180" class="sub">• Exempts Kthread: 1 from migration</text>
-  <text x="50" y="197" class="sub">• Delegates +cpu +memory +io +pids</text>
-  <text x="50" y="214" class="sub">• Spawns via --cotis-exec (UID/caps)</text>
-  <text x="50" y="231" class="sub">• Polls /run/ibitus/power.request</text>
-
-  <!-- Vertical connector init.scope -> /system/<name> -->
-  <line x1="184" y1="244" x2="184" y2="262" class="wire"/>
-  <polygon points="184,262 179,254 189,254" fill="var(--rule-strong)"/>
-
-  <!-- /system/<name> -->
-  <rect x="38" y="262" width="292" height="156" class="box-accent"/>
-  <text x="50" y="283" class="label">/system/&lt;name&gt; (6 System Cotes)</text>
-  <text x="50" y="300" class="sub">memory.max &amp; pids.max per manifest:</text>
-  <line x1="50" y1="310" x2="318" y2="310" stroke="var(--rule)" stroke-width="1"/>
-  <text x="50" y="327" class="mono-sub">• /system/oquenad · API gateway</text>
-  <text x="50" y="344" class="mono-sub">• /system/arond · TPM 2.0 &amp; JWT</text>
-  <text x="50" y="361" class="mono-sub">• /system/pisasud · A/B &amp; storage</text>
-  <text x="50" y="378" class="mono-sub">• /system/pisand · NETLINK_ROUTE</text>
-  <text x="50" y="395" class="mono-sub">• /system/ocad · Tier 1 runtime</text>
-  <text x="50" y="411" class="mono-sub">• /system/maiand · /proc &amp; ustar</text>
-
-  <line x1="184" y1="418" x2="184" y2="438" class="wire"/>
-  <polygon points="184,438 179,430 189,430" fill="var(--rule-strong)"/>
-
-  <!-- /workloads/<cotis-id> -->
-  <rect x="38" y="438" width="292" height="90" class="box"/>
-  <text x="50" y="459" class="label">/workloads/&lt;cotis-id&gt;</text>
-  <text x="50" y="477" class="sub">Created &amp; reaped by ocad (Tier 1)</text>
-  <text x="50" y="494" class="sub">Fail-closed cgroup.procs join pre-exec</text>
-  <text x="50" y="511" class="sub">Debug Cotes auto-reap (&lt;= 900 s)</text>
-
-  <!-- Right Area: Runtime IPC & Confined Domains -->
-  <rect x="360" y="62" width="736" height="480" class="band"/>
-  <text x="374" y="83" class="h2">RUNTIME IPC &amp; CONFINED DEVICE / STATE DOMAINS</text>
-
-  <!-- Top Clients -> oquenad -->
-  <rect x="374" y="96" width="198" height="68" class="box"/>
-  <text x="386" y="117" class="label">ibctl / boasaba</text>
-  <text x="386" y="135" class="sub">Client X.509-SVID SAN</text>
-  <text x="386" y="151" class="mono-sub">https://:7443 | unix://</text>
-
-  <path d="M572 130h58" class="wire-accent"/>
-  <polygon points="630,130 622,125 622,135" fill="var(--accent)"/>
-  <text x="601" y="121" text-anchor="middle" class="mono-sub">PQ-mTLS</text>
-
-  <rect x="630" y="96" width="452" height="68" class="box-accent"/>
-  <text x="642" y="117" class="label">oquenad (/run/ibitus/oquenad.sock · TCP :7443)</text>
-  <text x="642" y="135" class="sub">PQ-TLS 1.3 (--require-pq ML-KEM) · SIGHUP hot cert reload</text>
-  <text x="642" y="151" class="sub">Single SPIFFE SAN · Cedar PEP · tecus WAL · 7 quatiara.v0 services</text>
-
-  <!-- Down arrow oquenad -> ibitus-cotis-rt -->
-  <path d="M856 164v20" class="wire-accent"/>
-  <polygon points="856,184 851,176 861,176" fill="var(--accent)"/>
-
-  <!-- Middleware bar: ibitus-cotis-rt -->
-  <rect x="374" y="184" width="708" height="48" class="box-signal"/>
-  <text x="728" y="204" text-anchor="middle" class="label">ibitus-cotis-rt · Hardened UDS &amp; Audit Layer (#![forbid(unsafe_code)])</text>
-  <text x="728" y="221" text-anchor="middle" class="sub">0600/0660 sockets (0700/0750 dir) · symlink refusal · SO_PEERCRED UID + cgroup v2 PeerAuthPolicy · SIGTERM/SIGINT</text>
-
-  <!-- Drop wires to Row 1 -->
-  <path d="M487 232v22" class="wire-accent"/>
-  <polygon points="487,254 482,246 492,246" fill="var(--accent)"/>
-  <path d="M728 232v22" class="wire-accent"/>
-  <polygon points="728,254 723,246 733,246" fill="var(--accent)"/>
-  <path d="M969 232v22" class="wire-accent"/>
-  <polygon points="969,254 964,246 974,246" fill="var(--accent)"/>
-
-  <!-- Row 1: arond, pisasud, pisand -->
-  <rect x="374" y="254" width="226" height="114" class="box"/>
-  <text x="386" y="274" class="label">arond</text>
-  <text x="386" y="290" class="mono-sub">/run/ibitus/arond.sock</text>
-  <line x1="386" y1="299" x2="588" y2="299" stroke="var(--rule)" stroke-width="1"/>
-  <text x="386" y="315" class="sub">• /dev/tpmrm0 CRB + SRK</text>
-  <text x="386" y="331" class="sub">• AES-256-GCM key sealing</text>
-  <text x="386" y="347" class="sub">• adjtimex(2) clock gate</text>
-  <text x="386" y="361" class="sub">• ES256 JWT (+ JWKS opt.)</text>
-
-  <rect x="615" y="254" width="226" height="114" class="box"/>
-  <text x="627" y="274" class="label">pisasud</text>
-  <text x="627" y="290" class="mono-sub">/run/ibitus/pisasud.sock</text>
-  <line x1="627" y1="299" x2="829" y2="299" stroke="var(--rule)" stroke-width="1"/>
-  <text x="627" y="315" class="sub">• pisasu/slots.json atomic</text>
-  <text x="627" y="331" class="sub">• tecus/pisasud.jsonl WAL</text>
-  <text x="627" y="347" class="sub">• statvfs &amp; state volumes</text>
-  <text x="627" y="361" class="sub">• Image digest registry</text>
-
-  <rect x="856" y="254" width="226" height="114" class="box"/>
-  <text x="868" y="274" class="label">pisand</text>
-  <text x="868" y="290" class="mono-sub">/run/ibitus/pisand.sock</text>
-  <line x1="868" y1="299" x2="1070" y2="299" stroke="var(--rule)" stroke-width="1"/>
-  <text x="868" y="315" class="sub">• NETLINK_ROUTE (rustix)</text>
-  <text x="868" y="331" class="sub">• /sys/class/net control</text>
-  <text x="868" y="347" class="sub">• /proc/net/dev telemetry</text>
-  <text x="868" y="361" class="sub">• WireGuard peer store</text>
-
-  <!-- Vertical connectors routed through Row 1 gutters (x=607.5, x=848.5) -> Row 2 -->
-  <path d="M607.5 232v150" class="wire-accent"/>
-  <polygon points="607.5,382 602.5,374 612.5,374" fill="var(--accent)"/>
-  <path d="M848.5 232v150" class="wire-accent"/>
-  <polygon points="848.5,382 843.5,374 853.5,374" fill="var(--accent)"/>
-
-  <!-- Row 2: ocad, maiand -->
-  <rect x="374" y="382" width="346" height="98" class="box"/>
-  <text x="386" y="402" class="label">ocad (+ ibitus-cotis-probe)</text>
-  <text x="386" y="418" class="mono-sub">/run/ibitus/ocad.sock</text>
-  <line x1="386" y1="427" x2="708" y2="427" stroke="var(--rule)" stroke-width="1"/>
-  <text x="386" y="443" class="sub">• policy.rs gate + tecus/ocad.jsonl WAL</text>
-  <text x="386" y="459" class="sub">• 2-stage Tier 1 trampoline (6 NS + seccomp-BPF)</text>
-  <text x="386" y="473" class="sub">• /sys/fs/cgroup/workloads/* · Debug TTL &lt;= 900 s</text>
-
-  <rect x="736" y="382" width="346" height="98" class="box"/>
-  <text x="748" y="402" class="label">maiand (InspectService)</text>
-  <text x="748" y="418" class="mono-sub">/run/ibitus/maiand.sock</text>
-  <line x1="748" y1="427" x2="1070" y2="427" stroke="var(--rule)" stroke-width="1"/>
-  <text x="748" y="443" class="sub">• /proc, cgroup v2 &amp; /dev/kmsg streams</text>
-  <text x="748" y="459" class="sub">• Reads /run/ibitus/audit-events.jsonl (flock 4 MiB)</text>
-  <text x="748" y="473" class="sub">• Emits redacted POSIX ustar .tar support bundles</text>
-
-  <!-- Audit log horizontal indicator between ocad and maiand -->
-  <path d="M720 455h16" class="wire-signal"/>
-  <polygon points="736,455 729,451 729,459" fill="var(--signal)"/>
-
-  <!-- Bottom Controlled Poweroff / Reboot bar -->
-  <rect x="374" y="494" width="708" height="34" class="box-signal"/>
-  <text x="728" y="515" text-anchor="middle" class="mono-sub">Controlled Power: oquenad (NodeAdmin) -&gt; /run/ibitus/power.request -&gt; ipisd SIGTERM all Cotes -&gt; umount -&gt; reboot(2)</text>
-
-  <!-- Wire from power bar back through gutter (x=352) to ipisd init.scope -->
-  <path d="M374 511H352V216H330" class="wire-signal"/>
-  <polygon points="330,216 338,211 338,221" fill="var(--signal)"/>
+  <defs>
+    <pattern id="bp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.7" fill="var(--grid)"/>
+    </pattern>
+    <marker id="arr-acc" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="arr-sig" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--signal)"/>
+    </marker>
+    <marker id="arr-ink" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--rule-strong)"/>
+    </marker>
+    <marker id="arr-mut" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--control)"/>
+    </marker>
+  </defs>
+  <rect x="0.75" y="0.75" width="1118.5" height="618.5" class="canvas"/>
+  <rect x="1.5" y="1.5" width="1117" height="55" class="hdr-bg"/>
+  <rect x="1.5" y="1.5" width="4" height="55" class="stripe-accent"/>
+  <line x1="1.5" y1="56.5" x2="1118.5" y2="56.5" class="rule"/>
+  <text x="22" y="26" class="title">Runtime Isolation Tree (Cgroup v2) &amp; Hardened Local IPC Mesh</text>
+  <text x="22" y="44" class="subtitle">How ipisd confines every OS daemon in its own cgroup v2 leaf and ibitus-cotis-rt authenticates every local socket</text>
+  <rect x="980.0" y="19" width="116.0" height="20" class="pill-bg-accent"/>
+  <text x="1038.0" y="32" text-anchor="middle" class="pill-txt">v0.2.0 VERIFIED</text>
+  <rect x="24" y="72" width="306" height="498" class="band"/>
+  <rect x="25" y="73" width="304" height="496" class="band-grid"/>
+  <text x="38" y="90" class="sec">CGROUP V2 TREE · /sys/fs/cgroup</text>
+  <rect x="40" y="102" width="274" height="154" class="card"/>
+  <rect x="40" y="102" width="3" height="154" class="stripe-signal"/>
+  <g transform="translate(52,111)" class="ic-sig"><rect x="3.5" y="3.5" width="7" height="7"/><path d="M5.5 1v2.5M8.5 1v2.5M5.5 10.5V13M8.5 10.5V13M1 5.5h2.5M1 8.5h2.5M10.5 5.5H13M10.5 8.5H13"/></g>
+  <rect x="263.0" y="111.0" width="42.0" height="15" class="pill-bg-sigwash"/>
+  <text x="284.0" y="121.6" text-anchor="middle" class="pill-txt-sig">PID 1</text>
+  <text x="72" y="124" class="ct-sm">init.scope · PID 1</text>
+  <text x="52" y="137.5" class="role-sig">ipisd · Supervisor (1.39 MiB)</text>
+  <line x1="52" y1="143.5" x2="302" y2="143.5" class="rule"/>
+  <text x="52" y="157.0" class="mono-acc">#![deny(unsafe_code)] · rustix</text>
+  <text x="52" y="172.0" class="body">• Exempts Kthread: 1 migration</text>
+  <text x="52" y="187.0" class="body">• Delegates +cpu +memory +io +pids</text>
+  <text x="52" y="202.0" class="body">• Day-0, LUKS2 TPM2, watchdog0</text>
+  <text x="52" y="217.0" class="body">• --cotis-exec (12 caps + drop)</text>
+  <text x="52" y="232.0" class="body">• Polls /run/ibitus/power.request</text>
+  <path d="M177 256 V278" class="w-ink" marker-end="url(#arr-ink)"/>
+  <rect x="40" y="280" width="274" height="148" class="card"/>
+  <rect x="40" y="280" width="3" height="148" class="stripe-accent"/>
+  <g transform="translate(52,289)" class="ic"><path d="M7 1.5L12.5 4.5v5L7 12.5 1.5 9.5v-5L7 1.5z"/><path d="M1.5 4.5L7 7.5l5.5-3M7 7.5v5"/></g>
+  <rect x="258.8" y="289.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="281.9" y="299.6" text-anchor="middle" class="pill-txt-acc">v0.2.0</text>
+  <text x="72" y="302" class="ct-sm">/system/&lt;name&gt;</text>
+  <text x="52" y="315.5" class="role">6 Isolated System Cotes</text>
+  <line x1="52" y1="321.5" x2="302" y2="321.5" class="rule"/>
+  <text x="52" y="335.0" class="mono">memory.max + pids.max enforced</text>
+  <text x="52" y="349.5" class="body">• oquenad (API gateway &amp; PEP)</text>
+  <text x="52" y="364.0" class="body">• arond (TPM &amp; identity)</text>
+  <text x="52" y="378.5" class="body">• pisasud (updates &amp; storage)</text>
+  <text x="52" y="393.0" class="body">• pisand (network &amp; WireGuard)</text>
+  <text x="52" y="407.5" class="body">• ocad (runtime) · maiand (obs)</text>
+  <path d="M177 428 V450" class="w-ink" marker-end="url(#arr-ink)"/>
+  <rect x="40" y="452" width="274" height="102" class="card"/>
+  <rect x="40" y="452" width="3" height="102" class="stripe-accent"/>
+  <g transform="translate(52,461)" class="ic"><rect x="2.6" y="6.4" width="8.8" height="6.2"/><path d="M4.5 6.4V4.5a2.5 2.5 0 0 1 5 0v1.9"/></g>
+  <rect x="258.8" y="461.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="281.9" y="471.6" text-anchor="middle" class="pill-txt-acc">TIER 1</text>
+  <text x="72" y="474" class="ct-sm">/workloads/&lt;cotis-id&gt;</text>
+  <text x="52" y="487.5" class="role">ocad-managed Compartments</text>
+  <line x1="52" y1="493.5" x2="302" y2="493.5" class="rule"/>
+  <text x="52" y="507.0" class="body">• Tier 1 OCI (non-zero UID, 51 BPF)</text>
+  <text x="52" y="522.0" class="body">• Debug Cotis (TTL 1..=900 s)</text>
+  <text x="52" y="537.0" class="mono">• Tier 2–3 VMM/WASI (Ph. 3)</text>
+  <path d="M370 538 H342 V179 H316" class="w-sig" marker-end="url(#arr-sig)"/>
+  <rect x="354" y="72" width="742" height="498" class="band"/>
+  <rect x="355" y="73" width="740" height="496" class="band-grid"/>
+  <text x="368" y="90" class="sec">LOCAL UDS IPC MESH &amp; CONFINED SYSTEM DOMAINS</text>
+  <rect x="370" y="102" width="166" height="72" class="card"/>
+  <rect x="370" y="102" width="3" height="72" class="stripe-accent"/>
+  <g transform="translate(382,111)" class="ic"><rect x="1.5" y="2.2" width="11" height="9.6"/><path d="M3.8 5.2L6.2 7 3.8 8.8M7.2 8.8h3"/></g>
+  <text x="402" y="124" class="ct-sm">ibctl / boasaba</text>
+  <text x="382" y="137.5" class="role">Remote Operator / CRI</text>
+  <line x1="382" y1="143.5" x2="524" y2="143.5" class="rule"/>
+  <text x="382" y="157.0" class="mono-acc">PQ-TLS 1.3 mTLS</text>
+  <path d="M536 138 H566" class="w-acc" marker-end="url(#arr-acc)"/>
+  <rect x="568" y="102" width="512" height="72" class="card-accent"/>
+  <rect x="568" y="102" width="3" height="72" class="stripe-accent"/>
+  <g transform="translate(580,111)" class="ic"><rect x="2.6" y="6.4" width="8.8" height="6.2"/><path d="M4.5 6.4V4.5a2.5 2.5 0 0 1 5 0v1.9"/></g>
+  <rect x="1024.8" y="111.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="1047.9" y="121.6" text-anchor="middle" class="pill-txt-acc">v0.2.0</text>
+  <text x="600" y="124" class="ct-sm">oquenad · API Gateway &amp; Cedar PEP</text>
+  <text x="580" y="137.5" class="role">Port :7443 / oquenad.sock</text>
+  <line x1="580" y1="143.5" x2="1068" y2="143.5" class="rule"/>
+  <text x="580" y="157.0" class="body">NodeConfig · SignedPolicyBundle · M-of-N break-glass · ResetNode · tecus WAL</text>
+  <path d="M824 174 V190" class="w-sig" marker-end="url(#arr-sig)"/>
+  <rect x="370" y="192" width="710" height="28" class="card-signal"/>
+  <rect x="370" y="192" width="3" height="28" class="stripe-signal"/>
+  <text x="725" y="210" text-anchor="middle" class="mono-sig">ibitus-cotis-rt · 0600/0660 UDS (no symlink) · SO_PEERCRED UID + cgroup v2 PeerAuthPolicy</text>
+  <rect x="370" y="244" width="226" height="114" class="card"/>
+  <rect x="370" y="244" width="3" height="114" class="stripe-accent"/>
+  <g transform="translate(382,253)" class="ic"><rect x="2.6" y="6.4" width="8.8" height="6.2"/><path d="M4.5 6.4V4.5a2.5 2.5 0 0 1 5 0v1.9"/></g>
+  <rect x="540.8" y="253.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="563.9" y="263.6" text-anchor="middle" class="pill-txt-acc">v0.2.0</text>
+  <text x="402" y="266" class="ct-sm">arond</text>
+  <text x="382" y="279.5" class="role">Identity &amp; TPM Custody</text>
+  <line x1="382" y1="285.5" x2="584" y2="285.5" class="rule"/>
+  <text x="382" y="299.0" class="mono">arond.sock</text>
+  <text x="382" y="313.0" class="body">/dev/tpmrm0 HMAC unseal</text>
+  <text x="382" y="327.0" class="body">GetAttestationQuote (AK)</text>
+  <text x="382" y="341.0" class="body">ntpd-rs NTS + auto SVID</text>
+  <rect x="612" y="244" width="226" height="114" class="card"/>
+  <rect x="612" y="244" width="3" height="114" class="stripe-accent"/>
+  <g transform="translate(624,253)" class="ic"><rect x="1.5" y="2.5" width="11" height="9"/><line x1="1.5" y1="8.2" x2="12.5" y2="8.2"/><circle cx="10" cy="10" r="0.6" fill="currentColor"/></g>
+  <rect x="782.8" y="253.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="805.9" y="263.6" text-anchor="middle" class="pill-txt-acc">v0.2.0</text>
+  <text x="644" y="266" class="ct-sm">pisasud</text>
+  <text x="624" y="279.5" class="role">Updates &amp; Storage</text>
+  <line x1="624" y1="285.5" x2="826" y2="285.5" class="rule"/>
+  <text x="624" y="299.0" class="mono">pisasud.sock</text>
+  <text x="624" y="313.0" class="body">Streaming OTA + Cosign</text>
+  <text x="624" y="327.0" class="body">Detached-verity sysext</text>
+  <text x="624" y="341.0" class="body">3-fail A/B + LUKS2 escrow</text>
+  <rect x="854" y="244" width="226" height="114" class="card"/>
+  <rect x="854" y="244" width="3" height="114" class="stripe-accent"/>
+  <g transform="translate(866,253)" class="ic"><circle cx="7" cy="2.6" r="1.4"/><circle cx="2.6" cy="11.2" r="1.4"/><circle cx="11.4" cy="11.2" r="1.4"/><path d="M7 4v3.2M7 7.2L3.5 10M7 7.2L10.5 10"/></g>
+  <rect x="1024.8" y="253.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="1047.9" y="263.6" text-anchor="middle" class="pill-txt-acc">v0.2.0</text>
+  <text x="886" y="266" class="ct-sm">pisand</text>
+  <text x="866" y="279.5" class="role">Network &amp; WireGuard</text>
+  <line x1="866" y1="285.5" x2="1068" y2="285.5" class="rule"/>
+  <text x="866" y="299.0" class="mono">pisand.sock</text>
+  <text x="866" y="313.0" class="body">NETLINK_ROUTE + sysfs</text>
+  <text x="866" y="327.0" class="body">Live WireGuard netlink</text>
+  <text x="866" y="341.0" class="body">DHCPv4 / SLAAC / DNS</text>
+  <path d="M483 220 V242" class="w-acc" marker-end="url(#arr-acc)"/>
+  <path d="M725 220 V242" class="w-acc" marker-end="url(#arr-acc)"/>
+  <path d="M967 220 V242" class="w-acc" marker-end="url(#arr-acc)"/>
+  <path d="M604 220 V374 H544 V390" class="w-acc" marker-end="url(#arr-acc)"/>
+  <path d="M846 220 V374 H906 V390" class="w-acc" marker-end="url(#arr-acc)"/>
+  <rect x="370" y="392" width="347" height="104" class="card"/>
+  <rect x="370" y="392" width="3" height="104" class="stripe-accent"/>
+  <g transform="translate(382,401)" class="ic"><path d="M7 1.5L12.5 4.5v5L7 12.5 1.5 9.5v-5L7 1.5z"/><path d="M1.5 4.5L7 7.5l5.5-3M7 7.5v5"/></g>
+  <rect x="661.8" y="401.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="684.9" y="411.6" text-anchor="middle" class="pill-txt-acc">v0.2.0</text>
+  <text x="402" y="414" class="ct-sm">ocad</text>
+  <text x="382" y="427.5" class="role">Workload &amp; Debug Runtime</text>
+  <line x1="382" y1="433.5" x2="705" y2="433.5" class="rule"/>
+  <text x="382" y="447.0" class="mono">ocad.sock · tecus WAL + migrations</text>
+  <text x="382" y="460.5" class="body">Tier 1 2-stage trampoline (6 NS, 51-syscall seccomp)</text>
+  <text x="382" y="474.0" class="body">Ed25519 trust attestation + env denylist</text>
+  <text x="382" y="487.5" class="body">Interactive Debug PTY (--rootfs-dir pivot_root)</text>
+  <rect x="733" y="392" width="347" height="104" class="card"/>
+  <rect x="733" y="392" width="3" height="104" class="stripe-accent"/>
+  <g transform="translate(745,401)" class="ic"><path d="M1.2 7S3.7 2.8 7 2.8 12.8 7 12.8 7 10.3 11.2 7 11.2 1.2 7 1.2 7z"/><circle cx="7" cy="7" r="1.8"/></g>
+  <rect x="1024.8" y="401.0" width="46.2" height="15" class="pill-bg-wash"/>
+  <text x="1047.9" y="411.6" text-anchor="middle" class="pill-txt-acc">v0.2.0</text>
+  <text x="765" y="414" class="ct-sm">maiand</text>
+  <text x="745" y="427.5" class="role">Zero-SSH Observability</text>
+  <line x1="745" y1="433.5" x2="1068" y2="433.5" class="rule"/>
+  <text x="745" y="447.0" class="mono">maiand.sock · read-only telemetry</text>
+  <text x="745" y="460.5" class="body">/proc, cgroup v2, /dev/kmsg, pstore, NVMe/EDAC/therm</text>
+  <text x="745" y="474.0" class="body">WatchNodeEvents + OpenMetrics / OTLP export</text>
+  <text x="745" y="487.5" class="body">Redacted POSIX ustar forensic support bundles</text>
+  <path d="M544 496 V508 H906 V498" class="w-sig" marker-end="url(#arr-sig)"/>
+  <rect x="628.4" y="499.5" width="193.2" height="17" class="pill-wire"/>
+  <text x="725.0" y="511.2" text-anchor="middle" class="mono-sig">audit-events.jsonl (4 MiB flock)</text>
+  <rect x="370" y="520" width="710" height="34" class="card-signal"/>
+  <rect x="370" y="520" width="3" height="34" class="stripe-signal"/>
+  <text x="725" y="541" text-anchor="middle" class="mono-sig">Controlled Power: oquenad (NodeAdmin) OR pisasud (--pisasud-uid) -&gt; /run/ibitus/power.request -&gt; SIGTERM -&gt; reboot(2)</text>
+  <rect x="1.5" y="585" width="1117" height="33.5" class="ftr-bg"/>
+  <line x1="1.5" y1="585" x2="1118.5" y2="585" class="rule"/>
+  <rect x="22" y="596" width="14" height="10" class="card-accent"/>
+  <rect x="22" y="596" width="3" height="10" class="stripe-accent"/>
+  <text x="43" y="605" class="body">Shipped v0.2.0 · verified</text>
+  <rect x="192" y="596" width="14" height="10" class="card-signal"/>
+  <rect x="192" y="596" width="3" height="10" class="stripe-signal"/>
+  <text x="213" y="605" class="body">PID 1 / security boundary / gate</text>
+  <rect x="408" y="596" width="14" height="10" class="card-planned"/>
+  <text x="429" y="605" class="body">Planned (Phases 2–4)</text>
+  <rect x="556" y="595" width="18" height="12" class="chip-accent"/>
+  <text x="565" y="604" text-anchor="middle" class="pill-txt">01</text>
+  <text x="581" y="605" class="body">Step sequence</text>
+  <text x="1096" y="605" text-anchor="end" class="mono">All 5 backend sockets reject unauthorized UIDs before HTTP/2 framing</text>
 </svg>

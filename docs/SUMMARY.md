@@ -6,10 +6,12 @@
 
 # Tutorials
 
+- [Start Here: IbitusOS in 5 Minutes](tutorials/ibitusos-in-5-minutes.md)
 - [Quickstart: Boot IbitusOS PoC-1 in QEMU/KVM](tutorials/quickstart-poc1.md)
 
 # How-To Guides
 
+- [Day-2 Node Operations (v0.2.0)](how-to/day2-node-operations.md)
 - [PQ-mTLS & Cedar Default-Deny Authorization](how-to/cedar-spiffe-authorization.md)
 - [Reproducible UKI, EROFS & dm-verity Images](how-to/reproducible-uki-erofs-images.md)
 - [Mutation Testing, Fuzzing & Security Gates](how-to/verification-mutation-and-fuzzing.md)
@@ -36,5 +38,5 @@
 
 # Architecture Decision Records
 
-- [ADR Index (ADR-0001 to ADR-0007)](adr/README.md)
+- [ADR Index (ADR-0001 to ADR-0008)](adr/README.md)
 - [ADR-0007: Static Website, mdBook & Tech Writer](adr/ADR-0007-static-website-mdbook-and-tech-writer.md)

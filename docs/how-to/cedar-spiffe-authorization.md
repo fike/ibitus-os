@@ -2,11 +2,13 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-IbitusOS enforces **zero unauthenticated endpoints**. Every gRPC call to `oquenad` (whether over Unix Domain Socket `--uds` or TCP `--listen`) passes through two sequential gates before reaching any service handler:
+IbitusOS enforces **zero unauthenticated endpoints**. Every gRPC call entering `oquenad` (the API gateway, over Unix Domain Socket `--uds` or TCP `--listen`) passes through three sequential gates before reaching any service handler (`arond` = identity & TPM daemon; `ibitus-cotis-rt` = shared local UDS auth runtime; `quatiara` = API contracts & Cedar policies):
 
 1. **Transport Authentication (`oquenad::tls`):** Mandatory TLS 1.3 backed by `rustls` with the `aws_lc_rs` post-quantum key-exchange provider and strict client certificate verification (`WebPkiClientVerifier`). Passing `--require-pq` restricts key exchange strictly to hybrid ML-KEM groups (`X25519MLKEM768`, `SECP256R1MLKEM768`).
-2. **Authorization (`oquenad::auth` + `quatiara::policy`):** Extracts the peer's single `spiffe://` Uniform Resource Identifier (URI) SAN via `x509-parser`, derives role attributes from the SPIFFE path, and evaluates Cedar default-deny policies (`default-deny.cedar`).
+2. **Authorization (`oquenad::auth` + `quatiara::policy`):** Extracts the peer's single `spiffe://` Uniform Resource Identifier (URI) SAN via `x509-parser`, validates `principal.trust_domain == resource.trust_domain`, derives role attributes from the SPIFFE path, and evaluates Cedar default-deny policies (`default-deny.cedar`) merged unconditionally with `immutable-forbid.cedar` (or hot-swapped via an Ed25519-signed `SignedPolicyBundle`).
 3. **Internal UDS Peer Attestation (`ibitus-cotis-rt`):** After Cedar permits an RPC, `oquenad` forwards it over hardened `0600`/`0660` Unix Domain Sockets (`0700`/`0750` parent dirs, symlink refusal) to backend System Cotes, which verify kernel `SO_PEERCRED` effective UID (and optional `/proc/<pid>/cgroup` substrings) via `PeerAuthPolicy` *before* accepting gRPC frames. Delegated `arond` `MintJwtSvid` calls additionally require matching `--gateway-peer-uid`.
+
+> **Concrete walkthrough:** An operator presenting `spiffe://ibitus.internal/role/operator/alice` calls `ibctl cotis debug --target web-01 --ttl 300`. `oquenad` verifies PQ-TLS 1.3, extracts `roles = ["operator"]` and `trust_domain = "ibitus.internal"`, checks `default-deny.cedar` (`CotisDebug` allowed for `operator`), confirms `immutable-forbid.cedar` does not match (`web-01` is not a System Cotis or host root and `1 <= 300 <= 900`), and dispatches to `ocad` over UDS. If Alice targeted `oquenad` or passed `--ttl 1200`, `immutable-forbid.cedar` overrides `permit` and returns `PermissionDenied`.
 
 ![IbitusOS PQ-mTLS Gateway, Cedar Default-Deny Engine, and arond Factotum Custody](../assets/authz-mtls-cedar-arond.svg)
 
@@ -16,30 +18,24 @@ In `quatiara/src/spiffe.rs`, `SpiffeId::parse` rejects malformed trust domains (
 
 | Client SPIFFE URI Pattern | Extracted Role (`roles`) | Allowed Baseline Actions (`default-deny.cedar`) |
 | :--- | :--- | :--- |
-| `spiffe://<td>/role/operator/<name>` | `"operator"` | `NodeRead`, `NodeAdmin`, `CotisManage`, `AronRead`, `AronMintJwt`, `PisanManage`, `InspectRead`, `PisasuRead`, `PisasuUpdate`, `StorageManage`, `CotisDebug` (`1..=900 s` TTL forbid) |
-| `spiffe://<td>/role/auditor/<name>` | `"auditor"` | `NodeRead`, `AronRead`, `InspectRead`, `PisasuRead` |
-| `spiffe://<td>/role/updater/<name>` | `"updater"` | `NodeRead`, `PisasuRead`, `PisasuUpdate` |
-| `spiffe://<td>/role/debugger/<name>` | `"debugger"` | `NodeRead`, `InspectRead`, `CotisDebug` (`1..=900 s` TTL forbid) |
+| `spiffe://<td>/role/operator/<name>` | `"operator"` | Baseline `v0.1.0` actions (`NodeRead`, `NodeAdmin`, `CotisManage`, `AronRead`, `AronMintJwt`, `PisanManage`, `InspectRead`, `PisasuRead`, `PisasuUpdate`, `StorageManage`, `CotisDebug`) plus `v0.2.0`: `NodeReset`, `NodeConfigApply`, `PolicyBundleInstall`, `BreakGlassOverride`, `HardwareRead`, `AronAttest`, `PisanRead`, `PisasuSysextManage`, `StorageRead`, `StorageRecoveryEscrow`, `CotisRead`, `InspectExportUnsanitized`, `InspectCapture` |
+| `spiffe://<td>/role/auditor/<name>` | `"auditor"` | `NodeRead`, `AronRead`, `InspectRead`, `HardwareRead`, `PisasuRead`, `PisanRead`, `StorageRead`, `CotisRead` |
+| `spiffe://<td>/role/updater/<name>` | `"updater"` | `NodeRead`, `PisasuRead`, `PisasuUpdate`, `PisasuSysextManage` |
+| `spiffe://<td>/role/debugger/<name>` | `"debugger"` | `NodeRead`, `InspectRead`, `HardwareRead`, `CotisRead`, `InspectCapture`, `CotisDebug` (`1..=900 s` TTL forbid) |
 | Any other valid URI (e.g. `spiffe://<td>/workload/web`) | `[]` | **Denied everywhere** (`Code::PermissionDenied`) |
 
-## Non-Negotiable Cedar `forbid` Guardrail
+## Non-Negotiable Pinned `forbid` Guardrails (`immutable-forbid.cedar`)
 
-Even when a principal holds `operator` or `debugger` roles, `quatiara/policy/cedar/default-deny.cedar` contains a hard `forbid` rule guarding `CotisDebug`:
+Even if an Ed25519-signed `SignedPolicyBundle` is hot-swapped via `ibctl node install-policy`, `quatiara/policy/cedar/immutable-forbid.cedar` is compiled in and merged unconditionally into every `PolicyEvaluator`. In Cedar, `forbid` always overrides `permit`:
 
-```cedar
-forbid (
-    principal,
-    action == Ibitus::Action::"CotisDebug",
-    resource
-) when {
-    resource.is_system_cotis || resource.is_host_root || context.ttl_seconds > 900 || context.ttl_seconds <= 0
-};
-```
+- **Cross-trust-domain deny:** Rejects any request where `principal.trust_domain != resource.trust_domain`.
+- **Debug Cotis bounds:** Rejects `CotisDebug` targeting any System Cotis (`resource.is_system_cotis`), the host root (`resource.is_host_root`), or any TTL outside `1..=900` seconds.
+- **M-of-N `BreakGlassOverride`:** Rejects emergency overrides unless `context.break_glass_quorum >= 2`, `context.break_glass_approvals >= context.break_glass_quorum`, and `1 <= context.ttl_seconds <= 900`.
 
-An ephemeral Debug Cotis can never attach to `ipisd` or any System Cotis, can never target the host root namespace, and must keep `ttl_seconds` strictly within `1..=900` seconds (`<= 0` or `> 900` is forbidden).
+## Hot Certificate & Policy Rotation Without Restarting `oquenad`
 
-## Hot Certificate Rotation Without Restarting `oquenad`
-
-`oquenad` wraps `rustls::server::ResolvesServerCert` in `ReloadableCertResolver` (protected by `Arc<RwLock<Arc<CertifiedKey>>>`). Sending **`SIGHUP`** to `oquenad` re-reads `--server-cert` and `--server-key` and atomically swaps the leaf chain for subsequent handshakes without draining listeners or restarting the process (rejecting invalid reloads safely while preserving the active key). In `crates/oquenad/tests/mtls_uds_integration.rs`, 100 consecutive PEM rotations complete with zero failed handshakes.
+- **Manual `SIGHUP` reload (`oquenad`):** Wraps `rustls::server::ResolvesServerCert` in `ReloadableCertResolver`. Sending **`SIGHUP`** re-reads `--server-cert` and `--server-key` and swaps the leaf chain atomically without dropping listeners (`100` consecutive rotations verified with zero failed handshakes).
+- **Automatic X.509-SVID rotation (`arond`, `v0.2.0`):** With `--acme-endpoint`, `--svid-cert`, and `--svid-key`, `arond` renews leaf certificates at `1/3` lifetime remaining, validates the CA chain, writes atomically with rollback on failure, and signals `SIGHUP`.
+- **Dynamic Policy Bundles (`v0.2.0`):** `ibctl node install-policy --bundle <PATH>` verifies monotonic `revision` and Ed25519 signatures before swapping active `permit` rules live while keeping `immutable-forbid.cedar` pinned.
 
 > **Testing rule:** Never commit static PEM certificates or private keys in source or fixtures. All integration tests generate ephemeral certificates at runtime with `rcgen`.

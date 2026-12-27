@@ -6,7 +6,7 @@ Every IbitusOS repository maintains uniform staged CI (`pre_pr` -> `release` -> 
 
 ## Unified Verification & Pre-Release Gates (`verify.sh`, `release-check.sh`)
 
-Run the deterministic gate scripts (requires a sibling checkout of `../quatiara` and `protoc` for Rust repos):
+Run the deterministic gate scripts (requires `protoc` and `cmake`; `quatiara` is pinned by git `rev` in `Cargo.toml`, so no sibling `../quatiara` checkout is required):
 
 ```bash
 # Pre-PR unified gate (SPDX Apache-2.0 headers, shellcheck, harness parity,
@@ -20,7 +20,7 @@ Run the deterministic gate scripts (requires a sibling checkout of `../quatiara`
 
 ## Mutation Testing with `cargo-mutants`
 
-Run `cargo-mutants` using `--in-place` inside workspaces that depend on path sibling `../quatiara` so temporary build directories do not drop relative path dependencies:
+Run `cargo-mutants` using `--in-place` (or standard out-of-tree copy) to measure test sensitivity across core modules (`v0.2.0` verified baselines: `ocad/src/policy.rs` `86/86`, `quatiara` `161/172`, `boasaba` `181/221`, `tecus` `123/179`; line coverage: `quatiara 96.16%`, `boasaba 93.43%`, `ibitus-os 82.71%`):
 
 ```bash
 # Transactional WAL & saga recovery engine (58 mutants -> 0 missed)

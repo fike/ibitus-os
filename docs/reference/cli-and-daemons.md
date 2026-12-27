@@ -10,6 +10,18 @@ This reference documents the exact implemented flags, environment variables, man
 
 Replaces interactive SSH sessions and local shells. Connects exclusively over TLS 1.3 post-quantum mTLS to `unix:///...` or `https://host:port` endpoints (`#![forbid(unsafe_code)]`).
 
+### Command Group Cheat Sheet
+
+| Group | What it controls | Common starting command |
+| :--- | :--- | :--- |
+| `node` / `apply` / `diff` | Host health, Day-0 seed, declarative `NodeConfig`, Cedar bundles & factory reset | `ibctl node health` |
+| `doctor` / `context` / `completions` | Local 7-check readiness, saved node profiles, `--nodes` fan-out & shell completion | `ibctl doctor` |
+| `pisasu` | Immutable A/B OS slot updates, rollbacks, `tecus` sagas & signed `sysext` | `ibctl pisasu status` |
+| `storage` | Persistent volumes, Cosign-verified image pulls & `IBESC1\0` LUKS2 escrow | `ibctl storage status` |
+| `pisan` | Interfaces, VLANs, routes, DHCPv4/SLAAC, DNS & WireGuard peers | `ibctl pisan interfaces` |
+| `aron` | TPM 2.0 status, remote attestation quotes, NTS clock gate & Factotum JWTs | `ibctl aron status` |
+| `cotis` / `inspect` | Workload/Debug Cotes, isolated PTY, `pstore`, `watch`, OpenMetrics/OTLP & `ustar` bundles | `ibctl cotis list` |
+
 ### Global Flags
 
 | Flag | Environment Variable | Default | Description |
@@ -103,7 +115,7 @@ Compartmentalized API gateway enforcing mandatory TLS 1.3 PQ-mTLS (`aws-lc-rs`),
 | Service | Status | Notes |
 | :--- | :--- | :--- |
 | `NodeService` | **Implemented (Dogfood MVP)** | Probes live `/proc/sys/kernel/osrelease`, `/dev/tpmrm0`, EFI `SecureBoot`, `/proc/self/mountinfo` + `/sys/block/dm-*`, `/proc/1/status` (`VmRSS`), live `arond` clock check, and `/sys/fs/cgroup/system/<name>/cgroup.procs` PIDs; writes `power_request_path` when `--allow-host-reboot` is set. |
-| `PisasuService` | **Implemented (Dogfood MVP)** | Routes to `--pisasud-uds` when set; falls back locally in minimal PoC-1 mode. Remote TUF & UEFI 3-fail counter remain Phases 1–2. |
+| `PisasuService` | **Implemented (`v0.2.0`)** | Routes to `--pisasud-uds` when set; falls back locally in minimal PoC-1 mode. Streaming HTTP OTA, Cosign keyless pull, detached-verity `sysext`, and 3-fail UEFI A/B rollback shipped; remote TUF metadata repo orchestration remains Phase 2. |
 | `StorageService`, `PisanService`, `AronService`, `CotisService`, `InspectService` | **Routed to System Cotes** | Evaluated by Cedar PEP first, then forwarded over `ibitus-cotis-rt` UDS (returns `Code::Unavailable` if optional socket flag is unset). |
 
 ---
@@ -123,7 +135,7 @@ Runs synchronously on `rustix` (`#![deny(unsafe_code)]`) with **zero async runti
 | `--require-luks2` / `--luks-sealed-blob <PATH>` | `false` / *(default sealed blob)* | Enforces TPM2-sealed LUKS2 unlock before mounting `/var/lib/ibitus` |
 | `--pisasud-uid <UID>` *(v0.2.0)* | *(from manifest)* | Authorizes explicit `pisasud` UID for `/run/ibitus/power.request` alongside `0` and manifest `oquenad`/`pisasud` |
 | `--dry-run`, `--validate-manifest` | `false` | Validates zero-shell paths, caps, and limits, then exits without requiring PID 1 |
-| `--cotis-exec [--uid <N>] [--gid <N>] [--sup-gid <N>]... [--cap <NAME>]... -- <EXEC> [ARGS...]` | *(internal submode)* | Drops bounding/ambient caps against the 11-cap allowlist, transitions UID/GID/groups with `PR_SET_KEEPCAPS`, sets `PR_SET_NO_NEW_PRIVS`, and `exec`s the System Cotis |
+| `--cotis-exec [--uid <N>] [--gid <N>] [--sup-gid <N>]... [--cap <NAME>]... -- <EXEC> [ARGS...]` | *(internal submode)* | Drops bounding/ambient caps against the **12-cap allowlist** (reading `/proc/sys/kernel/cap_last_cap` bounded to `63`), transitions UID/GID/groups with `PR_SET_KEEPCAPS`, sets `PR_SET_NO_NEW_PRIVS`, and `exec`s the System Cotis |
 
 ### `system-cotes.toml` Schema (`schema_version = 1`)
 
@@ -139,15 +151,15 @@ Each `[[cotes]]` table in `crates/ipisd/src/manifest.rs` accepts:
 | `restart_on_failure` | `bool` | `true` | Auto-restart with capped exponential backoff (`50 ms * 2^(n-1)`, max `5,000 ms`) |
 | `uid`, `gid` | `Option<u32>` | `None` | Optional non-root UID/GID applied via `--cotis-exec` |
 | `supplementary_gids` | `Vec<u32>` | `[]` | Optional supplementary GIDs for group-scoped UDS IPC |
-| `capabilities` | `Vec<String>` | `[]` | Must be a subset of the 11 allowlisted caps: `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, `CAP_SYS_ADMIN`, `CAP_DAC_READ_SEARCH`, `CAP_SYSLOG`, `CAP_KILL`, `CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP`, `CAP_CHOWN`, `CAP_FOWNER` |
+| `capabilities` | `Vec<String>` | `[]` | Must be a subset of the **12 allowlisted caps**: `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, `CAP_SYS_ADMIN`, `CAP_DAC_READ_SEARCH`, `CAP_SYSLOG`, `CAP_KILL`, `CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP`, `CAP_CHOWN`, `CAP_FOWNER`, `CAP_SYS_TIME` (`ntpd-rs`) |
 
 ### Early Boot & Supervision Sequence (`crates/ipisd/src/bootstrap.rs`)
 
 1. Refuses normal supervision when `is_pid_one()` is `false` (unless `--dry-run` is passed).
-2. Mounts `/proc` (`hidepid=invisible`), `/sys`, `/sys/fs/cgroup` (`nsdelegate`), `/run`, and `/etc` (`tmpfs`), plus read-only `/sys/firmware/efi/efivars` (`efivarfs`) when present, and mounts `/var/lib/ibitus` (`ext4` on `--state-device` or `tmpfs` fallback).
+2. Mounts `/proc` (`hidepid=invisible`), `/sys`, `/sys/fs/cgroup` (`nsdelegate`), `/run`, and `/etc` (`tmpfs`), plus read-only `/sys/firmware/efi/efivars` (`efivarfs`) when present; verifies optional signed Day-0 Ed25519 seed, unlocks TPM2-sealed LUKS2 state when `--require-luks2` is set, mounts `/var/lib/ibitus` (`ext4` on `--state-device` or `tmpfs` fallback), and arms `/dev/watchdog0`.
 3. Applies 7 KSPP sysctls: `kernel.io_uring_disabled = 2`, `kernel.kptr_restrict = 2`, `kernel.dmesg_restrict = 1`, `kernel.unprivileged_bpf_disabled = 1`, `fs.protected_hardlinks = 1`, `fs.protected_symlinks = 1`, and `kernel.sysrq = 0` (`optional_when_absent: true` when `CONFIG_MAGIC_SYSRQ` is compiled out).
 4. Moves PID 1 into `/sys/fs/cgroup/init.scope` (exempting kernel threads reporting `Kthread: 1`), initializes `/sys/fs/cgroup/workloads`, and delegates `+cpu +memory +io +pids`.
-5. Starts all System Cotes and polls `/run/ibitus/power.request` every `50 ms` for graceful `SIGTERM` shutdown, state unmount, and `reboot(2)`.
+5. Starts all System Cotes and polls `/run/ibitus/power.request` every `50 ms` (authorizing UID `0`, manifest `oquenad`/`pisasud`, and explicit `--pisasud-uid`) for graceful `SIGTERM` shutdown, state unmount, and `reboot(2)`.
 
 ---
 
@@ -199,7 +211,7 @@ Persists `pisasu/slots.json` and writes durable WAL events to `<state-dir>/tecus
 
 ### `pisand` — Networking & WireGuard Control (`crates/pisand/src/server.rs`)
 
-Speaks `NETLINK_ROUTE` via safe `rustix::net`, reads `/sys/class/net` & `/proc/net/dev`, and persists WireGuard peer configs.
+Speaks `NETLINK_ROUTE` and live **WireGuard Generic Netlink** via safe `rustix::net`, manages **DHCPv4 / RFC 4861 SLAAC / DNS** resolution, reads `/sys/class/net` & `/proc/net/dev`, and persists WireGuard peer configs.
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -244,4 +256,4 @@ Serves `/proc`, cgroup v2 stats, non-blocking `/dev/kmsg`, Cedar/LSM JSONL event
 | Library Crate | Key Constants & Invariants |
 | :--- | :--- |
 | **`ibitus-cotis-rt`** (`#![forbid(unsafe_code)]`) | `parse_socket_mode`: allows only `0600` (dir `0700`) or `0660` (dir `0750`); `bind_secure_uds`: rejects symlinks and non-socket files; `PeerAuthPolicy`: kernel `SO_PEERCRED` UID + optional `/proc/<pid>/cgroup` substring allowlist; `DEFAULT_AUDIT_LOG_MAX_BYTES = 4 MiB` exclusive `flock(2)` JSONL rotation to `<path>.1`; graceful `SIGTERM`/`SIGINT` shutdown propagating `JoinError`. |
-| **`tecus`** (`#![forbid(unsafe_code)]`) | `SCHEMA_VERSION = 1` append-only JSONL WAL flushed via `File::sync_data()`; sortable ULID `SagaId`; state machine `Running` -> `Completed` \| `Compensating` -> `Compensated` \| `Failed`; `JsonlSagaStore::open` truncates trailing torn lines lacking `\n` and fails closed on mid-file corruption or unknown schema versions. |
+| **`tecus`** (`#![forbid(unsafe_code)]`) | `SCHEMA_VERSION = 1` append-only **CRC32C-framed** (Castagnoli, RFC 3720) JSONL WAL flushed via `File::sync_data()`, `flock(2)`, and `O_NOFOLLOW` (`0600`); sortable ULID `SagaId`; state machine `Running` -> `Completed` \| `Compensating` -> `Compensated` \| `Failed`; `MigrationRegistry` for bidirectional (`N <-> N + 1`) JSON schema migrations preserving `_ibitus_forward_extensions` plus CRC32C-verified `StateSnapshotManifest`; `JsonlSagaStore::open` truncates trailing torn lines lacking `\n` and fails closed on mid-file CRC32C/JSON corruption or unknown schema versions. |
