@@ -43,7 +43,8 @@ use crate::runtime::OcadRuntime;
 use crate::trampoline::{
     ExecValidationPolicy, audit_cloexec_fds_in, build_tier1_seccomp_filter,
     drop_privileges_to_uid_gid, ensure_clean_preisolation_env,
-    open_and_validate_workload_exec_with_policy, unshare_tier1_namespaces,
+    open_and_validate_workload_exec_with_policy, setup_isolated_debug_rootfs_and_pivot,
+    unshare_tier1_namespaces,
 };
 
 /// Audit hook name recorded in `audit-events.jsonl` for interactive debug sessions.
@@ -1052,6 +1053,7 @@ struct DebugExecArgs {
     uid: u32,
     gid: u32,
     cgroup_dir: Option<PathBuf>,
+    rootfs_dir: Option<PathBuf>,
     isolate_namespaces: bool,
 }
 
@@ -1062,6 +1064,7 @@ fn parse_debug_exec_args(args: &[String]) -> Result<DebugExecArgs, String> {
     let mut uid: Option<u32> = None;
     let mut gid: Option<u32> = None;
     let mut cgroup_dir: Option<PathBuf> = None;
+    let mut rootfs_dir: Option<PathBuf> = None;
     let mut isolate_namespaces = false;
 
     let mut i = 0usize;
@@ -1148,6 +1151,20 @@ fn parse_debug_exec_args(args: &[String]) -> Result<DebugExecArgs, String> {
                 }
                 cgroup_dir = Some(pb);
             }
+            "--rootfs-dir" => {
+                if rootfs_dir.is_some() {
+                    return Err("duplicate --rootfs-dir argument".to_owned());
+                }
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --rootfs-dir".to_owned())?;
+                let pb = PathBuf::from(raw);
+                if !pb.is_absolute() || raw.contains("..") || raw.contains('\0') {
+                    return Err(format!("invalid --rootfs-dir '{raw}'"));
+                }
+                rootfs_dir = Some(pb);
+            }
             "--isolate-namespaces" => {
                 isolate_namespaces = true;
             }
@@ -1166,6 +1183,9 @@ fn parse_debug_exec_args(args: &[String]) -> Result<DebugExecArgs, String> {
     if uid == 0 || gid == 0 {
         return Err("refusing to run approved diagnostic binary as UID/GID 0".to_owned());
     }
+    if isolate_namespaces && rootfs_dir.is_none() {
+        return Err("missing required --rootfs-dir when --isolate-namespaces is set".to_owned());
+    }
     validate_executable_path_with_policy(&bin_path, isolate_namespaces)
         .map_err(|e| e.to_string())?;
 
@@ -1176,17 +1196,32 @@ fn parse_debug_exec_args(args: &[String]) -> Result<DebugExecArgs, String> {
         uid,
         gid,
         cgroup_dir,
+        rootfs_dir,
         isolate_namespaces,
     })
 }
 
 fn execute_debug_exec_stage2(parsed: &DebugExecArgs) -> Result<(), String> {
-    let policy = ExecValidationPolicy::for_isolate_namespaces(parsed.isolate_namespaces);
-    let exec_fd = open_and_validate_workload_exec_with_policy(&parsed.bin_path, policy)?;
-    let st = fstat(&exec_fd).map_err(|e| format!("fstat debug exec target: {e}"))?;
-    if st.st_dev != parsed.expected_dev || st.st_ino != parsed.expected_ino {
-        return Err("debug exec target identity changed (dev/ino mismatch)".to_owned());
-    }
+    let exec_fd = if parsed.isolate_namespaces {
+        let rootfs = parsed
+            .rootfs_dir
+            .as_deref()
+            .ok_or_else(|| "missing required --rootfs-dir for isolated debug exec".to_owned())?;
+        setup_isolated_debug_rootfs_and_pivot(
+            rootfs,
+            &parsed.bin_path,
+            parsed.expected_dev,
+            parsed.expected_ino,
+        )?
+    } else {
+        let policy = ExecValidationPolicy::for_isolate_namespaces(false);
+        let fd = open_and_validate_workload_exec_with_policy(&parsed.bin_path, policy)?;
+        let st = fstat(&fd).map_err(|e| format!("fstat debug exec target: {e}"))?;
+        if st.st_dev != parsed.expected_dev || st.st_ino != parsed.expected_ino {
+            return Err("debug exec target identity changed (dev/ino mismatch)".to_owned());
+        }
+        fd
+    };
 
     drop_privileges_to_uid_gid(parsed.uid, parsed.gid, false, parsed.isolate_namespaces)?;
     set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
@@ -1245,6 +1280,10 @@ pub fn run_debug_exec_trampoline_main(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| format!("debug mount MS_PRIVATE: {e}"))?;
 
+    let rootfs = parsed
+        .rootfs_dir
+        .as_ref()
+        .ok_or_else(|| "missing required --rootfs-dir for isolated debug exec".to_owned())?;
     let self_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut child = Command::new(self_exe)
         .arg("--debug-exec-trampoline-stage2")
@@ -1258,6 +1297,8 @@ pub fn run_debug_exec_trampoline_main(args: &[String]) -> Result<(), String> {
         .arg(parsed.uid.to_string())
         .arg("--gid")
         .arg(parsed.gid.to_string())
+        .arg("--rootfs-dir")
+        .arg(rootfs)
         .arg("--isolate-namespaces")
         .env_clear()
         .spawn()
@@ -1285,6 +1326,7 @@ fn spawn_approved_diagnostic_binary(
     peer_read: File,
     peer_write: File,
     cgroup_dir: Option<&Path>,
+    rootfs_dir: Option<&Path>,
     isolate_namespaces: bool,
 ) -> Result<Child, String> {
     let policy = ExecValidationPolicy::for_isolate_namespaces(isolate_namespaces);
@@ -1317,6 +1359,9 @@ fn spawn_approved_diagnostic_binary(
         .arg("65534");
     if let Some(cg) = cgroup_dir {
         cmd.arg("--cgroup-dir").arg(cg);
+    }
+    if let Some(rootfs) = rootfs_dir {
+        cmd.arg("--rootfs-dir").arg(rootfs);
     }
     if isolate_namespaces {
         cmd.arg("--isolate-namespaces");
@@ -1785,18 +1830,41 @@ pub async fn handle_open_debug_session(
         DebugEntrypoint::ApprovedBinary(bin_path) => {
             drop(stdin_eof_read);
             let cg_dir = runtime.workload_cgroup_dir(&validated.target_cotis_id);
-            let child = spawn_approved_diagnostic_binary(
+            let rootfs_dir = if runtime.isolate_namespaces {
+                let dir = runtime
+                    .state_dir
+                    .join("debug-roots")
+                    .join(ulid::Ulid::generate().to_string());
+                fs::create_dir_all(&dir)
+                    .map_err(|e| Status::internal(format!("create debug rootfs dir: {e}")))?;
+                Some(dir)
+            } else {
+                None
+            };
+            let child = match spawn_approved_diagnostic_binary(
                 &runtime.trampoline_bin,
                 bin_path,
                 peer_read,
                 peer_write,
                 cg_dir.exists().then_some(cg_dir.as_path()),
+                rootfs_dir.as_deref(),
                 runtime.isolate_namespaces,
-            )
-            .map_err(Status::invalid_argument)?;
+            ) {
+                Ok(child) => child,
+                Err(err) => {
+                    if let Some(dir) = &rootfs_dir {
+                        let _ = fs::remove_dir_all(dir);
+                    }
+                    return Err(Status::invalid_argument(err));
+                }
+            };
             let w_flags = flags.clone();
             tokio::task::spawn_blocking(move || {
-                wait_or_kill_approved_child(child, cancel_read, &w_flags)
+                let code = wait_or_kill_approved_child(child, cancel_read, &w_flags);
+                if let Some(dir) = rootfs_dir {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                code
             })
         }
     };
@@ -2529,6 +2597,42 @@ mod tests {
             cg_missing.display().to_string(),
         ]);
         assert!(err.is_ok());
+
+        // Isolated debug exec requires an absolute non-traversal, non-duplicate --rootfs-dir.
+        let base_iso = [
+            "--bin".to_owned(),
+            "/usr/libexec/ibitus/ibitus-cotis-probe".to_owned(),
+            "--expected-dev".to_owned(),
+            "1".to_owned(),
+            "--expected-ino".to_owned(),
+            "2".to_owned(),
+            "--uid".to_owned(),
+            "65534".to_owned(),
+            "--gid".to_owned(),
+            "65534".to_owned(),
+            "--isolate-namespaces".to_owned(),
+        ];
+        assert!(parse_debug_exec_args(&base_iso).is_err());
+        let mut rel_root = base_iso.to_vec();
+        rel_root.extend(["--rootfs-dir".to_owned(), "rel/root".to_owned()]);
+        assert!(parse_debug_exec_args(&rel_root).is_err());
+        let mut trav_root = base_iso.to_vec();
+        trav_root.extend(["--rootfs-dir".to_owned(), "/var/lib/../escape".to_owned()]);
+        assert!(parse_debug_exec_args(&trav_root).is_err());
+        let mut dup_root = base_iso.to_vec();
+        dup_root.extend([
+            "--rootfs-dir".to_owned(),
+            "/var/lib/ibitus/debug-roots/a".to_owned(),
+            "--rootfs-dir".to_owned(),
+            "/var/lib/ibitus/debug-roots/b".to_owned(),
+        ]);
+        assert!(parse_debug_exec_args(&dup_root).is_err());
+        let mut ok_root = base_iso.to_vec();
+        ok_root.extend([
+            "--rootfs-dir".to_owned(),
+            "/var/lib/ibitus/debug-roots/a".to_owned(),
+        ]);
+        assert!(parse_debug_exec_args(&ok_root).is_ok());
         // Spawning with missing cgroup.procs must fail (never creating it via .create(true)).
         let fake_procs = cg_missing.join("cgroup.procs");
         assert!(!fake_procs.exists());
