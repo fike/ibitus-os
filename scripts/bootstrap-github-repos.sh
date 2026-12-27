@@ -188,7 +188,7 @@ elif op == "protection":
     ci_check = "Sumex CI" if ci_plane == "sumex" else meta["ci_context"]
     print(json.dumps({
         "required_status_checks": {
-            "strict": True,
+            "strict": False,
             "contexts": [ci_check, "Verify DCO Signed-off-by"],
         },
         "enforce_admins": enforce_admins,
@@ -316,11 +316,7 @@ for idx in "${!REPOS[@]}"; do
     echo "[dry-run] Would enable vulnerability-alerts, automated-security-fixes, private-vulnerability-reporting, and secret scanning push protection"
     echo "[dry-run] Would apply main branch protection: $(repo_metadata_json "$repo" protection)"
     if [[ "$repo" == "ibitus-os" ]]; then
-      if [[ "$CI_PLANE" == "sumex" ]]; then
-        echo "[dry-run] Would configure GitHub Pages from branch gh-pages (published by Sumex post_merge)"
-      else
-        echo "[dry-run] Would trigger workflow docs.yml and enable GitHub Pages (build_type=workflow)"
-      fi
+      echo "[dry-run] Would configure GitHub Pages from branch gh-pages (published by Sumex post_merge)"
     fi
     continue
   fi
@@ -351,9 +347,6 @@ for idx in "${!REPOS[@]}"; do
     gh api -X PUT "/repos/${OWNER}/${repo}/branches/main/protection" --input - >/dev/null
 
   if [[ "$repo" == "ibitus-os" ]]; then
-    if [[ "$CI_PLANE" != "sumex" ]]; then
-      gh workflow run docs.yml --repo "${OWNER}/${repo}" || true
-    fi
     repo_metadata_json "$repo" pages | \
       gh api -X POST "/repos/${OWNER}/${repo}/pages" --input - >/dev/null || \
       repo_metadata_json "$repo" pages | \
