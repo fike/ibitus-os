@@ -2,9 +2,10 @@
 //! Pure-Rust Linux WireGuard `NETLINK_GENERIC` encoder, decoder, key manager, and driver.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -166,11 +167,13 @@ impl WireGuardDriver for LinuxWireGuardDriver {
         validate_ifindex(ifindex)?;
         let fd = open_genl_socket()?;
         let family_id = resolve_wireguard_family_id(&fd, 1)?;
+        // Linux WireGuard netlink rejects specifying both WGDEVICE_A_IFINDEX and WGDEVICE_A_IFNAME
+        // with -EBADR; pass strictly one identifier.
         let req = build_wg_set_device_key_request(
             family_id,
             2,
             ifindex,
-            Some(iface),
+            if ifindex != 0 { None } else { Some(iface) },
             listen_port,
             private_key,
         )?;
@@ -389,18 +392,22 @@ pub fn clamp_curve25519_key(key: &mut [u8; 32]) {
 }
 
 /// Loads or generates a persistent Curve25519 private key in `<state_dir>/pisan/wg-<iface>.key`
-/// using `O_NOFOLLOW`, `0600` permissions, CSPRNG (`aws_lc_rs::rand::generate`), RFC 7748 clamping,
-/// and `Zeroizing` memory protection.
+/// using `0700` directory checks, `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `0600` permissions,
+/// CSPRNG (`aws_lc_rs::rand::generate`), RFC 7748 clamping, and `Zeroizing` memory protection.
 pub fn load_or_generate_wg_private_key(
     state_dir: &Path,
     iface: &str,
 ) -> Result<Zeroizing<[u8; 32]>, String> {
     validate_iface_name(iface).map_err(|e| e.to_string())?;
     let pisan_dir = state_dir.join("pisan");
-    fs::create_dir_all(&pisan_dir).map_err(|e| e.to_string())?;
+    ensure_private_pisan_dir(&pisan_dir)?;
     let key_path = pisan_dir.join(format!("wg-{iface}.key"));
 
-    match open(&key_path, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty()) {
+    match open(
+        &key_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
         Ok(fd) => {
             let st = fstat(&fd)
                 .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())?;
@@ -411,9 +418,26 @@ pub fn load_or_generate_wg_private_key(
                     key_path.display()
                 ));
             }
+            if (st.st_mode & 0o077) != 0 {
+                return Err(format!(
+                    "WireGuard key '{}' has overly permissive mode {:o} (must have no group/other bits)",
+                    key_path.display(),
+                    st.st_mode & 0o777
+                ));
+            }
+            if st.st_size != 32 {
+                return Err(format!(
+                    "corrupt WireGuard key length in '{}' (expected 32 bytes, got {})",
+                    key_path.display(),
+                    st.st_size
+                ));
+            }
             let mut buf = Zeroizing::new(Vec::with_capacity(WG_KEY_LEN + 1));
             let mut file = File::from(fd);
-            file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            Read::by_ref(&mut file)
+                .take(33)
+                .read_to_end(&mut buf)
+                .map_err(|e| e.to_string())?;
             let arr: [u8; 32] = buf.as_slice().try_into().map_err(|_| {
                 format!(
                     "corrupt WireGuard key length in '{}' (expected 32 bytes)",
@@ -454,11 +478,15 @@ pub fn load_or_generate_wg_private_key(
     let mode = Mode::from_raw_mode(0o600);
     let fd = open(
         &tmp,
-        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         mode,
     )
     .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())?;
-    let _ = fchmod(&fd, mode);
+    if let Err(err) = fchmod(&fd, mode) {
+        drop(fd);
+        let _ = fs::remove_file(&tmp);
+        return Err(std::io::Error::from_raw_os_error(err.raw_os_error()).to_string());
+    }
     let mut file = File::from(fd);
     if let Err(err) = file.write_all(&*key).and_then(|()| file.sync_all()) {
         drop(file);
@@ -472,12 +500,65 @@ pub fn load_or_generate_wg_private_key(
     }
     let dir_fd = open(
         &pisan_dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())?;
     File::from(dir_fd).sync_all().map_err(|e| e.to_string())?;
     Ok(key)
+}
+
+/// Ensures `<state_dir>/pisan` exists as a non-symlink directory with strict `0700` permissions.
+pub(crate) fn ensure_private_pisan_dir(pisan_dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(pisan_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "WireGuard key directory '{}' must be a real directory (not a symlink)",
+                    pisan_dir.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(pisan_dir)
+                .map_err(|e| e.to_string())?;
+            let dir_fd = open(
+                pisan_dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())?;
+            fchmod(&dir_fd, Mode::from_raw_mode(0o700))
+                .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())?;
+        }
+        Err(err) => return Err(err.to_string()),
+    }
+
+    let dir_fd = open(
+        pisan_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())?;
+    let st = fstat(&dir_fd)
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())?;
+    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::Directory {
+        return Err(format!(
+            "WireGuard key directory '{}' is not a directory",
+            pisan_dir.display()
+        ));
+    }
+    if (st.st_mode & 0o077) != 0 {
+        return Err(format!(
+            "WireGuard key directory '{}' has overly permissive mode {:o} (must be 0700)",
+            pisan_dir.display(),
+            st.st_mode & 0o777
+        ));
+    }
+    Ok(())
 }
 
 /// Resolves a validated `host:port` or `[ipv6]:port` WireGuard endpoint into a `SocketAddr`.
@@ -674,6 +755,10 @@ pub fn parse_ctrl_getfamily_reply(
 }
 
 /// Builds a `WG_CMD_SET_DEVICE` request programming the device private key and optional listen port.
+///
+/// Linux `drivers/net/wireguard/netlink.c` enforces mutual exclusion between `WGDEVICE_A_IFINDEX`
+/// and `WGDEVICE_A_IFNAME` (rejecting both with `-EBADR`). Pass strictly one of `ifindex != 0`
+/// or `iface_name = Some(...)`.
 pub fn build_wg_set_device_key_request(
     family_id: u16,
     seq: u32,
@@ -681,9 +766,19 @@ pub fn build_wg_set_device_key_request(
     iface_name: Option<&str>,
     listen_port: Option<u16>,
     private_key: &[u8; 32],
-) -> Result<Vec<u8>, NetlinkError> {
-    validate_ifindex(ifindex)?;
-    let mut pkt = Vec::with_capacity(128);
+) -> Result<Zeroizing<Vec<u8>>, NetlinkError> {
+    if ifindex != 0 && iface_name.is_some() {
+        return Err(NetlinkError::Malformed(
+            "WGDEVICE_A_IFINDEX and WGDEVICE_A_IFNAME are mutually exclusive".to_owned(),
+        ));
+    }
+    if ifindex == 0 && iface_name.is_none() {
+        return Err(NetlinkError::Malformed(
+            "WG_CMD_SET_DEVICE requires either WGDEVICE_A_IFINDEX or WGDEVICE_A_IFNAME".to_owned(),
+        ));
+    }
+
+    let mut pkt = Zeroizing::new(Vec::with_capacity(128));
     push_genl_header(
         &mut pkt,
         family_id,
@@ -692,8 +787,14 @@ pub fn build_wg_set_device_key_request(
         WG_CMD_SET_DEVICE,
         WG_GENL_VERSION,
     );
-    push_nlattr(&mut pkt, WGDEVICE_A_IFINDEX, &ifindex.to_ne_bytes())?;
-    if let Some(name) = iface_name {
+    if ifindex != 0 {
+        push_nlattr(&mut pkt, WGDEVICE_A_IFINDEX, &ifindex.to_ne_bytes())?;
+    } else if let Some(name) = iface_name {
+        if name.is_empty() || name.len() > 15 || name.bytes().any(|b| b == 0) {
+            return Err(NetlinkError::Malformed(format!(
+                "invalid WireGuard interface name '{name}'"
+            )));
+        }
         let mut bytes = name.as_bytes().to_vec();
         bytes.push(0);
         push_nlattr(&mut pkt, WGDEVICE_A_IFNAME, &bytes)?;
@@ -1236,9 +1337,36 @@ mod tests {
 
         let priv_key = generate::<[u8; 32]>(&SystemRandom::new()).unwrap().expose();
         let set_dev =
-            build_wg_set_device_key_request(29, 2, 5, Some("wg0"), Some(51820), &priv_key).unwrap();
+            build_wg_set_device_key_request(29, 2, 5, None, Some(51820), &priv_key).unwrap();
         assert_eq!(u16::from_ne_bytes([set_dev[4], set_dev[5]]), 29);
         assert_eq!(set_dev[16], WG_CMD_SET_DEVICE);
+        let collect_attr_types = |payload: &[u8]| -> Vec<u16> {
+            let mut out = Vec::new();
+            let mut off = 0usize;
+            while off + 4 <= payload.len() {
+                let len = u16::from_ne_bytes([payload[off], payload[off + 1]]) as usize;
+                let typ = u16::from_ne_bytes([payload[off + 2], payload[off + 3]]);
+                assert!(len >= 4 && off + len <= payload.len());
+                out.push(typ);
+                off += align4(len).unwrap();
+            }
+            out
+        };
+        let dev_attr_types = collect_attr_types(&set_dev[20..]);
+        assert!(dev_attr_types.contains(&WGDEVICE_A_IFINDEX));
+        assert!(!dev_attr_types.contains(&WGDEVICE_A_IFNAME));
+
+        let set_dev_by_name =
+            build_wg_set_device_key_request(29, 2, 0, Some("wg0"), Some(51820), &priv_key).unwrap();
+        let name_attr_types = collect_attr_types(&set_dev_by_name[20..]);
+        assert!(name_attr_types.contains(&WGDEVICE_A_IFNAME));
+        assert!(!name_attr_types.contains(&WGDEVICE_A_IFINDEX));
+
+        assert!(
+            build_wg_set_device_key_request(29, 2, 5, Some("wg0"), Some(51820), &priv_key).is_err()
+        );
+        assert!(build_wg_set_device_key_request(29, 2, 0, None, Some(51820), &priv_key).is_err());
+        assert!(build_wg_set_device_key_request(29, 2, 0, Some(""), None, &priv_key).is_err());
 
         let peer_pub = [0x42u8; 32];
         let peer_cfg = WireGuardPeerConfig {
@@ -1442,6 +1570,14 @@ mod tests {
 
         let key_path = dir.path().join("pisan/wg-wg0.key");
         assert_eq!(
+            fs::metadata(dir.path().join("pisan"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
             fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
@@ -1453,14 +1589,39 @@ mod tests {
         symlink(dir.path().join("target"), &sym).unwrap();
         assert!(load_or_generate_wg_private_key(dir.path(), "wg1").is_err());
 
-        // Reject corrupt key length and all-zero persisted key.
+        // Reject corrupt key length, oversized key, overly permissive mode, and all-zero persisted key.
         let bad_len = dir.path().join("pisan/wg-wg2.key");
         fs::write(&bad_len, b"short").unwrap();
+        fs::set_permissions(&bad_len, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load_or_generate_wg_private_key(dir.path(), "wg2").is_err());
+
+        let too_long = dir.path().join("pisan/wg-wg2b.key");
+        fs::write(&too_long, vec![0x11u8; 33]).unwrap();
+        fs::set_permissions(&too_long, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_or_generate_wg_private_key(dir.path(), "wg2b").is_err());
+
+        let world_readable = dir.path().join("pisan/wg-wg2c.key");
+        fs::write(&world_readable, vec![0x22u8; 32]).unwrap();
+        fs::set_permissions(&world_readable, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_or_generate_wg_private_key(dir.path(), "wg2c").is_err());
 
         let zero_key_path = dir.path().join("pisan/wg-wg3.key");
         fs::write(&zero_key_path, vec![0u8; 32]).unwrap();
+        fs::set_permissions(&zero_key_path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load_or_generate_wg_private_key(dir.path(), "wg3").is_err());
+
+        // Reject symlinked and overly permissive pisan key directory.
+        let sym_state = tempdir().unwrap();
+        let real_pisan = sym_state.path().join("real-pisan");
+        fs::create_dir_all(&real_pisan).unwrap();
+        symlink(&real_pisan, sym_state.path().join("pisan")).unwrap();
+        assert!(load_or_generate_wg_private_key(sym_state.path(), "wg0").is_err());
+
+        let open_dir_state = tempdir().unwrap();
+        let open_pisan = open_dir_state.path().join("pisan");
+        fs::create_dir_all(&open_pisan).unwrap();
+        fs::set_permissions(&open_pisan, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(load_or_generate_wg_private_key(open_dir_state.path(), "wg0").is_err());
 
         // MockWireGuardDriver lifecycle (add, update, query missing, remove)
         let mock = MockWireGuardDriver::default();
