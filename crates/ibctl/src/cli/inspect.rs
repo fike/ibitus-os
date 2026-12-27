@@ -4,7 +4,7 @@
 use std::fs::{self, File, Permissions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aws_lc_rs::rand::{SystemRandom, generate};
 use base64::Engine as _;
@@ -21,6 +21,10 @@ use crate::error::IbctlError;
 use crate::format::{OutputFormat, format_output, render_table, sanitize_cell};
 
 const MAX_WATCH_COLLECT_EVENTS: usize = 4_096;
+const MAX_CAPTURE_TABLE_PREVIEW_BYTES: usize = 32;
+// Standard IEEE 802.3 Ethernet linktype for generic L2 PacketFrame payloads.
+const PCAP_LINKTYPE_ETHERNET: u32 = 1;
+const PCAP_MAGIC_LE: u32 = 0xa1b2_c3d4;
 
 pub(super) async fn exec_inspect_to_writer(
     client: &IbitusClient,
@@ -208,10 +212,18 @@ pub(super) async fn exec_inspect_to_writer(
             target,
             max_packets,
             snaplen,
+            pcap_out,
         } => {
+            if let Some(ref dest) = pcap_out {
+                validate_bundle_output_path(dest)?;
+            }
             let mut stream = client
                 .stream_packet_capture(target, max_packets, snaplen)
                 .await?;
+            let mut pcap_writer = match pcap_out {
+                Some(ref dest) => Some(PcapWriter::create(dest, snaplen)?),
+                None => None,
+            };
             let deadline = tokio::time::Instant::now()
                 .checked_add(std::time::Duration::from_secs(stream_timeout_secs));
             loop {
@@ -225,6 +237,9 @@ pub(super) async fn exec_inspect_to_writer(
                     } => {
                         match res {
                             Ok(Ok(Some(pkt))) => {
+                                if let Some(ref mut pw) = pcap_writer {
+                                    pw.write_packet(&pkt)?;
+                                }
                                 write_capture_stream_frame(out, &pkt, writer)?;
                                 writer.flush()?;
                             }
@@ -247,6 +262,9 @@ pub(super) async fn exec_inspect_to_writer(
                         }
                     }
                 }
+            }
+            if let Some(pw) = pcap_writer {
+                pw.commit()?;
             }
         }
         InspectSubcommand::Bundle {
@@ -706,6 +724,143 @@ fn write_kmsg_stream_frame(
     Ok(())
 }
 
+struct PcapWriter {
+    dest: PathBuf,
+    tmp: PathBuf,
+    parent: PathBuf,
+    file: Option<File>,
+    committed: bool,
+}
+
+impl PcapWriter {
+    fn create(dest: &Path, snaplen: u32) -> Result<Self, IbctlError> {
+        validate_bundle_output_path(dest)?;
+        let parent = match dest.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        if !parent.exists() {
+            fs::create_dir_all(&parent)?;
+        }
+        let rng = SystemRandom::new();
+        for _attempt in 0..16u32 {
+            let rand_bytes = generate::<[u8; 12]>(&rng).map_err(|_| {
+                IbctlError::InvalidArgument("CSPRNG failure generating pcap temp name".to_owned())
+            })?;
+            let mut suffix = String::with_capacity(24);
+            for b in rand_bytes.expose() {
+                suffix.push_str(&format!("{b:02x}"));
+            }
+            let tmp = parent.join(format!(".ibctl-pcap-{suffix}.tmp"));
+            match open(
+                &tmp,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ) {
+                Ok(fd) => {
+                    let mut file = File::from(fd);
+                    let init_res = (|| -> Result<(), IbctlError> {
+                        file.set_permissions(Permissions::from_mode(0o600))?;
+                        let mut hdr = [0u8; 24];
+                        hdr[0..4].copy_from_slice(&PCAP_MAGIC_LE.to_le_bytes());
+                        hdr[4..6].copy_from_slice(&2u16.to_le_bytes());
+                        hdr[6..8].copy_from_slice(&4u16.to_le_bytes());
+                        hdr[8..12].copy_from_slice(&0i32.to_le_bytes());
+                        hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+                        hdr[16..20].copy_from_slice(&snaplen.max(1).to_le_bytes());
+                        hdr[20..24].copy_from_slice(&PCAP_LINKTYPE_ETHERNET.to_le_bytes());
+                        file.write_all(&hdr)?;
+                        Ok(())
+                    })();
+                    if let Err(err) = init_res {
+                        drop(file);
+                        let _ = fs::remove_file(&tmp);
+                        return Err(err);
+                    }
+                    return Ok(Self {
+                        dest: dest.to_path_buf(),
+                        tmp,
+                        parent,
+                        file: Some(file),
+                        committed: false,
+                    });
+                }
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(err) => return Err(IbctlError::Io(std::io::Error::from(err))),
+            }
+        }
+        Err(IbctlError::InvalidArgument(format!(
+            "exhausted temporary filenames writing pcap '{}'",
+            dest.display()
+        )))
+    }
+
+    fn write_packet(&mut self, pkt: &PacketFrame) -> Result<(), IbctlError> {
+        let Some(ref mut file) = self.file else {
+            return Err(IbctlError::InvalidArgument(
+                "pcap writer already finalized".to_owned(),
+            ));
+        };
+        let ts_sec = u32::try_from(pkt.timestamp_unix_ms / 1_000).unwrap_or(u32::MAX);
+        let ts_usec = u32::try_from((pkt.timestamp_unix_ms % 1_000) * 1_000).unwrap_or(0);
+        let incl_len = u32::try_from(pkt.payload.len()).map_err(|_| {
+            IbctlError::InvalidArgument("captured packet payload exceeds pcap u32 limit".to_owned())
+        })?;
+        let mut rec_hdr = [0u8; 16];
+        rec_hdr[0..4].copy_from_slice(&ts_sec.to_le_bytes());
+        rec_hdr[4..8].copy_from_slice(&ts_usec.to_le_bytes());
+        rec_hdr[8..12].copy_from_slice(&incl_len.to_le_bytes());
+        rec_hdr[12..16].copy_from_slice(&incl_len.to_le_bytes());
+        file.write_all(&rec_hdr)?;
+        file.write_all(&pkt.payload)?;
+        Ok(())
+    }
+
+    fn commit(mut self) -> Result<(), IbctlError> {
+        if let Some(file) = self.file.take() {
+            file.sync_all()?;
+        }
+        validate_bundle_output_path(&self.dest)?;
+        fs::rename(&self.tmp, &self.dest)?;
+        self.committed = true;
+        if let Ok(dir) = File::open(&self.parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PcapWriter {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+fn format_capture_preview(payload: &[u8]) -> (String, String) {
+    if payload.is_empty() {
+        return ("-".to_owned(), "-".to_owned());
+    }
+    let slice = &payload[..payload.len().min(MAX_CAPTURE_TABLE_PREVIEW_BYTES)];
+    let mut hex = String::with_capacity(slice.len() * 2 + 3);
+    let mut ascii = String::with_capacity(slice.len() + 3);
+    for &b in slice {
+        hex.push_str(&format!("{b:02x}"));
+        if (0x20..=0x7e).contains(&b) {
+            ascii.push(char::from(b));
+        } else {
+            ascii.push('.');
+        }
+    }
+    if payload.len() > MAX_CAPTURE_TABLE_PREVIEW_BYTES {
+        hex.push_str("...");
+        ascii.push_str("...");
+    }
+    (hex, ascii)
+}
+
 fn write_capture_stream_frame(
     out: OutputFormat,
     pkt: &PacketFrame,
@@ -717,16 +872,20 @@ fn write_capture_stream_frame(
                 "timestamp_unix_ms": pkt.timestamp_unix_ms,
                 "bytes": pkt.payload.len(),
                 "truncated": pkt.truncated,
+                "payload_b64": STANDARD.encode(&pkt.payload),
             }))?;
             writeln!(writer, "{line}")?;
         }
         OutputFormat::Table => {
+            let (hex_preview, ascii_preview) = format_capture_preview(&pkt.payload);
             writeln!(
                 writer,
-                "{}  {}B  truncated={}",
+                "{}  {}B  truncated={}  hex={}  ascii={}",
                 pkt.timestamp_unix_ms,
                 pkt.payload.len(),
-                pkt.truncated
+                pkt.truncated,
+                hex_preview,
+                sanitize_cell(&ascii_preview),
             )?;
         }
     }
@@ -1196,5 +1355,115 @@ mod tests {
             fs::metadata(&out).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn preserves_capture_payload_sanitizes_table_and_writes_0600_pcap() {
+        let mut payload = b"\x1b[31mHELLO\n\t\r".to_vec();
+        payload.extend(0..40u8);
+        let pkt = PacketFrame {
+            timestamp_unix_ms: 1_700_000_002_250,
+            payload: payload.clone(),
+            truncated: true,
+        };
+
+        let mut json_buf = Vec::new();
+        write_capture_stream_frame(OutputFormat::Json, &pkt, &mut json_buf).unwrap();
+        let line: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(line["timestamp_unix_ms"], 1_700_000_002_250u64);
+        assert_eq!(line["bytes"], payload.len());
+        assert_eq!(line["truncated"], true);
+        assert_eq!(
+            STANDARD
+                .decode(line["payload_b64"].as_str().unwrap())
+                .unwrap(),
+            payload
+        );
+
+        let mut tbl_buf = Vec::new();
+        write_capture_stream_frame(OutputFormat::Table, &pkt, &mut tbl_buf).unwrap();
+        let tbl = String::from_utf8(tbl_buf).unwrap();
+        assert!(tbl.contains("hex=1b5b33316d48454c4c4f0a090d"));
+        assert!(tbl.contains("..."));
+        assert!(tbl.contains("ascii=.[31mHELLO..."));
+        assert!(!tbl.contains('\x1b'));
+        assert!(!tbl.contains('\t'));
+
+        let empty_pkt = PacketFrame {
+            timestamp_unix_ms: 1_000,
+            payload: Vec::new(),
+            truncated: false,
+        };
+        let mut empty_tbl = Vec::new();
+        write_capture_stream_frame(OutputFormat::Table, &empty_pkt, &mut empty_tbl).unwrap();
+        assert!(String::from_utf8(empty_tbl).unwrap().contains("hex=-"));
+
+        let parsed = IbctlCli::try_parse_from([
+            "ibctl",
+            "inspect",
+            "capture",
+            "--target",
+            "c1",
+            "--pcap-out",
+            "/tmp/cap.pcap",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            TopCommand::Inspect(InspectArgs {
+                command: InspectSubcommand::Capture {
+                    pcap_out: Some(ref p),
+                    ..
+                },
+            }) if p == Path::new("/tmp/cap.pcap")
+        ));
+
+        let dir = tempdir().unwrap();
+        let sym = dir.path().join("sym.pcap");
+        symlink(dir.path().join("real.pcap"), &sym).unwrap();
+        assert!(PcapWriter::create(&sym, 256).is_err());
+
+        let pcap_path = dir.path().join("nested/capture.pcap");
+        let mut writer = PcapWriter::create(&pcap_path, 256).unwrap();
+        writer.write_packet(&pkt).unwrap();
+        writer.commit().unwrap();
+        assert_eq!(
+            fs::metadata(&pcap_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let raw = fs::read(&pcap_path).unwrap();
+        assert_eq!(raw.len(), 24 + 16 + payload.len());
+        assert_eq!(
+            u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            0xa1b2_c3d4
+        );
+        assert_eq!(u16::from_le_bytes(raw[4..6].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(raw[6..8].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(raw[16..20].try_into().unwrap()), 256);
+        assert_eq!(u32::from_le_bytes(raw[20..24].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(raw[24..28].try_into().unwrap()),
+            1_700_000_002
+        );
+        assert_eq!(u32::from_le_bytes(raw[28..32].try_into().unwrap()), 250_000);
+        assert_eq!(
+            u32::from_le_bytes(raw[32..36].try_into().unwrap()),
+            u32::try_from(payload.len()).unwrap()
+        );
+        assert_eq!(
+            u32::from_le_bytes(raw[36..40].try_into().unwrap()),
+            u32::try_from(payload.len()).unwrap()
+        );
+        assert_eq!(&raw[40..], payload.as_slice());
+
+        // Dropping an uncommitted writer removes the temporary file.
+        let abort_path = dir.path().join("abort.pcap");
+        let abort_tmp = {
+            let mut w = PcapWriter::create(&abort_path, 128).unwrap();
+            w.write_packet(&empty_pkt).unwrap();
+            w.tmp.clone()
+        };
+        assert!(!abort_path.exists());
+        assert!(!abort_tmp.exists());
     }
 }

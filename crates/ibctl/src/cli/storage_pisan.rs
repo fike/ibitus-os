@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Storage and Pisan networking command handlers (`ibctl`).
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::unix::fs::OpenOptionsExt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -268,6 +266,14 @@ pub(super) async fn exec_storage(
             wrapping_pubkey,
             out: out_path,
         } => {
+            if matches!(out, OutputFormat::Table) && out_path.is_none() {
+                return Err(IbctlError::InvalidArgument(
+                    "storage escrow-key in table mode requires --out <PATH> to save the wrapped recovery key (or pass --output json to print wrapped_recovery_key_b64)".to_owned(),
+                ));
+            }
+            if let Some(ref dest) = out_path {
+                super::inspect::validate_bundle_output_path(dest)?;
+            }
             let meta = fs::symlink_metadata(&wrapping_pubkey).map_err(|e| {
                 IbctlError::InvalidArgument(format!(
                     "read wrapping pubkey '{}': {e}",
@@ -292,19 +298,7 @@ pub(super) async fn exec_storage(
             let r = client.escrow_recovery_key(pem_bytes).await?;
             let wrapped_len = r.wrapped_recovery_key.len();
             let written_path = if let Some(ref dest) = out_path {
-                if let Some(parent) = dest.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut f = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(dest)?;
-                f.write_all(&r.wrapped_recovery_key)?;
-                f.sync_all()?;
+                super::inspect::write_secure_bundle_file(dest, &r.wrapped_recovery_key)?;
                 Some(dest.display().to_string())
             } else {
                 None
@@ -326,6 +320,7 @@ pub(super) async fn exec_storage(
                     "wrapped_recovery_key_b64": STANDARD.encode(&r.wrapped_recovery_key),
                 })
             };
+            let out_path_cell = written_path.unwrap_or_else(|| "-".to_owned());
             format_output(out, &view, || {
                 render_table(
                     &[
@@ -333,12 +328,14 @@ pub(super) async fn exec_storage(
                         "KEYSLOT",
                         "WRAPPED_BYTES",
                         "CREATED_MS",
+                        "OUT_PATH",
                     ],
                     &[vec![
                         r.key_fingerprint_sha256,
                         r.luks_keyslot.to_string(),
                         wrapped_len.to_string(),
                         r.created_unix_ms.to_string(),
+                        out_path_cell,
                     ]],
                 )
             })
@@ -1108,17 +1105,57 @@ mod tests {
         .unwrap();
         assert!(escrow_json.contains("wrapped_recovery_key_b64"));
 
+        let escrow_out = dir.path().join("nested/escrow.bin");
         let escrow_tbl = exec_storage(
             &client,
             OutputFormat::Table,
             StorageSubcommand::EscrowKey {
                 wrapping_pubkey: wrap_pub.clone(),
-                out: Some(dir.path().join("nested/escrow.bin")),
+                out: Some(escrow_out.clone()),
             },
         )
         .await
         .unwrap();
         assert!(escrow_tbl.contains("FINGERPRINT_SHA256"));
+        assert!(escrow_tbl.contains("OUT_PATH"));
+        assert!(escrow_tbl.contains(&escrow_out.display().to_string()));
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&escrow_out).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Table mode without --out must fail closed BEFORE reading pubkey or calling RPC.
+        let missing_out_err = exec_storage(
+            &client,
+            OutputFormat::Table,
+            StorageSubcommand::EscrowKey {
+                wrapping_pubkey: dir.path().join("nonexistent-not-read.pem"),
+                out: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(missing_out_err.to_string().contains("--out"));
+        assert!(missing_out_err.to_string().contains("json"));
+
+        // Symlinked --out target must fail closed BEFORE reading pubkey or calling RPC.
+        let sym_out = dir.path().join("sym-escrow.bin");
+        symlink(dir.path().join("target-escrow.bin"), &sym_out).unwrap();
+        assert!(
+            exec_storage(
+                &client,
+                OutputFormat::Table,
+                StorageSubcommand::EscrowKey {
+                    wrapping_pubkey: dir.path().join("nonexistent-not-read.pem"),
+                    out: Some(sym_out),
+                },
+            )
+            .await
+            .is_err()
+        );
 
         let empty_wrap = dir.path().join("empty.pem");
         fs::write(&empty_wrap, b"").unwrap();
