@@ -8,14 +8,14 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.x` / `main` | Yes |
+| `0.2.x` / `main` | Yes |
 
 ## Coordinated Vulnerability Disclosure (CVD)
 
 **Do not open public GitHub issues for suspected security vulnerabilities.**
 
 Please report vulnerabilities privately via **[GitHub Security Advisories (Private Vulnerability Reporting)](https://github.com/fike/ibitus-os/security/advisories/new)**, including:
-1. Affected crate (`tecus`, `ipisd`, `oquenad`, `ibctl`, or `ebpf/raicus`).
+1. Affected crate (`tecus`, `ibitus-cotis-rt`, `ipisd`, `oquenad`, `pisasud`, `arond`, `pisand`, `ocad`, `maiand`, `ibctl`, or `ebpf/raicus`).
 2. Minimal reproduction payload or configuration.
 3. Impact assessment (PID 1 crash/leak, mTLS verification bypass, Cedar authorization bypass, cgroup v2 escape, or WAL tampering).
 
