@@ -115,14 +115,12 @@ pub fn parse_trampoline_config_json(bytes: &[u8]) -> Result<TrampolineConfig, St
     let cfg: TrampolineConfig =
         serde_json::from_slice(bytes).map_err(|e| format!("parse trampoline config JSON: {e}"))?;
 
+    quatiara::validation::validate_workload_command(&cfg.command).map_err(|e| e.to_string())?;
     let Some(exec_bin) = cfg.command.first() else {
         return Err("missing workload executable in trampoline command".to_owned());
     };
     validate_executable_path_with_policy(exec_bin, cfg.isolate_namespaces)
         .map_err(|e| e.to_string())?;
-    if cfg.command.iter().any(|arg| arg.contains('\0')) {
-        return Err("command argument contains NUL byte".to_owned());
-    }
 
     for mount_spec in &cfg.bind_mounts {
         let src = mount_spec
@@ -149,14 +147,10 @@ pub fn parse_trampoline_config_json(bytes: &[u8]) -> Result<TrampolineConfig, St
         }
     }
 
-    for (k, v) in &cfg.env {
-        if k.is_empty() || k.contains('=') || k.contains('\0') {
-            return Err(format!("invalid environment variable name '{k}'"));
-        }
-        if v.contains('\0') {
-            return Err(format!("environment variable '{k}' contains NUL byte"));
-        }
-    }
+    quatiara::validation::validate_workload_env(
+        cfg.env.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    )
+    .map_err(|e| e.to_string())?;
 
     Ok(cfg)
 }
@@ -931,6 +925,114 @@ fn execute_stage2(cfg: &TrampolineConfig) -> Result<(), String> {
         .envs(&cfg.env)
         .exec();
     Err(format!("exec '{exec_bin}' failed: {err}"))
+}
+
+pub(crate) fn setup_isolated_debug_rootfs_and_pivot(
+    rootfs: &Path,
+    bin_path: &str,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> Result<OwnedFd, String> {
+    mount_change(
+        "/",
+        MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+    )
+    .map_err(|e| format!("debug mount MS_PRIVATE: {e}"))?;
+
+    fs::create_dir_all(rootfs)
+        .map_err(|e| format!("create debug rootfs '{}': {e}", rootfs.display()))?;
+    fs::set_permissions(rootfs, Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod debug rootfs '{}': {e}", rootfs.display()))?;
+    mount_bind_recursive(rootfs, rootfs)
+        .map_err(|e| format!("bind-mount debug rootfs self '{}': {e}", rootfs.display()))?;
+
+    let rootfs_fd = openat2(
+        CWD,
+        rootfs,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(|e| format!("open debug rootfs '{}': {e}", rootfs.display()))?;
+
+    let proc_dir = rootfs.join("proc");
+    fs::create_dir_all(&proc_dir).map_err(|e| format!("create debug /proc: {e}"))?;
+    mount(
+        "proc",
+        &proc_dir,
+        "proc",
+        MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        None::<&std::ffi::CStr>,
+    )
+    .map_err(|e| format!("mount debug /proc: {e}"))?;
+
+    let tmp_dir = rootfs.join("tmp");
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("create debug /tmp: {e}"))?;
+    mount(
+        "tmpfs",
+        &tmp_dir,
+        "tmpfs",
+        MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        Some(c"size=16m,mode=1777"),
+    )
+    .map_err(|e| format!("mount debug /tmp tmpfs: {e}"))?;
+
+    let dev_null_fd = prepare_and_open_bind_target_fd(&rootfs_fd, Path::new("dev/null"), false)?;
+    mount_bind(
+        "/dev/null",
+        format!("/proc/self/fd/{}", dev_null_fd.as_raw_fd()),
+    )
+    .map_err(|e| format!("bind debug /dev/null: {e}"))?;
+    drop(dev_null_fd);
+
+    let policy = ExecValidationPolicy::for_isolate_namespaces(true);
+    let src_fd = open_and_validate_workload_exec_with_policy(bin_path, policy)?;
+    let src_st = fstat(&src_fd).map_err(|e| format!("fstat debug exec target: {e}"))?;
+    if src_st.st_dev != expected_dev || src_st.st_ino != expected_ino {
+        return Err("debug exec target identity changed before bind mount".to_owned());
+    }
+    let bin_rel = Path::new(bin_path)
+        .strip_prefix("/")
+        .map_err(|e| format!("strip debug bin '{bin_path}': {e}"))?;
+    let dst_fd = prepare_and_open_bind_target_fd(&rootfs_fd, bin_rel, false)?;
+    let src_proc = format!("/proc/self/fd/{}", src_fd.as_raw_fd());
+    let dst_proc = format!("/proc/self/fd/{}", dst_fd.as_raw_fd());
+    mount_bind(&src_proc, &dst_proc).map_err(|e| format!("bind debug binary: {e}"))?;
+    let dst_path = fs::read_link(&dst_proc)
+        .map_err(|e| format!("resolve debug bind target '{bin_path}': {e}"))?;
+    drop(dst_fd);
+    drop(src_fd);
+    mount_remount(
+        &dst_path,
+        MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
+        "",
+    )
+    .map_err(|e| format!("remount debug binary read-only: {e}"))?;
+    drop(rootfs_fd);
+
+    let put_old = rootfs.join(".old_root");
+    fs::create_dir_all(&put_old).map_err(|e| format!("create debug .old_root: {e}"))?;
+    pivot_root(rootfs, &put_old)
+        .map_err(|e| format!("debug pivot_root '{}': {e}", rootfs.display()))?;
+    std::env::set_current_dir("/").map_err(|e| format!("debug chdir /: {e}"))?;
+    unmount("/.old_root", UnmountFlags::DETACH)
+        .map_err(|e| format!("debug umount /.old_root: {e}"))?;
+    let _ = fs::remove_dir("/.old_root");
+
+    harden_proc_mounts()?;
+    mount_remount(
+        "/",
+        MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
+        "",
+    )
+    .map_err(|e| format!("remount debug rootfs read-only: {e}"))?;
+
+    let pivoted_fd = open_and_validate_workload_exec_with_policy(bin_path, policy)?;
+    let pivoted_st = fstat(&pivoted_fd).map_err(|e| format!("fstat pivoted debug binary: {e}"))?;
+    if pivoted_st.st_dev != expected_dev || pivoted_st.st_ino != expected_ino {
+        return Err("debug exec target identity changed after pivot_root".to_owned());
+    }
+    Ok(pivoted_fd)
 }
 
 fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<(), String> {
@@ -1833,6 +1935,18 @@ mod tests {
         assert!(
             parse_trampoline_config_json(&serde_json::to_vec(&traversal_rootfs).unwrap()).is_err()
         );
+
+        let mut bad_env = valid_config();
+        bad_env
+            .env
+            .insert("LD_PRELOAD".to_owned(), "/tmp/evil.so".to_owned());
+        assert!(parse_trampoline_config_json(&serde_json::to_vec(&bad_env).unwrap()).is_err());
+
+        let mut big_arg = valid_config();
+        big_arg
+            .command
+            .push("a".repeat(quatiara::validation::MAX_ARG_BYTES + 1));
+        assert!(parse_trampoline_config_json(&serde_json::to_vec(&big_arg).unwrap()).is_err());
 
         // Unprivileged namespace unshare fails closed with a clear diagnostic.
         if geteuid().as_raw() != 0 {

@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use tecus::{RecoveryReport, SagaError, SagaRunner, SagaStep};
 use tracing::warn;
 
-use crate::policy::{validate_cotis_spec_with_policy, validate_resource_limits};
+use crate::policy::{
+    TrustAttestationPolicy, validate_cotis_spec_with_policy, validate_resource_limits,
+};
 use crate::trampoline::{TrampolineBindMount, TrampolineConfig};
 
 /// Maximum size of a workload `output.log` before single-generation rotation to `output.log.1`.
@@ -313,6 +315,8 @@ pub struct OcadRuntime {
     pub trampoline_bin: PathBuf,
     /// Whether trampoline isolates UTS/IPC/Mount namespaces (`true` in QEMU root, optional in unprivileged tests).
     pub isolate_namespaces: bool,
+    /// Admission verification policy for `CotisSpec.trust_attestation` envelopes.
+    pub trust_attestation_policy: TrustAttestationPolicy,
     /// Optional audit log JSONL path for denied requests.
     pub audit_log_path: Option<PathBuf>,
     /// Persistent `tecus` saga runner.
@@ -347,6 +351,7 @@ impl OcadRuntime {
             cgroup_root,
             trampoline_bin,
             isolate_namespaces,
+            trust_attestation_policy: TrustAttestationPolicy::AllowUnattestedLocal,
             audit_log_path,
             saga_runner,
             workloads: Arc::new(Mutex::new(restored)),
@@ -354,6 +359,13 @@ impl OcadRuntime {
             debug_reapers: Arc::new(Mutex::new(HashMap::new())),
             active_debug_cancels: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Configures the admission policy enforced on `CotisSpec.trust_attestation` envelopes.
+    #[must_use]
+    pub fn with_trust_attestation_policy(mut self, policy: TrustAttestationPolicy) -> Self {
+        self.trust_attestation_policy = policy;
+        self
     }
 
     /// Reconciles child liveness in `ManagedWorkload` via `try_wait`.

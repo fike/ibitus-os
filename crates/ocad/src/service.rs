@@ -23,7 +23,7 @@ use crate::debug_session::{
     DebugSessionOutputStream, handle_open_debug_session, record_debug_audit,
 };
 use crate::policy::{
-    append_audit_event, validate_cotis_spec_with_policy, validate_debug_request,
+    append_audit_event, validate_cotis_spec_with_trust, validate_debug_request,
     validate_resource_limits,
 };
 use crate::runtime::{DebugSession, ManagedWorkload, OcadRuntime, open_pidfd};
@@ -106,7 +106,11 @@ impl CotisService for OcadServiceImpl {
             return Err(Status::invalid_argument("missing CotisSpec payload"));
         };
 
-        if let Err(err) = validate_cotis_spec_with_policy(&spec, self.runtime.isolate_namespaces) {
+        if let Err(err) = validate_cotis_spec_with_trust(
+            &spec,
+            self.runtime.isolate_namespaces,
+            &self.runtime.trust_attestation_policy,
+        ) {
             append_audit_event(
                 self.runtime.audit_log_path.as_deref(),
                 &spec.cotis_id,

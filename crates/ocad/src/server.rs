@@ -15,6 +15,7 @@ use quatiara::v0::cotis_service_server::CotisServiceServer;
 use tecus::{JsonlSagaStore, SagaRunner};
 use tokio::net::UnixListener;
 
+use crate::policy::{CotisTrustAttestationVerifier, TrustAttestationPolicy};
 use crate::runtime::OcadRuntime;
 use crate::service::OcadServiceImpl;
 
@@ -41,6 +42,19 @@ pub struct OcadArgs {
     /// Enable Linux UTS/IPC/Mount namespace unsharing inside the Tier 1 trampoline.
     #[arg(long, default_value_t = true)]
     pub isolate_namespaces: bool,
+
+    /// Optional JSON file of pinned Ed25519 public keys (`kid -> base64`) verifying
+    /// `CotisSpec.trust_attestation` envelopes.
+    #[arg(long)]
+    pub trust_attestation_anchors: Option<PathBuf>,
+
+    /// Optional cluster/node scope claim required inside verified `trust_attestation` envelopes.
+    #[arg(long)]
+    pub trust_attestation_scope: Option<String>,
+
+    /// Fail closed unless `--trust-attestation-anchors` is configured to verify Tier-1 envelopes.
+    #[arg(long, default_value_t = false)]
+    pub require_trust_attestation: bool,
 
     /// Allowed `SO_PEERCRED` peer UID(s) permitted to connect (defaults to current UID when empty).
     #[arg(long = "allowed-peer-uid")]
@@ -91,8 +105,33 @@ where
     )
 }
 
+/// Builds the `TrustAttestationPolicy` from CLI flags, failing closed when strict mode or scope
+/// pinning is requested without `--trust-attestation-anchors`.
+pub fn build_trust_attestation_policy(args: &OcadArgs) -> Result<TrustAttestationPolicy, String> {
+    match args.trust_attestation_anchors.as_deref() {
+        Some(path) => {
+            let mut verifier =
+                CotisTrustAttestationVerifier::from_anchors_file(path).map_err(|e| e.to_string())?;
+            if let Some(scope) = args.trust_attestation_scope.as_deref() {
+                verifier = verifier
+                    .with_expected_scope(scope)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(TrustAttestationPolicy::RequireVerified(verifier))
+        }
+        None if args.require_trust_attestation || args.trust_attestation_scope.is_some() => {
+            Err(
+                "--require-trust-attestation and --trust-attestation-scope require --trust-attestation-anchors"
+                    .to_owned(),
+            )
+        }
+        None => Ok(TrustAttestationPolicy::AllowUnattestedLocal),
+    }
+}
+
 /// Starts `ocad` UDS listener until `SIGTERM` or `SIGINT`.
 pub async fn run_cli(args: OcadArgs) -> Result<(), String> {
+    let trust_policy = build_trust_attestation_policy(&args)?;
     let (sock_mode, parent_mode) =
         parse_socket_mode(&args.socket_mode).map_err(|e| e.to_string())?;
     let mut policy = PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids);
@@ -104,14 +143,17 @@ pub async fn run_cli(args: OcadArgs) -> Result<(), String> {
     let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let wal_path = args.state_dir.join("tecus/ocad.jsonl");
     let store = Arc::new(JsonlSagaStore::open(&wal_path).map_err(|e| e.to_string())?);
-    let runtime = Arc::new(OcadRuntime::new(
-        &args.state_dir,
-        &args.cgroup_root,
-        exe,
-        args.isolate_namespaces,
-        Some(args.audit_log),
-        SagaRunner::new(store),
-    )?);
+    let runtime = Arc::new(
+        OcadRuntime::new(
+            &args.state_dir,
+            &args.cgroup_root,
+            exe,
+            args.isolate_namespaces,
+            Some(args.audit_log),
+            SagaRunner::new(store),
+        )?
+        .with_trust_attestation_policy(trust_policy),
+    );
     match runtime.recover_incomplete_sagas() {
         Ok(report) => {
             if !report.recovered.is_empty() || !report.failed.is_empty() {
@@ -162,6 +204,9 @@ mod tests {
             cgroup_root: dir.path().join("cgroup"),
             audit_log: dir.path().join("audit.jsonl"),
             isolate_namespaces: false,
+            trust_attestation_anchors: None,
+            trust_attestation_scope: None,
+            require_trust_attestation: false,
             allowed_peer_uids: vec![],
             allowed_peer_cgroups: vec![],
             socket_mode: "0600".to_owned(),
@@ -169,6 +214,14 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("--uds"));
+
+        // Strict trust attestation flags fail closed without anchors file.
+        let strict_args =
+            OcadArgs::try_parse_from(["ocad", "--require-trust-attestation"]).unwrap();
+        assert!(build_trust_attestation_policy(&strict_args).is_err());
+        let scoped_args =
+            OcadArgs::try_parse_from(["ocad", "--trust-attestation-scope", "node-1"]).unwrap();
+        assert!(build_trust_attestation_policy(&scoped_args).is_err());
 
         let sock = dir.path().join("sec/ocad.sock");
         let listener = bind_secure_uds(&sock, 0o600, 0o700).unwrap();

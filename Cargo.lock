@@ -1526,6 +1526,8 @@ dependencies = [
 name = "ocad"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
  "clap",
  "hyper-util",
  "ibitus-cotis-rt",
@@ -1908,8 +1910,8 @@ dependencies = [
 
 [[package]]
 name = "quatiara"
-version = "0.1.0"
-source = "git+https://github.com/fike/quatiara?rev=d561e07f49b5337ba4a648c2fc6c89b05294276d#d561e07f49b5337ba4a648c2fc6c89b05294276d"
+version = "0.2.0"
+source = "git+https://github.com/fike/quatiara?rev=292d5ce2d8517112517f311ae133e0d167deea3e#292d5ce2d8517112517f311ae133e0d167deea3e"
 dependencies = [
  "cedar-policy",
  "hyper-util",
