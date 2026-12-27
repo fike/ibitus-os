@@ -919,7 +919,7 @@ mod tests {
             }
         }
         let pisasu_uds = dir.path().join("pisasud.sock");
-        let pisasu_state = PisasuState::open(
+        let mut pisasu_state = PisasuState::open(
             &state_dir,
             SagaRunner::new(Arc::new(
                 JsonlSagaStore::open(state_dir.join("tecus/pisasud.jsonl")).unwrap(),
@@ -929,6 +929,7 @@ mod tests {
         )
         .unwrap()
         .with_recovery_key_enroller(Arc::new(UnitMockRecoveryEnroller));
+        pisasu_state.ota_config.slot_targets.esp_linux_dir = dir.path().join("esp/EFI/Linux");
         let h_pisasu = pisasud::server::serve_uds_with_shutdown(
             UnixListener::bind(&pisasu_uds).unwrap(),
             Arc::new(pisasu_state),
