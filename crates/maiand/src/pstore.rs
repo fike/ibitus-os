@@ -2,20 +2,23 @@
 //! Bounded kernel `pstore` / `ramoops` crash dump collector and redacted archive (`maiand`).
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use aws_lc_rs::digest;
+use ibitus_cotis_rt::dirfs::{fsync_dir, open_dir_nofollow, statat_nofollow, unlinkat_in_dir};
 use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::PstoreCrashEntry;
-use rustix::fs::{Mode, OFlags, open};
+use rustix::fs::{FileType, Mode, OFlags, fchmod, open, openat};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::bundle::sanitize_text;
+use crate::bundle::{sanitize_text, truncate_utf8};
 
 /// Maximum bytes read from a single `pstore` / `ramoops` entry (`4 MiB`).
 pub const MAX_PSTORE_ENTRY_BYTES: usize = 4 * 1024 * 1024;
@@ -99,6 +102,20 @@ pub fn collect_pstore_crashes(
     state_dir: &Path,
     clear_after_archive: bool,
 ) -> Result<Vec<PstoreCrashEntry>, PstoreError> {
+    let pstore_dirfd = match open_dir_nofollow(pstore_dir) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err)
+            if matches!(
+                err.raw_os_error().map(rustix::io::Errno::from_raw_os_error),
+                Some(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR)
+            ) =>
+        {
+            return Err(PstoreError::UnsafePath(pstore_dir.display().to_string()));
+        }
+        Err(err) => return Err(PstoreError::Io(err)),
+    };
+
     let dir_entries = match fs::read_dir(pstore_dir) {
         Ok(it) => it,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -113,11 +130,10 @@ pub fn collect_pstore_crashes(
         let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let Ok(st) = statat_nofollow(pstore_dirfd.as_fd(), OsStr::new(&name_str)) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
             continue;
         }
         source_names.push(name_str);
@@ -135,29 +151,39 @@ pub fn collect_pstore_crashes(
     let mut newly_collected = Vec::new();
 
     for source_name in source_names {
-        let src_path = pstore_dir.join(&source_name);
-        let Some(raw_bytes) = read_regular_nofollow(&src_path, MAX_PSTORE_ENTRY_BYTES)? else {
+        let Some((raw_bytes, src_id)) = read_regular_at_nofollow(
+            pstore_dirfd.as_fd(),
+            OsStr::new(&source_name),
+            MAX_PSTORE_ENTRY_BYTES,
+        )?
+        else {
             continue;
         };
 
         let raw_text = String::from_utf8_lossy(&raw_bytes);
-        let sanitized = sanitize_text(&raw_text);
+        let sanitized = truncate_utf8(&sanitize_text(&raw_text), MAX_PSTORE_ENTRY_BYTES);
         let sanitized_bytes = sanitized.as_bytes();
         let sha256_digest = sha256_hex(sanitized_bytes);
 
-        if index
+        if let Some(dup_idx) = index
             .entries
             .iter()
-            .any(|e| e.source_name == source_name && e.sha256_digest == sha256_digest)
+            .position(|e| e.source_name == source_name && e.sha256_digest == sha256_digest)
         {
-            if clear_after_archive && let Err(err) = fs::remove_file(&src_path) {
-                tracing::warn!(
-                    path = %src_path.display(),
-                    error = %err,
-                    "failed removing already-archived pstore entry"
+            let existing_name = index.entries[dup_idx].entry_name.clone();
+            let verified = is_safe_entry_name(&existing_name)
+                && matches!(
+                    read_regular_nofollow(&archive_dir.join(&existing_name), MAX_PSTORE_ENTRY_BYTES),
+                    Ok(Some(archived)) if sha256_hex(&archived) == sha256_digest
                 );
+            if verified {
+                if clear_after_archive {
+                    unlink_matching_source(pstore_dirfd.as_fd(), &source_name, src_id);
+                }
+                continue;
             }
-            continue;
+            // Stale index record (missing or corrupted archive file); remove and re-archive.
+            index.entries.remove(dup_idx);
         }
 
         let collected_unix_ms = now_unix_ms();
@@ -182,26 +208,47 @@ pub fn collect_pstore_crashes(
         newly_collected.push(PstoreCrashEntry::from(&rec));
         index.entries.push(rec);
 
-        if index.entries.len() > MAX_PSTORE_ENTRIES {
+        let evicted: Vec<ArchivedCrashRecord> = if index.entries.len() > MAX_PSTORE_ENTRIES {
             let excess = index.entries.len().saturating_sub(MAX_PSTORE_ENTRIES);
-            let evicted: Vec<ArchivedCrashRecord> = index.entries.drain(..excess).collect();
-            for old in evicted {
-                if is_safe_entry_name(&old.entry_name) {
-                    let old_path = archive_dir.join(&old.entry_name);
-                    let _ = fs::remove_file(old_path);
+            index.entries.drain(..excess).collect()
+        } else {
+            Vec::new()
+        };
+
+        // Persist updated index.json BEFORE unlinking evicted archive files.
+        let index_bytes = serde_json::to_vec_pretty(&index)?;
+        atomic_write_0600(&index_path, &index_bytes)?;
+
+        if !evicted.is_empty() {
+            match open_dir_nofollow(&archive_dir) {
+                Ok(arch_dirfd) => {
+                    for old in evicted {
+                        if is_safe_entry_name(&old.entry_name)
+                            && let Err(err) = unlinkat_in_dir(
+                                arch_dirfd.as_fd(),
+                                OsStr::new(&old.entry_name),
+                                false,
+                            )
+                        {
+                            tracing::warn!(
+                                entry = %old.entry_name,
+                                error = %err,
+                                "failed unlinking evicted pstore archive file"
+                            );
+                        }
+                    }
+                    if let Err(err) = fsync_dir(arch_dirfd.as_fd()) {
+                        tracing::warn!(error = %err, "failed fsyncing archive dir after eviction");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed opening archive dir for eviction cleanup");
                 }
             }
         }
 
-        let index_bytes = serde_json::to_vec_pretty(&index)?;
-        atomic_write_0600(&index_path, &index_bytes)?;
-
-        if clear_after_archive && let Err(err) = fs::remove_file(&src_path) {
-            tracing::warn!(
-                path = %src_path.display(),
-                error = %err,
-                "archived pstore dump but failed removing volatile source file"
-            );
+        if clear_after_archive {
+            unlink_matching_source(pstore_dirfd.as_fd(), &source_name, src_id);
         }
     }
 
@@ -293,10 +340,68 @@ fn load_index(index_path: &Path) -> Result<PstoreIndex, PstoreError> {
     Ok(idx)
 }
 
+type InodeId = (u64, u64);
+type ReadRegularEntry = (Vec<u8>, InodeId);
+
+fn unlink_matching_source(dirfd: BorrowedFd<'_>, name: &str, expected_id: InodeId) {
+    let os_name = OsStr::new(name);
+    let Ok(st) = statat_nofollow(dirfd, os_name) else {
+        tracing::warn!(entry = %name, "failed statting pstore source before unlink");
+        return;
+    };
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+        || (st.st_dev, st.st_ino) != expected_id
+    {
+        tracing::warn!(
+            entry = %name,
+            "refusing to unlink pstore source whose inode identity or file type changed"
+        );
+        return;
+    }
+    if let Err(err) = unlinkat_in_dir(dirfd, os_name, false) {
+        tracing::warn!(
+            entry = %name,
+            error = %err,
+            "archived pstore dump but failed removing volatile source file"
+        );
+    }
+}
+
+fn read_regular_at_nofollow(
+    dirfd: BorrowedFd<'_>,
+    name: &OsStr,
+    max_bytes: usize,
+) -> Result<Option<ReadRegularEntry>, PstoreError> {
+    let fd = match openat(
+        dirfd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(err) if err == rustix::io::Errno::NOENT => return Ok(None),
+        Err(err) if err == rustix::io::Errno::LOOP => {
+            return Err(PstoreError::UnsafePath(name.to_string_lossy().into_owned()));
+        }
+        Err(err) => return Err(PstoreError::Io(std::io::Error::from(err))),
+    };
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(PstoreError::UnsafePath(name.to_string_lossy().into_owned()));
+    }
+    let id = (meta.dev(), meta.ino());
+    let cap = meta.len().min(u64::try_from(max_bytes).unwrap_or(u64::MAX));
+    let mut buf = Vec::with_capacity(usize::try_from(cap).unwrap_or(0));
+    file.take(u64::try_from(max_bytes).unwrap_or(u64::MAX))
+        .read_to_end(&mut buf)?;
+    Ok(Some((buf, id)))
+}
+
 fn read_regular_nofollow(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, PstoreError> {
     let fd = match open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
@@ -334,6 +439,12 @@ fn atomic_write_0600(dest: &Path, data: &[u8]) -> Result<(), PstoreError> {
     )
     .map_err(|e| PstoreError::Io(std::io::Error::from(e)))?;
 
+    if let Err(err) = fchmod(&fd, mode) {
+        drop(fd);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PstoreError::Io(std::io::Error::from(err)));
+    }
+
     let mut file = File::from(fd);
     if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
         drop(file);
@@ -347,14 +458,8 @@ fn atomic_write_0600(dest: &Path, data: &[u8]) -> Result<(), PstoreError> {
         return Err(PstoreError::Io(err));
     }
 
-    if let Ok(dir_fd) = open(
-        parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        let dir_file = File::from(dir_fd);
-        let _ = dir_file.sync_all();
-    }
+    let dir_fd = open_dir_nofollow(parent).map_err(PstoreError::Io)?;
+    fsync_dir(dir_fd.as_fd()).map_err(PstoreError::Io)?;
     Ok(())
 }
 
@@ -573,5 +678,65 @@ mod tests {
             read_archived_pstore_dumps(&sym_state),
             Err(PstoreError::UnsafePath(_))
         ));
+    }
+
+    #[test]
+    fn dedup_rearchives_missing_or_corrupt_archive_caps_expansion_and_checks_inode() {
+        let dir = tempdir().unwrap();
+        let pstore_dir = dir.path().join("pstore");
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&pstore_dir).unwrap();
+
+        // 1. Dedup must re-archive instead of deleting source if archived file vanished/corrupted.
+        let src = pstore_dir.join("dmesg-dedup");
+        fs::write(&src, "oops dedup test\n").unwrap();
+        let first = collect_pstore_crashes(&pstore_dir, &state_dir, false).unwrap();
+        assert_eq!(first.len(), 1);
+        let arch_path = crashes_dir(&state_dir).join(&first[0].entry_name);
+        fs::remove_file(&arch_path).unwrap();
+        let rearchived = collect_pstore_crashes(&pstore_dir, &state_dir, true).unwrap();
+        assert_eq!(rearchived.len(), 1);
+        assert!(!src.exists());
+        assert!(
+            crashes_dir(&state_dir)
+                .join(&rearchived[0].entry_name)
+                .exists()
+        );
+
+        // 2. Sanitization / invalid UTF-8 expansion is capped strictly at MAX_PSTORE_ENTRY_BYTES.
+        let invalid_utf8 = vec![0xffu8; MAX_PSTORE_ENTRY_BYTES];
+        fs::write(pstore_dir.join("dmesg-utf8"), &invalid_utf8).unwrap();
+        let capped = collect_pstore_crashes(&pstore_dir, &state_dir, true).unwrap();
+        assert_eq!(capped.len(), 1);
+        assert!(
+            usize::try_from(capped[0].size_bytes).unwrap() <= MAX_PSTORE_ENTRY_BYTES,
+            "archived size {} exceeded cap",
+            capped[0].size_bytes
+        );
+
+        // 3. unlink_matching_source refuses to remove a replaced file with a different inode.
+        let victim = pstore_dir.join("dmesg-replaced");
+        fs::write(&victim, "original\n").unwrap();
+        let pstore_fd = open_dir_nofollow(&pstore_dir).unwrap();
+        let stale_id = (0u64, 0u64);
+        unlink_matching_source(pstore_fd.as_fd(), "dmesg-replaced", stale_id);
+        assert!(victim.exists());
+        fs::remove_file(&victim).unwrap();
+
+        // 4. Symlinked pstore_dir is rejected fail-closed.
+        let sym_pstore = dir.path().join("sym-pstore");
+        std::os::unix::fs::symlink(&pstore_dir, &sym_pstore).unwrap();
+        assert!(matches!(
+            collect_pstore_crashes(&sym_pstore, &state_dir, false),
+            Err(PstoreError::UnsafePath(_))
+        ));
+
+        // 5. Non-regular FIFO entry inside pstore_dir is skipped without blocking.
+        rustix::fs::mkfifoat(pstore_fd.as_fd(), "dmesg-fifo", Mode::from_raw_mode(0o600)).unwrap();
+        assert!(
+            collect_pstore_crashes(&pstore_dir, &state_dir, false)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

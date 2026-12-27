@@ -16,6 +16,7 @@ use rustix::fs::{Mode, OFlags, open};
 use serde::Deserialize;
 use tokio::sync::broadcast;
 
+use crate::bundle::{sanitize_single_line, truncate_utf8};
 use crate::hardware::{NvmeProbe, read_edac_health, read_nvme_health, read_thermal_zones};
 use crate::kmsg::MAX_AUDIT_READ_BYTES;
 use crate::pstore::collect_pstore_crashes;
@@ -23,16 +24,45 @@ use crate::service::MaiandConfig;
 
 /// Maximum historical `NodeEvent` entries retained in memory for `WatchEvents(tail_events)`.
 pub const MAX_WATCH_RING_EVENTS: usize = 1024;
+/// Maximum byte length retained for a single event summary.
+pub const MAX_EVENT_SUMMARY_BYTES: usize = 4 * 1024;
+/// Maximum attribute entries retained on a single event.
+pub const MAX_EVENT_ATTRS: usize = 32;
+/// Maximum byte length of a single event attribute key.
+pub const MAX_EVENT_ATTR_KEY_BYTES: usize = 128;
+/// Maximum byte length of a single event attribute value.
+pub const MAX_EVENT_ATTR_VALUE_BYTES: usize = 1024;
+/// Maximum aggregate byte budget retained across all events in `EventHub`'s ring buffer (`4 MiB`).
+pub const MAX_WATCH_RING_BYTES: usize = 4 * 1024 * 1024;
 
+const MAX_EVENT_SEVERITY_BYTES: usize = 32;
+const MAX_EVENT_COTIS_ID_BYTES: usize = 64;
 const MAX_STATUS_JSON_BYTES: u64 = 64 * 1024;
 const MAX_AUDIT_REMAINDER_BYTES: usize = 64 * 1024;
 const MIN_POLL_DEBOUNCE: Duration = Duration::from_millis(25);
 
-/// Thread-safe event hub combining a bounded ring buffer (`MAX_WATCH_RING_EVENTS`) and a
+#[derive(Default)]
+struct RingBuffer {
+    events: VecDeque<NodeEvent>,
+    total_bytes: usize,
+}
+
+fn event_byte_len(ev: &NodeEvent) -> usize {
+    let attrs_bytes = ev.attributes.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len()).saturating_add(v.len())
+    });
+    64usize
+        .saturating_add(ev.severity.len())
+        .saturating_add(ev.cotis_id.len())
+        .saturating_add(ev.summary.len())
+        .saturating_add(attrs_bytes)
+}
+
+/// Thread-safe event hub combining a count- and byte-bounded ring buffer and a
 /// `tokio::sync::broadcast` channel with monotonic sequence numbers.
 pub struct EventHub {
     tx: broadcast::Sender<NodeEvent>,
-    ring: Mutex<VecDeque<NodeEvent>>,
+    ring: Mutex<RingBuffer>,
     next_seq: AtomicU64,
 }
 
@@ -49,12 +79,15 @@ impl EventHub {
         let (tx, _) = broadcast::channel(MAX_WATCH_RING_EVENTS);
         Self {
             tx,
-            ring: Mutex::new(VecDeque::with_capacity(64)),
+            ring: Mutex::new(RingBuffer {
+                events: VecDeque::with_capacity(64),
+                total_bytes: 0,
+            }),
             next_seq: AtomicU64::new(1),
         }
     }
 
-    /// Emits a structured [`NodeEvent`] into the bounded ring buffer and live subscribers.
+    /// Emits a bounded structured [`NodeEvent`] into the ring buffer and live subscribers.
     pub fn emit(
         &self,
         kind: NodeEventKind,
@@ -64,6 +97,17 @@ impl EventHub {
         attributes: HashMap<String, String>,
         timestamp_unix_ms: Option<u64>,
     ) -> NodeEvent {
+        let bounded_attrs: HashMap<String, String> = attributes
+            .into_iter()
+            .take(MAX_EVENT_ATTRS)
+            .map(|(k, v)| {
+                (
+                    truncate_utf8(&k, MAX_EVENT_ATTR_KEY_BYTES),
+                    truncate_utf8(&v, MAX_EVENT_ATTR_VALUE_BYTES),
+                )
+            })
+            .collect();
+        let raw_summary = summary.into();
         let mut ring = match self.ring.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -73,15 +117,22 @@ impl EventHub {
             sequence,
             timestamp_unix_ms: timestamp_unix_ms.unwrap_or_else(now_unix_ms),
             kind: kind as i32,
-            severity: severity.to_owned(),
-            cotis_id: cotis_id.to_owned(),
-            summary: summary.into(),
-            attributes,
+            severity: truncate_utf8(severity, MAX_EVENT_SEVERITY_BYTES),
+            cotis_id: truncate_utf8(cotis_id, MAX_EVENT_COTIS_ID_BYTES),
+            summary: truncate_utf8(&raw_summary, MAX_EVENT_SUMMARY_BYTES),
+            attributes: bounded_attrs,
         };
-        if ring.len() >= MAX_WATCH_RING_EVENTS {
-            ring.pop_front();
+        let ev_bytes = event_byte_len(&event);
+        while ring.events.len() >= MAX_WATCH_RING_EVENTS
+            || (!ring.events.is_empty()
+                && ring.total_bytes.saturating_add(ev_bytes) > MAX_WATCH_RING_BYTES)
+        {
+            if let Some(evicted) = ring.events.pop_front() {
+                ring.total_bytes = ring.total_bytes.saturating_sub(event_byte_len(&evicted));
+            }
         }
-        ring.push_back(event.clone());
+        ring.total_bytes = ring.total_bytes.saturating_add(ev_bytes);
+        ring.events.push_back(event.clone());
         let _ = self.tx.send(event.clone());
         event
     }
@@ -94,7 +145,7 @@ impl EventHub {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let snapshot: Vec<NodeEvent> = ring.iter().cloned().collect();
+        let snapshot: Vec<NodeEvent> = ring.events.iter().cloned().collect();
         let rx = self.tx.subscribe();
         (snapshot, rx)
     }
@@ -162,6 +213,7 @@ struct PollerInner {
 #[derive(Default)]
 pub struct EventPoller {
     inner: Mutex<PollerInner>,
+    pstore_lock: Mutex<()>,
 }
 
 impl EventPoller {
@@ -172,6 +224,7 @@ impl EventPoller {
     }
 
     /// Polls all configured sources (throttled by `MIN_POLL_DEBOUNCE` unless `force` is `true`).
+    /// Runs `pstore` archival outside `inner` lock so heavy disk I/O does not block other state updates.
     pub fn poll(
         &self,
         cfg: &MaiandConfig,
@@ -179,34 +232,48 @@ impl EventPoller {
         nvme_probe: Option<&dyn NvmeProbe>,
         force: bool,
     ) {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
+        let should_poll = {
+            let mut inner = match self.inner.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if !force
+                && let Some(prev) = inner.last_polled_at
+                && prev.elapsed() < MIN_POLL_DEBOUNCE
+            {
+                false
+            } else {
+                inner.last_polled_at = Some(Instant::now());
+                poll_audit_log(&mut inner, &cfg.audit_log_path, hub);
+                poll_slots(&mut inner, &cfg.slots_path, hub);
+                poll_svid_status(
+                    &mut inner,
+                    &cfg.svid_status_path,
+                    cfg.svid_warning_window_ms,
+                    hub,
+                );
+                poll_ntpd_status(
+                    &mut inner,
+                    &cfg.ntpd_status_path,
+                    cfg.ntpd_max_staleness_secs,
+                    hub,
+                );
+                poll_hardware_alerts(&mut inner, cfg, hub, nvme_probe);
+                true
+            }
         };
-        if !force
-            && let Some(prev) = inner.last_polled_at
-            && prev.elapsed() < MIN_POLL_DEBOUNCE
-        {
+        if !should_poll {
             return;
         }
-        inner.last_polled_at = Some(Instant::now());
-
-        poll_audit_log(&mut inner, &cfg.audit_log_path, hub);
-        poll_pstore(cfg, hub);
-        poll_slots(&mut inner, &cfg.slots_path, hub);
-        poll_svid_status(
-            &mut inner,
-            &cfg.svid_status_path,
-            cfg.svid_warning_window_ms,
-            hub,
-        );
-        poll_ntpd_status(
-            &mut inner,
-            &cfg.ntpd_status_path,
-            cfg.ntpd_max_staleness_secs,
-            hub,
-        );
-        poll_hardware_alerts(&mut inner, cfg, hub, nvme_probe);
+        if force {
+            let _guard = match self.pstore_lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            poll_pstore(cfg, hub);
+        } else if let Ok(_guard) = self.pstore_lock.try_lock() {
+            poll_pstore(cfg, hub);
+        }
     }
 }
 
@@ -306,7 +373,7 @@ fn emit_audit_line(line: &str, hub: &EventHub) {
             if rec.allowed { "allowed" } else { "denied" }
         )
     } else {
-        rec.detail
+        sanitize_single_line(&rec.detail)
     };
     let cotis_id = if rec.cotis_id.is_empty() {
         "host"
@@ -459,11 +526,12 @@ fn poll_svid_status(
         snap.not_after_unix_ms.to_string(),
     );
     attrs.insert("remaining_ms".to_owned(), remaining_ms.to_string());
-    if let Some(ref err) = snap.renewal_error {
+    let sanitized_error = snap.renewal_error.as_deref().map(sanitize_single_line);
+    if let Some(ref err) = sanitized_error {
         attrs.insert("renewal_error".to_owned(), err.clone());
     }
 
-    let (severity, summary) = match snap.renewal_error {
+    let (severity, summary) = match sanitized_error {
         Some(ref err) => (
             "err",
             format!("X.509-SVID renewal error for '{}': {err}", snap.spiffe_id),
@@ -681,7 +749,7 @@ fn poll_hardware_alerts(
 fn open_regular_nofollow(path: &Path) -> Option<(File, (u64, u64))> {
     let fd = open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .ok()?;
@@ -856,5 +924,110 @@ mod tests {
         }
         let (bounded, _) = hub2.subscribe();
         assert_eq!(bounded.len(), MAX_WATCH_RING_EVENTS);
+    }
+
+    #[test]
+    fn redacts_audit_and_svid_errors_and_enforces_byte_and_field_bounds() {
+        let dir = tempdir().unwrap();
+        let audit_log = dir.path().join("audit.jsonl");
+        let svid_path = dir.path().join("svid.json");
+
+        fs::write(
+            &audit_log,
+            "{\"timestamp_unix_ms\":10,\"cotis_id\":\"app-01\",\"hook\":\"oquenad.cedar\",\"action\":\"NodeAdmin\",\"allowed\":false,\"detail\":\"Authorization: Bearer super-audit-secret password=auditpw\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            &svid_path,
+            format!(
+                r#"{{"spiffe_id":"spiffe://ibitus.internal/system/oquenad","not_after_unix_ms":{},"last_rotated_unix_ms":100,"renewal_error":"connect https://admin:svidpass@ca.internal/acme failed"}}"#,
+                now_unix_ms().saturating_add(60_000)
+            ),
+        )
+        .unwrap();
+
+        let cfg = MaiandConfig {
+            sys_root: dir.path().join("sys"),
+            pstore_dir: dir.path().join("pstore"),
+            state_dir: dir.path().join("state"),
+            audit_log_path: audit_log,
+            slots_path: dir.path().join("slots.json"),
+            svid_status_path: svid_path,
+            ntpd_status_path: dir.path().join("ntpd.json"),
+            ..MaiandConfig::default()
+        };
+
+        let hub = EventHub::new();
+        EventPoller::new().poll(&cfg, &hub, None, true);
+        let (events, _) = hub.subscribe();
+        let audit_ev = events
+            .iter()
+            .find(|e| e.kind == NodeEventKind::CedarDenial as i32)
+            .unwrap();
+        assert!(!audit_ev.summary.contains("super-audit-secret"));
+        assert!(!audit_ev.summary.contains("auditpw"));
+        assert!(audit_ev.summary.contains("[REDACTED]"));
+
+        let svid_ev = events
+            .iter()
+            .find(|e| e.kind == NodeEventKind::SvidExpiryWarning as i32)
+            .unwrap();
+        assert!(!svid_ev.summary.contains("admin:svidpass"));
+        assert!(
+            svid_ev
+                .summary
+                .contains("https://[REDACTED]@ca.internal/acme")
+        );
+        let err_attr = svid_ev.attributes.get("renewal_error").unwrap();
+        assert!(!err_attr.contains("admin:svidpass"));
+
+        // Per-event field truncation and ring aggregate byte cap.
+        let hub_bytes = EventHub::new();
+        let mut many_attrs = HashMap::new();
+        for i in 0..64 {
+            many_attrs.insert(format!("k{i:02}-{}", "a".repeat(200)), "v".repeat(2000));
+        }
+        let huge_ev = hub_bytes.emit(
+            NodeEventKind::PolicyUpdated,
+            &"s".repeat(100),
+            &"c".repeat(200),
+            "x".repeat(20_000),
+            many_attrs,
+            Some(1),
+        );
+        assert!(huge_ev.severity.len() <= MAX_EVENT_SEVERITY_BYTES);
+        assert!(huge_ev.cotis_id.len() <= MAX_EVENT_COTIS_ID_BYTES);
+        assert!(huge_ev.summary.len() <= MAX_EVENT_SUMMARY_BYTES);
+        assert!(huge_ev.attributes.len() <= MAX_EVENT_ATTRS);
+        assert!(
+            huge_ev
+                .attributes
+                .iter()
+                .all(|(k, v)| k.len() <= MAX_EVENT_ATTR_KEY_BYTES
+                    && v.len() <= MAX_EVENT_ATTR_VALUE_BYTES)
+        );
+
+        let big_summary = "m".repeat(MAX_EVENT_SUMMARY_BYTES);
+        let mut attrs_32 = HashMap::new();
+        for i in 0..MAX_EVENT_ATTRS {
+            attrs_32.insert(format!("k{i}"), "z".repeat(MAX_EVENT_ATTR_VALUE_BYTES));
+        }
+        for _ in 0..160 {
+            hub_bytes.emit(
+                NodeEventKind::HardwareAlert,
+                "warn",
+                "host",
+                big_summary.clone(),
+                attrs_32.clone(),
+                None,
+            );
+        }
+        let (ring_after, _) = hub_bytes.subscribe();
+        let total: usize = ring_after.iter().map(event_byte_len).sum();
+        assert!(
+            total <= MAX_WATCH_RING_BYTES,
+            "ring bytes {total} exceeded cap"
+        );
+        assert!(ring_after.len() < 160);
     }
 }

@@ -117,6 +117,14 @@ pub struct MaiandArgs {
     #[arg(long = "gateway-peer-uid")]
     pub gateway_peer_uids: Vec<u32>,
 
+    /// Optional cgroup v2 path(s) required alongside `--gateway-peer-uid` for unsanitized bundles.
+    #[arg(long = "gateway-peer-cgroup")]
+    pub gateway_peer_cgroups: Vec<String>,
+
+    /// Optional dynamic Cedar policy bundle JSON path reloaded by the OpenMetrics listener.
+    #[arg(long)]
+    pub policy_bundle: Option<PathBuf>,
+
     /// Hardened UDS permissions (`0600` or `0660`).
     #[arg(long, default_value = "0600")]
     pub socket_mode: String,
@@ -201,13 +209,9 @@ where
     }
     let listener = bind_secure_uds(&args.uds, sock_mode, parent_mode).map_err(|e| e.to_string())?;
 
-    let trusted_gateway_uids = if !args.gateway_peer_uids.is_empty() {
-        args.gateway_peer_uids
-    } else if !args.allowed_peer_uids.is_empty() {
-        args.allowed_peer_uids.clone()
-    } else {
-        vec![rustix::process::geteuid().as_raw()]
-    };
+    // Fail closed: never widen trusted_gateway_uids/cgroups from allowed_peer_uids/cgroups.
+    let trusted_gateway_uids = args.gateway_peer_uids;
+    let trusted_gateway_cgroups = args.gateway_peer_cgroups;
     let cfg = Arc::new(MaiandConfig {
         sys_root: args.sys_root,
         pstore_dir: args.pstore_dir,
@@ -220,6 +224,7 @@ where
         ntpd_status_path: args.ntpd_status_path,
         node_id: args.node_id,
         trust_domain: args.trust_domain,
+        policy_bundle_path: args.policy_bundle,
         telemetry: TelemetryExportConfig {
             openmetrics_listen: args.openmetrics_listen,
             openmetrics_interval_seconds: args.openmetrics_interval_seconds,
@@ -231,7 +236,7 @@ where
             tls_key: args.tls_key,
         },
         trusted_gateway_uids,
-        trusted_gateway_cgroups: args.allowed_peer_cgroups.clone(),
+        trusted_gateway_cgroups,
         ..MaiandConfig::default()
     });
 
@@ -328,6 +333,8 @@ mod tests {
             allowed_peer_uids: vec![],
             allowed_peer_cgroups: vec![],
             gateway_peer_uids: vec![],
+            gateway_peer_cgroups: vec![],
+            policy_bundle: None,
             socket_mode: "0600".to_owned(),
         }
     }
@@ -345,9 +352,30 @@ mod tests {
         assert_eq!(parsed.uds, PathBuf::from("/run/ibitus/maiand.sock"));
         assert_eq!(parsed.socket_mode, "0600");
         assert_eq!(parsed.allowed_peer_cgroups, vec!["/system/oquenad"]);
+        assert!(parsed.gateway_peer_uids.is_empty());
+        assert!(parsed.gateway_peer_cgroups.is_empty());
         assert_eq!(
             parsed.svid_status_path,
             PathBuf::from("/tmp/custom-svid.json")
+        );
+
+        let gw_parsed = MaiandArgs::try_parse_from([
+            "maiand",
+            "--allowed-peer-uid",
+            "1000",
+            "--allowed-peer-cgroup",
+            "/system/other",
+            "--gateway-peer-cgroup",
+            "/system/oquenad",
+            "--policy-bundle",
+            "/var/lib/ibitus/oquenad/policy-bundle.json",
+        ])
+        .unwrap();
+        assert!(gw_parsed.gateway_peer_uids.is_empty());
+        assert_eq!(gw_parsed.gateway_peer_cgroups, vec!["/system/oquenad"]);
+        assert_eq!(
+            gw_parsed.policy_bundle,
+            Some(PathBuf::from("/var/lib/ibitus/oquenad/policy-bundle.json"))
         );
 
         let dir = tempdir().unwrap();

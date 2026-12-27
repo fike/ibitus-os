@@ -25,7 +25,10 @@ use tonic::{Request, Response, Status};
 use crate::bundle::{CHUNK_SIZE_BYTES, UstarArchiveBuilder, sanitize_text, sha256_prefix};
 use crate::events::{EventHub, EventPoller, MAX_WATCH_RING_EVENTS};
 use crate::hardware::{NvmeProbe, collect_hardware_health};
-use crate::kmsg::{KmsgReader, MAX_KMSG_TAIL_LINES, read_audit_events, read_kmsg_tail};
+use crate::kmsg::{
+    KmsgReader, MAX_KMSG_TAIL_LINES, read_audit_events, read_audit_events_with_redaction,
+    read_kmsg_tail,
+};
 use crate::metrics::{
     OPENMETRICS_CONTENT_TYPE, OTLP_PROTOBUF_CONTENT_TYPE, TelemetryExportConfig,
     collect_metrics_snapshot, encode_openmetrics, encode_otlp_bytes,
@@ -73,9 +76,12 @@ pub struct MaiandConfig {
     pub node_id: String,
     /// Node SPIFFE trust domain.
     pub trust_domain: String,
+    /// Optional override for dynamic Cedar policy bundle path (defaults to `<state_dir>/oquenad/policy-bundle.json`).
+    pub policy_bundle_path: Option<PathBuf>,
     /// Telemetry exporter configuration (OpenMetrics HTTPS scrape and OTLP/gRPC push).
     pub telemetry: TelemetryExportConfig,
-    /// Kernel-verified `SO_PEERCRED` UID(s) trusted to pass `x-ibitus-allow-unsanitized: true`.
+    /// Kernel-verified `SO_PEERCRED` UID(s) trusted to pass `x-ibitus-allow-unsanitized: true`
+    /// (defaults empty / fail-closed).
     pub trusted_gateway_uids: Vec<u32>,
     /// Optional cgroup v2 path(s) required alongside `trusted_gateway_uids`.
     pub trusted_gateway_cgroups: Vec<String>,
@@ -99,8 +105,9 @@ impl Default for MaiandConfig {
             ntpd_max_staleness_secs: DEFAULT_NTPD_MAX_STALENESS_SECS,
             node_id: "ibitus-node-01".to_owned(),
             trust_domain: "ibitus.internal".to_owned(),
+            policy_bundle_path: None,
             telemetry: TelemetryExportConfig::default(),
-            trusted_gateway_uids: vec![rustix::process::geteuid().as_raw()],
+            trusted_gateway_uids: Vec::new(),
             trusted_gateway_cgroups: Vec::new(),
         }
     }
@@ -348,6 +355,12 @@ impl InspectService for MaiandServiceImpl {
         request: Request<StreamLsmEventsRequest>,
     ) -> Result<Response<Self::StreamLsmEventsStream>, Status> {
         let req = request.into_inner();
+        if !req.cotis_id.is_empty() && !is_valid_cotis_filter(&req.cotis_id) {
+            return Err(Status::invalid_argument(format!(
+                "invalid cotis_id filter '{}'",
+                req.cotis_id
+            )));
+        }
         let audit_path = self.state.cfg.audit_log_path.clone();
         let events = tokio::task::spawn_blocking(move || {
             read_audit_events(&audit_path, &req.cotis_id, req.denied_only)
@@ -402,18 +415,26 @@ impl InspectService for MaiandServiceImpl {
         };
 
         let req = request.into_inner();
+        if !req.cotis_id.is_empty() && !is_valid_cotis_filter(&req.cotis_id) {
+            return Err(Status::invalid_argument(format!(
+                "invalid cotis_id filter '{}'",
+                req.cotis_id
+            )));
+        }
         // Fail closed: redact unless a trusted gateway peer explicitly granted `InspectExportUnsanitized`.
         let sanitize = req.sanitize_secrets || !allow_unsanitized;
         let state = Arc::clone(&self.state);
         let cfg = Arc::clone(&self.state.cfg);
         let cotis_id = req.cotis_id;
+        let host_wide = cotis_id.is_empty();
 
         let (bundle_id, tar_bytes) = tokio::task::spawn_blocking(move || {
-            state.poll_events_once(false);
+            if host_wide {
+                state.poll_events_once(false);
+            }
             let processes = list_processes(&cfg.proc_root, &cotis_id).map_err(map_io_err)?;
-            let kmsg_lines = read_kmsg_tail(&cfg.kmsg_path, 200).unwrap_or_default();
-            let lsm_events = read_audit_events(&cfg.audit_log_path, &cotis_id, false);
-            let pstore_dumps = read_archived_pstore_dumps(&cfg.state_dir).unwrap_or_default();
+            let lsm_events =
+                read_audit_events_with_redaction(&cfg.audit_log_path, &cotis_id, false, sanitize);
 
             let proc_json = serde_json::to_string_pretty(&SerializableProcesses {
                 count: processes.len(),
@@ -431,10 +452,6 @@ impl InspectService for MaiandServiceImpl {
             })
             .map_err(|e| Status::internal(e.to_string()))?;
 
-            let kmsg_text: String = kmsg_lines
-                .iter()
-                .map(|l| format!("[{}] {}: {}\n", l.severity, l.timestamp_unix_ms, l.message))
-                .collect();
             let lsm_text: String = lsm_events
                 .iter()
                 .map(|e| {
@@ -445,14 +462,10 @@ impl InspectService for MaiandServiceImpl {
                 })
                 .collect();
 
-            let (proc_out, kmsg_out, lsm_out) = if sanitize {
-                (
-                    sanitize_text(&proc_json),
-                    sanitize_text(&kmsg_text),
-                    sanitize_text(&lsm_text),
-                )
+            let (proc_out, lsm_out) = if sanitize {
+                (sanitize_text(&proc_json), sanitize_text(&lsm_text))
             } else {
-                (proc_json, kmsg_text, lsm_text)
+                (proc_json, lsm_text)
             };
 
             let mut archive = UstarArchiveBuilder::new();
@@ -460,25 +473,41 @@ impl InspectService for MaiandServiceImpl {
                 .add_file("ibitus-bundle/processes.json", proc_out.as_bytes())
                 .map_err(Status::internal)?;
             archive
-                .add_file("ibitus-bundle/kernel-kmsg.log", kmsg_out.as_bytes())
-                .map_err(Status::internal)?;
-            archive
                 .add_file("ibitus-bundle/lsm-audit.log", lsm_out.as_bytes())
                 .map_err(Status::internal)?;
-            for (entry_name, raw_dump) in pstore_dumps {
-                let archive_path = format!("ibitus-bundle/pstore/{entry_name}");
-                let dump_payload = if sanitize {
-                    sanitize_text(&String::from_utf8_lossy(&raw_dump)).into_bytes()
+
+            // Host-wide kernel ring buffer and pstore crash dumps are omitted from Cotis-scoped bundles.
+            if host_wide {
+                let kmsg_lines = read_kmsg_tail(&cfg.kmsg_path, 200).unwrap_or_default();
+                let kmsg_text: String = kmsg_lines
+                    .iter()
+                    .map(|l| format!("[{}] {}: {}\n", l.severity, l.timestamp_unix_ms, l.message))
+                    .collect();
+                let kmsg_out = if sanitize {
+                    sanitize_text(&kmsg_text)
                 } else {
-                    raw_dump
+                    kmsg_text
                 };
-                if let Err(err) = archive.add_file(&archive_path, &dump_payload) {
-                    tracing::warn!(
-                        entry = %archive_path,
-                        error = %err,
-                        "skipping pstore entry that exceeds support bundle archive limits"
-                    );
-                    break;
+                archive
+                    .add_file("ibitus-bundle/kernel-kmsg.log", kmsg_out.as_bytes())
+                    .map_err(Status::internal)?;
+
+                let pstore_dumps = read_archived_pstore_dumps(&cfg.state_dir).unwrap_or_default();
+                for (entry_name, raw_dump) in pstore_dumps {
+                    let archive_path = format!("ibitus-bundle/pstore/{entry_name}");
+                    let dump_payload = if sanitize {
+                        sanitize_text(&String::from_utf8_lossy(&raw_dump)).into_bytes()
+                    } else {
+                        raw_dump
+                    };
+                    if let Err(err) = archive.add_file(&archive_path, &dump_payload) {
+                        tracing::warn!(
+                            entry = %archive_path,
+                            error = %err,
+                            "skipping pstore entry that exceeds support bundle archive limits"
+                        );
+                        break;
+                    }
                 }
             }
             let tar_bytes = archive.finish();
