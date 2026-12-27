@@ -848,6 +848,9 @@ pub enum InspectSubcommand {
         /// Snapshot capture length per packet in bytes.
         #[arg(long, default_value_t = 256)]
         snaplen: u32,
+        /// Optional path to write captured frames as a 0600 libpcap (.pcap) file.
+        #[arg(long)]
+        pcap_out: Option<PathBuf>,
     },
     /// Download a sanitized POSIX ustar forensic support bundle `.tar`.
     Bundle {

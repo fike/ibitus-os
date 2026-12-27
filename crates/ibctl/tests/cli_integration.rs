@@ -1444,6 +1444,31 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             .await
             .is_err()
     );
+    let sym_pcap = dir.path().join("sym.pcap");
+    symlink(dir.path().join("real.pcap"), &sym_pcap).unwrap();
+    assert!(
+        run(&[
+            "inspect",
+            "capture",
+            "--target",
+            "c1",
+            "--pcap-out",
+            sym_pcap.to_str().unwrap(),
+        ])
+        .await
+        .is_err()
+    );
+    let escrow_table_err = run(&[
+        "--output",
+        "table",
+        "storage",
+        "escrow-key",
+        "--wrapping-pubkey",
+        escrow_pub_path.to_str().unwrap(),
+    ])
+    .await
+    .unwrap_err();
+    assert!(escrow_table_err.to_string().contains("--out"));
 
     let bundle_path = dir.path().join("out/bundle.tar");
     let bundle_meta: serde_json::Value = serde_json::from_str(
