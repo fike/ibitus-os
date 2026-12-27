@@ -73,6 +73,18 @@ if "$SYNC_SCRIPT" --check --root "$SANDBOX" >/dev/null 2>&1; then
 fi
 "$SYNC_SCRIPT" --root "$SANDBOX" >/dev/null
 
+# 3b. Stale directory detection & cleanup under .claude/agents
+mkdir -p "${SANDBOX}/.claude/agents/stale-dir"
+if "$SYNC_SCRIPT" --check --root "$SANDBOX" >/dev/null 2>&1; then
+  echo "error: expected --check to detect stale directory under .claude/agents" >&2
+  exit 1
+fi
+"$SYNC_SCRIPT" --root "$SANDBOX" >/dev/null
+if [[ -e "${SANDBOX}/.claude/agents/stale-dir" ]]; then
+  echo "error: expected sync to remove stale directory under .claude/agents" >&2
+  exit 1
+fi
+
 # 4. License validation on SKILL.md
 SKILL_FILE="${SANDBOX}/.agents/skills/${FIRST_SKILL}/SKILL.md"
 ORIG_SKILL="$(cat "$SKILL_FILE")"

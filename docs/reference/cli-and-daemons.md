@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-This reference documents the exact implemented flags, environment variables, manifest fields, shared runtime constants, and runtime invariants verified directly against `ibitus-os/crates/` (`v0.1.0`). For architectural rationale, read [Component Architecture: What Each Component Does](../explanation/components-deep-dive.md).
+This reference documents the exact implemented flags, environment variables, manifest fields, shared runtime constants, and runtime invariants verified directly against `ibitus-os/crates/` (`v0.2.0`). For architectural rationale, read [Component Architecture: What Each Component Does](../explanation/components-deep-dive.md).
 
 ---
 
@@ -14,56 +14,55 @@ Replaces interactive SSH sessions and local shells. Connects exclusively over TL
 
 | Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--endpoint <URL>` | `IBITUS_ENDPOINT` | `unix:///run/ibitus/oquenad.sock` | Target `oquenad` endpoint (`unix:///abs/path` or `https://host:port`) |
+| `--endpoint <URL>` | `IBITUS_ENDPOINT` | `unix:///run/ibitus/oquenad.sock` | Target `oquenad` endpoint (`unix:///abs/path` or `https://host:port`); env fallback only when no context/`--nodes` profile is pinned |
+| `--context <NAME>` | — | *(active context)* | Named context from `contexts.toml` (`conflicts_with = "nodes"`) |
+| `--nodes <CSV>` | — | *(none)* | Comma-separated context names for bounded concurrent fleet fan-out |
+| `--contexts-file <PATH>` | — | `$XDG_CONFIG_HOME/ibitus/contexts.toml` | Override path to saved connection profiles |
 | `--ca-cert <PATH>` | `IBITUS_CA_CERT` | *(required)* | PEM-encoded SPIFFE trust bundle CA certificate(s) |
 | `--client-cert <PATH>` | `IBITUS_CLIENT_CERT` | *(required)* | PEM-encoded operator X.509-SVID certificate chain |
 | `--client-key <PATH>` | `IBITUS_CLIENT_KEY` | *(required)* | PEM-encoded operator private key |
 | `--server-name <NAME>` | — | *(endpoint host, or `localhost` for UDS)* | Optional TLS SNI override verified against the server leaf |
 | `--trust-domain <NAME>` | `IBITUS_TRUST_DOMAIN` | `ibitus.internal` | Expected SPIFFE trust domain verifying `spiffe://<trust_domain>/system/oquenad` |
 | `-o, --output <FMT>` | — | `table` | Output formatter: `table` or `json` |
-| `--timeout-secs <SECS>` | — | `30` | Per-RPC deadline in seconds (floor `1 s`; floor `3600 s` for `inspect kmsg --follow` and `inspect capture`) |
+| `--timeout-secs <SECS>` | — | `30` | Per-RPC deadline in seconds (floor `1 s`; floor `3600 s` for streaming/debug sessions) |
 
 ### Subcommands
 
 | Command & Key Flags | Underlying RPC | Notes / Output |
 | :--- | :--- | :--- |
-| `ibctl node info` | `NodeService/GetNodeInfo` | `node_id`, `trust_domain`, `architecture`, `kernel_release`, `os_version`, `active_slot`, `secure_boot_enabled`, `tpm_ready` |
-| `ibctl node health` | `NodeService/GetHealth` | `state`, `clock_synchronized`, `dm_verity_enforced`, `ipisd_rss_bytes`, `message` |
-| `ibctl node system-cotes` | `NodeService/ListSystemCotes` | Per-Cotis `name`, `running`, `pid`, `restart_count` |
-| `ibctl node reboot [--reason <STR>] [--force]` | `NodeService/Reboot` | Writes controlled `/run/ibitus/power.request` when `oquenad --allow-host-reboot` is enabled (reason default `operator-reboot`) |
-| `ibctl node shutdown [--reason <STR>] [--force]` | `NodeService/Shutdown` | Writes controlled poweroff signal (reason default `operator-shutdown`) |
+| `ibctl node info` / `health` / `day0-status` / `system-cotes` | `NodeService/*` | Metadata, clock/verity/watchdog health, Day-0 Ed25519 seed verification, and supervised System Cotes |
+| `ibctl node reboot [--reason <STR>] [--force]` / `shutdown` | `NodeService/{Reboot,Shutdown}` | Writes controlled `/run/ibitus/power.request` when `oquenad --allow-host-reboot` is enabled |
+| `ibctl node reset --confirm-token RESET:<NODE_ID> [--wipe-state] [--clear-tpm-seal] [--reboot-to-maintenance]` / `ibctl reset` | `NodeService/ResetNode` | Cryptographic wipe and factory reset guarded by Cedar `NodeReset` |
+| `ibctl node install-policy --file <PATH> [--dry-run]` | `NodeService/InstallPolicyBundle` | Verifies and hot-swaps a signed Cedar policy bundle |
+| `ibctl apply --file <PATH> [--show-diff] [--dry-run]` / `ibctl diff --file <PATH>` | `NodeService/{Apply,Diff}NodeConfig` | Declarative TOML/JSON `NodeConfig` reconciliation and drift preview |
+| `ibctl doctor` / `context` / `completions <bash\|zsh\|fish>` | *(local / readiness)* | 7-check PQ-mTLS readiness probe, `contexts.toml` profile management, and shell completions |
 | `ibctl pisasu status` | `PisasuService/GetSlotStatus` | `active_slot`, `boot_confirmed`, `slots` |
 | `ibctl pisasu confirm-boot [--notes <TEXT>]` | `PisasuService/ConfirmBootHealth` | Marks current slot healthy via `tecus` saga |
 | `ibctl pisasu stage --uri <URI> --verity-hash <HEX> [--dry-run]` | `PisasuService/StageUpdate` | Stages inactive slot with 64-hex SHA-256 `dm-verity` root hash |
 | `ibctl pisasu commit [--saga-id <ID>] [--reboot]` | `PisasuService/CommitUpdate` | Commits staged slot for next boot; optionally triggers reboot |
 | `ibctl pisasu rollback [--reason <STR>]` | `PisasuService/RollbackUpdate` | Restores opposite bootable slot (default reason `manual-rollback`) |
 | `ibctl pisasu saga --id <ULID>` | `PisasuService/GetSagaStatus` | Queries `tecus` saga state and completed steps |
+| `ibctl pisasu sysext {list,mount --name <ID> --image <PATH> --verity-hash <HEX> --signature <PATH>,unmount --name <ID>}` | `PisasuService/*Sysext*` | Manages signed EROFS + detached `dm-verity` v1 system extensions |
 | `ibctl storage status` | `StorageService/GetStatePartitionStatus` | `/var/lib/ibitus` `statvfs` capacity and encryption posture |
-| `ibctl storage volumes` | `StorageService/ListVolumes` | Lists persistent volumes |
-| `ibctl storage create-volume --name <ID> --size-bytes <N>` | `StorageService/CreateVolume` | Creates volume dir (`[a-z0-9_-]`) under `/var/lib/ibitus/volumes` |
-| `ibctl storage delete-volume --name <ID>` | `StorageService/DeleteVolume` | Removes persistent volume dir |
-| `ibctl storage images` | `StorageService/ListImages` | Lists locally recorded OCI/WASI images |
-| `ibctl storage pull-image --image-ref <REF> [--digest <DIGEST>]` | `StorageService/PullImage` | Records/pulls image (`sha256:<64 hex>` required for remote refs) |
-| `ibctl storage prune-images [--all]` | `StorageService/PruneImages` | Prunes unused image records (keeps first pinned unless `--all`) |
+| `ibctl storage volumes` / `create-volume` / `delete-volume` | `StorageService/*Volume*` | Persistent volume directories (`[a-z0-9_-]`) under `/var/lib/ibitus/volumes` |
+| `ibctl storage images` / `prune-images [--all]` | `StorageService/{List,Prune}Images` | Lists or prunes local OCI/WASI image records |
+| `ibctl storage pull-image --image-ref <REF> [--digest <DIGEST>] [--cosign-required] [--cosign-pubkey <PATH>] [--cosign-identity <RE>] [--cosign-issuer <URL>] [--cosign-rekor]` | `StorageService/PullImage` | Streams/verifies images (`sha256:<64 hex>` required for remote refs) with optional Cosign policy |
+| `ibctl storage escrow-key --wrapping-pubkey <PATH> [--out <PATH>]` | `StorageService/EscrowRecoveryKey` | Exports EC P-256 wrapped `IBESC1\0` LUKS2 recovery key (`0600` when `--out` is set) |
 | `ibctl pisan interfaces` | `PisanService/ListInterfaces` | Sysfs + `NETLINK_ROUTE` interfaces |
-| `ibctl pisan configure --name <IF> [--mtu <N>] [--cidr <CIDR>...] [--vlan-id <N>]` | `PisanService/ConfigureInterface` | MTU `576..=9000` (`0` keeps current), IPv4/IPv6 CIDRs, optional VLAN |
-| `ibctl pisan wireguard-peer --iface <IF> --pubkey <B64> --peer-endpoint <H:P> [--allowed-ip <CIDR>...] [--keepalive <SECS>]` | `PisanService/ConfigureWireGuardPeer` | `--peer-endpoint` accepts alias `--wg-endpoint`; keepalive default `25 s` |
+| `ibctl pisan configure --name <IF> [--mtu <N>] [--cidr <CIDR>...] [--vlan-id <N>] [--dhcp-v4] [--slaac-v6] [--dns <IP>...] [--route <DST@GW[:METRIC]>...]` | `PisanService/ConfigureInterface` | MTU `576..=9000` (`0` keeps current), CIDRs, VLAN, DHCPv4/SLAAC, DNS, and static routes |
+| `ibctl pisan wireguard-peer --iface <IF> --pubkey <B64> --peer-endpoint <H:P> [--allowed-ip <CIDR>...] [--keepalive <SECS>]` / `wireguard-remove --iface <IF> --pubkey <B64>` | `PisanService/*WireGuardPeer` | Manages WireGuard peers (`--peer-endpoint` alias `--wg-endpoint`; keepalive default `25 s`) |
 | `ibctl pisan mesh` / `stats` | `PisanService/GetMeshStatus`, `GetDatapathStats` | Mesh readiness and `/proc/net/dev` packet/drop stats |
-| `ibctl aron status` | `AronService/GetAttestationStatus` | `/dev/tpmrm0` CRB & Bottom Turtle attestation status |
-| `ibctl aron bundle [--bundle-trust-domain <TD>]` | `AronService/GetTrustBundle` | X.509 authority DER bundle metadata |
-| `ibctl aron clock` | `AronService/GetClockReadiness` | Fail-closed `adjtimex(2)` clock-skew gate report |
-| `ibctl aron mint-jwt --audience <AUD>... [--subject-cotis-id <ID>]` | `AronService/MintJwtSvid` | ES256 Factotum JWT-SVID (`subject-cotis-id` default `default`) |
+| `ibctl aron status` / `bundle` / `clock` / `mint-jwt` | `AronService/*` | TPM CRB status, authority DER bundle, `adjtimex(2)`/NTS clock gate, ES256 Factotum JWT-SVID |
+| `ibctl aron quote [--nonce <HEX>] [--pcr-mask <MASK>] [--expected-pcr IDX=HEX]... [--no-verify]` | `AronService/GetAttestationQuote` | Signed TPM 2.0 remote attestation quote verified offline by default |
 | `ibctl cotis allocate --id <ID> --tier <TIER> --image <IMG> --cmd <BIN> [--env K=V]... [--mount SRC:DST[:ro\|:rw[:dax]]]... [--disk-cache-mode <M>] [--workload-spiffe-id <URI>] [--trusted] [--io-uring] [--memory-mb <N>] [--cpu-quota-micros <N>] [--cpu-period-micros <N>] [--pids-max <N>] [--io-weight <N>] [-- <ARGS>...]` | `CotisService/AllocateCotis` | Tiers: `oci`, `microvm-ephemeral`, `microvm-stateful`, `wasi`; cache modes: `unspecified`, `writeback`, `writethrough`, `direct-sync`; defaults: `32 MiB`, `100000/100000 µs`, `32` PIDs, I/O weight `100` (`10..=1000`) |
 | `ibctl cotis {start,stop,freeze,thaw,free,get,list}` | `CotisService/*` | `stop --grace <SECS>` (default `2 s`) |
-| `ibctl cotis snapshot --id <ID> --snapshot-id <SID>` | `CotisService/SnapshotCotis` | Snapshots MicroVM state (Phase 3 runtime) |
-| `ibctl cotis restore --id <ID> --snapshot-id <SID> [--allow-dirty-disk-restore]` | `CotisService/RestoreCotis` | Dirty-disk guard defaults `false` per ADR-0006 |
+| `ibctl cotis snapshot --id <ID> --snapshot-id <SID>` / `restore --id <ID> --snapshot-id <SID> [--allow-dirty-disk-restore]` | `CotisService/{Snapshot,Restore}Cotis` | Dirty-disk guard defaults `false` per ADR-0006 (Phase 3 runtime) |
 | `ibctl cotis hotplug --id <ID> [--memory-mb <N>] [--pids-max <N>] [--cpu-quota-micros <N>] [--cpu-period-micros <N>] [--io-weight <N>]` | `CotisService/HotplugResources` | Updates only provided limits |
-| `ibctl cotis debug --target <ID> --image <IMG> --ttl <1..=900> [--ebpf-profile <P>...]` | `CotisService/AttachDebugCotis` | Ephemeral Debug Cotis auto-reaped after TTL expiry |
-| `ibctl inspect processes [--cotis-id <ID>]` | `InspectService/ListProcesses` | PID, Cotis, RSS, open FDs from `/proc` |
-| `ibctl inspect cgroup --cotis-id <ID>` | `InspectService/GetCgroupStats` | Cgroup v2 CPU/memory/PID/OOM telemetry |
-| `ibctl inspect kmsg [--tail <N>] [--follow]` | `InspectService/StreamKernelLogs` | Default `--tail 25`; `--follow` sets timeout floor `3600 s` |
-| `ibctl inspect lsm [--cotis-id <ID>] [--denied-only [true\|false] \| --all]` | `InspectService/StreamLsmEvents` | Default `--denied-only true`; conflicts with `--all` |
-| `ibctl inspect capture --target <ID> [--max-packets <N>] [--snaplen <N>]` | `InspectService/StartPacketCapture` | Defaults `100` packets, `256` bytes snaplen (Phase 3 eBPF capture) |
+| `ibctl cotis debug --target <ID> --image <IMG> --ttl <1..=900> [--ebpf-profile <P>...] [--interactive] [--cols <N>] [--rows <N>]` / `debug-session --id <ID> --ttl <1..=900> [--cols <N>] [--rows <N>]` | `CotisService/{AttachDebugCotis,OpenDebugSession}` | Ephemeral Debug Cotis auto-reaped after TTL expiry; isolated `pivot_root` (`v0.2.0` PR `#131`) |
+| `ibctl inspect processes [--cotis-id <ID>]` / `cgroup --cotis-id <ID>` / `hardware` | `InspectService/*` | `/proc`, cgroup v2 stats, NVMe/EDAC/thermal/`pstore` hardware telemetry |
+| `ibctl inspect kmsg [--tail <N>] [--follow]` / `lsm [--cotis-id <ID>] [--denied-only [true\|false] \| --all]` | `InspectService/*` | Default `--tail 25`, `--denied-only true` |
+| `ibctl inspect watch [--kind <K>...] [--cotis-id <ID>] [--tail <N>] [--follow]` / `metrics [--format openmetrics\|otlp-grpc] [--raw]` / `telemetry-config` | `InspectService/*` | Structured lifecycle/Cedar/slot/SVID/hardware events and OpenMetrics/OTLP export |
+| `ibctl inspect capture --target <ID> [--max-packets <N>] [--snaplen <N>] [--pcap-out <PATH>]` | `InspectService/StartPacketCapture` | Defaults `100` packets, `256` bytes snaplen; optional `0600` libpcap output |
 | `ibctl inspect bundle --out <PATH> [--cotis-id <ID>] [--no-sanitize]` | `InspectService/GenerateSupportBundle` | Writes `0600` redacted POSIX `ustar` `.tar` locally |
 
 ---
@@ -84,6 +83,10 @@ Compartmentalized API gateway enforcing mandatory TLS 1.3 PQ-mTLS (`aws-lc-rs`),
 | `--trust-domain <NAME>` | `ibitus.internal` | Sovereign node SPIFFE trust domain |
 | `--node-id <ID>` | `ibitus-node-01` | Sovereign node identifier |
 | `--wal-path <PATH>` | `/var/lib/ibitus/tecus/oquenad.jsonl` | Persistent `tecus` JSONL WAL file path |
+| `--state-dir <PATH>` | `/var/lib/ibitus` | Persistent node state directory root |
+| `--policy-trust-anchors <PATH>` | *(none)* | JSON keyring mapping `key_id` -> Ed25519 verifying keys for signed policy bundles |
+| `--break-glass-trust-anchors <PATH>` | *(none)* | Dedicated JSON keyring for M-of-N `BreakGlassOverride` approvals |
+| `--luks-device <PATH>` / `--tpm-sealed-blob <PATH>` / `--maintenance-marker <PATH>` / `--tpm-device <PATH>` | *(optional / default paths)* | Resources managed/erased during `ResetNode` |
 | `--pisasud-uds <PATH>` | *(none; local fallback when unset)* | Optional `pisasud` UDS routing `PisasuService` & `StorageService` |
 | `--pisand-uds <PATH>` | *(none)* | Optional `pisand` UDS routing `PisanService` |
 | `--arond-uds <PATH>` | *(none)* | Optional `arond` UDS routing `AronService` & clock readiness checks |
@@ -92,7 +95,7 @@ Compartmentalized API gateway enforcing mandatory TLS 1.3 PQ-mTLS (`aws-lc-rs`),
 | `--audit-log <PATH>` | *(none)* | Optional 4 MiB rotating JSONL audit log recording Cedar denials for `maiand` |
 | `--power-request-path <PATH>` | `/run/ibitus/power.request` | Signal file polled by `ipisd` (PID 1) for controlled host reboot/poweroff |
 | `--allow-host-reboot` | `false` | Enables `NodeService/Reboot` & `Shutdown` writing `power_request_path` |
-| `--require-pq` | `false` | Restricts TLS 1.3 key exchange strictly to hybrid ML-KEM groups (`X25519MLKEM768`, `SECP256R1MLKEM768`) |
+| `--require-pq [true\|false]` | `true` | Restricts TLS 1.3 key exchange strictly to hybrid ML-KEM groups (`X25519MLKEM768`, `SECP256R1MLKEM768`) |
 | `--socket-mode <MODE>` | `0600` | Hardened UDS permissions (`0600` -> parent `0700`, or `0660` -> parent `0750`) |
 
 ### RPC Routing Matrix
@@ -113,8 +116,12 @@ Runs synchronously on `rustix` (`#![deny(unsafe_code)]`) with **zero async runti
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--manifest <PATH>` | `/etc/ibitus/system-cotes.toml` | TOML `SystemManifest` defining supervised System Cotes |
-| `--state-device <DEV>` | `/dev/vda6` | Block device mounted read-write as `ext4` (`NOSUID\|NODEV`) on `/var/lib/ibitus` (`tmpfs` fallback if absent) |
+| `--manifest <PATH>` | `/usr/lib/ibitus/system-cotes.toml` (fallback `/etc/ibitus/system-cotes.toml`) | TOML `SystemManifest` defining supervised System Cotes |
+| `--state-device <DEV>` | `/dev/vda6` | Block device mounted read-write as `ext4` (`NOSUID\|NODEV`) on `/var/lib/ibitus` (`tmpfs` fallback only with `--allow-ephemeral-state`) |
+| `--day0-seed <PATH>` / `--day0-anchors <PATH>` | *(default EFI/trust paths)* | Signed Day-0 bootstrap seed and Ed25519 anchor keyring |
+| `--watchdog-device <PATH>` / `--require-watchdog` | `/dev/watchdog0` / `false` | Hardware watchdog feeder device and fail-closed startup enforcement |
+| `--require-luks2` / `--luks-sealed-blob <PATH>` | `false` / *(default sealed blob)* | Enforces TPM2-sealed LUKS2 unlock before mounting `/var/lib/ibitus` |
+| `--pisasud-uid <UID>` *(v0.2.0 PR `#130`)* | *(from manifest)* | Authorizes explicit `pisasud` UID for `/run/ibitus/power.request` alongside `0` and manifest `oquenad`/`pisasud` |
 | `--dry-run`, `--validate-manifest` | `false` | Validates zero-shell paths, caps, and limits, then exits without requiring PID 1 |
 | `--cotis-exec [--uid <N>] [--gid <N>] [--sup-gid <N>]... [--cap <NAME>]... -- <EXEC> [ARGS...]` | *(internal submode)* | Drops bounding/ambient caps against the 11-cap allowlist, transitions UID/GID/groups with `PR_SET_KEEPCAPS`, sets `PR_SET_NO_NEW_PRIVS`, and `exec`s the System Cotis |
 
@@ -157,14 +164,18 @@ All five backend daemons share `ibitus-cotis-rt` hardened UDS binding and `SO_PE
 | `--uds <PATH>` | `/run/ibitus/arond.sock` | UDS path exposed to `oquenad` |
 | `--tpmrm <PATH>` | `/dev/tpmrm0` | Linux TPM 2.0 resource manager device node |
 | `--ca-cert <PATH>` | `/usr/lib/ibitus/certs/ca.pem` | PEM-encoded SPIFFE trust bundle CA certificate(s) |
-| `--svid-cert <PATH>` | *(none)* | Optional PEM certificate used to report real active X.509-SVID `notAfter` |
+| `--svid-cert <PATH>` / `--svid-key <PATH>` | *(none)* | Optional PEM leaf cert/key rotated atomically via `--acme-endpoint` |
+| `--svid-status-path <PATH>` / `--svid-spiffe-id <URI>` / `--svid-renew-before-secs <N>` / `--svid-poll-interval-secs <N>` | *(default status / 30 s poll)* | Runtime X.509-SVID status JSON and automatic renewal controls |
+| `--acme-endpoint <URL>` / `--acme-peer-uid <UID>` | *(none)* | Optional ACME-mTLS authority endpoint (`https://` or `unix://`) |
 | `--state-dir <PATH>` | `/var/lib/ibitus` | Persistent directory storing TPM-sealed Factotum key envelope |
 | `--trust-domain <NAME>` | `ibitus.internal` | Node SPIFFE trust domain |
 | `--node-id <ID>` | `ibitus-node-01` | Sovereign node identifier |
 | `--spire-endpoint <URL>` | `[]` *(repeatable)* | Optional Bottom Turtle SPIRE endpoint(s) (Phase 2) |
-| `--simulated-skew-micros <I64>` | `0` | Simulated clock offset in µs for PoC-2 clock-skew testing |
+| `--ntpd-status-path <PATH>` / `--require-nts` | *(default status)* / `false` | `ntpd-rs` NTS clock verification snapshot and fail-closed enforcement |
 | `--allow-unsynced-rtc` | `false` | Opt-in pre-`ntpd-rs` / offline VM flag allowing valid RTC (`>= 2024-01-01`) when `adjtimex(2)` reports `STA_UNSYNC` |
-| `--allowed-peer-uid <UID>` | *(current UID)* | Repeatable `SO_PEERCRED` UID allowlist permitted to connect |
+| `--allow-software-key-custody` | `false` | Opt-in unencrypted `0600` PKCS#8 Factotum key custody when TPM 2.0 is absent |
+| `--simulated-skew-micros <I64>` *(feature `test-hooks`)* | `0` | Simulated clock offset in µs for PoC-2 clock-skew testing |
+| `--allowed-peer-uid <UID>` / `--allowed-peer-cgroup <PATH>` | *(current UID)* / `[]` | Repeatable `SO_PEERCRED` UID and cgroup v2 path allowlists |
 | `--gateway-peer-uid <UID>` | `[]` *(repeatable)* | UDS UID(s) attested as `oquenad` authorized to mint delegated JWT-SVIDs |
 | `--socket-mode <MODE>` | `0600` | Hardened UDS mode (`0600` or `0660`) |
 | `--jwks-listen <ADDR>` | *(none)* | Optional read-only HTTP address serving `GET /.well-known/jwks.json` |
@@ -178,8 +189,12 @@ Persists `pisasu/slots.json` and writes durable WAL events to `<state-dir>/tecus
 | `--uds <PATH>` | `/run/ibitus/pisasud.sock` | UDS path exposed to `oquenad` |
 | `--state-dir <PATH>` | `/var/lib/ibitus` | Persistent node state root directory |
 | `--os-version <STR>` | `CARGO_PKG_VERSION` | Immutable OS release string reported for the active slot |
-| `--verity-root-hash <HEX>` | `live-dm-verity` | Active rootfs `dm-verity` root hash recorded for Slot A |
-| `--allowed-peer-uid <UID>` | *(current UID)* | Repeatable `SO_PEERCRED` UID allowlist |
+| `--verity-root-hash <HEX>` | `auto` | Active rootfs `dm-verity` hash recorded for Slot A (`auto` reads `/proc/cmdline`) |
+| `--sysext-root <PATH>` / `--sysext-trust-anchors <PATH>` *(v0.2.0 PR `#130`)* | *(none)* | Confinement root and Ed25519 trust anchors for signed EROFS `sysext` images |
+| `--luks-device <PATH>` / `--luks-unlock-keyfile <PATH>` | *(none)* | Optional raw LUKS2 device and unlock keyfile for recovery keyslot 1 enrollment |
+| `--fulcio-ca-bundle <PATH>` / `--rekor-pubkey <PATH>` / `--require-cosign` / `--cosign-pubkey <PATH>` / `--cosign-identity-regexp <RE>` / `--cosign-oidc-issuer <URL>` / `--cosign-require-rekor` | *(optional / `false`)* | Daemon-enforced minimum Cosign static/keyless verification policy |
+| `--ota-trust-anchors <PATH>` / `--ota-file-root <PATH>` / `--slot-{a,b}-{root,verity}` / `--esp-linux-dir <PATH>` / `--oci-tls-{ca,cert,key}` / `--power-request-path <PATH>` / `--booted-slot <SLOT>` *(v0.2.0 PR `#130`)* | *(optional / `auto`)* | Streaming OTA verification, A/B slot device paths, OCI mTLS client materials, reboot trigger, and booted-slot reconciliation |
+| `--allowed-peer-uid <UID>` / `--allowed-peer-cgroup <PATH>` | *(current UID)* / `[]` | Repeatable `SO_PEERCRED` UID and cgroup v2 path allowlists |
 | `--socket-mode <MODE>` | `0600` | Hardened UDS mode (`0600` or `0660`) |
 
 ### `pisand` — Networking & WireGuard Control (`crates/pisand/src/server.rs`)
@@ -190,12 +205,12 @@ Speaks `NETLINK_ROUTE` via safe `rustix::net`, reads `/sys/class/net` & `/proc/n
 | :--- | :--- | :--- |
 | `--uds <PATH>` | `/run/ibitus/pisand.sock` | UDS path exposed to `oquenad` |
 | `--state-dir <PATH>` | `/var/lib/ibitus` | Persistent state directory storing WireGuard peer records |
-| `--allowed-peer-uid <UID>` | *(current UID)* | Repeatable `SO_PEERCRED` UID allowlist |
+| `--allowed-peer-uid <UID>` / `--allowed-peer-cgroup <PATH>` | *(current UID)* / `[]` | Repeatable `SO_PEERCRED` UID and cgroup v2 path allowlists |
 | `--socket-mode <MODE>` | `0600` | Hardened UDS mode (`0600` or `0660`) |
 
 ### `ocad` (+ `ibitus-cotis-probe`) — Multi-Tier Cotis Runtime (`crates/ocad/src/server.rs`)
 
-Writes saga state to `<state-dir>/tecus/ocad.jsonl`. Also provides two internal self-re-exec trampoline entrypoints (`ocad --cotis-trampoline --config-stdin` and `ocad --cotis-trampoline-stage2 --config-stdin`) accepting a validated JSON `TrampolineConfig` (`<= 64 KiB`) over `stdin` with an empty pre-isolation environment, enforcing 6 Linux namespaces (plus optional `CLONE_NEWUSER`), `pivot_root`, allowlisted bind mounts, non-zero UID/GID, capability drop, `PR_SET_NO_NEW_PRIVS`, and a **40-syscall `seccompiler` BPF `EPERM` deny filter**.
+Writes saga state to `<state-dir>/tecus/ocad.jsonl`. Also provides self-re-exec trampoline entrypoints (`ocad --cotis-trampoline --config-stdin`, `ocad --cotis-trampoline-stage2 --config-stdin`, and `ocad --debug-exec-trampoline[-stage2]` with `--rootfs-dir` `pivot_root` isolation in `v0.2.0` PR `#131`) accepting validated config with an empty pre-isolation environment, enforcing 6 Linux namespaces (plus optional `CLONE_NEWUSER`), `pivot_root`, allowlisted bind mounts, non-zero UID/GID, capability drop, `PR_SET_NO_NEW_PRIVS`, and a `seccompiler` BPF `EPERM` deny filter.
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -203,20 +218,23 @@ Writes saga state to `<state-dir>/tecus/ocad.jsonl`. Also provides two internal 
 | `--state-dir <PATH>` | `/var/lib/ibitus` | Persistent node state directory for Cotis records & logs |
 | `--cgroup-root <PATH>` | `/sys/fs/cgroup` | Cgroup v2 filesystem root |
 | `--audit-log <PATH>` | `/run/ibitus/audit-events.jsonl` | Bounded rotating JSONL audit log read by `maiand::StreamLsmEvents` |
-| `--isolate-namespaces` | `true` | Enables Linux namespace unsharing + `pivot_root` inside the Tier 1 trampoline |
-| `--allowed-peer-uid <UID>` | *(current UID)* | Repeatable `SO_PEERCRED` UID allowlist |
+| `--isolate-namespaces` | `true` | Enables Linux namespace unsharing + `pivot_root` inside Tier 1 and debug trampolines |
+| `--trust-attestation-anchors <PATH>` / `--trust-attestation-scope <STR>` / `--require-trust-attestation` *(v0.2.0 PR `#131`)* | *(none)* / `false` | Ed25519 trust anchor keyring and scope pinning for `CotisSpec.trust_attestation` (fails closed without anchors) |
+| `--allowed-peer-uid <UID>` / `--allowed-peer-cgroup <PATH>` | *(current UID)* / `[]` | Repeatable `SO_PEERCRED` UID and cgroup v2 path allowlists |
 | `--socket-mode <MODE>` | `0600` | Hardened UDS mode (`0600` or `0660`) |
 
 ### `maiand` — Zero-SSH Observability (`crates/maiand/src/server.rs`)
 
-Serves `/proc`, cgroup v2 stats, non-blocking `/dev/kmsg`, Cedar/LSM JSONL events, and redacted POSIX `ustar` `.tar` bundles (`32 KiB` gRPC chunks, `32 MiB` archive cap).
+Serves `/proc`, cgroup v2 stats, non-blocking `/dev/kmsg`, Cedar/LSM JSONL events, NVMe/EDAC/thermal/`pstore` telemetry, OpenMetrics/OTLP snapshots, and redacted POSIX `ustar` `.tar` bundles (`32 KiB` gRPC chunks, `32 MiB` archive cap).
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--uds <PATH>` | `/run/ibitus/maiand.sock` | UDS path exposed to `oquenad` |
 | `--audit-log <PATH>` | `/run/ibitus/audit-events.jsonl` | Shared audit JSONL log written by `oquenad` and `ocad` |
-| `--kmsg-path <PATH>` | `/dev/kmsg` | Kernel ring buffer device path |
-| `--allowed-peer-uid <UID>` | *(current UID)* | Repeatable `SO_PEERCRED` UID allowlist |
+| `--kmsg-path <PATH>` / `--sys-root <PATH>` / `--pstore-dir <PATH>` / `--state-dir <PATH>` / `--keep-pstore` | `/dev/kmsg`, `/sys`, `/sys/fs/pstore`, `/var/lib/ibitus`, `false` | Kernel logs, hardware health sysfs root, and durable `pstore` crash-dump archival |
+| `--slots-path <PATH>` / `--svid-status-path <PATH>` / `--ntpd-status-path <PATH>` / `--node-id <ID>` / `--trust-domain <NAME>` | *(default runtime paths)* | Monitored sources for `WatchNodeEvents` (`SlotChange`, `SvidExpiryWarning`, clock skew alerts) |
+| `--openmetrics-listen <ADDR>` / `--openmetrics-interval-seconds <N>` / `--otlp-endpoint <URL>` / `--otlp-interval-seconds <N>` / `--otlp-expected-spiffe <URI>` / `--tls-{ca-cert,cert,key}` / `--policy-bundle <PATH>` | *(none)* / `15 s` / `30 s` | Optional PQ-TLS 1.3 mTLS OpenMetrics scrape listener and OTLP/gRPC exporter |
+| `--allowed-peer-uid <UID>` / `--allowed-peer-cgroup <PATH>` / `--gateway-peer-uid <UID>` / `--gateway-peer-cgroup <PATH>` | *(current UID)* / `[]` | Repeatable UDS peer allowlists (gateway allowlist gates unsanitized support bundles) |
 | `--socket-mode <MODE>` | `0600` | Hardened UDS mode (`0600` or `0660`) |
 
 ---

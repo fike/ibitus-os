@@ -11,7 +11,7 @@ unmaintained = "all"
 unsound = "all"
 ignore = [
     # Transitive-only via `quatiara` `policy` feature (`cedar-policy-core 4.16.0`);
-    # no upstream non-chrono upgrade exists yet.
+    # no upstream non-chrono upgrade exists yet. Review deadline: 2027-03-31.
     "RUSTSEC-2026-0543",
 ]
 
@@ -39,7 +39,7 @@ exceptions = [
 ]
 
 [bans]
-multiple-versions = "allow"
+multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"

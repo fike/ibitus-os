@@ -11,7 +11,7 @@
 
 ## Why IbitusOS
 
-- **Minimalist Synchronous PID 1 (`0.79 MiB` RSS):** `ipisd` runs synchronously on `rustix` (`#![deny(unsafe_code)]`) with zero async runtimes, zero TLS libraries, and zero Protobuf parsers—isolating compartmentalized System Cotes under cgroup v2 (`init.scope` leaf enforcement with kernel-thread exemption) so control-plane failures cannot panic PID 1.
+- **Minimalist Synchronous PID 1 (`1.38 MiB` RSS):** `ipisd` runs synchronously on `rustix` (`#![deny(unsafe_code)]`) with zero async runtimes, zero TLS libraries, and zero Protobuf parsers—isolating compartmentalized System Cotes under cgroup v2 (`init.scope` leaf enforcement with kernel-thread exemption) so control-plane failures cannot panic PID 1.
 - **Zero Host Shells, Zero SSH, Zero Global `root`:** Immutable `zstd` EROFS + `dm-verity` (`/dev/dm-0` read-only root without initramfs) and signed Unified Kernel Images (`monangar`) remove `/bin/sh`, `sshd`, `sudo`, SUID binaries, and desktop/sound drivers at image build time.
 - **Mandatory Post-Quantum TLS 1.3 mTLS + Cedar PEP (`oquenad` + `tecus`):** Enforces PQ-TLS 1.3 via `aws_lc_rs`, extracts single `spiffe://` SAN URIs (`x509-parser`), evaluates Cedar *default-deny* RBAC policies from `quatiara`, supports `100` consecutive hot certificate rotations cleanly, and records lifecycle/boot confirmations via crash-safe `tecus` WAL sagas (`#![forbid(unsafe_code)]`).
 - **Two-Horizon Substrate Strategy:** Anchors production immediately on hardened Linux `6.12+` LTS (Horizon 1) while maintaining strict ABI/RPC boundaries in `quatiara` toward a future memory-safe Rust Framekernel (`Asterinas`/`OSTD`, Horizon 2).
@@ -28,10 +28,10 @@
 
 ![IbitusOS Empirical Validation Telemetry vs Go/No-Go Gates](./docs/assets/poc1-empirical-gates.svg)
 
-- **Cold Boot to PQ-mTLS RPC (`monangar/scripts/run-poc1-functional.sh` & `run-dogfood-e2e.sh`):** **`6.211 s`** (PoC-1) and **`6.163 s`** (6-Cotis Dogfood E2E, gate `< 10.0 s`) in QEMU/KVM + OVMF UEFI + `swtpm` TPM 2.0 on hardened Linux `6.12.121` (`x86_64`, `dm_verity_enforced = true`, `tpm_ready = true`).
-- **PID 1 Memory Footprint (`ipisd`):** **`0.75 MiB`** (PoC-1) / **`0.79 MiB`** (6-Cotis Dogfood `VmRSS`, gate `< 8.00 MiB`), surviving `1,000` forced `oquenad` restarts in bounded ring-buffer tests (`256` events) with zero peer disruption.
+- **Cold Boot to PQ-mTLS RPC (`monangar/scripts/run-poc1-functional.sh` & `run-dogfood-e2e.sh`):** **`5.445 s`** (PoC-1) and **`5.510 s`** (6-Cotis Dogfood E2E, gate `< 10.0 s`) in QEMU/KVM + OVMF UEFI + `swtpm` TPM 2.0 on hardened Linux `6.12.121` (`x86_64`, `dm_verity_enforced = true`, `tpm_ready = true`).
+- **PID 1 Memory Footprint (`ipisd`):** **`1.35 MiB`** (PoC-1) / **`1.38 MiB`** (6-Cotis Dogfood `VmRSS`, gate `< 8.00 MiB`), surviving `1,000` forced `oquenad` restarts in bounded ring-buffer tests (`256` events) with zero peer disruption.
 - **Cross-Reboot Persistence & Tier 1 Isolation (`run-dogfood-e2e.sh`):** `6/6` compartmentalized System Cotes live, `/dev/vda6` (`ext4`) persistent volume `dogfood-vol` + `boot_confirmed = true` verified across a live `ibctl node reboot`, Tier 1 `ibitus-cotis-probe` execution, and redacted POSIX `ustar` forensic support bundle download.
-- **Verification Floor:** **`83.29%`** workspace statement line coverage (`7,335` lines), **`0` missed mutants** across `489` tested `ibitus-os` core mutants (`tecus` 58, `ipisd` 50, `oquenad/service` 108, `pisasud/state` 68, `ocad/policy` 49, `pisand/sysfs` 31, `arond` `{clock,jwt,tpm}` 80, `maiand/bundle` 45), plus **`0` findings** in `uirapia scan .`. See [PoC Gates & Status](./docs/reference/poc-gates-and-status.md).
+- **Verification Floor (`v0.2.0`):** **`83.05%`** `ibitus-os` statement line coverage (`92.98%` on `boasaba`), **`cargo-mutants`** scores (`ocad/src/policy.rs`: `86/86`, `quatiara`: `161/172`, `boasaba`: `181/221`, `tecus`: `123/179`), plus **`0` findings** in `uirapia scan .`. See [PoC Gates & Status](./docs/reference/poc-gates-and-status.md).
 
 ---
 

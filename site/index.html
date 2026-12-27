@@ -11,7 +11,7 @@
   <meta name="description" content="IbitusOS unites Aurae's Rust API-first control plane and SPIFFE PQ-mTLS security with Plan 9 private namespaces and multi-tier isolation over EROFS + dm-verity.">
   <link rel="canonical" href="https://fike.github.io/ibitus-os/">
   <meta property="og:title" content="IbitusOS — API-First Immutable Server OS">
-  <meta property="og:description" content="Synchronous Rust PID 1 (0.75-0.79 MiB RSS), 6 compartmentalized System Cotes, PQ-TLS 1.3 mTLS + Cedar PEP, durable ext4 slots, and UKI + EROFS dm-verity (6.163 s Dogfood boot).">
+  <meta property="og:description" content="Synchronous Rust PID 1 (1.35-1.38 MiB RSS), 6 compartmentalized System Cotes, PQ-TLS 1.3 mTLS + Cedar PEP, durable ext4 slots, and UKI + EROFS dm-verity (5.445 s PoC-1 / 5.510 s Dogfood boot).">
   <meta property="og:type" content="website">
   <link rel="preload" href="./assets/fonts/bricolage-grotesque-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="./assets/fonts/work-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
@@ -28,7 +28,7 @@
       <a class="site-logo" href="./">
         <img src="./assets/favicon.svg" alt="" width="28" height="28">
         <span>IbitusOS</span>
-        <span class="logo-version">v0.1.0</span>
+        <span class="logo-version">v0.2.0</span>
       </a>
 
       <div class="header-controls">
@@ -87,10 +87,10 @@
           </p>
 
           <ul class="tolerance-strip" aria-label="Measured control plane benchmarks">
-            <li class="tolerance-pill"><strong>6.163 s</strong> 6-Cotis Dogfood boot</li>
-            <li class="tolerance-pill"><strong>0.79 MiB</strong> PID 1 <code>ipisd</code> RSS</li>
+            <li class="tolerance-pill"><strong>5.510 s</strong> Dogfood · <strong>5.445 s</strong> PoC-1</li>
+            <li class="tolerance-pill"><strong>1.38 MiB</strong> Dogfood · <strong>1.35 MiB</strong> PoC-1</li>
             <li class="tolerance-pill"><strong>6 / 6</strong> System Cotes live</li>
-            <li class="tolerance-pill"><strong>0</strong> missed (554 mutants)</li>
+            <li class="tolerance-pill"><strong>86 / 86</strong> <code>ocad/policy</code> mutants</li>
           </ul>
 
           <div class="install-console" aria-label="Quick local verification and PoC-1 VM boot">
@@ -166,7 +166,7 @@
 
               <rect x="188" y="90" width="166" height="56" fill="none" stroke="var(--signal)" stroke-width="1.6"/>
               <text x="271" y="112" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600" fill="var(--signal)">ipisd (PID 1)</text>
-              <text x="271" y="131" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">0.79 MiB · init.scope</text>
+              <text x="271" y="131" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">1.38 MiB · init.scope</text>
 
               <path d="M354 47h24M354 118h24" stroke="currentColor" stroke-width="1.4" fill="none"/>
 
@@ -207,8 +207,8 @@
           </ul>
 
           <div class="plate-footer">
-            <span>Dogfood Boot: <strong>6.163 s</strong></span>
-            <span>Security Scan: <strong>0 Uirapia findings</strong></span>
+            <span>Dogfood Boot: <strong>5.510 s</strong></span>
+            <span>PoC-1 Boot: <strong>5.445 s</strong></span>
           </div>
         </aside>
       </div>
@@ -233,10 +233,10 @@
             <div class="panel-inner">
               <div class="panel-copy">
                 <h3>Zero-shell boot over verified EROFS, dm-verity &amp; ext4 state</h3>
-                <p>Without any initramfs, shell, or SSH daemon, Linux <code>6.12.121</code> mounts <code>/dev/dm-0</code> read-only via kernel-cmdline <code>dm-mod.create</code>, mounts persistent <code>ext4</code> state on <code>/dev/vda6</code>, starts all 6 System Cotes under <code>ipisd</code>, and answers remote mTLS health probes in <code>6.163 s</code> (<code>6.211 s</code> PoC-1).</p>
+                <p>Without any initramfs, shell, or SSH daemon, Linux <code>6.12.121</code> mounts <code>/dev/dm-0</code> read-only via kernel-cmdline <code>dm-mod.create</code>, mounts persistent <code>ext4</code> state on <code>/dev/vda6</code>, starts all 6 System Cotes under <code>ipisd</code>, and answers remote mTLS health probes in <code>5.510 s</code> (<code>5.445 s</code> PoC-1).</p>
                 <ul class="panel-facts">
-                  <li><span>Cold boot to RPC ready</span><strong>6.163 s Dogfood · 6.211 s PoC-1 (&lt; 10 s)</strong></li>
-                  <li><span>PID 1 <code>ipisd</code> resident set</span><strong>0.79 MiB Dogfood · 0.75 MiB PoC-1 (&lt; 8 MiB)</strong></li>
+                  <li><span>Cold boot to RPC ready</span><strong>5.510 s Dogfood · 5.445 s PoC-1 (&lt; 10 s)</strong></li>
+                  <li><span>PID 1 <code>ipisd</code> resident set</span><strong>1.38 MiB Dogfood · 1.35 MiB PoC-1 (&lt; 8 MiB)</strong></li>
                   <li><span>Cross-reboot persistence</span><strong><code>dogfood-vol</code> survives <code>ibctl node reboot</code></strong></li>
                 </ul>
                 <p class="panel-guide-link"><a href="./docs/tutorials/quickstart-poc1.html">Follow the step-by-step PoC-1 &amp; Dogfood tutorial &rarr;</a></p>
@@ -259,7 +259,7 @@
                   </span>
                 </div>
                 <pre><code id="code-tab-poc1">cd monangar &amp;&amp; ./scripts/run-dogfood-e2e.sh</code></pre>
-                <pre class="panel-code-output"><span class="code-ok">PASS [Dogfood 6-Cotis E2E]</span>: boot=6.163s (&lt;10s), ipisd_rss=0.79 MiB (&lt;8 MiB),
+                <pre class="panel-code-output"><span class="code-ok">PASS [Dogfood 6-Cotis E2E]</span>: boot=5.510s (&lt;10s), ipisd_rss=1.38 MiB (&lt;8 MiB),
   system_cotes=6/6 running, tier1_pid=102, lsm_denials=4,
   ext4_cross_reboot_persistence=VERIFIED!</pre>
               </div>
@@ -310,7 +310,7 @@
                 <ul class="panel-facts">
                   <li><span>WAL schema contract</span><strong>Version 1 + ULID <code>SagaId</code></strong></li>
                   <li><span>Unsafe code footprint</span><strong><code>#![forbid(unsafe_code)]</code></strong></li>
-                  <li><span>Mutation test score</span><strong>58 tested, 0 missed</strong></li>
+                  <li><span>Mutation test score</span><strong>123 / 179 caught (<code>v0.2.0</code>)</strong></li>
                 </ul>
                 <p class="panel-guide-link"><a href="./docs/reference/contracts-quatiara.html">Inspect Quatiara &amp; Tecus specs &rarr;</a></p>
               </div>
@@ -332,7 +332,7 @@
                   </span>
                 </div>
                 <pre><code id="code-tab-tecus">cd ibitus-os &amp;&amp; cargo mutants -p tecus --in-place --no-shuffle --timeout 30</code></pre>
-                <pre class="panel-code-output"><span class="code-ok">58 mutants tested: 47 caught, 11 unviable, 0 missed</span></pre>
+                <pre class="panel-code-output"><span class="code-ok">tecus (v0.2.0): 123/179 caught · ocad/policy: 86/86 caught</span></pre>
               </div>
             </div>
           </div>
@@ -403,40 +403,40 @@
             </div>
             <ol class="chart-list">
               <li class="chart-row">
-                <span class="chart-row-label">VM Cold Boot (Measured)</span>
+                <span class="chart-row-label">PoC-1 Cold Boot (10 s max)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" x="0" y="0" width="61.6" height="18"/>
+                    <rect class="bar-fill-accent" x="0" y="0" width="54.5" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">6.163 s (-38.4%)</span>
+                <span class="chart-row-val delta-good">5.445 s (-45.6%)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">Boot Time Gate Ceiling</span>
+                <span class="chart-row-label">Dogfood Cold Boot (10 s max)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-signal" x="0" y="0" width="100" height="18"/>
+                    <rect class="bar-fill-accent" x="0" y="0" width="55.1" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val">10.00 s max</span>
+                <span class="chart-row-val delta-good">5.510 s (-44.9%)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">ipisd PID 1 VmRSS</span>
+                <span class="chart-row-label">PoC-1 ipisd VmRSS (8 MiB max)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" x="0" y="0" width="9.9" height="18"/>
+                    <rect class="bar-fill-accent" x="0" y="0" width="16.9" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">0.79 MiB (-90.1%)</span>
+                <span class="chart-row-val delta-good">1.35 MiB (-83.1%)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PID 1 Memory Gate Cap</span>
+                <span class="chart-row-label">Dogfood ipisd VmRSS (8 MiB max)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-signal" x="0" y="0" width="100" height="18"/>
+                    <rect class="bar-fill-accent" x="0" y="0" width="17.3" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val">8.00 MiB max</span>
+                <span class="chart-row-val delta-good">1.38 MiB (-82.8%)</span>
               </li>
             </ol>
             <div class="plate-footer">
@@ -449,7 +449,7 @@
             <div class="plate-header">
               <span class="plate-title">VERIFICATION · COVERAGE &amp; MUTATION CATCH RATE</span>
               <div class="plate-header-actions">
-                <span class="plate-status">0 MISSED MUTANTS</span>
+                <span class="plate-status">0 UIRAPIA FINDINGS</span>
                 <button type="button" class="chart-zoom-btn" data-zoom-target="chart-quality-cov" aria-label="Zoom chart: Verification Coverage and Mutation Catch Rate">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
                     <circle cx="11" cy="11" r="7"/>
@@ -460,49 +460,49 @@
               </div>
             </div>
             <div class="chart-legend" aria-hidden="true">
-              <span class="legend-item"><span class="legend-swatch legend-swatch-accent"></span>Statement Line Coverage (%)</span>
+              <span class="legend-item"><span class="legend-swatch legend-swatch-accent"></span>Line Coverage (%) &amp; Mutation Catch Rate (%)</span>
             </div>
             <ol class="chart-list">
               <li class="chart-row">
-                <span class="chart-row-label">boasaba (22 mutants)</span>
+                <span class="chart-row-label">boasaba (181/221 mutants)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" x="0" y="0" width="92.77" height="18"/>
+                    <rect class="bar-fill-accent" x="0" y="0" width="92.98" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">92.77% · 0 missed</span>
+                <span class="chart-row-val delta-good">92.98% lines</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">quatiara (43 mutants)</span>
+                <span class="chart-row-label">quatiara (161/172 mutants)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" x="0" y="0" width="95.17" height="18"/>
+                    <rect class="bar-fill-accent" x="0" y="0" width="93.60" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">95.17% · 0 missed</span>
+                <span class="chart-row-val delta-good">161/172 caught</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">ibitus-os (489 mutants)</span>
+                <span class="chart-row-label">ibitus-os (tecus 123/179)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" x="0" y="0" width="83.29" height="18"/>
+                    <rect class="bar-fill-accent" x="0" y="0" width="83.05" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">83.29% · 0 missed</span>
+                <span class="chart-row-val delta-good">83.05% lines</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">Uirapia SAST / Secrets</span>
+                <span class="chart-row-label">ocad/policy (mutants)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" x="0" y="0" width="100" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">0 findings (4 repos)</span>
+                <span class="chart-row-val delta-good">86/86 caught</span>
               </li>
             </ol>
             <div class="plate-footer">
               <span>Floor: <strong>&ge; 80% lines</strong></span>
-              <span>Tooling: <code>cargo-mutants</code> + <code>llvm-cov</code></span>
+              <span>Uirapia SAST: <strong>0 findings (4 repos)</strong></span>
             </div>
           </figure>
         </div>
@@ -522,7 +522,7 @@
               <tr class="row-baseline">
                 <th scope="row">PoC-1 + Dogfood MVP</th>
                 <td data-label="Components"><code>monangar</code> + <code>ipisd</code> + 6 System Cotes + <code>tecus</code> + <code>ibctl</code></td>
-                <td data-label="Gate" class="mono delta-good">Boot 6.163 s (&lt;10 s) · RSS 0.79 MiB (&lt;8 MiB) · Cross-reboot <code>ext4</code></td>
+                <td data-label="Gate" class="mono delta-good">PoC-1 5.445 s / 1.35 MiB · Dogfood 5.510 s / 1.38 MiB (&lt;10 s / &lt;8 MiB)</td>
                 <td data-label="Status">PoC-1 &amp; 6-Cotis Dogfood PASS (TUF remote &amp; UEFI 3-fail Phase 1–2)</td>
               </tr>
               <tr>

@@ -25,7 +25,7 @@ Run the unified verification and pre-release gates:
 ./scripts/verify.sh --strict
 
 # Pre-release parity gate (adds >=80% coverage, workflow SHA/injection audit, DCO history, links, SARIF/SBOM, and repo launch dry-run):
-./scripts/release-check.sh --tag v0.1.0
+./scripts/release-check.sh --tag v0.2.0
 
 # Deep scheduled mutation checks:
 cargo mutants -p tecus --in-place --no-shuffle --timeout 30
