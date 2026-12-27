@@ -280,7 +280,22 @@ fn wait_fd_ready(
                     path.display()
                 )));
             }
-            Ok(_) => return Ok(()),
+            Ok(_) => {
+                let rev = pfd
+                    .first()
+                    .map(PollFd::revents)
+                    .unwrap_or_else(PollFlags::empty);
+                if rev.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) {
+                    return Err(TpmError::Io(format!(
+                        "TPM device {} poll error ({rev:?})",
+                        path.display()
+                    )));
+                }
+                if !rev.intersects(flags) {
+                    continue;
+                }
+                return Ok(());
+            }
             Err(rustix::io::Errno::INTR) => continue,
             Err(e) => {
                 return Err(TpmError::Io(format!(
@@ -304,6 +319,11 @@ where
     let mut buf = Zeroizing::new(Vec::with_capacity(64));
     let mut scratch = Zeroizing::new([0u8; 512]);
     let mut expected_len: Option<usize> = None;
+
+    // On Linux `/dev/tpmrm0` opened with `O_NONBLOCK`, `tpm_common_read()` returns `0`
+    // (not `-EAGAIN`) while `tpm_dev_async_work` is still running; always wait for `POLLIN`
+    // before the initial read.
+    wait_readable()?;
 
     loop {
         let remaining = match expected_len {
@@ -3162,15 +3182,20 @@ mod tests {
             assert!(FileTransport::open(&fifo).is_err());
         }
 
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         struct ChunkedReader<'a> {
             data: &'a [u8],
             chunks: &'a [usize],
             pos: usize,
             idx: usize,
+            ready: Arc<AtomicBool>,
         }
         impl Read for ChunkedReader<'_> {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                if self.pos >= self.data.len() {
+                // Simulate Linux `/dev/tpmrm0` `O_NONBLOCK` returning Ok(0) before POLLIN.
+                if !self.ready.load(Ordering::Acquire) || self.pos >= self.data.len() {
                     return Ok(0);
                 }
                 let step = self
@@ -3191,32 +3216,38 @@ mod tests {
 
         let mut frame = vec![0x80, 0x01, 0, 0, 0, 20, 0, 0, 0, 0];
         frame.extend_from_slice(&[0x5Au8; 10]);
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_cb = Arc::clone(&ready);
         let mut r = ChunkedReader {
             data: &frame,
             chunks: &[3, 0, 7, 5, 5],
             pos: 0,
             idx: 0,
+            ready,
         };
         let mut waits = 0usize;
         let out = read_exact_tpm_response(
             &mut r,
             || {
                 waits += 1;
+                ready_cb.store(true, Ordering::Release);
                 Ok(())
             },
             Path::new("/dev/tpmrm0"),
         )
         .unwrap();
         assert_eq!(out.as_slice(), frame.as_slice());
-        assert_eq!(waits, 1);
+        assert_eq!(waits, 2);
 
-        // Premature EOF fails closed.
+        // Premature EOF fails closed after reading available bytes.
         let truncated = &frame[..12];
+        let ready_eof = Arc::new(AtomicBool::new(true));
         let mut r_eof = ChunkedReader {
             data: truncated,
             chunks: &[12],
             pos: 0,
             idx: 0,
+            ready: ready_eof,
         };
         assert!(matches!(
             read_exact_tpm_response(&mut r_eof, || Ok(()), Path::new("/dev/tpmrm0")),
@@ -3233,6 +3264,7 @@ mod tests {
                 chunks: &[10],
                 pos: 0,
                 idx: 0,
+                ready: Arc::new(AtomicBool::new(true)),
             };
             assert!(matches!(
                 read_exact_tpm_response(&mut r_bad, || Ok(()), Path::new("/dev/tpmrm0")),
