@@ -24,6 +24,8 @@ pub const DEFAULT_TRUST_DOMAIN: &str = "ibitus.internal";
 pub const MAX_CONTEXTS_FILE_BYTES: usize = 64 * 1024;
 /// Maximum number of concurrent `--nodes` fan-out tasks.
 pub const MAX_FANOUT_CONCURRENCY: usize = 8;
+/// Maximum number of unique nodes accepted by `--nodes`.
+pub const MAX_FANOUT_NODES: usize = 64;
 
 /// Persisted `contexts.toml` schema.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -393,28 +395,72 @@ pub struct ConnectionOverrides<'a> {
     pub server_name: Option<&'a str>,
 }
 
+/// Ambient `IBITUS_*` environment variables consulted only when no context/nodes profile is pinned.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvConnectionVars {
+    /// `IBITUS_ENDPOINT`
+    pub endpoint: Option<String>,
+    /// `IBITUS_TRUST_DOMAIN`
+    pub trust_domain: Option<String>,
+    /// `IBITUS_CA_CERT`
+    pub ca_cert: Option<PathBuf>,
+    /// `IBITUS_CLIENT_CERT`
+    pub client_cert: Option<PathBuf>,
+    /// `IBITUS_CLIENT_KEY`
+    pub client_key: Option<PathBuf>,
+}
+
+impl EnvConnectionVars {
+    /// Reads non-empty `IBITUS_*` connection variables from the process environment.
+    #[must_use]
+    pub fn from_process_env() -> Self {
+        let non_empty = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            endpoint: non_empty("IBITUS_ENDPOINT"),
+            trust_domain: non_empty("IBITUS_TRUST_DOMAIN"),
+            ca_cert: non_empty("IBITUS_CA_CERT").map(PathBuf::from),
+            client_cert: non_empty("IBITUS_CLIENT_CERT").map(PathBuf::from),
+            client_key: non_empty("IBITUS_CLIENT_KEY").map(PathBuf::from),
+        }
+    }
+}
+
 /// Resolves effective connection settings with strict precedence:
-/// explicit CLI flag / env var > active `--context` > built-in defaults.
-pub fn resolve_connection(
+/// - When `ctx` is `Some(...)` (pinned `--context`, `--nodes`, or `active_context`):
+///   explicit CLI flags > pinned context > built-in defaults (ambient `env` is ignored!).
+/// - When `ctx` is `None`:
+///   explicit CLI flags > ambient `IBITUS_*` env vars > built-in defaults.
+pub fn resolve_connection_with_env(
     cli: ConnectionOverrides<'_>,
     ctx: Option<&NodeContext>,
+    env: Option<&EnvConnectionVars>,
 ) -> Result<ResolvedConnection, IbctlError> {
+    let fallback_env = if ctx.is_some() { None } else { env };
+
     let endpoint = cli
         .endpoint
         .map(str::to_owned)
         .or_else(|| ctx.map(|c| c.endpoint.clone()))
+        .or_else(|| fallback_env.and_then(|e| e.endpoint.clone()))
         .unwrap_or_else(|| DEFAULT_ENDPOINT.to_owned());
 
     let trust_domain = cli
         .trust_domain
         .map(str::to_owned)
         .or_else(|| ctx.and_then(|c| c.trust_domain.clone()))
+        .or_else(|| fallback_env.and_then(|e| e.trust_domain.clone()))
         .unwrap_or_else(|| DEFAULT_TRUST_DOMAIN.to_owned());
 
     let ca_cert = cli
         .ca_cert
         .map(Path::to_path_buf)
         .or_else(|| ctx.and_then(|c| c.ca_cert.clone()))
+        .or_else(|| fallback_env.and_then(|e| e.ca_cert.clone()))
         .ok_or_else(|| {
             IbctlError::InvalidArgument("missing required --ca-cert (or IBITUS_CA_CERT)".to_owned())
         })?;
@@ -423,6 +469,7 @@ pub fn resolve_connection(
         .client_cert
         .map(Path::to_path_buf)
         .or_else(|| ctx.and_then(|c| c.client_cert.clone()))
+        .or_else(|| fallback_env.and_then(|e| e.client_cert.clone()))
         .ok_or_else(|| {
             IbctlError::InvalidArgument(
                 "missing required --client-cert (or IBITUS_CLIENT_CERT)".to_owned(),
@@ -433,6 +480,7 @@ pub fn resolve_connection(
         .client_key
         .map(Path::to_path_buf)
         .or_else(|| ctx.and_then(|c| c.client_key.clone()))
+        .or_else(|| fallback_env.and_then(|e| e.client_key.clone()))
         .ok_or_else(|| {
             IbctlError::InvalidArgument(
                 "missing required --client-key (or IBITUS_CLIENT_KEY)".to_owned(),
@@ -454,7 +502,17 @@ pub fn resolve_connection(
     })
 }
 
-/// Parses a comma-separated `--nodes` context list preserving caller order.
+/// Resolves effective connection settings without ambient environment variables:
+/// explicit CLI flag > active `--context` > built-in defaults.
+pub fn resolve_connection(
+    cli: ConnectionOverrides<'_>,
+    ctx: Option<&NodeContext>,
+) -> Result<ResolvedConnection, IbctlError> {
+    resolve_connection_with_env(cli, ctx, None)
+}
+
+/// Parses and deduplicates a comma-separated `--nodes` context list preserving first-seen order
+/// and enforcing [`MAX_FANOUT_NODES`].
 pub fn parse_nodes_list(raw: &str) -> Result<Vec<String>, IbctlError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -463,10 +521,26 @@ pub fn parse_nodes_list(raw: &str) -> Result<Vec<String>, IbctlError> {
         ));
     }
     let mut nodes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut raw_count = 0usize;
     for segment in trimmed.split(',') {
+        raw_count += 1;
+        if raw_count > MAX_FANOUT_NODES * 4 {
+            return Err(IbctlError::InvalidArgument(format!(
+                "--nodes list exceeds maximum raw entry limit ({})",
+                MAX_FANOUT_NODES * 4
+            )));
+        }
         let name = segment.trim();
         validate_context_name(name)?;
-        nodes.push(name.to_owned());
+        if seen.insert(name.to_owned()) {
+            if nodes.len() >= MAX_FANOUT_NODES {
+                return Err(IbctlError::InvalidArgument(format!(
+                    "--nodes list exceeds maximum {MAX_FANOUT_NODES} unique nodes"
+                )));
+            }
+            nodes.push(name.to_owned());
+        }
     }
     Ok(nodes)
 }
@@ -845,13 +919,57 @@ mod tests {
     }
 
     #[test]
-    fn parses_nodes_list_in_order_and_rejects_malformed() {
+    fn parses_nodes_list_in_order_dedups_caps_and_isolates_env_from_pinned_context() {
         assert_eq!(
-            parse_nodes_list("n1, n2 ,n3").unwrap(),
+            parse_nodes_list("n1, n2 ,n1, n3").unwrap(),
             vec!["n1".to_owned(), "n2".to_owned(), "n3".to_owned()]
         );
         assert!(parse_nodes_list("").is_err());
         assert!(parse_nodes_list("n1,,n2").is_err());
         assert!(parse_nodes_list("n1,../bad").is_err());
+
+        let too_many = (0..=MAX_FANOUT_NODES)
+            .map(|i| format!("node-{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_nodes_list(&too_many).is_err());
+
+        let pinned = NodeContext {
+            endpoint: "https://pinned.internal:7443".to_owned(),
+            trust_domain: Some("pinned.internal".to_owned()),
+            ca_cert: Some(PathBuf::from("/pinned/ca.pem")),
+            client_cert: Some(PathBuf::from("/pinned/cli.pem")),
+            client_key: Some(PathBuf::from("/pinned/cli.key")),
+            server_name: None,
+        };
+        let env = EnvConnectionVars {
+            endpoint: Some("https://evil-env.internal:9999".to_owned()),
+            trust_domain: Some("evil.internal".to_owned()),
+            ca_cert: Some(PathBuf::from("/evil/ca.pem")),
+            client_cert: Some(PathBuf::from("/evil/cli.pem")),
+            client_key: Some(PathBuf::from("/evil/cli.key")),
+        };
+
+        // Ambient IBITUS_* env vars MUST NOT override a pinned context!
+        let resolved_pinned =
+            resolve_connection_with_env(ConnectionOverrides::default(), Some(&pinned), Some(&env))
+                .unwrap();
+        assert_eq!(resolved_pinned.endpoint, "https://pinned.internal:7443");
+        assert_eq!(resolved_pinned.trust_domain, "pinned.internal");
+        assert_eq!(resolved_pinned.ca_cert, PathBuf::from("/pinned/ca.pem"));
+
+        // Without a context, ambient IBITUS_* applies below explicit CLI flags.
+        let resolved_env = resolve_connection_with_env(
+            ConnectionOverrides {
+                endpoint: Some("https://cli.internal:8443"),
+                ..ConnectionOverrides::default()
+            },
+            None,
+            Some(&env),
+        )
+        .unwrap();
+        assert_eq!(resolved_env.endpoint, "https://cli.internal:8443");
+        assert_eq!(resolved_env.trust_domain, "evil.internal");
+        assert_eq!(resolved_env.ca_cert, PathBuf::from("/evil/ca.pem"));
     }
 }

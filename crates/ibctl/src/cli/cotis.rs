@@ -27,17 +27,20 @@ const MAX_DEBUG_DIM: u32 = 1000;
 
 pub(super) fn parse_env_var(raw: &str) -> Result<(String, String), IbctlError> {
     let Some((key, val)) = raw.split_once('=') else {
-        return Err(IbctlError::InvalidArgument(format!(
-            "invalid --env '{raw}' (expected KEY=VALUE)"
-        )));
+        return Err(IbctlError::InvalidArgument(
+            "invalid --env entry (expected KEY=VALUE)".to_owned(),
+        ));
     };
-    if key.is_empty()
-        || key.trim() != key
-        || key.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
-        || val.contains('\0')
+    if key.is_empty() || key.trim() != key || key.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
     {
+        return Err(IbctlError::InvalidArgument(
+            "invalid --env key (must be non-empty without whitespace or NUL bytes)".to_owned(),
+        ));
+    }
+    if val.contains('\0') {
         return Err(IbctlError::InvalidArgument(format!(
-            "invalid --env key/value '{raw}'"
+            "invalid --env value for key '{}' (contains NUL byte)",
+            sanitize_cell(key)
         )));
     }
     Ok((key.to_owned(), val.to_owned()))
@@ -655,6 +658,16 @@ mod tests {
         assert!(parse_env_var(" FOO=1").is_err());
         assert!(parse_env_var("FOO =1").is_err());
         assert!(parse_env_var("FOO\tBAR=1").is_err());
+
+        let err_missing = parse_env_var("my-raw-secret-no-eq")
+            .unwrap_err()
+            .to_string();
+        assert!(!err_missing.contains("my-raw-secret-no-eq"));
+        let err_nul = parse_env_var("API_SECRET=super-secret\0")
+            .unwrap_err()
+            .to_string();
+        assert!(err_nul.contains("API_SECRET"));
+        assert!(!err_nul.contains("super-secret"));
 
         let m_ro_dax = parse_mount_spec("/var/lib/ibitus/images/x:/data:ro:dax").unwrap();
         assert!(m_ro_dax.read_only);

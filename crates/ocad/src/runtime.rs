@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tecus::{RecoveryReport, SagaError, SagaRunner, SagaStep};
 use tracing::warn;
 
-use crate::policy::{validate_cotis_spec, validate_resource_limits};
+use crate::policy::{validate_cotis_spec_with_policy, validate_resource_limits};
 use crate::trampoline::{TrampolineBindMount, TrampolineConfig};
 
 /// Maximum size of a workload `output.log` before single-generation rotation to `output.log.1`.
@@ -68,6 +68,12 @@ pub struct DebugSession {
     pub debug_image_ref: String,
     /// Expiration timestamp in Unix milliseconds.
     pub expires_unix_ms: u64,
+    /// Verified SPIFFE ID of the caller that created this session via `AttachDebugCotis`.
+    #[serde(default)]
+    pub creator_spiffe_id: Option<String>,
+    /// True while a single `OpenDebugSession` stream is currently attached.
+    #[serde(default)]
+    pub attached: bool,
 }
 
 /// Serializable mirror of `ResourceLimits` for `meta.json` persistence.
@@ -237,6 +243,7 @@ fn reconcile_orphan_workloads(cgroup_root: &Path) {
 fn load_persisted_workloads(
     cotes_dir: &Path,
     cgroup_root: &Path,
+    isolate_namespaces: bool,
 ) -> HashMap<String, ManagedWorkload> {
     reconcile_orphan_workloads(cgroup_root);
 
@@ -283,7 +290,7 @@ fn load_persisted_workloads(
             continue;
         }
         let workload = meta.into_workload();
-        if let Err(err) = validate_cotis_spec(&workload.spec) {
+        if let Err(err) = validate_cotis_spec_with_policy(&workload.spec, isolate_namespaces) {
             warn!(
                 cotis_id = %dir_name,
                 error = %err,
@@ -316,6 +323,8 @@ pub struct OcadRuntime {
     pub debug_sessions: Arc<Mutex<HashMap<String, DebugSession>>>,
     /// Tokio reaper task handles for active debug sessions (aborted on early revocation).
     pub debug_reapers: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    /// Live cancellation channels for currently attached `OpenDebugSession` streams.
+    pub active_debug_cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
 }
 
 impl OcadRuntime {
@@ -332,7 +341,7 @@ impl OcadRuntime {
         let cgroup_root = cgroup_root.into();
         let cotes_dir = state_dir.join("cotes");
         fs::create_dir_all(&cotes_dir).map_err(|e| e.to_string())?;
-        let restored = load_persisted_workloads(&cotes_dir, &cgroup_root);
+        let restored = load_persisted_workloads(&cotes_dir, &cgroup_root, isolate_namespaces);
         Ok(Self {
             state_dir,
             cgroup_root,
@@ -343,6 +352,7 @@ impl OcadRuntime {
             workloads: Arc::new(Mutex::new(restored)),
             debug_sessions: Arc::new(Mutex::new(HashMap::new())),
             debug_reapers: Arc::new(Mutex::new(HashMap::new())),
+            active_debug_cancels: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -716,7 +726,8 @@ impl OcadRuntime {
         Ok(())
     }
 
-    /// Immediately revokes all ephemeral debug sessions attached to `cotis_id` and aborts their timers.
+    /// Immediately revokes all ephemeral debug sessions attached to `cotis_id`, cancels active
+    /// streams, and aborts their reaper timers.
     pub fn revoke_debug_sessions_for(&self, cotis_id: &str) {
         let Ok(mut sessions) = self.debug_sessions.lock() else {
             return;
@@ -729,10 +740,18 @@ impl OcadRuntime {
         for id in &to_remove {
             sessions.remove(id);
         }
+        drop(sessions);
         if let Ok(mut reapers) = self.debug_reapers.lock() {
             for id in &to_remove {
                 if let Some(handle) = reapers.remove(id) {
                     handle.abort();
+                }
+            }
+        }
+        if let Ok(mut cancels) = self.active_debug_cancels.lock() {
+            for id in &to_remove {
+                if let Some(tx) = cancels.remove(id) {
+                    let _ = tx.send(true);
                 }
             }
         }

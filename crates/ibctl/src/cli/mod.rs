@@ -20,9 +20,9 @@ use crate::client::{
 };
 use crate::completions::ShellKind;
 use crate::contexts::{
-    ConnectionOverrides, ContextArgs, MAX_FANOUT_CONCURRENCY, NodeContext, ResolvedConnection,
-    exec_context, parse_nodes_list, read_contexts_file, resolve_connection, resolve_contexts_path,
-    validate_context_name,
+    ConnectionOverrides, ContextArgs, EnvConnectionVars, MAX_FANOUT_CONCURRENCY, NodeContext,
+    ResolvedConnection, exec_context, parse_nodes_list, read_contexts_file,
+    resolve_connection_with_env, resolve_contexts_path, validate_context_name,
 };
 use crate::doctor;
 use crate::error::IbctlError;
@@ -143,7 +143,8 @@ impl From<TelemetryFormatArg> for TelemetryFormat {
 )]
 pub struct IbctlCli {
     /// Target `oquenad` endpoint (`unix:///abs/path` or `https://host:port`).
-    #[arg(long, global = true, env = "IBITUS_ENDPOINT")]
+    /// Falls back to `IBITUS_ENDPOINT` only when no context or `--nodes` profile is pinned.
+    #[arg(long, global = true, conflicts_with = "nodes")]
     pub endpoint: Option<String>,
 
     /// Named context from `contexts.toml` to target.
@@ -159,15 +160,18 @@ pub struct IbctlCli {
     pub contexts_file: Option<PathBuf>,
 
     /// PEM-encoded trust bundle CA certificate(s).
-    #[arg(long, global = true, env = "IBITUS_CA_CERT")]
+    /// Falls back to `IBITUS_CA_CERT` only when no context or `--nodes` profile is pinned.
+    #[arg(long, global = true)]
     pub ca_cert: Option<PathBuf>,
 
     /// PEM-encoded operator client certificate chain.
-    #[arg(long, global = true, env = "IBITUS_CLIENT_CERT")]
+    /// Falls back to `IBITUS_CLIENT_CERT` only when no context or `--nodes` profile is pinned.
+    #[arg(long, global = true)]
     pub client_cert: Option<PathBuf>,
 
     /// PEM-encoded operator client private key.
-    #[arg(long, global = true, env = "IBITUS_CLIENT_KEY")]
+    /// Falls back to `IBITUS_CLIENT_KEY` only when no context or `--nodes` profile is pinned.
+    #[arg(long, global = true)]
     pub client_key: Option<PathBuf>,
 
     /// Optional TLS SNI override (defaults to host from `--endpoint`, or `localhost` for UDS).
@@ -175,7 +179,8 @@ pub struct IbctlCli {
     pub server_name: Option<String>,
 
     /// Expected SPIFFE trust domain for verifying server `spiffe://<trust_domain>/system/oquenad`.
-    #[arg(long, global = true, env = "IBITUS_TRUST_DOMAIN")]
+    /// Falls back to `IBITUS_TRUST_DOMAIN` only when no context or `--nodes` profile is pinned.
+    #[arg(long, global = true)]
     pub trust_domain: Option<String>,
 
     /// Output format (`table` or `json`).
@@ -977,6 +982,7 @@ fn command_supports_fanout(cmd: &TopCommand) -> bool {
             | TopCommand::Completions { .. }
             | TopCommand::Inspect(InspectArgs {
                 command: InspectSubcommand::Kmsg { follow: true, .. }
+                    | InspectSubcommand::Watch { follow: true, .. }
                     | InspectSubcommand::Capture { .. }
                     | InspectSubcommand::Bundle { .. },
             })
@@ -1042,6 +1048,11 @@ async fn execute_fanout_to_writer(
     rpc_secs: u64,
     writer: &mut (dyn Write + Send),
 ) -> Result<(), IbctlError> {
+    if cli.endpoint.is_some() {
+        return Err(IbctlError::InvalidArgument(
+            "--endpoint cannot be used with --nodes".to_owned(),
+        ));
+    }
     if !command_supports_fanout(&cli.command) {
         return Err(IbctlError::InvalidArgument(
             "this subcommand is interactive, streaming, local, or file-output and does not support --nodes fan-out".to_owned(),
@@ -1064,9 +1075,9 @@ async fn execute_fanout_to_writer(
                 path.display()
             ))
         })?;
-        let conn = resolve_connection(
+        let conn = resolve_connection_with_env(
             ConnectionOverrides {
-                endpoint: cli.endpoint.as_deref(),
+                endpoint: None,
                 trust_domain: cli.trust_domain.as_deref(),
                 ca_cert: cli.ca_cert.as_deref(),
                 client_cert: cli.client_cert.as_deref(),
@@ -1074,6 +1085,7 @@ async fn execute_fanout_to_writer(
                 server_name: cli.server_name.as_deref(),
             },
             Some(ctx),
+            None,
         )?;
         targets.push((name.clone(), conn));
     }
@@ -1254,6 +1266,23 @@ async fn execute_fanout_to_writer(
     Ok(())
 }
 
+fn resolve_single_connection(cli: &IbctlCli) -> Result<ResolvedConnection, IbctlError> {
+    let active_ctx = load_single_context(cli)?;
+    let env_vars = EnvConnectionVars::from_process_env();
+    resolve_connection_with_env(
+        ConnectionOverrides {
+            endpoint: cli.endpoint.as_deref(),
+            trust_domain: cli.trust_domain.as_deref(),
+            ca_cert: cli.ca_cert.as_deref(),
+            client_cert: cli.client_cert.as_deref(),
+            client_key: cli.client_key.as_deref(),
+            server_name: cli.server_name.as_deref(),
+        },
+        active_ctx.as_ref(),
+        Some(&env_vars),
+    )
+}
+
 /// Connects to `oquenad` using `cli` options and streams output into `writer`.
 pub async fn execute_cli_to_writer(
     cli: IbctlCli,
@@ -1310,53 +1339,54 @@ pub async fn execute_cli_to_writer(
     };
 
     if let Some(nodes_raw) = cli.nodes.clone() {
-        return execute_fanout_to_writer(cli, &nodes_raw, rpc_secs, writer).await;
+        return Box::pin(execute_fanout_to_writer(cli, &nodes_raw, rpc_secs, writer)).await;
     }
 
-    let active_ctx = load_single_context(&cli)?;
-    let conn = resolve_connection(
-        ConnectionOverrides {
-            endpoint: cli.endpoint.as_deref(),
-            trust_domain: cli.trust_domain.as_deref(),
-            ca_cert: cli.ca_cert.as_deref(),
-            client_cert: cli.client_cert.as_deref(),
-            client_key: cli.client_key.as_deref(),
-            server_name: cli.server_name.as_deref(),
-        },
-        active_ctx.as_ref(),
-    )?;
-    let client = connect_for_resolved(&conn, rpc_secs).await?;
+    let conn = resolve_single_connection(&cli)?;
+    let client = Box::pin(connect_for_resolved(&conn, rpc_secs)).await?;
 
     match cli.command {
         TopCommand::Node(n) => {
-            let rendered = node::exec_node(&client, cli.output, n.command).await?;
+            let rendered = Box::pin(node::exec_node(&client, cli.output, n.command)).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Pisasu(p) => {
-            let rendered = node::exec_pisasu(&client, cli.output, p.command).await?;
+            let rendered = Box::pin(node::exec_pisasu(&client, cli.output, p.command)).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Aron(a) => {
-            let rendered = node::exec_aron(&client, cli.output, a.command).await?;
+            let rendered = Box::pin(node::exec_aron(&client, cli.output, a.command)).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Storage(s) => {
-            let rendered = storage_pisan::exec_storage(&client, cli.output, s.command).await?;
+            let rendered =
+                Box::pin(storage_pisan::exec_storage(&client, cli.output, s.command)).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Pisan(p) => {
-            let rendered = storage_pisan::exec_pisan(&client, cli.output, p.command).await?;
+            let rendered =
+                Box::pin(storage_pisan::exec_pisan(&client, cli.output, p.command)).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Cotis(c) => {
-            cotis::exec_cotis_to_writer(&client, cli.output, c.command, writer, rpc_secs).await?;
+            Box::pin(cotis::exec_cotis_to_writer(
+                &client, cli.output, c.command, writer, rpc_secs,
+            ))
+            .await?;
         }
         TopCommand::Inspect(i) => {
-            inspect::exec_inspect_to_writer(&client, cli.output, i.command, writer, rpc_secs)
-                .await?;
+            Box::pin(inspect::exec_inspect_to_writer(
+                &client, cli.output, i.command, writer, rpc_secs,
+            ))
+            .await?;
         }
         TopCommand::Reset(r) => {
-            let rendered = node::exec_node(&client, cli.output, NodeSubcommand::Reset(r)).await?;
+            let rendered = Box::pin(node::exec_node(
+                &client,
+                cli.output,
+                NodeSubcommand::Reset(r),
+            ))
+            .await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Apply {
@@ -1364,15 +1394,16 @@ pub async fn execute_cli_to_writer(
             diff,
             dry_run,
         } => {
-            let rendered = node::exec_apply(&client, cli.output, &file, diff, dry_run).await?;
+            let rendered =
+                Box::pin(node::exec_apply(&client, cli.output, &file, diff, dry_run)).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Diff { file } => {
-            let rendered = node::exec_diff(&client, cli.output, &file).await?;
+            let rendered = Box::pin(node::exec_diff(&client, cli.output, &file)).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Doctor => {
-            doctor::exec_doctor_to_writer(&client, cli.output, writer).await?;
+            Box::pin(doctor::exec_doctor_to_writer(&client, cli.output, writer)).await?;
         }
         TopCommand::Context(_) | TopCommand::Completions { .. } => {}
     }
@@ -1387,4 +1418,35 @@ pub async fn execute_cli(cli: IbctlCli) -> Result<String, IbctlError> {
     let rendered = String::from_utf8(buf)
         .map_err(|e| IbctlError::InvalidArgument(format!("non-UTF8 output buffer: {e}")))?;
     Ok(rendered.trim_end_matches('\n').to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_endpoint_with_nodes_and_excludes_watch_follow_from_fanout() {
+        assert!(
+            IbctlCli::try_parse_from([
+                "ibctl",
+                "--endpoint",
+                "https://127.0.0.1:7443",
+                "--nodes",
+                "n1,n2",
+                "node",
+                "info",
+            ])
+            .is_err()
+        );
+
+        let watch_follow = IbctlCli::try_parse_from(["ibctl", "inspect", "watch", "--follow"])
+            .unwrap()
+            .command;
+        assert!(!command_supports_fanout(&watch_follow));
+
+        let watch_once = IbctlCli::try_parse_from(["ibctl", "inspect", "watch"])
+            .unwrap()
+            .command;
+        assert!(command_supports_fanout(&watch_once));
+    }
 }

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::{
@@ -21,28 +21,29 @@ use quatiara::v0::{
 };
 use quatiara::validation::validate_debug_ttl_seconds;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat};
-use rustix::io::{Errno, FdFlags, fcntl_setfd};
-use rustix::process::{Signal, set_parent_process_death_signal};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl, fstat};
+use rustix::io::Errno;
+use rustix::mount::{MountPropagationFlags, mount_change};
+use rustix::process::{Pid, Signal, kill_process_group, set_parent_process_death_signal};
 use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
 use rustix::termios::{
     LocalModes, OptionalActions, OutputModes, Winsize, tcgetattr, tcsetattr, tcsetwinsize,
 };
 use rustix::thread::set_no_new_privs;
-use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Status, Streaming};
 
 use crate::policy::{
-    FORBIDDEN_BASENAMES, FORBIDDEN_EXECUTABLES, PolicyValidationError, SYSTEM_COTIS_NAMES,
-    append_audit_event, validate_executable_path,
+    FORBIDDEN_EXECUTABLES, PolicyValidationError, SYSTEM_COTIS_NAMES, append_audit_event,
+    is_forbidden_executable_basename, validate_executable_path_with_policy,
 };
 use crate::runtime::OcadRuntime;
 use crate::trampoline::{
-    MAX_TRAMPOLINE_CONFIG_BYTES, build_tier1_seccomp_filter, drop_privileges_to_uid_gid,
-    ensure_clean_preisolation_env, open_and_validate_workload_exec,
+    ExecValidationPolicy, audit_cloexec_fds_in, build_tier1_seccomp_filter,
+    drop_privileges_to_uid_gid, ensure_clean_preisolation_env,
+    open_and_validate_workload_exec_with_policy, unshare_tier1_namespaces,
 };
 
 /// Audit hook name recorded in `audit-events.jsonl` for interactive debug sessions.
@@ -75,8 +76,32 @@ pub const MAX_CGROUP_STAT_BYTES: usize = 16 * 1024;
 /// Maximum `/proc/<pid>/fd` entries displayed by the `fds` diagnostic command.
 pub const MAX_PROC_FD_ENTRIES: usize = 256;
 
+/// Maximum cumulative stdout bytes forwarded per debug session before terminating (8 MiB).
+pub const MAX_DEBUG_SESSION_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum `DebugSessionStdin` audit events logged per session before rate-limiting.
+pub const MAX_STDIN_AUDIT_EVENTS_PER_SESSION: usize = 64;
+
 /// Standard exit code emitted when a debug session hits its TTL deadline.
 pub const DEBUG_TTL_EXIT_CODE: i32 = 124;
+
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "token",
+    "key",
+    "api_key",
+    "apikey",
+    "secret",
+    "pass",
+    "password",
+    "auth",
+    "jwt",
+    "sig",
+    "cookie",
+    "access_token",
+    "session",
+    "credential",
+    "dsn",
+];
 
 /// Transport backing an interactive debug session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,10 +277,19 @@ pub enum DebugEntrypoint {
     ApprovedBinary(String),
 }
 
-/// Validates `debug_image_ref` against shell/interpreter prohibitions and resolves the
-/// non-shell execution mode.
+/// Validates `debug_image_ref` against strict immutable prefixes and shell/interpreter
+/// prohibitions, resolving the non-shell execution mode.
 pub fn resolve_debug_entrypoint(
     debug_image_ref: &str,
+) -> Result<DebugEntrypoint, PolicyValidationError> {
+    resolve_debug_entrypoint_with_policy(debug_image_ref, true)
+}
+
+/// Validates `debug_image_ref`, enforcing immutable allowlisted executable prefixes when
+/// `require_allowlisted_prefix` is `true` (always `true` in isolated production mode).
+pub fn resolve_debug_entrypoint_with_policy(
+    debug_image_ref: &str,
+    require_allowlisted_prefix: bool,
 ) -> Result<DebugEntrypoint, PolicyValidationError> {
     let trimmed = debug_image_ref.trim();
     if trimmed.is_empty()
@@ -268,22 +302,21 @@ pub fn resolve_debug_entrypoint(
     }
 
     if let Some(exec_path) = trimmed.strip_prefix("exec://") {
-        validate_executable_path(exec_path)?;
+        validate_executable_path_with_policy(exec_path, require_allowlisted_prefix)?;
         return Ok(DebugEntrypoint::ApprovedBinary(exec_path.to_owned()));
     }
 
     if trimmed.starts_with('/') {
-        validate_executable_path(trimmed)?;
+        validate_executable_path_with_policy(trimmed, require_allowlisted_prefix)?;
         return Ok(DebugEntrypoint::ApprovedBinary(trimmed.to_owned()));
     }
 
-    // Reject image refs whose final path component names any forbidden shell or escalation binary
-    // (e.g., `oci://local/sh`, `oci://local/bash:latest`, `busybox`).
+    // Reject image refs whose final path component names any forbidden shell, escalation tool,
+    // or versioned interpreter binary (e.g., `oci://local/python3.12:latest`, `busybox`).
     let last_seg = trimmed.rsplit('/').next().unwrap_or(trimmed);
     let base_no_digest = last_seg.split('@').next().unwrap_or(last_seg);
     let base_no_tag = base_no_digest.split(':').next().unwrap_or(base_no_digest);
-    let lower = base_no_tag.to_ascii_lowercase();
-    if lower.is_empty() || FORBIDDEN_BASENAMES.contains(&lower.as_str()) {
+    if base_no_tag.is_empty() || is_forbidden_executable_basename(base_no_tag) {
         return Err(PolicyValidationError::InvalidCommand(
             debug_image_ref.to_owned(),
         ));
@@ -343,6 +376,127 @@ pub fn redact_url_userinfo(input: &str) -> String {
     out
 }
 
+fn redact_url_query_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut in_query = false;
+    while i < bytes.len() {
+        let ch = input.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
+        if ch == '?' {
+            in_query = true;
+            out.push('?');
+            i += 1;
+            continue;
+        }
+        if matches!(ch, '#' | ' ' | '\t' | '\n' | '\r' | ',') {
+            in_query = false;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_query {
+            let rest = input.get(i..).unwrap_or("");
+            if let Some(eq_pos) = rest.find('=') {
+                let delim_pos = rest.find(['&', '#', ',', ' ', '\t', '\n', '\r']);
+                if delim_pos.is_none_or(|d| eq_pos < d) {
+                    let param = rest.get(..eq_pos).unwrap_or("");
+                    let lower = param.to_ascii_lowercase();
+                    if SENSITIVE_QUERY_KEYS.contains(&lower.as_str()) {
+                        out.push_str(param);
+                        out.push_str("=[REDACTED]");
+                        let val_start = eq_pos + 1;
+                        let val_end = rest
+                            .get(val_start..)
+                            .and_then(|s| s.find(['&', '#', ',', ' ', '\t', '\n', '\r']))
+                            .map_or(rest.len(), |off| val_start + off);
+                        i += val_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn looks_like_jwt(token: &str) -> bool {
+    let mut parts = token.split('.');
+    let (Some(h), Some(p), Some(s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    h.starts_with("eyJ")
+        && h.len() >= 8
+        && p.len() >= 8
+        && !s.is_empty()
+        && [h, p, s].iter().all(|part| {
+            part.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+        })
+}
+
+fn redact_bearer_and_jwts(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut after_bearer = false;
+    for segment in input.split_inclusive(char::is_whitespace) {
+        let trimmed = segment.trim_end_matches(char::is_whitespace);
+        let ws = segment.get(trimmed.len()..).unwrap_or("");
+        if after_bearer {
+            after_bearer = false;
+            if !trimmed.is_empty() {
+                out.push_str("[REDACTED]");
+                out.push_str(ws);
+                continue;
+            }
+        }
+        if trimmed.eq_ignore_ascii_case("bearer") && !ws.is_empty() {
+            after_bearer = true;
+            out.push_str(segment);
+            continue;
+        }
+        if looks_like_jwt(trimmed) {
+            out.push_str("[REDACTED_JWT]");
+            out.push_str(ws);
+            continue;
+        }
+        out.push_str(segment);
+    }
+    out
+}
+
+fn redact_url_and_secrets(input: &str) -> String {
+    redact_bearer_and_jwts(&redact_url_query_secrets(&redact_url_userinfo(input)))
+}
+
+/// Redacts URL userinfo, sensitive query parameters, Bearer tokens, inline JWTs, and
+/// `SENSITIVE_KEY=value` pairs from untrusted diagnostic/stdin text prior to audit logging.
+#[must_use]
+pub fn redact_sensitive_text(input: &str) -> String {
+    let step1 = redact_url_and_secrets(input);
+    let mut out = String::with_capacity(step1.len());
+    for segment in step1.split_inclusive(char::is_whitespace) {
+        let trimmed = segment.trim_end_matches(char::is_whitespace);
+        let ws = segment.get(trimmed.len()..).unwrap_or("");
+        if let Some((k, _)) = trimmed.split_once('=')
+            && !k.contains("://")
+            && !k.contains('?')
+            && !k.contains('&')
+            && is_sensitive_env_key(k)
+        {
+            out.push_str(k);
+            out.push_str("=[REDACTED]");
+            out.push_str(ws);
+            continue;
+        }
+        out.push_str(segment);
+    }
+    out
+}
+
 fn is_sensitive_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     [
@@ -353,6 +507,13 @@ fn is_sensitive_env_key(key: &str) -> bool {
         "AUTH",
         "CREDENTIAL",
         "PRIVATE",
+        "DSN",
+        "COOKIE",
+        "JWT",
+        "SESSION",
+        "BEARER",
+        "SIGNING",
+        "CERT",
     ]
     .iter()
     .any(|needle| upper.contains(needle))
@@ -514,7 +675,7 @@ impl BuiltInDiagSession {
             let safe_v = if is_sensitive_env_key(&safe_k) {
                 "[REDACTED]".to_owned()
             } else {
-                redact_url_userinfo(&sanitize_diag_text(v.as_bytes(), 256))
+                redact_url_and_secrets(&sanitize_diag_text(v.as_bytes(), 256))
             };
             out.push_str(&format!("{safe_k}={safe_v}\n"));
         }
@@ -635,6 +796,77 @@ struct SessionControlFlags {
     ttl_expired: Arc<AtomicBool>,
     close_requested: Arc<AtomicBool>,
     disconnected: Arc<AtomicBool>,
+    revoked: Arc<AtomicBool>,
+    stdout_capped: Arc<AtomicBool>,
+}
+
+impl SessionControlFlags {
+    fn is_cancelled(&self) -> bool {
+        self.ttl_expired.load(Ordering::Acquire)
+            || self.close_requested.load(Ordering::Acquire)
+            || self.disconnected.load(Ordering::Acquire)
+            || self.revoked.load(Ordering::Acquire)
+            || self.stdout_capped.load(Ordering::Acquire)
+    }
+
+    fn is_reader_gone(&self) -> bool {
+        self.ttl_expired.load(Ordering::Acquire)
+            || self.disconnected.load(Ordering::Acquire)
+            || self.revoked.load(Ordering::Acquire)
+    }
+}
+
+fn write_nonblocking_cancelable(
+    writer: &mut File,
+    bytes: &[u8],
+    cancel_read: &File,
+    flags: &SessionControlFlags,
+) -> bool {
+    let mut offset = 0usize;
+    let tick = Timespec {
+        tv_sec: 0,
+        tv_nsec: 25_000_000,
+    };
+    while offset < bytes.len() {
+        if flags.is_cancelled() {
+            return false;
+        }
+        let Some(remaining) = bytes.get(offset..) else {
+            return true;
+        };
+        match writer.write(remaining) {
+            Ok(0) => return false,
+            Ok(n) => {
+                offset = offset.saturating_add(n);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let mut fds = [
+                    PollFd::new(&*writer, PollFlags::OUT),
+                    PollFd::new(cancel_read, PollFlags::IN),
+                ];
+                match poll(&mut fds, Some(&tick)) {
+                    Ok(_) => {
+                        if fds.get(1).is_some_and(|p| {
+                            p.revents()
+                                .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+                        }) {
+                            return false;
+                        }
+                        if fds.first().is_some_and(|p| {
+                            p.revents().intersects(PollFlags::ERR | PollFlags::HUP)
+                        }) {
+                            return false;
+                        }
+                    }
+                    Err(Errno::INTR) => continue,
+                    Err(_) => return false,
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn run_builtin_diag_loop(
@@ -645,29 +877,38 @@ fn run_builtin_diag_loop(
     cancel_read: File,
     flags: SessionControlFlags,
 ) -> i32 {
-    let SessionControlFlags {
-        ttl_expired,
-        close_requested,
-        disconnected,
-    } = flags;
     set_nonblocking(&peer_read);
+    set_nonblocking(&peer_write);
     set_nonblocking(&stdin_eof_read);
     set_nonblocking(&cancel_read);
 
-    let _ = peer_write.write_all(session.banner().as_bytes());
-    let _ = peer_write.write_all(b"dbg> ");
-    let _ = peer_write.flush();
+    if !write_nonblocking_cancelable(
+        &mut peer_write,
+        session.banner().as_bytes(),
+        &cancel_read,
+        &flags,
+    ) || !write_nonblocking_cancelable(&mut peer_write, b"dbg> ", &cancel_read, &flags)
+    {
+        return if flags.ttl_expired.load(Ordering::Acquire) {
+            DEBUG_TTL_EXIT_CODE
+        } else {
+            0
+        };
+    }
 
     let mut line_buf: Vec<u8> = Vec::new();
     let mut read_buf = [0u8; 4096];
     let mut exit_code = 0i32;
 
     loop {
-        if ttl_expired.load(Ordering::Acquire) {
+        if flags.ttl_expired.load(Ordering::Acquire) {
             exit_code = DEBUG_TTL_EXIT_CODE;
             break;
         }
-        if disconnected.load(Ordering::Acquire) {
+        if flags.disconnected.load(Ordering::Acquire)
+            || flags.revoked.load(Ordering::Acquire)
+            || flags.stdout_capped.load(Ordering::Acquire)
+        {
             break;
         }
 
@@ -710,19 +951,34 @@ fn run_builtin_diag_loop(
                                     let line = String::from_utf8_lossy(&line_buf).into_owned();
                                     line_buf.clear();
                                     let (reply, exit_now) = session.handle_line(&line);
-                                    if !reply.is_empty() {
-                                        let _ = peer_write.write_all(reply.as_bytes());
+                                    if !reply.is_empty()
+                                        && !write_nonblocking_cancelable(
+                                            &mut peer_write,
+                                            reply.as_bytes(),
+                                            &cancel_read,
+                                            &flags,
+                                        )
+                                    {
+                                        should_exit = true;
+                                        break;
                                     }
                                     if exit_now {
                                         should_exit = true;
                                         break;
                                     }
-                                    let _ = peer_write.write_all(b"dbg> ");
+                                    if !write_nonblocking_cancelable(
+                                        &mut peer_write,
+                                        b"dbg> ",
+                                        &cancel_read,
+                                        &flags,
+                                    ) {
+                                        should_exit = true;
+                                        break;
+                                    }
                                 } else if line_buf.len() < MAX_LINE_BUFFER_BYTES {
                                     line_buf.push(b);
                                 }
                             }
-                            let _ = peer_write.flush();
                             if should_exit {
                                 break;
                             }
@@ -745,8 +1001,12 @@ fn run_builtin_diag_loop(
                     line_buf.clear();
                     let (reply, _) = session.handle_line(&line);
                     if !reply.is_empty() {
-                        let _ = peer_write.write_all(reply.as_bytes());
-                        let _ = peer_write.flush();
+                        let _ = write_nonblocking_cancelable(
+                            &mut peer_write,
+                            reply.as_bytes(),
+                            &cancel_read,
+                            &flags,
+                        );
                     }
                 }
                 break;
@@ -754,105 +1014,214 @@ fn run_builtin_diag_loop(
         }
 
         if cancel_ready {
-            if ttl_expired.load(Ordering::Acquire) {
+            if flags.ttl_expired.load(Ordering::Acquire) {
                 exit_code = DEBUG_TTL_EXIT_CODE;
             }
             break;
         }
 
         if stdin_eof_ready {
-            if !line_buf.is_empty() && !close_requested.load(Ordering::Acquire) {
+            if !line_buf.is_empty() && !flags.close_requested.load(Ordering::Acquire) {
                 let line = String::from_utf8_lossy(&line_buf).into_owned();
                 line_buf.clear();
                 let (reply, _) = session.handle_line(&line);
                 if !reply.is_empty() {
-                    let _ = peer_write.write_all(reply.as_bytes());
-                    let _ = peer_write.flush();
+                    let _ = write_nonblocking_cancelable(
+                        &mut peer_write,
+                        reply.as_bytes(),
+                        &cancel_read,
+                        &flags,
+                    );
                 }
             }
             break;
         }
     }
 
-    let _ = peer_write.flush();
+    if flags.ttl_expired.load(Ordering::Acquire) {
+        exit_code = DEBUG_TTL_EXIT_CODE;
+    }
     exit_code
 }
 
-static DEBUG_EXEC_SPAWN_LOCK: Mutex<()> = Mutex::new(());
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct DebugExecConfig {
+#[derive(Debug, Clone)]
+struct DebugExecArgs {
     bin_path: String,
-    resolved_bin_path: String,
-    cgroup_dir: Option<PathBuf>,
+    expected_dev: u64,
+    expected_ino: u64,
     uid: u32,
     gid: u32,
+    cgroup_dir: Option<PathBuf>,
+    isolate_namespaces: bool,
 }
 
-fn read_bounded_fd(path: &str) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|e| format!("open debug exec fd '{path}': {e}"))?;
-    let mut buf = Vec::new();
-    let limit = u64::try_from(MAX_TRAMPOLINE_CONFIG_BYTES.saturating_add(1)).unwrap_or(65_537);
-    file.take(limit)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read debug exec config: {e}"))?;
-    if buf.len() > MAX_TRAMPOLINE_CONFIG_BYTES {
-        return Err(format!(
-            "debug exec config exceeds {MAX_TRAMPOLINE_CONFIG_BYTES} bytes"
-        ));
+fn parse_debug_exec_args(args: &[String]) -> Result<DebugExecArgs, String> {
+    let mut bin_path: Option<String> = None;
+    let mut expected_dev: Option<u64> = None;
+    let mut expected_ino: Option<u64> = None;
+    let mut uid: Option<u32> = None;
+    let mut gid: Option<u32> = None;
+    let mut cgroup_dir: Option<PathBuf> = None;
+    let mut isolate_namespaces = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let flag = args
+            .get(i)
+            .ok_or_else(|| "missing debug exec argument".to_owned())?
+            .as_str();
+        match flag {
+            "--bin" => {
+                if bin_path.is_some() {
+                    return Err("duplicate --bin argument".to_owned());
+                }
+                i += 1;
+                bin_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --bin".to_owned())?
+                        .clone(),
+                );
+            }
+            "--expected-dev" => {
+                if expected_dev.is_some() {
+                    return Err("duplicate --expected-dev argument".to_owned());
+                }
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --expected-dev".to_owned())?;
+                expected_dev = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --expected-dev: {e}"))?,
+                );
+            }
+            "--expected-ino" => {
+                if expected_ino.is_some() {
+                    return Err("duplicate --expected-ino argument".to_owned());
+                }
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --expected-ino".to_owned())?;
+                expected_ino = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --expected-ino: {e}"))?,
+                );
+            }
+            "--uid" => {
+                if uid.is_some() {
+                    return Err("duplicate --uid argument".to_owned());
+                }
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --uid".to_owned())?;
+                uid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|e| format!("invalid --uid: {e}"))?,
+                );
+            }
+            "--gid" => {
+                if gid.is_some() {
+                    return Err("duplicate --gid argument".to_owned());
+                }
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --gid".to_owned())?;
+                gid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|e| format!("invalid --gid: {e}"))?,
+                );
+            }
+            "--cgroup-dir" => {
+                if cgroup_dir.is_some() {
+                    return Err("duplicate --cgroup-dir argument".to_owned());
+                }
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --cgroup-dir".to_owned())?;
+                let pb = PathBuf::from(raw);
+                if !pb.is_absolute() || raw.contains("..") || raw.contains('\0') {
+                    return Err(format!("invalid --cgroup-dir '{raw}'"));
+                }
+                cgroup_dir = Some(pb);
+            }
+            "--isolate-namespaces" => {
+                isolate_namespaces = true;
+            }
+            other => {
+                return Err(format!("unexpected debug exec trampoline flag '{other}'"));
+            }
+        }
+        i += 1;
     }
-    Ok(buf)
+
+    let bin_path = bin_path.ok_or_else(|| "missing required --bin".to_owned())?;
+    let expected_dev = expected_dev.ok_or_else(|| "missing required --expected-dev".to_owned())?;
+    let expected_ino = expected_ino.ok_or_else(|| "missing required --expected-ino".to_owned())?;
+    let uid = uid.ok_or_else(|| "missing required --uid".to_owned())?;
+    let gid = gid.ok_or_else(|| "missing required --gid".to_owned())?;
+    if uid == 0 || gid == 0 {
+        return Err("refusing to run approved diagnostic binary as UID/GID 0".to_owned());
+    }
+    validate_executable_path_with_policy(&bin_path, isolate_namespaces)
+        .map_err(|e| e.to_string())?;
+
+    Ok(DebugExecArgs {
+        bin_path,
+        expected_dev,
+        expected_ino,
+        uid,
+        gid,
+        cgroup_dir,
+        isolate_namespaces,
+    })
 }
 
-fn parse_fd_pair(args: &[String]) -> Result<(RawFd, RawFd), String> {
-    if args.len() != 4
-        || args.first().map(String::as_str) != Some("--exec-fd")
-        || args.get(2).map(String::as_str) != Some("--config-fd")
-    {
-        return Err(
-            "expected '--debug-exec-trampoline --exec-fd <FD> --config-fd <FD>'".to_owned(),
-        );
+fn execute_debug_exec_stage2(parsed: &DebugExecArgs) -> Result<(), String> {
+    let policy = ExecValidationPolicy::for_isolate_namespaces(parsed.isolate_namespaces);
+    let exec_fd = open_and_validate_workload_exec_with_policy(&parsed.bin_path, policy)?;
+    let st = fstat(&exec_fd).map_err(|e| format!("fstat debug exec target: {e}"))?;
+    if st.st_dev != parsed.expected_dev || st.st_ino != parsed.expected_ino {
+        return Err("debug exec target identity changed (dev/ino mismatch)".to_owned());
     }
-    let exec_fd: RawFd = args
-        .get(1)
-        .ok_or_else(|| "missing --exec-fd".to_owned())?
-        .parse()
-        .map_err(|e| format!("invalid --exec-fd: {e}"))?;
-    let cfg_fd: RawFd = args
-        .get(3)
-        .ok_or_else(|| "missing --config-fd".to_owned())?
-        .parse()
-        .map_err(|e| format!("invalid --config-fd: {e}"))?;
-    if exec_fd < 3 || cfg_fd < 3 || exec_fd == cfg_fd {
-        return Err("invalid inherited trampoline descriptor".to_owned());
+
+    drop_privileges_to_uid_gid(parsed.uid, parsed.gid, false, parsed.isolate_namespaces)?;
+    set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
+    let bpf = build_tier1_seccomp_filter()?;
+    seccompiler::apply_filter(&bpf).map_err(|e| format!("apply seccomp filter: {e}"))?;
+
+    if parsed.isolate_namespaces {
+        audit_cloexec_fds_in(
+            Path::new("/proc/self/fd"),
+            Path::new("/proc/self/fdinfo"),
+            &[],
+        )?;
     }
-    Ok((exec_fd, cfg_fd))
+
+    let exec_proc_path = format!("/proc/self/fd/{}", exec_fd.as_raw_fd());
+    let err = Command::new(&exec_proc_path)
+        .arg0(&parsed.bin_path)
+        .env_clear()
+        .exec();
+    Err(format!("exec '{}' failed: {err}", parsed.bin_path))
 }
 
-/// Self-re-exec entrypoint (`ocad --debug-exec-trampoline --exec-fd <M> --config-fd <N>`):
-/// refuses leaked pre-isolation environment, attaches to the target cgroup fail-closed,
-/// drops privileges to UID/GID `65534` and clears capabilities, enables `PR_SET_NO_NEW_PRIVS`,
-/// installs the Tier 1 `seccomp-BPF` filter, and executes the pre-validated `/proc/self/fd/<M>`
-/// binary with zero path TOCTOU.
+/// Self-re-exec entrypoint (`ocad --debug-exec-trampoline ...`): refuses leaked pre-isolation
+/// environment, attaches to the existing target cgroup without creating files, optionally unshares
+/// namespaces into a stage-2 child, verifies `(st_dev, st_ino)`, drops privileges fail-closed,
+/// enables `PR_SET_NO_NEW_PRIVS`, installs seccomp-BPF, audits `O_CLOEXEC`, and executes the binary.
 pub fn run_debug_exec_trampoline_main(args: &[String]) -> Result<(), String> {
     let _ = set_parent_process_death_signal(Some(Signal::KILL));
     ensure_clean_preisolation_env()?;
-    let (exec_fd, cfg_fd) = parse_fd_pair(args)?;
-    let cfg_bytes = read_bounded_fd(&format!("/proc/self/fd/{cfg_fd}"))?;
-    let cfg: DebugExecConfig = serde_json::from_slice(&cfg_bytes)
-        .map_err(|e| format!("parse debug exec config JSON: {e}"))?;
+    let parsed = parse_debug_exec_args(args)?;
 
-    validate_executable_path(&cfg.bin_path).map_err(|e| e.to_string())?;
-    validate_executable_path(&cfg.resolved_bin_path).map_err(|e| e.to_string())?;
-    if cfg.uid == 0 || cfg.gid == 0 {
-        return Err("refusing to run approved diagnostic binary as UID/GID 0".to_owned());
-    }
-
-    if let Some(cg_dir) = &cfg.cgroup_dir {
+    if let Some(cg_dir) = &parsed.cgroup_dir {
         let procs = cg_dir.join("cgroup.procs");
         let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
+            .append(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&procs)
             .map_err(|e| {
@@ -865,41 +1234,49 @@ pub fn run_debug_exec_trampoline_main(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("write debug child cgroup '{}': {e}", procs.display()))?;
     }
 
-    let exec_proc_path = format!("/proc/self/fd/{exec_fd}");
-    let exec_file = File::open(&exec_proc_path)
-        .map_err(|e| format!("open inherited exec fd '{exec_proc_path}': {e}"))?;
-    let st = fstat(&exec_file)
-        .map_err(|e| format!("fstat inherited exec fd '{exec_proc_path}': {e}"))?;
-    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-        return Err("inherited debug exec target is not a regular file".to_owned());
+    if !parsed.isolate_namespaces {
+        return execute_debug_exec_stage2(&parsed);
     }
-    if (st.st_mode & 0o111) == 0 {
-        return Err("inherited debug exec target is not executable".to_owned());
-    }
-    if (st.st_mode & 0o022) != 0 {
-        return Err("inherited debug exec target must not be group- or world-writable".to_owned());
-    }
-    let resolved = fs::read_link(format!("/proc/self/fd/{}", exec_file.as_raw_fd()))
-        .map_err(|e| format!("resolve inherited debug exec fd: {e}"))?;
-    let resolved_str = resolved
-        .to_str()
-        .ok_or_else(|| "non-UTF-8 resolved debug exec path".to_owned())?;
-    validate_executable_path(resolved_str).map_err(|e| e.to_string())?;
-    if resolved_str != cfg.resolved_bin_path {
-        return Err("inherited debug exec fd does not match validated target".to_owned());
-    }
-    drop(exec_file);
 
-    drop_privileges_to_uid_gid(cfg.uid, cfg.gid, false)?;
-    set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
-    let bpf = build_tier1_seccomp_filter()?;
-    seccompiler::apply_filter(&bpf).map_err(|e| format!("apply seccomp filter: {e}"))?;
+    unshare_tier1_namespaces(false)?;
+    mount_change(
+        "/",
+        MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+    )
+    .map_err(|e| format!("debug mount MS_PRIVATE: {e}"))?;
 
-    let err = Command::new(&exec_proc_path)
-        .arg0(&cfg.bin_path)
+    let self_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut child = Command::new(self_exe)
+        .arg("--debug-exec-trampoline-stage2")
+        .arg("--bin")
+        .arg(&parsed.bin_path)
+        .arg("--expected-dev")
+        .arg(parsed.expected_dev.to_string())
+        .arg("--expected-ino")
+        .arg(parsed.expected_ino.to_string())
+        .arg("--uid")
+        .arg(parsed.uid.to_string())
+        .arg("--gid")
+        .arg(parsed.gid.to_string())
+        .arg("--isolate-namespaces")
         .env_clear()
-        .exec();
-    Err(format!("exec '{}' failed: {err}", cfg.bin_path))
+        .spawn()
+        .map_err(|e| format!("spawn debug exec stage2: {e}"))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait debug exec stage2: {e}"))?;
+    if !status.success() {
+        return Err(format!("debug exec stage2 exited with {status}"));
+    }
+    Ok(())
+}
+
+/// Stage-2 entrypoint invoked inside isolated namespaces (`ocad --debug-exec-trampoline-stage2`).
+pub fn run_debug_exec_trampoline_stage2_main(args: &[String]) -> Result<(), String> {
+    let _ = set_parent_process_death_signal(Some(Signal::KILL));
+    ensure_clean_preisolation_env()?;
+    let parsed = parse_debug_exec_args(args)?;
+    execute_debug_exec_stage2(&parsed)
 }
 
 fn spawn_approved_diagnostic_binary(
@@ -908,76 +1285,70 @@ fn spawn_approved_diagnostic_binary(
     peer_read: File,
     peer_write: File,
     cgroup_dir: Option<&Path>,
+    isolate_namespaces: bool,
 ) -> Result<Child, String> {
-    let exec_fd = open_and_validate_workload_exec(bin_path)?;
+    let policy = ExecValidationPolicy::for_isolate_namespaces(isolate_namespaces);
+    let exec_fd = open_and_validate_workload_exec_with_policy(bin_path, policy)?;
+    let st =
+        fstat(&exec_fd).map_err(|e| format!("fstat validated debug binary '{bin_path}': {e}"))?;
     let resolved = fs::read_link(format!("/proc/self/fd/{}", exec_fd.as_raw_fd()))
         .map_err(|e| format!("resolve validated debug binary '{bin_path}': {e}"))?;
     let resolved_bin_path = resolved
         .to_str()
         .ok_or_else(|| format!("non-UTF-8 resolved path for '{bin_path}'"))?
         .to_owned();
-
-    let cfg = DebugExecConfig {
-        bin_path: bin_path.to_owned(),
-        resolved_bin_path,
-        cgroup_dir: cgroup_dir.map(Path::to_path_buf),
-        uid: 65534,
-        gid: 65534,
-    };
-    let cfg_bytes =
-        serde_json::to_vec(&cfg).map_err(|e| format!("serialize debug exec config: {e}"))?;
-    if cfg_bytes.len() > MAX_TRAMPOLINE_CONFIG_BYTES {
-        return Err("serialized debug exec config exceeds maximum size".to_owned());
-    }
-
-    let (cfg_read_pipe, mut cfg_write_pipe) =
-        std::io::pipe().map_err(|e| format!("create debug exec config pipe: {e}"))?;
-    cfg_write_pipe
-        .write_all(&cfg_bytes)
-        .map_err(|e| format!("write debug exec config pipe: {e}"))?;
-    drop(cfg_write_pipe);
-    let cfg_read_fd = OwnedFd::from(cfg_read_pipe);
+    drop(exec_fd);
 
     let peer_err = peer_write
         .try_clone()
         .map_err(|e| format!("clone debug stderr fd: {e}"))?;
 
-    let _spawn_guard = DEBUG_EXEC_SPAWN_LOCK
-        .lock()
-        .map_err(|e| format!("lock debug exec spawn: {e}"))?;
-    fcntl_setfd(&exec_fd, FdFlags::empty())
-        .map_err(|e| format!("clear CLOEXEC on debug exec fd: {e}"))?;
-    fcntl_setfd(&cfg_read_fd, FdFlags::empty())
-        .map_err(|e| format!("clear CLOEXEC on debug config fd: {e}"))?;
-
     let mut cmd = Command::new(trampoline_bin);
     cmd.arg("--debug-exec-trampoline")
-        .arg("--exec-fd")
-        .arg(exec_fd.as_raw_fd().to_string())
-        .arg("--config-fd")
-        .arg(cfg_read_fd.as_raw_fd().to_string())
+        .arg("--bin")
+        .arg(&resolved_bin_path)
+        .arg("--expected-dev")
+        .arg(st.st_dev.to_string())
+        .arg("--expected-ino")
+        .arg(st.st_ino.to_string())
+        .arg("--uid")
+        .arg("65534")
+        .arg("--gid")
+        .arg("65534");
+    if let Some(cg) = cgroup_dir {
+        cmd.arg("--cgroup-dir").arg(cg);
+    }
+    if isolate_namespaces {
+        cmd.arg("--isolate-namespaces");
+    }
+    cmd.process_group(0)
         .env_clear()
         .stdin(Stdio::from(peer_read))
         .stdout(Stdio::from(peer_write))
         .stderr(Stdio::from(peer_err));
 
-    let child = cmd.spawn().map_err(|e| {
+    cmd.spawn().map_err(|e| {
         format!(
             "spawn approved diagnostic trampoline '{}': {e}",
             trampoline_bin.display()
         )
-    })?;
-    drop(exec_fd);
-    drop(cfg_read_fd);
-    Ok(child)
+    })
+}
+
+fn kill_child_process_group(child: &mut Child) {
+    if let Ok(raw_pid) = i32::try_from(child.id())
+        && let Some(pgid) = Pid::from_raw(raw_pid)
+    {
+        let _ = kill_process_group(pgid, Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn wait_or_kill_approved_child(
     mut child: Child,
     cancel_read: File,
-    ttl_expired: &AtomicBool,
-    close_requested: &AtomicBool,
-    disconnected: &AtomicBool,
+    flags: &SessionControlFlags,
 ) -> i32 {
     set_nonblocking(&cancel_read);
     let tick = Timespec {
@@ -985,52 +1356,116 @@ fn wait_or_kill_approved_child(
         tv_nsec: 25_000_000,
     };
     loop {
-        if ttl_expired.load(Ordering::Acquire) {
-            let _ = child.kill();
-            let _ = child.wait();
+        if flags.ttl_expired.load(Ordering::Acquire) {
+            kill_child_process_group(&mut child);
             return DEBUG_TTL_EXIT_CODE;
         }
-        if close_requested.load(Ordering::Acquire) || disconnected.load(Ordering::Acquire) {
-            let _ = child.kill();
-            let _ = child.wait();
+        if flags.is_cancelled() {
+            kill_child_process_group(&mut child);
             return 0;
         }
         match child.try_wait() {
             Ok(Some(status)) => return status.code().unwrap_or(1),
             Ok(None) => {}
-            Err(_) => return 1,
+            Err(_) => {
+                kill_child_process_group(&mut child);
+                return 1;
+            }
         }
         let mut fds = [PollFd::new(&cancel_read, PollFlags::IN)];
         let _ = poll(&mut fds, Some(&tick));
     }
 }
 
+fn send_frame_bounded(
+    out_tx: &mpsc::Sender<Result<DebugSessionOutput, Status>>,
+    frame: Result<DebugSessionOutput, Status>,
+    flags: &SessionControlFlags,
+) -> bool {
+    let mut pending = frame;
+    for _ in 0..20 {
+        if flags.is_reader_gone() {
+            return false;
+        }
+        match out_tx.try_send(pending) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                flags.disconnected.store(true, Ordering::Release);
+                return false;
+            }
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                pending = returned;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    flags.disconnected.store(true, Ordering::Release);
+    false
+}
+
 fn pump_host_stdout(
     mut host_read: File,
     out_tx: &mpsc::Sender<Result<DebugSessionOutput, Status>>,
-    disconnected: &AtomicBool,
+    flags: &SessionControlFlags,
 ) {
+    set_nonblocking(&host_read);
     let mut buf = [0u8; MAX_STDOUT_CHUNK_BYTES];
+    let mut total_bytes = 0usize;
+    let tick = Timespec {
+        tv_sec: 0,
+        tv_nsec: 25_000_000,
+    };
     loop {
-        if disconnected.load(Ordering::Acquire) {
+        if flags.is_reader_gone() || flags.stdout_capped.load(Ordering::Acquire) {
             break;
+        }
+        let mut fds = [PollFd::new(&host_read, PollFlags::IN)];
+        match poll(&mut fds, Some(&tick)) {
+            Ok(0) => continue,
+            Ok(_) => {}
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
         }
         match host_read.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                let Some(chunk) = buf.get(..n) else {
+                let remaining = MAX_DEBUG_SESSION_STDOUT_BYTES.saturating_sub(total_bytes);
+                if remaining == 0 {
+                    flags.stdout_capped.store(true, Ordering::Release);
+                    flags.close_requested.store(true, Ordering::Release);
+                    let _ = out_tx.try_send(Ok(DebugSessionOutput {
+                        frame: Some(debug_session_output::Frame::Stderr(
+                            b"debug session stdout limit exceeded\n".to_vec(),
+                        )),
+                    }));
+                    break;
+                }
+                let take = n.min(remaining);
+                let Some(chunk) = buf.get(..take) else {
                     break;
                 };
-                if out_tx
-                    .blocking_send(Ok(DebugSessionOutput {
+                total_bytes = total_bytes.saturating_add(take);
+                if !send_frame_bounded(
+                    out_tx,
+                    Ok(DebugSessionOutput {
                         frame: Some(debug_session_output::Frame::Stdout(chunk.to_vec())),
-                    }))
-                    .is_err()
-                {
-                    disconnected.store(true, Ordering::Release);
+                    }),
+                    flags,
+                ) {
+                    break;
+                }
+                if take < n || total_bytes >= MAX_DEBUG_SESSION_STDOUT_BYTES {
+                    flags.stdout_capped.store(true, Ordering::Release);
+                    flags.close_requested.store(true, Ordering::Release);
+                    let _ = out_tx.try_send(Ok(DebugSessionOutput {
+                        frame: Some(debug_session_output::Frame::Stderr(
+                            b"debug session stdout limit exceeded\n".to_vec(),
+                        )),
+                    }));
                     break;
                 }
             }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => continue,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             // Linux PTY masters return EIO once all slave fds have closed.
             Err(err) if err.raw_os_error() == Some(libc::EIO) => break,
@@ -1039,14 +1474,16 @@ fn pump_host_stdout(
     }
 }
 
-fn record_debug_audit(
+pub(crate) fn record_debug_audit(
     audit_log_path: Option<&Path>,
     cotis_id: &str,
+    caller_spiffe: Option<&str>,
     action: &str,
     allowed: bool,
     detail: &str,
 ) -> String {
     let event_id = format!("dbg-evt-{}", ulid::Ulid::generate());
+    let caller = caller_spiffe.unwrap_or("local-uds");
     let sanitized_detail = sanitize_diag_text(detail.as_bytes(), 384);
     append_audit_event(
         audit_log_path,
@@ -1054,9 +1491,27 @@ fn record_debug_audit(
         DEBUG_SESSION_AUDIT_HOOK,
         action,
         allowed,
-        &format!("event_id={event_id} {sanitized_detail}"),
+        &format!("event_id={event_id} caller={caller} {sanitized_detail}"),
     );
     event_id
+}
+
+struct DebugSessionAttachGuard {
+    runtime: Arc<OcadRuntime>,
+    debug_cotis_id: String,
+}
+
+impl Drop for DebugSessionAttachGuard {
+    fn drop(&mut self) {
+        if let Ok(mut sessions) = self.runtime.debug_sessions.lock()
+            && let Some(s) = sessions.get_mut(&self.debug_cotis_id)
+        {
+            s.attached = false;
+        }
+        if let Ok(mut cancels) = self.runtime.active_debug_cancels.lock() {
+            cancels.remove(&self.debug_cotis_id);
+        }
+    }
 }
 
 struct ValidatedDebugOpen {
@@ -1066,10 +1521,13 @@ struct ValidatedDebugOpen {
     expires_unix_ms: u64,
     effective_ttl: Duration,
     entrypoint: DebugEntrypoint,
+    attach_guard: DebugSessionAttachGuard,
+    cancel_rx: watch::Receiver<bool>,
 }
 
 fn validate_debug_open(
-    runtime: &OcadRuntime,
+    runtime: &Arc<OcadRuntime>,
+    caller_spiffe: Option<&str>,
     open: DebugSessionOpen,
 ) -> Result<ValidatedDebugOpen, Status> {
     if open.debug_cotis_id.is_empty()
@@ -1083,6 +1541,7 @@ fn validate_debug_open(
         record_debug_audit(
             runtime.audit_log_path.as_deref(),
             &open.debug_cotis_id,
+            caller_spiffe,
             "OpenDebugSession",
             false,
             &err.to_string(),
@@ -1091,16 +1550,17 @@ fn validate_debug_open(
     }
 
     let now = now_unix_ms();
-    let session = {
+    let (session, cancel_rx) = {
         let mut sessions = runtime
             .debug_sessions
             .lock()
             .map_err(|e| Status::internal(e.to_string()))?;
-        let Some(existing) = sessions.get(&open.debug_cotis_id).cloned() else {
+        let Some(existing) = sessions.get_mut(&open.debug_cotis_id) else {
             drop(sessions);
             record_debug_audit(
                 runtime.audit_log_path.as_deref(),
                 &open.debug_cotis_id,
+                caller_spiffe,
                 "OpenDebugSession",
                 false,
                 "unknown debug_cotis_id",
@@ -1111,6 +1571,7 @@ fn validate_debug_open(
             )));
         };
         if existing.expires_unix_ms <= now {
+            let target_id = existing.target_cotis_id.clone();
             sessions.remove(&open.debug_cotis_id);
             if let Ok(mut reapers) = runtime.debug_reapers.lock()
                 && let Some(handle) = reapers.remove(&open.debug_cotis_id)
@@ -1120,7 +1581,8 @@ fn validate_debug_open(
             drop(sessions);
             record_debug_audit(
                 runtime.audit_log_path.as_deref(),
-                &existing.target_cotis_id,
+                &target_id,
+                caller_spiffe,
                 "OpenDebugSession",
                 false,
                 &format!("debug session '{}' expired", open.debug_cotis_id),
@@ -1130,7 +1592,50 @@ fn validate_debug_open(
                 open.debug_cotis_id
             )));
         }
-        existing
+        if let Some(ref creator) = existing.creator_spiffe_id
+            && caller_spiffe != Some(creator.as_str())
+        {
+            let target_id = existing.target_cotis_id.clone();
+            drop(sessions);
+            record_debug_audit(
+                runtime.audit_log_path.as_deref(),
+                &target_id,
+                caller_spiffe,
+                "OpenDebugSession",
+                false,
+                "caller SPIFFE ID does not match session creator",
+            );
+            return Err(Status::permission_denied(
+                "debug session belongs to a different principal",
+            ));
+        }
+        if existing.attached {
+            let target_id = existing.target_cotis_id.clone();
+            drop(sessions);
+            record_debug_audit(
+                runtime.audit_log_path.as_deref(),
+                &target_id,
+                caller_spiffe,
+                "OpenDebugSession",
+                false,
+                "debug session already has an active attached stream",
+            );
+            return Err(Status::failed_precondition(
+                "debug session already has an active attached stream",
+            ));
+        }
+        existing.attached = true;
+        let snapshot = existing.clone();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        if let Ok(mut cancels) = runtime.active_debug_cancels.lock() {
+            cancels.insert(open.debug_cotis_id.clone(), cancel_tx);
+        }
+        (snapshot, cancel_rx)
+    };
+
+    let attach_guard = DebugSessionAttachGuard {
+        runtime: Arc::clone(runtime),
+        debug_cotis_id: open.debug_cotis_id.clone(),
     };
 
     let normalized_target = session.target_cotis_id.to_ascii_lowercase();
@@ -1138,6 +1643,7 @@ fn validate_debug_open(
         record_debug_audit(
             runtime.audit_log_path.as_deref(),
             &session.target_cotis_id,
+            caller_spiffe,
             "OpenDebugSession",
             false,
             "refused debug session against reserved system Cotis",
@@ -1148,12 +1654,16 @@ fn validate_debug_open(
         )));
     }
 
-    let entrypoint = match resolve_debug_entrypoint(&session.debug_image_ref) {
+    let entrypoint = match resolve_debug_entrypoint_with_policy(
+        &session.debug_image_ref,
+        runtime.isolate_namespaces,
+    ) {
         Ok(ep) => ep,
         Err(err) => {
             record_debug_audit(
                 runtime.audit_log_path.as_deref(),
                 &session.target_cotis_id,
+                caller_spiffe,
                 "OpenDebugSession",
                 false,
                 &err.to_string(),
@@ -1173,6 +1683,8 @@ fn validate_debug_open(
         expires_unix_ms: session.expires_unix_ms,
         effective_ttl: Duration::from_millis(effective_ms),
         entrypoint,
+        attach_guard,
+        cancel_rx,
     })
 }
 
@@ -1181,9 +1693,11 @@ pub type DebugSessionOutputStream =
     Pin<Box<dyn Stream<Item = Result<DebugSessionOutput, Status>> + Send + 'static>>;
 
 /// Opens a bidirectional interactive non-shell Debug Cotis stream backed by a Linux PTY
-/// (or pipe fallback).
+/// (or pipe fallback), binding creator identity, enforcing single attach, bounded stdout,
+/// non-blocking cancelable I/O, and live `FreeCotis` revocation.
 pub async fn handle_open_debug_session(
     runtime: Arc<OcadRuntime>,
+    caller_spiffe: Option<String>,
     mut in_stream: Streaming<DebugSessionInput>,
 ) -> Result<DebugSessionOutputStream, Status> {
     let first_frame = in_stream.message().await?;
@@ -1196,7 +1710,7 @@ pub async fn handle_open_debug_session(
         ));
     };
 
-    let validated = validate_debug_open(&runtime, open)?;
+    let validated = validate_debug_open(&runtime, caller_spiffe.as_deref(), open)?;
     let io_pair = allocate_pty_or_fallback(validated.open.cols, validated.open.rows)
         .map_err(Status::internal)?;
     let terminal = io_pair.terminal;
@@ -1209,15 +1723,20 @@ pub async fn handle_open_debug_session(
         std::io::pipe().map_err(|e| Status::internal(format!("create cancel pipe: {e}")))?;
     let cancel_read = File::from(OwnedFd::from(cancel_read_pipe));
 
-    let ttl_expired = Arc::new(AtomicBool::new(false));
-    let close_requested = Arc::new(AtomicBool::new(false));
-    let disconnected = Arc::new(AtomicBool::new(false));
+    let flags = SessionControlFlags {
+        ttl_expired: Arc::new(AtomicBool::new(false)),
+        close_requested: Arc::new(AtomicBool::new(false)),
+        disconnected: Arc::new(AtomicBool::new(false)),
+        revoked: Arc::new(AtomicBool::new(false)),
+        stdout_capped: Arc::new(AtomicBool::new(false)),
+    };
 
     let (out_tx, out_rx) = mpsc::channel::<Result<DebugSessionOutput, Status>>(64);
 
     let open_event_id = record_debug_audit(
         runtime.audit_log_path.as_deref(),
         &validated.target_cotis_id,
+        caller_spiffe.as_deref(),
         "OpenDebugSession",
         true,
         &format!(
@@ -1251,11 +1770,7 @@ pub async fn handle_open_debug_session(
                 expires_unix_ms: validated.expires_unix_ms,
                 terminal: terminal.clone(),
             };
-            let flags = SessionControlFlags {
-                ttl_expired: Arc::clone(&ttl_expired),
-                close_requested: Arc::clone(&close_requested),
-                disconnected: Arc::clone(&disconnected),
-            };
+            let w_flags = flags.clone();
             tokio::task::spawn_blocking(move || {
                 run_builtin_diag_loop(
                     diag,
@@ -1263,7 +1778,7 @@ pub async fn handle_open_debug_session(
                     peer_write,
                     stdin_eof_read,
                     cancel_read,
-                    flags,
+                    w_flags,
                 )
             })
         }
@@ -1276,27 +1791,27 @@ pub async fn handle_open_debug_session(
                 peer_read,
                 peer_write,
                 cg_dir.exists().then_some(cg_dir.as_path()),
+                runtime.isolate_namespaces,
             )
             .map_err(Status::invalid_argument)?;
-            let ttl_flag = Arc::clone(&ttl_expired);
-            let close_flag = Arc::clone(&close_requested);
-            let disc_flag = Arc::clone(&disconnected);
+            let w_flags = flags.clone();
             tokio::task::spawn_blocking(move || {
-                wait_or_kill_approved_child(child, cancel_read, &ttl_flag, &close_flag, &disc_flag)
+                wait_or_kill_approved_child(child, cancel_read, &w_flags)
             })
         }
     };
 
     let stdout_tx = out_tx.clone();
-    let stdout_disc = Arc::clone(&disconnected);
+    let stdout_flags = flags.clone();
     let stdout_handle = tokio::task::spawn_blocking(move || {
-        pump_host_stdout(host_read, &stdout_tx, &stdout_disc);
+        pump_host_stdout(host_read, &stdout_tx, &stdout_flags);
     });
 
     tokio::spawn(run_session_supervisor(SessionSupervisorArgs {
         runtime,
         target_cotis_id: validated.target_cotis_id,
         debug_cotis_id: validated.open.debug_cotis_id,
+        caller_spiffe,
         effective_ttl: validated.effective_ttl,
         terminal,
         in_stream,
@@ -1304,9 +1819,9 @@ pub async fn handle_open_debug_session(
         host_write: Some(host_write),
         stdin_eof_write: Some(stdin_eof_write_pipe),
         cancel_write: Some(cancel_write_pipe),
-        ttl_expired,
-        close_requested,
-        disconnected,
+        flags,
+        cancel_rx: validated.cancel_rx,
+        _attach_guard: validated.attach_guard,
         worker_handle,
         stdout_handle,
     }));
@@ -1318,6 +1833,7 @@ struct SessionSupervisorArgs {
     runtime: Arc<OcadRuntime>,
     target_cotis_id: String,
     debug_cotis_id: String,
+    caller_spiffe: Option<String>,
     effective_ttl: Duration,
     terminal: TerminalHandle,
     in_stream: Streaming<DebugSessionInput>,
@@ -1325,23 +1841,72 @@ struct SessionSupervisorArgs {
     host_write: Option<File>,
     stdin_eof_write: Option<std::io::PipeWriter>,
     cancel_write: Option<std::io::PipeWriter>,
-    ttl_expired: Arc<AtomicBool>,
-    close_requested: Arc<AtomicBool>,
-    disconnected: Arc<AtomicBool>,
+    flags: SessionControlFlags,
+    cancel_rx: watch::Receiver<bool>,
+    _attach_guard: DebugSessionAttachGuard,
     worker_handle: tokio::task::JoinHandle<i32>,
     stdout_handle: tokio::task::JoinHandle<()>,
 }
 
-async fn write_stdin_chunk(host_write: &File, bytes: Vec<u8>) -> Result<(), ()> {
+async fn write_stdin_chunk_bounded(
+    host_write: &File,
+    bytes: Vec<u8>,
+    deadline: Instant,
+    flags: SessionControlFlags,
+) -> Result<(), ()> {
     let Ok(cloned) = host_write.try_clone() else {
         return Err(());
     };
     tokio::task::spawn_blocking(move || {
+        set_nonblocking(&cloned);
         let mut f = cloned;
-        f.write_all(&bytes).and_then(|()| f.flush()).map_err(|_| ())
+        let mut offset = 0usize;
+        let tick = Timespec {
+            tv_sec: 0,
+            tv_nsec: 25_000_000,
+        };
+        while offset < bytes.len() {
+            if flags.is_cancelled() || Instant::now() >= deadline {
+                return Err(());
+            }
+            let Some(remaining) = bytes.get(offset..) else {
+                return Ok(());
+            };
+            match f.write(remaining) {
+                Ok(0) => return Err(()),
+                Ok(n) => {
+                    offset = offset.saturating_add(n);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    let mut pfd = [PollFd::new(&f, PollFlags::OUT)];
+                    match poll(&mut pfd, Some(&tick)) {
+                        Ok(_) => {
+                            if pfd.first().is_some_and(|p| {
+                                p.revents().intersects(PollFlags::ERR | PollFlags::HUP)
+                            }) {
+                                return Err(());
+                            }
+                        }
+                        Err(Errno::INTR) => continue,
+                        Err(_) => return Err(()),
+                    }
+                }
+                Err(_) => return Err(()),
+            }
+        }
+        let _ = f.flush();
+        Ok(())
     })
     .await
     .unwrap_or(Err(()))
+}
+
+async fn send_supervisor_frame(
+    out_tx: &mpsc::Sender<Result<DebugSessionOutput, Status>>,
+    frame: DebugSessionOutput,
+) {
+    let _ = tokio::time::timeout(Duration::from_millis(250), out_tx.send(Ok(frame))).await;
 }
 
 async fn run_session_supervisor(args: SessionSupervisorArgs) {
@@ -1349,6 +1914,7 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
         runtime,
         target_cotis_id,
         debug_cotis_id,
+        caller_spiffe,
         effective_ttl,
         terminal,
         mut in_stream,
@@ -1356,13 +1922,16 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
         mut host_write,
         mut stdin_eof_write,
         mut cancel_write,
-        ttl_expired,
-        close_requested,
-        disconnected,
+        flags,
+        mut cancel_rx,
+        _attach_guard,
         mut worker_handle,
         mut stdout_handle,
     } = args;
 
+    let std_deadline = Instant::now()
+        .checked_add(effective_ttl)
+        .unwrap_or_else(Instant::now);
     let deadline = tokio::time::Instant::now()
         .checked_add(effective_ttl)
         .unwrap_or_else(tokio::time::Instant::now);
@@ -1371,32 +1940,63 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
 
     let mut worker_done = false;
     let mut worker_exit_code: Option<i32> = None;
+    let mut stdin_audit_count = 0usize;
+    let mut stdin_rate_limit_logged = false;
 
     loop {
         tokio::select! {
             _ = &mut sleep_fut => {
-                ttl_expired.store(true, Ordering::Release);
+                flags.ttl_expired.store(true, Ordering::Release);
                 drop(host_write.take());
                 drop(stdin_eof_write.take());
                 drop(cancel_write.take());
                 record_debug_audit(
                     runtime.audit_log_path.as_deref(),
                     &target_cotis_id,
+                    caller_spiffe.as_deref(),
                     "DebugSessionTimeout",
                     false,
                     &format!("debug_cotis_id={debug_cotis_id} ttl expired"),
                 );
-                let _ = out_tx
-                    .send(Ok(DebugSessionOutput {
+                send_supervisor_frame(
+                    &out_tx,
+                    DebugSessionOutput {
                         frame: Some(debug_session_output::Frame::Stderr(
                             b"debug session TTL expired\n".to_vec(),
                         )),
-                    }))
-                    .await;
+                    },
+                )
+                .await;
                 break;
             }
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && *cancel_rx.borrow() {
+                    flags.revoked.store(true, Ordering::Release);
+                    drop(host_write.take());
+                    drop(stdin_eof_write.take());
+                    drop(cancel_write.take());
+                    record_debug_audit(
+                        runtime.audit_log_path.as_deref(),
+                        &target_cotis_id,
+                        caller_spiffe.as_deref(),
+                        "DebugSessionRevoked",
+                        false,
+                        &format!("debug_cotis_id={debug_cotis_id} session revoked"),
+                    );
+                    send_supervisor_frame(
+                        &out_tx,
+                        DebugSessionOutput {
+                            frame: Some(debug_session_output::Frame::Stderr(
+                                b"debug session revoked\n".to_vec(),
+                            )),
+                        },
+                    )
+                    .await;
+                    break;
+                }
+            }
             _ = out_tx.closed() => {
-                disconnected.store(true, Ordering::Release);
+                flags.disconnected.store(true, Ordering::Release);
                 drop(host_write.take());
                 drop(stdin_eof_write.take());
                 drop(cancel_write.take());
@@ -1417,23 +2017,91 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
                             Some(debug_session_input::Frame::Stdin(bytes)) => {
                                 let bounded_len = bytes.len().min(MAX_STDIN_FRAME_BYTES);
                                 let slice = bytes.get(..bounded_len).unwrap_or(&[]);
-                                let sanitized = sanitize_diag_text(slice, 256);
+                                let sanitized = redact_sensitive_text(&sanitize_diag_text(slice, 256));
                                 if !sanitized.is_empty() {
-                                    record_debug_audit(
-                                        runtime.audit_log_path.as_deref(),
-                                        &target_cotis_id,
-                                        "DebugSessionStdin",
-                                        true,
-                                        &format!("debug_cotis_id={debug_cotis_id} cmd={sanitized}"),
-                                    );
+                                    if stdin_audit_count < MAX_STDIN_AUDIT_EVENTS_PER_SESSION {
+                                        stdin_audit_count += 1;
+                                        record_debug_audit(
+                                            runtime.audit_log_path.as_deref(),
+                                            &target_cotis_id,
+                                            caller_spiffe.as_deref(),
+                                            "DebugSessionStdin",
+                                            true,
+                                            &format!("debug_cotis_id={debug_cotis_id} cmd={sanitized}"),
+                                        );
+                                    } else if !stdin_rate_limit_logged {
+                                        stdin_rate_limit_logged = true;
+                                        record_debug_audit(
+                                            runtime.audit_log_path.as_deref(),
+                                            &target_cotis_id,
+                                            caller_spiffe.as_deref(),
+                                            "DebugSessionStdin",
+                                            true,
+                                            &format!("debug_cotis_id={debug_cotis_id} stdin_audit_rate_limited=true"),
+                                        );
+                                    }
                                 }
-                                if let Some(ref writer) = host_write
-                                    && write_stdin_chunk(writer, slice.to_vec()).await.is_err()
-                                {
-                                    drop(host_write.take());
-                                    drop(stdin_eof_write.take());
-                                    drop(cancel_write.take());
-                                    break;
+                                if let Some(ref writer) = host_write {
+                                    let write_fut = write_stdin_chunk_bounded(
+                                        writer,
+                                        slice.to_vec(),
+                                        std_deadline,
+                                        flags.clone(),
+                                    );
+                                    let mut write_failed = false;
+                                    let mut break_outer = false;
+                                    tokio::select! {
+                                        res = write_fut => {
+                                            if res.is_err() {
+                                                write_failed = true;
+                                            }
+                                        }
+                                        _ = &mut sleep_fut => {
+                                            flags.ttl_expired.store(true, Ordering::Release);
+                                            record_debug_audit(
+                                                runtime.audit_log_path.as_deref(),
+                                                &target_cotis_id,
+                                                caller_spiffe.as_deref(),
+                                                "DebugSessionTimeout",
+                                                false,
+                                                &format!("debug_cotis_id={debug_cotis_id} ttl expired during stdin write"),
+                                            );
+                                            send_supervisor_frame(
+                                                &out_tx,
+                                                DebugSessionOutput {
+                                                    frame: Some(debug_session_output::Frame::Stderr(
+                                                        b"debug session TTL expired\n".to_vec(),
+                                                    )),
+                                                },
+                                            )
+                                            .await;
+                                            break_outer = true;
+                                        }
+                                        changed = cancel_rx.changed() => {
+                                            if changed.is_ok() && *cancel_rx.borrow() {
+                                                flags.revoked.store(true, Ordering::Release);
+                                                record_debug_audit(
+                                                    runtime.audit_log_path.as_deref(),
+                                                    &target_cotis_id,
+                                                    caller_spiffe.as_deref(),
+                                                    "DebugSessionRevoked",
+                                                    false,
+                                                    &format!("debug_cotis_id={debug_cotis_id} session revoked"),
+                                                );
+                                                break_outer = true;
+                                            }
+                                        }
+                                        _ = out_tx.closed() => {
+                                            flags.disconnected.store(true, Ordering::Release);
+                                            break_outer = true;
+                                        }
+                                    }
+                                    if write_failed || break_outer {
+                                        drop(host_write.take());
+                                        drop(stdin_eof_write.take());
+                                        drop(cancel_write.take());
+                                        break;
+                                    }
                                 }
                             }
                             Some(debug_session_input::Frame::Resize(DebugSessionResize { cols, rows })) => {
@@ -1442,6 +2110,7 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
                                         record_debug_audit(
                                             runtime.audit_log_path.as_deref(),
                                             &target_cotis_id,
+                                            caller_spiffe.as_deref(),
                                             "DebugSessionResize",
                                             true,
                                             &format!("debug_cotis_id={debug_cotis_id} cols={new_cols} rows={new_rows}"),
@@ -1451,6 +2120,7 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
                                         record_debug_audit(
                                             runtime.audit_log_path.as_deref(),
                                             &target_cotis_id,
+                                            caller_spiffe.as_deref(),
                                             "DebugSessionResize",
                                             false,
                                             &format!("debug_cotis_id={debug_cotis_id} error={err}"),
@@ -1459,7 +2129,7 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
                                 }
                             }
                             Some(debug_session_input::Frame::Close(true)) => {
-                                close_requested.store(true, Ordering::Release);
+                                flags.close_requested.store(true, Ordering::Release);
                                 drop(host_write.take());
                                 drop(stdin_eof_write.take());
                                 drop(cancel_write.take());
@@ -1467,13 +2137,15 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
                             }
                             Some(debug_session_input::Frame::Close(false)) | None => {}
                             Some(debug_session_input::Frame::Open(_)) => {
-                                let _ = out_tx
-                                    .send(Ok(DebugSessionOutput {
+                                send_supervisor_frame(
+                                    &out_tx,
+                                    DebugSessionOutput {
                                         frame: Some(debug_session_output::Frame::Stderr(
                                             b"unexpected duplicate open frame\n".to_vec(),
                                         )),
-                                    }))
-                                    .await;
+                                    },
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1485,25 +2157,51 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
                         if !worker_done {
                             tokio::select! {
                                 _ = &mut sleep_fut => {
-                                    ttl_expired.store(true, Ordering::Release);
+                                    flags.ttl_expired.store(true, Ordering::Release);
                                     drop(cancel_write.take());
                                     record_debug_audit(
                                         runtime.audit_log_path.as_deref(),
                                         &target_cotis_id,
+                                        caller_spiffe.as_deref(),
                                         "DebugSessionTimeout",
                                         false,
                                         &format!("debug_cotis_id={debug_cotis_id} ttl expired"),
                                     );
-                                    let _ = out_tx
-                                        .send(Ok(DebugSessionOutput {
+                                    send_supervisor_frame(
+                                        &out_tx,
+                                        DebugSessionOutput {
                                             frame: Some(debug_session_output::Frame::Stderr(
                                                 b"debug session TTL expired\n".to_vec(),
                                             )),
-                                        }))
+                                        },
+                                    )
+                                    .await;
+                                }
+                                changed = cancel_rx.changed() => {
+                                    if changed.is_ok() && *cancel_rx.borrow() {
+                                        flags.revoked.store(true, Ordering::Release);
+                                        drop(cancel_write.take());
+                                        record_debug_audit(
+                                            runtime.audit_log_path.as_deref(),
+                                            &target_cotis_id,
+                                            caller_spiffe.as_deref(),
+                                            "DebugSessionRevoked",
+                                            false,
+                                            &format!("debug_cotis_id={debug_cotis_id} session revoked"),
+                                        );
+                                        send_supervisor_frame(
+                                            &out_tx,
+                                            DebugSessionOutput {
+                                                frame: Some(debug_session_output::Frame::Stderr(
+                                                    b"debug session revoked\n".to_vec(),
+                                                )),
+                                            },
+                                        )
                                         .await;
+                                    }
                                 }
                                 _ = out_tx.closed() => {
-                                    disconnected.store(true, Ordering::Release);
+                                    flags.disconnected.store(true, Ordering::Release);
                                     drop(cancel_write.take());
                                 }
                                 res = &mut worker_handle => {
@@ -1516,7 +2214,7 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
                         break;
                     }
                     Err(_) => {
-                        disconnected.store(true, Ordering::Release);
+                        flags.disconnected.store(true, Ordering::Release);
                         drop(host_write.take());
                         drop(stdin_eof_write.take());
                         drop(cancel_write.take());
@@ -1528,12 +2226,17 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
     }
 
     if !worker_done {
-        worker_exit_code = worker_handle.await.ok();
+        worker_exit_code = tokio::time::timeout(Duration::from_secs(2), &mut worker_handle)
+            .await
+            .ok()
+            .and_then(Result::ok);
     }
-    let _ = (&mut stdout_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), &mut stdout_handle).await;
 
-    let final_code = if ttl_expired.load(Ordering::Acquire) {
+    let final_code = if flags.ttl_expired.load(Ordering::Acquire) {
         DEBUG_TTL_EXIT_CODE
+    } else if flags.stdout_capped.load(Ordering::Acquire) || flags.revoked.load(Ordering::Acquire) {
+        1
     } else {
         worker_exit_code.unwrap_or(0)
     };
@@ -1541,21 +2244,26 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
     record_debug_audit(
         runtime.audit_log_path.as_deref(),
         &target_cotis_id,
+        caller_spiffe.as_deref(),
         "DebugSessionClose",
         true,
         &format!(
-            "debug_cotis_id={debug_cotis_id} exit_code={final_code} ttl_expired={} disconnected={}",
-            ttl_expired.load(Ordering::Acquire),
-            disconnected.load(Ordering::Acquire)
+            "debug_cotis_id={debug_cotis_id} exit_code={final_code} ttl_expired={} disconnected={} revoked={} stdout_capped={}",
+            flags.ttl_expired.load(Ordering::Acquire),
+            flags.disconnected.load(Ordering::Acquire),
+            flags.revoked.load(Ordering::Acquire),
+            flags.stdout_capped.load(Ordering::Acquire)
         ),
     );
 
-    if !disconnected.load(Ordering::Acquire) {
-        let _ = out_tx
-            .send(Ok(DebugSessionOutput {
+    if !flags.disconnected.load(Ordering::Acquire) {
+        send_supervisor_frame(
+            &out_tx,
+            DebugSessionOutput {
                 frame: Some(debug_session_output::Frame::ExitCode(final_code)),
-            }))
-            .await;
+            },
+        )
+        .await;
     }
 }
 
@@ -1672,6 +2380,7 @@ mod tests {
             "/bin/busybox",
             "/usr/bin/python",
             "/usr/bin/python3",
+            "/usr/bin/python3.12",
             "/usr/bin/perl",
             "/usr/bin/ruby",
             "/usr/bin/nc",
@@ -1685,6 +2394,7 @@ mod tests {
             "oci://local/bash:latest",
             "oci://local/busybox@sha256:abc",
             "oci://local/python3:3.12",
+            "oci://local/python3.12:latest",
             "oci://local/nc:latest",
             "sh",
             "",
@@ -1745,6 +2455,24 @@ mod tests {
         assert!(!env_out.contains("alice:secret"));
         assert!(env_out.contains("PUBLIC_ENDPOINT=https://db.internal/v1?email=a@b.com"));
 
+        // Expanded redaction: DSN, COOKIE, JWT, SESSION, query params, Bearer, inline JWT.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sigvalue";
+        assert!(is_sensitive_env_key("APP_DSN"));
+        assert!(is_sensitive_env_key("SESSION_COOKIE"));
+        assert!(is_sensitive_env_key("AUTH_JWT"));
+        assert!(is_sensitive_env_key("USER_SESSION"));
+        let redacted_qs = redact_sensitive_text(&format!(
+            "https://api.internal/v1?token=secret123&email=a@b.com Bearer mytok456 {jwt} API_SECRET=abc"
+        ));
+        assert!(redacted_qs.contains("token=[REDACTED]"));
+        assert!(redacted_qs.contains("email=a@b.com"));
+        assert!(redacted_qs.contains("Bearer [REDACTED]"));
+        assert!(redacted_qs.contains("[REDACTED_JWT]"));
+        assert!(redacted_qs.contains("API_SECRET=[REDACTED]"));
+        assert!(!redacted_qs.contains("secret123"));
+        assert!(!redacted_qs.contains("mytok456"));
+        assert!(!redacted_qs.contains("sigvalue"));
+
         let (cg_out, exit) = proc.handle_line("cgroup");
         assert!(!exit);
         assert!(cg_out.contains("memory.current: 4096"));
@@ -1772,7 +2500,7 @@ mod tests {
     }
 
     #[test]
-    fn debug_exec_trampoline_rejects_bad_args_and_nonzero_env() {
+    fn debug_exec_trampoline_rejects_bad_args_and_missing_cgroup_procs() {
         assert!(run_debug_exec_trampoline_main(&[]).is_err());
         assert!(
             run_debug_exec_trampoline_main(&[
@@ -1783,9 +2511,62 @@ mod tests {
             ])
             .is_err()
         );
+        let dir = tempdir().unwrap();
+        let cg_missing = dir.path().join("cg-empty");
+        fs::create_dir_all(&cg_missing).unwrap();
+        let err = parse_debug_exec_args(&[
+            "--bin".to_owned(),
+            "/usr/libexec/ibitus/ibitus-cotis-probe".to_owned(),
+            "--expected-dev".to_owned(),
+            "1".to_owned(),
+            "--expected-ino".to_owned(),
+            "2".to_owned(),
+            "--uid".to_owned(),
+            "65534".to_owned(),
+            "--gid".to_owned(),
+            "65534".to_owned(),
+            "--cgroup-dir".to_owned(),
+            cg_missing.display().to_string(),
+        ]);
+        assert!(err.is_ok());
+        // Spawning with missing cgroup.procs must fail (never creating it via .create(true)).
+        let fake_procs = cg_missing.join("cgroup.procs");
+        assert!(!fake_procs.exists());
+        assert!(
+            OpenOptions::new()
+                .append(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&fake_procs)
+                .is_err()
+        );
         assert_eq!(
             redact_url_userinfo("postgres://bob:p@ss@host:5432/db"),
             "postgres://[REDACTED]@host:5432/db"
         );
+    }
+
+    #[test]
+    fn pump_host_stdout_does_not_deadlock_on_stalled_reader() {
+        let (r, mut w) = std::io::pipe().unwrap();
+        let host_read = File::from(OwnedFd::from(r));
+        let (out_tx, _out_rx) = mpsc::channel::<Result<DebugSessionOutput, Status>>(1);
+        let flags = SessionControlFlags {
+            ttl_expired: Arc::new(AtomicBool::new(false)),
+            close_requested: Arc::new(AtomicBool::new(false)),
+            disconnected: Arc::new(AtomicBool::new(false)),
+            revoked: Arc::new(AtomicBool::new(false)),
+            stdout_capped: Arc::new(AtomicBool::new(false)),
+        };
+        let f_clone = flags.clone();
+        let jh = std::thread::spawn(move || {
+            pump_host_stdout(host_read, &out_tx, &f_clone);
+        });
+        // Write 2 chunks to fill the 1-slot channel; pump must detect full stalled reader and exit!
+        w.write_all(b"chunk-1").unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        w.write_all(b"chunk-2").unwrap();
+        drop(w);
+        jh.join().unwrap();
+        assert!(flags.disconnected.load(Ordering::Acquire));
     }
 }

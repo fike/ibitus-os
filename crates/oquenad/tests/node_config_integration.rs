@@ -367,6 +367,17 @@ impl CotisService for MockCotisSvc {
         &self,
         request: Request<Streaming<DebugSessionInput>>,
     ) -> Result<Response<Self::OpenDebugSessionStream>, Status> {
+        let caller = request
+            .metadata()
+            .get("x-ibitus-attested-caller")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| Status::unauthenticated("missing x-ibitus-attested-caller header"))?
+            .to_owned();
+        if !caller.starts_with("spiffe://ibitus.internal/role/debugger/") {
+            return Err(Status::permission_denied(format!(
+                "unexpected attested caller '{caller}'"
+            )));
+        }
         let mut in_stream = request.into_inner();
         let stall = self.0.stall_seconds;
         let (tx, rx) = tokio::sync::mpsc::channel(32);

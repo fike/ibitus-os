@@ -19,9 +19,12 @@ use tonic::{Request, Response, Status, Streaming};
 
 use ibitus_cotis_rt::now_unix_ms as current_unix_ms;
 
-use crate::debug_session::{DebugSessionOutputStream, handle_open_debug_session};
+use crate::debug_session::{
+    DebugSessionOutputStream, handle_open_debug_session, record_debug_audit,
+};
 use crate::policy::{
-    append_audit_event, validate_cotis_spec, validate_debug_request, validate_resource_limits,
+    append_audit_event, validate_cotis_spec_with_policy, validate_debug_request,
+    validate_resource_limits,
 };
 use crate::runtime::{DebugSession, ManagedWorkload, OcadRuntime, open_pidfd};
 
@@ -69,6 +72,27 @@ fn ensure_not_transitioning(entry: &ManagedWorkload, cotis_id: &str) -> Result<(
     Ok(())
 }
 
+fn extract_attested_caller(
+    metadata: &tonic::metadata::MetadataMap,
+    required: bool,
+) -> Result<Option<String>, Status> {
+    let Some(val) = metadata.get("x-ibitus-attested-caller") else {
+        if required {
+            return Err(Status::unauthenticated(
+                "missing x-ibitus-attested-caller metadata",
+            ));
+        }
+        return Ok(None);
+    };
+    let raw = val
+        .to_str()
+        .map_err(|_| Status::invalid_argument("invalid x-ibitus-attested-caller header"))?;
+    let parsed = quatiara::spiffe::SpiffeId::parse(raw).map_err(|e| {
+        Status::invalid_argument(format!("invalid x-ibitus-attested-caller SPIFFE ID: {e}"))
+    })?;
+    Ok(Some(parsed.to_string()))
+}
+
 type DebugSessionStream = DebugSessionOutputStream;
 
 #[tonic::async_trait]
@@ -82,7 +106,7 @@ impl CotisService for OcadServiceImpl {
             return Err(Status::invalid_argument("missing CotisSpec payload"));
         };
 
-        if let Err(err) = validate_cotis_spec(&spec) {
+        if let Err(err) = validate_cotis_spec_with_policy(&spec, self.runtime.isolate_namespaces) {
             append_audit_event(
                 self.runtime.audit_log_path.as_deref(),
                 &spec.cotis_id,
@@ -582,14 +606,16 @@ impl CotisService for OcadServiceImpl {
         &self,
         request: Request<AttachDebugCotisRequest>,
     ) -> Result<Response<AttachDebugCotisResponse>, Status> {
+        let caller_spiffe =
+            extract_attested_caller(request.metadata(), self.runtime.isolate_namespaces)?;
         let req = request.into_inner();
         if let Err(err) =
             validate_debug_request(&req.target_cotis_id, &req.debug_image_ref, req.ttl_seconds)
         {
-            append_audit_event(
+            record_debug_audit(
                 self.runtime.audit_log_path.as_deref(),
                 &req.target_cotis_id,
-                "ocad.policy",
+                caller_spiffe.as_deref(),
                 "AttachDebugCotis",
                 false,
                 &err.to_string(),
@@ -617,8 +643,10 @@ impl CotisService for OcadServiceImpl {
         let session = DebugSession {
             debug_cotis_id: debug_id.clone(),
             target_cotis_id: req.target_cotis_id.clone(),
-            debug_image_ref: req.debug_image_ref,
+            debug_image_ref: req.debug_image_ref.clone(),
             expires_unix_ms,
+            creator_spiffe_id: caller_spiffe.clone(),
+            attached: false,
         };
 
         {
@@ -644,6 +672,11 @@ impl CotisService for OcadServiceImpl {
                 if let Some(handle) = reapers.remove(&id) {
                     handle.abort();
                 }
+                if let Ok(mut cancels) = self.runtime.active_debug_cancels.lock()
+                    && let Some(tx) = cancels.remove(&id)
+                {
+                    let _ = tx.send(true);
+                }
             }
 
             if sessions.len() >= MAX_ACTIVE_DEBUG_SESSIONS {
@@ -667,6 +700,7 @@ impl CotisService for OcadServiceImpl {
             // Enforce strict automatic TTL revocation scoped to this exact session expiration.
             let sessions_ref = Arc::clone(&self.runtime.debug_sessions);
             let reapers_ref = Arc::clone(&self.runtime.debug_reapers);
+            let cancels_ref = Arc::clone(&self.runtime.active_debug_cancels);
             let expired_id = debug_id.clone();
             let ttl = Duration::from_secs(u64::from(req.ttl_seconds));
             let handle = tokio::spawn(async move {
@@ -677,13 +711,31 @@ impl CotisService for OcadServiceImpl {
                         .is_some_and(|s| s.expires_unix_ms == expires_unix_ms)
                 {
                     guard.remove(&expired_id);
+                    drop(guard);
                     if let Ok(mut rguard) = reapers_ref.lock() {
                         rguard.remove(&expired_id);
+                    }
+                    if let Ok(mut cguard) = cancels_ref.lock()
+                        && let Some(tx) = cguard.remove(&expired_id)
+                    {
+                        let _ = tx.send(true);
                     }
                 }
             });
             reapers.insert(debug_id.clone(), handle);
         }
+
+        record_debug_audit(
+            self.runtime.audit_log_path.as_deref(),
+            &req.target_cotis_id,
+            caller_spiffe.as_deref(),
+            "AttachDebugCotis",
+            true,
+            &format!(
+                "debug_cotis_id={debug_id} image={} ttl_seconds={}",
+                req.debug_image_ref, req.ttl_seconds
+            ),
+        );
 
         Ok(Response::new(AttachDebugCotisResponse {
             debug_cotis_id: debug_id,
@@ -695,8 +747,14 @@ impl CotisService for OcadServiceImpl {
         &self,
         request: Request<Streaming<DebugSessionInput>>,
     ) -> Result<Response<Self::OpenDebugSessionStream>, Status> {
-        let stream =
-            handle_open_debug_session(Arc::clone(&self.runtime), request.into_inner()).await?;
+        let caller_spiffe =
+            extract_attested_caller(request.metadata(), self.runtime.isolate_namespaces)?;
+        let stream = handle_open_debug_session(
+            Arc::clone(&self.runtime),
+            caller_spiffe,
+            request.into_inner(),
+        )
+        .await?;
         Ok(Response::new(stream))
     }
 }
