@@ -438,6 +438,7 @@ async fn ibctl_doctor_passes_when_all_seven_healthy_and_prints_report_before_fai
     pisasu_state.mountinfo_path = mountinfo;
     pisasu_state.sys_block_root = sys_block;
     pisasu_state.tpm_device_path = fake_tpm;
+    pisasu_state.ota_config.slot_targets.esp_linux_dir = dir.path().join("esp/EFI/Linux");
     let pisasu_uds = dir.path().join("pisasud.sock");
     let h_pisasu = pisasud::server::serve_uds_with_shutdown(
         UnixListener::bind(&pisasu_uds).unwrap(),
@@ -671,7 +672,7 @@ async fn declarative_diff_apply_and_install_policy_end_to_end() {
     );
 
     let pisasu_uds = dir.path().join("pisasud.sock");
-    let pisasu_state = PisasuState::open(
+    let mut pisasu_state = PisasuState::open(
         &state_dir,
         SagaRunner::new(Arc::new(
             JsonlSagaStore::open(state_dir.join("tecus/pisasud.jsonl")).unwrap(),
@@ -680,6 +681,7 @@ async fn declarative_diff_apply_and_install_policy_end_to_end() {
         &"1".repeat(64),
     )
     .unwrap();
+    pisasu_state.ota_config.slot_targets.esp_linux_dir = dir.path().join("esp/EFI/Linux");
     let h_pisasu = pisasud::server::serve_uds_with_shutdown(
         UnixListener::bind(&pisasu_uds).unwrap(),
         Arc::new(pisasu_state),

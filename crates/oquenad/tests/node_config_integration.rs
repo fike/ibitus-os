@@ -519,17 +519,17 @@ async fn diff_apply_dry_run_convergence_rollback_and_policy_hotswap_work_end_to_
 
     // Start pisasud StorageService with a pre-existing volume that must never be deleted on rollback.
     let pisasu_uds = dir.path().join("pisasud.sock");
-    let pisasu_state = Arc::new(
-        PisasuState::open(
-            &state_dir,
-            SagaRunner::new(Arc::new(
-                JsonlSagaStore::open(state_dir.join("tecus/pisasud.jsonl")).unwrap(),
-            )),
-            "0.2.0",
-            &"1".repeat(64),
-        )
-        .unwrap(),
-    );
+    let mut pisasu_state = PisasuState::open(
+        &state_dir,
+        SagaRunner::new(Arc::new(
+            JsonlSagaStore::open(state_dir.join("tecus/pisasud.jsonl")).unwrap(),
+        )),
+        "0.2.0",
+        &"1".repeat(64),
+    )
+    .unwrap();
+    pisasu_state.ota_config.slot_targets.esp_linux_dir = dir.path().join("esp/EFI/Linux");
+    let pisasu_state = Arc::new(pisasu_state);
     pisasu_state.create_volume("vol-pre", 4096).unwrap();
     let h_pisasu = pisasud::server::serve_uds_with_shutdown(
         UnixListener::bind(&pisasu_uds).unwrap(),
