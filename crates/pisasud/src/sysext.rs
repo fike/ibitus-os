@@ -663,10 +663,16 @@ pub fn verify_detached_verity_tree(
         ));
     }
 
-    let mut sb = [0u8; 512];
-    verity
-        .read_exact(&mut sb)
+    let mut sb = Vec::with_capacity(512);
+    Read::by_ref(&mut verity)
+        .take(512)
+        .read_to_end(&mut sb)
         .map_err(|e| StateError::PreconditionFailed(format!("read dm-verity superblock: {e}")))?;
+    if sb.len() != 512 {
+        return Err(StateError::PreconditionFailed(
+            "truncated dm-verity superblock".to_owned(),
+        ));
+    }
     if sb.get(0..8) != Some(DM_VERITY_SUPER_MAGIC.as_slice()) {
         return Err(StateError::PreconditionFailed(
             "detached verity file missing dm-verity superblock magic".to_owned(),
@@ -1233,7 +1239,9 @@ mod tests {
             STANDARD.encode(kp.public_key().as_ref()),
         );
         let anchors = OtaTrustAnchors { signers };
-        let salt = [0x42u8; 32];
+        let rng = SystemRandom::new();
+        let salt_rand: aws_lc_rs::rand::Random<[u8; 32]> = aws_lc_rs::rand::generate(&rng).unwrap();
+        let salt = salt_rand.expose();
 
         // 1-block (<name>.verity build-sysext.sh layout), 2-block, and 200-block (2-level) trees.
         for (idx, nblocks) in [1usize, 2, 200].iter().enumerate() {

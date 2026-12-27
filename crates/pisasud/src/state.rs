@@ -2452,7 +2452,9 @@ mod tests {
         let verity_path = allowed.join("gpu-det.verity");
         fs::write(&img_path, &erofs).unwrap();
 
-        let salt = [0x11u8; 32];
+        let rng = SystemRandom::new();
+        let salt_rand: aws_lc_rs::rand::Random<[u8; 32]> = aws_lc_rs::rand::generate(&rng).unwrap();
+        let salt = salt_rand.expose();
         let mut sb = vec![0u8; 4_096];
         sb[0..8].copy_from_slice(crate::sysext::DM_VERITY_SUPER_MAGIC);
         sb[8..12].copy_from_slice(&1u32.to_le_bytes());
