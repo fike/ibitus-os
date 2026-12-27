@@ -39,6 +39,13 @@ pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default maximum audit JSONL file size before rotation to `<path>.1` (4 MiB).
 pub const DEFAULT_AUDIT_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Relative path under `state_dir` for the TPM-sealed Factotum ES256 JWT signing key envelope.
+pub const ARON_JWT_SIGNER_SEALED_REL: &str = "aron/jwt-signer.sealed";
+/// Relative path under `state_dir` for the software-custody PKCS#8 Factotum ES256 signing key.
+pub const ARON_JWT_SIGNER_PKCS8_REL: &str = "aron/jwt-signer.pkcs8";
+/// Relative path under `state_dir` for the TPM 2.0 Attestation Key blob.
+pub const ARON_AK_BLOB_REL: &str = "aron/ak.blob";
+
 static UDS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Errors produced while binding hardened UDS listeners or supervising System Cotis servers.

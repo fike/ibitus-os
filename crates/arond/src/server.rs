@@ -307,7 +307,8 @@ where
     let simulated_offset_micros = 0;
 
     let tpm = Arc::new(
-        LinuxTpmrmDevice::new(&args.tpmrm).with_ak_blob_path(args.state_dir.join("aron/ak.blob")),
+        LinuxTpmrmDevice::new(&args.tpmrm)
+            .with_ak_blob_path(args.state_dir.join(ibitus_cotis_rt::ARON_AK_BLOB_REL)),
     );
     let clock: Arc<dyn ClockProbe> = Arc::new(SystemClockProbe {
         simulated_offset_micros,
