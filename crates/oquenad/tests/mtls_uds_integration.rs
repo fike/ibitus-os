@@ -716,21 +716,29 @@ async fn live_svid_rotation_triggers_oquenad_auto_reload_without_dropped_rpcs() 
     let initial_leaf_der = fetch_peer_leaf(op_tls.clone(), uds_path.clone()).await;
 
     // Continuously run fresh mTLS handshakes + RPCs and active-channel RPCs during SVID rotation.
+    let (first_handshake_tx, first_handshake_rx) = tokio::sync::oneshot::channel::<()>();
     let (probe_stop_tx, mut probe_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let probe_uds = uds_path.clone();
     let probe_tls = op_tls.clone();
     let probe_task = tokio::spawn(async move {
         let mut handshakes = 0u32;
+        let mut first_tx = Some(first_handshake_tx);
         loop {
+            let ch = connect_uds_mtls(probe_uds.clone(), probe_tls.clone()).await;
+            let mut cli = NodeServiceClient::new(ch);
+            let info = cli
+                .get_node_info(GetNodeInfoRequest {})
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(info.node_id, "ibitus-node-01");
+            handshakes += 1;
+            if let Some(tx) = first_tx.take() {
+                let _ = tx.send(());
+            }
             tokio::select! {
                 _ = &mut probe_stop_rx => break,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
-                    let ch = connect_uds_mtls(probe_uds.clone(), probe_tls.clone()).await;
-                    let mut cli = NodeServiceClient::new(ch);
-                    let info = cli.get_node_info(GetNodeInfoRequest {}).await.unwrap().into_inner();
-                    assert_eq!(info.node_id, "ibitus-node-01");
-                    handshakes += 1;
-                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
             }
         }
         handshakes
@@ -786,6 +794,10 @@ async fn live_svid_rotation_triggers_oquenad_auto_reload_without_dropped_rpcs() 
         "oquenad automatic TLS watcher must serve the rotated SVID leaf certificate"
     );
 
+    tokio::time::timeout(std::time::Duration::from_secs(10), first_handshake_rx)
+        .await
+        .unwrap()
+        .unwrap();
     let _ = probe_stop_tx.send(());
     let total_handshakes = probe_task.await.unwrap();
     assert!(total_handshakes > 0);

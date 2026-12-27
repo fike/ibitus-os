@@ -8,11 +8,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use aws_lc_rs::digest;
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
+use ibitus_cotis_rt::dirfs::create_marker_file_atomic;
 use ibitus_cotis_rt::now_unix_ms;
 use quatiara::policy::{Action, PolicyEvaluator, RequestContext, TargetResource};
 use quatiara::spiffe::SpiffeId;
@@ -33,15 +34,15 @@ use tecus::SagaStep;
 use tonic::Status;
 use zeroize::Zeroizing;
 
-use crate::auth::authorize_request_with_context;
+use crate::auth::{authorize_request_with_context, record_cedar_allow};
 use crate::backend::{BackendEndpoints, BackendPool};
 use crate::server::MAX_GRPC_MESSAGE_BYTES;
 use crate::service::NodeState;
 
 /// Domain-separation prefix for Ed25519 signatures over `SignedPolicyBundle`.
-pub const POLICY_BUNDLE_DOMAIN: &[u8] = b"ibitus-policy-bundle-v1\0";
+pub const POLICY_BUNDLE_DOMAIN: &[u8] = b"ibitus-policy-bundle-v2\0";
 /// Domain-separation prefix for Ed25519 signatures over `BreakGlassApproval`.
-pub const BREAK_GLASS_DOMAIN: &[u8] = b"ibitus-break-glass-v1\0";
+pub const BREAK_GLASS_DOMAIN: &[u8] = b"ibitus-break-glass-v2\0";
 /// Supported `NodeConfig` schema version.
 pub const NODE_CONFIG_SCHEMA_VERSION: u64 = 1;
 /// Hard bound on policy trust-anchor JSON files (64 KiB).
@@ -52,61 +53,140 @@ pub const MAX_POLICY_CEDAR_BYTES: usize = 256 * 1024;
 pub const MAX_PERSISTED_CONFIG_BYTES: usize = 512 * 1024;
 /// Minimum required M-of-N distinct operator approvals for `Action::BreakGlassOverride`.
 pub const REQUIRED_BREAK_GLASS_QUORUM: i64 = 2;
+/// Maximum allowed forward clock skew for `issued_unix_ms` (30 seconds).
+pub const MAX_CLOCK_SKEW_MS: u64 = 30_000;
+/// Maximum allowed age for a `BreakGlassApproval` timestamp (15 minutes).
+pub const MAX_BREAK_GLASS_APPROVAL_AGE_MS: u64 = 900_000;
+/// Hard upper bound on `break_glass_approvals` entries inspected per bundle (anti-CPU-DoS).
+pub const MAX_BREAK_GLASS_APPROVALS: usize = 16;
+/// Hard upper bound on unexpired persisted break-glass replay records.
+pub const MAX_BREAK_GLASS_REPLAY_ENTRIES: usize = 1_024;
+/// Minimum retention window for consumed break-glass ticket IDs (24 hours).
+pub const BREAK_GLASS_REPLAY_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 
 const BACKEND_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
-static ATOMIC_CFG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Trusted Ed25519 verifying keys (`key_id -> 32-byte raw public key`) for policy bundles
-/// and break-glass operator approvals.
+/// Trusted Ed25519 verifying keys (`key_id -> 32-byte raw public key`) with strict separation
+/// between policy bundle signers and break-glass operator approvers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PolicyTrustAnchors {
-    /// Map of signer key identifier to 32-byte raw Ed25519 public key.
+    /// Map of policy bundle signer key identifier to 32-byte raw Ed25519 public key.
     pub signers: BTreeMap<String, [u8; 32]>,
+    /// Separate keyring of break-glass operator approver keys (`key_id -> [u8; 32]`).
+    pub break_glass_approvers: BTreeMap<String, [u8; 32]>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DiskTrustAnchorsWrapper {
+    #[serde(default)]
     signers: BTreeMap<String, String>,
+    #[serde(default)]
+    break_glass_approvers: BTreeMap<String, String>,
+}
+
+fn parse_ed25519_key_map(
+    raw_map: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, [u8; 32]>, String> {
+    let mut out = BTreeMap::new();
+    for (key_id, encoded) in raw_map {
+        let trimmed_id = key_id.trim();
+        if trimmed_id.is_empty() || trimmed_id.len() > 128 || trimmed_id.contains('\0') {
+            return Err(format!("invalid signer key_id '{key_id}' in trust anchors"));
+        }
+        let decoded = decode_ed25519_pubkey(&encoded)
+            .map_err(|e| format!("invalid Ed25519 public key for '{trimmed_id}': {e}"))?;
+        out.insert(trimmed_id.to_owned(), decoded);
+    }
+    Ok(out)
 }
 
 impl PolicyTrustAnchors {
-    /// Constructs [`PolicyTrustAnchors`] from an explicit map of `key_id -> [u8; 32]`.
+    /// Constructs [`PolicyTrustAnchors`] from an explicit map of policy bundle signers.
     #[must_use]
     pub fn from_signers(signers: BTreeMap<String, [u8; 32]>) -> Self {
-        Self { signers }
+        Self {
+            signers,
+            break_glass_approvers: BTreeMap::new(),
+        }
     }
 
-    /// Returns `true` when no trusted Ed25519 keys are configured (fail-closed).
+    /// Constructs [`PolicyTrustAnchors`] from distinct policy signer and break-glass approver maps.
+    #[must_use]
+    pub fn from_keyrings(
+        signers: BTreeMap<String, [u8; 32]>,
+        break_glass_approvers: BTreeMap<String, [u8; 32]>,
+    ) -> Self {
+        Self {
+            signers,
+            break_glass_approvers,
+        }
+    }
+
+    /// Replaces the break-glass operator approver keyring while preserving policy bundle signers.
+    #[must_use]
+    pub fn with_break_glass_approvers(
+        mut self,
+        break_glass_approvers: BTreeMap<String, [u8; 32]>,
+    ) -> Self {
+        self.break_glass_approvers = break_glass_approvers;
+        self
+    }
+
+    /// Returns `true` when no trusted policy bundle signer keys are configured (fail-closed).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.signers.is_empty()
     }
 
+    /// Returns `true` when at least one dedicated break-glass approver key is configured.
+    #[must_use]
+    pub fn has_break_glass_approvers(&self) -> bool {
+        !self.break_glass_approvers.is_empty()
+    }
+
     /// Loads and validates a JSON trust-anchor keyring using `O_NOFOLLOW | O_CLOEXEC`.
     ///
-    /// Accepts either `{"signers": {"key_id": "<base64_or_hex>"}}` (matching `Day0TrustAnchors` /
-    /// `OtaTrustAnchors`) or a flat object `{"key_id": "<base64_or_hex>"}`.
+    /// Accepts either `{"signers": {...}, "break_glass_approvers": {...}}` (with optional
+    /// `break_glass_approvers`) or a flat object `{"key_id": "<base64_or_hex>"}` mapped to `signers`.
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let raw = read_regular_file_bounded(path, MAX_TRUST_ANCHORS_BYTES)?;
-        let string_map =
-            if let Ok(wrapped) = serde_json::from_slice::<DiskTrustAnchorsWrapper>(&raw) {
-                wrapped.signers
-            } else {
-                serde_json::from_slice::<BTreeMap<String, String>>(&raw)
-                    .map_err(|e| format!("parse policy trust anchors '{}': {e}", path.display()))?
-            };
-        let mut signers = BTreeMap::new();
-        for (key_id, encoded) in string_map {
-            let trimmed_id = key_id.trim();
-            if trimmed_id.is_empty() || trimmed_id.len() > 128 || trimmed_id.contains('\0') {
-                return Err(format!("invalid signer key_id '{key_id}' in trust anchors"));
-            }
-            let decoded = decode_ed25519_pubkey(&encoded)
-                .map_err(|e| format!("invalid Ed25519 public key for '{trimmed_id}': {e}"))?;
-            signers.insert(trimmed_id.to_owned(), decoded);
+        if let Ok(wrapped) = serde_json::from_slice::<DiskTrustAnchorsWrapper>(&raw) {
+            let signers = parse_ed25519_key_map(wrapped.signers)?;
+            let break_glass_approvers = parse_ed25519_key_map(wrapped.break_glass_approvers)?;
+            Ok(Self {
+                signers,
+                break_glass_approvers,
+            })
+        } else {
+            let flat = serde_json::from_slice::<BTreeMap<String, String>>(&raw)
+                .map_err(|e| format!("parse policy trust anchors '{}': {e}", path.display()))?;
+            let signers = parse_ed25519_key_map(flat)?;
+            Ok(Self::from_signers(signers))
         }
-        Ok(Self { signers })
+    }
+
+    /// Loads a dedicated break-glass operator approver keyring JSON file using `O_NOFOLLOW | O_CLOEXEC`.
+    ///
+    /// Accepts either `{"break_glass_approvers": {"key_id": "<base64_or_hex>"}}` or a flat object
+    /// `{"key_id": "<base64_or_hex>"}`. Rejects wrapper files containing only `signers` to avoid
+    /// accidentally reusing policy bundle signing keys for break-glass approvals.
+    pub fn load_break_glass_from_path(path: &Path) -> Result<BTreeMap<String, [u8; 32]>, String> {
+        let raw = read_regular_file_bounded(path, MAX_TRUST_ANCHORS_BYTES)?;
+        if let Ok(wrapped) = serde_json::from_slice::<DiskTrustAnchorsWrapper>(&raw) {
+            if wrapped.break_glass_approvers.is_empty() && !wrapped.signers.is_empty() {
+                return Err(format!(
+                    "break-glass trust anchors '{}' must define 'break_glass_approvers', not only 'signers'",
+                    path.display()
+                ));
+            }
+            parse_ed25519_key_map(wrapped.break_glass_approvers)
+        } else {
+            let flat = serde_json::from_slice::<BTreeMap<String, String>>(&raw).map_err(|e| {
+                format!("parse break-glass trust anchors '{}': {e}", path.display())
+            })?;
+            parse_ed25519_key_map(flat)
+        }
     }
 }
 
@@ -302,59 +382,114 @@ fn write_sysctl_value(sysroot: &Path, key: &str, value: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// Builds the domain-separated canonical message signed for [`SignedPolicyBundle`].
-#[must_use]
+fn push_len_prefixed(msg: &mut Vec<u8>, value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty() || value.contains('\0') {
+        return Err(format!(
+            "{label} must be non-empty and contain no NUL bytes"
+        ));
+    }
+    let len = u32::try_from(value.len()).map_err(|_| format!("{label} exceeds u32 length"))?;
+    msg.extend_from_slice(&len.to_be_bytes());
+    msg.extend_from_slice(value.as_bytes());
+    Ok(())
+}
+
+/// Inputs bound into the canonical Ed25519 signing envelope for [`BreakGlassApproval`].
+#[derive(Debug, Clone, Copy)]
+pub struct BreakGlassSigningInput<'a> {
+    /// Sovereign node SPIFFE trust domain.
+    pub trust_domain: &'a str,
+    /// Sovereign node identifier.
+    pub node_id: &'a str,
+    /// Policy bundle revision authorized by this break-glass approval.
+    pub revision: u64,
+    /// Cedar policy source bound to the approval.
+    pub policy_cedar: &'a str,
+    /// Policy bundle `issued_unix_ms`.
+    pub issued_unix_ms: u64,
+    /// Policy bundle `expires_unix_ms`.
+    pub expires_unix_ms: u64,
+    /// Approving operator SPIFFE URI.
+    pub approver_spiffe: &'a str,
+    /// Approving operator key identifier in `break_glass_approvers`.
+    pub key_id: &'a str,
+    /// Incident or change ticket identifier (single-use, persisted in replay store).
+    pub ticket_id: &'a str,
+    /// Approval timestamp in Unix milliseconds.
+    pub approved_unix_ms: u64,
+}
+
+/// Builds the domain-separated canonical message signed for [`SignedPolicyBundle`], binding
+/// `trust_domain`, `node_id`, `revision`, `sha256(policy_cedar)`, timestamps, and `requires_break_glass`.
 pub fn canonical_policy_bundle_signing_message(
+    trust_domain: &str,
+    node_id: &str,
     revision: u64,
     policy_cedar: &str,
     issued_unix_ms: u64,
     expires_unix_ms: u64,
-) -> Vec<u8> {
+    requires_break_glass: bool,
+) -> Result<Vec<u8>, String> {
     let cedar_hash = digest::digest(&digest::SHA256, policy_cedar.as_bytes());
-    let mut msg = Vec::with_capacity(POLICY_BUNDLE_DOMAIN.len() + 8 + 32 + 8 + 8);
+    let mut msg = Vec::with_capacity(
+        POLICY_BUNDLE_DOMAIN.len()
+            + 4
+            + trust_domain.len()
+            + 4
+            + node_id.len()
+            + 8
+            + 32
+            + 8
+            + 8
+            + 1,
+    );
     msg.extend_from_slice(POLICY_BUNDLE_DOMAIN);
+    push_len_prefixed(&mut msg, trust_domain, "trust_domain")?;
+    push_len_prefixed(&mut msg, node_id, "node_id")?;
     msg.extend_from_slice(&revision.to_be_bytes());
     msg.extend_from_slice(cedar_hash.as_ref());
     msg.extend_from_slice(&issued_unix_ms.to_be_bytes());
     msg.extend_from_slice(&expires_unix_ms.to_be_bytes());
-    msg
+    msg.push(u8::from(requires_break_glass));
+    Ok(msg)
 }
 
-/// Builds the domain-separated canonical message signed for [`BreakGlassApproval`].
+/// Builds the domain-separated canonical message signed for [`BreakGlassApproval`], binding
+/// `trust_domain`, `node_id`, `revision`, `sha256(policy_cedar)`, bundle validity window,
+/// approver identity, `key_id`, `ticket_id`, and `approved_unix_ms`.
 pub fn canonical_break_glass_signing_message(
-    revision: u64,
-    policy_cedar: &str,
-    approver_spiffe: &str,
-    key_id: &str,
-    ticket_id: &str,
-    approved_unix_ms: u64,
+    input: &BreakGlassSigningInput<'_>,
 ) -> Result<Vec<u8>, String> {
-    if approver_spiffe.contains('\0') || key_id.contains('\0') || ticket_id.contains('\0') {
-        return Err("break-glass metadata must not contain NUL bytes".to_owned());
-    }
-    let cedar_hash = digest::digest(&digest::SHA256, policy_cedar.as_bytes());
+    let cedar_hash = digest::digest(&digest::SHA256, input.policy_cedar.as_bytes());
     let mut msg = Vec::with_capacity(
         BREAK_GLASS_DOMAIN.len()
+            + 4
+            + input.trust_domain.len()
+            + 4
+            + input.node_id.len()
             + 8
             + 32
-            + approver_spiffe.len()
-            + 1
-            + key_id.len()
-            + 1
-            + ticket_id.len()
-            + 1
+            + 8
+            + 8
+            + 4
+            + input.approver_spiffe.len()
+            + 4
+            + input.key_id.len()
+            + 4
+            + input.ticket_id.len()
             + 8,
     );
     msg.extend_from_slice(BREAK_GLASS_DOMAIN);
-    msg.extend_from_slice(&revision.to_be_bytes());
+    push_len_prefixed(&mut msg, input.trust_domain, "trust_domain")?;
+    push_len_prefixed(&mut msg, input.node_id, "node_id")?;
+    msg.extend_from_slice(&input.revision.to_be_bytes());
     msg.extend_from_slice(cedar_hash.as_ref());
-    msg.extend_from_slice(approver_spiffe.as_bytes());
-    msg.push(0);
-    msg.extend_from_slice(key_id.as_bytes());
-    msg.push(0);
-    msg.extend_from_slice(ticket_id.as_bytes());
-    msg.push(0);
-    msg.extend_from_slice(&approved_unix_ms.to_be_bytes());
+    msg.extend_from_slice(&input.issued_unix_ms.to_be_bytes());
+    msg.extend_from_slice(&input.expires_unix_ms.to_be_bytes());
+    push_len_prefixed(&mut msg, input.approver_spiffe, "approver_spiffe")?;
+    push_len_prefixed(&mut msg, input.key_id, "key_id")?;
+    push_len_prefixed(&mut msg, input.ticket_id, "ticket_id")?;
+    msg.extend_from_slice(&input.approved_unix_ms.to_be_bytes());
     Ok(msg)
 }
 
@@ -554,6 +689,181 @@ pub(crate) fn policy_bundle_path(state_dir: &Path) -> PathBuf {
     state_dir.join("oquenad/policy-bundle.json")
 }
 
+pub(crate) fn policy_revision_floor_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("oquenad/policy-revision.json")
+}
+
+pub(crate) fn break_glass_replay_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("oquenad/break-glass-replay.json")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedPolicyRevisionFloor {
+    min_revision: u64,
+}
+
+fn load_policy_revision_floor(state_dir: &Path) -> Result<u64, String> {
+    let path = policy_revision_floor_path(state_dir);
+    let Some(bytes) = read_regular_file_bounded_opt(&path, MAX_PERSISTED_CONFIG_BYTES)? else {
+        return Ok(0);
+    };
+    let parsed = serde_json::from_slice::<PersistedPolicyRevisionFloor>(&bytes).map_err(|e| {
+        format!(
+            "corrupt persisted policy revision floor '{}': {e}",
+            path.display()
+        )
+    })?;
+    Ok(parsed.min_revision)
+}
+
+fn persist_policy_revision_floor(
+    state_dir: &Path,
+    revision: u64,
+    allow_decrease: bool,
+) -> Result<u64, String> {
+    let path = policy_revision_floor_path(state_dir);
+    let effective = if allow_decrease {
+        if revision == 0 {
+            remove_file_if_exists(&path)?;
+            return Ok(0);
+        }
+        revision
+    } else {
+        let existing = load_policy_revision_floor(state_dir)?;
+        existing.max(revision)
+    };
+    if effective == 0 {
+        return Ok(0);
+    }
+    let payload = PersistedPolicyRevisionFloor {
+        min_revision: effective,
+    };
+    let mut encoded = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| format!("serialize revision floor: {e}"))?;
+    encoded.push(b'\n');
+    atomic_write_bytes_0600(&path, &encoded)?;
+    Ok(effective)
+}
+
+/// Loads `<state_dir>/oquenad/policy-revision.json` and raises `state.active_policy_revision`
+/// monotonically without touching `state.evaluator`.
+pub(crate) fn sync_policy_revision_floor_for_state(state: &NodeState) -> Result<u64, String> {
+    let floor = load_policy_revision_floor(&state.state_dir)?;
+    let merged = state
+        .active_policy_revision
+        .fetch_max(floor, Ordering::SeqCst)
+        .max(floor);
+    Ok(merged)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BreakGlassReplayEntry {
+    ticket_id: String,
+    approver_pubkey_hex: String,
+    bundle_revision: u64,
+    expires_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct BreakGlassReplayStore {
+    #[serde(default)]
+    entries: Vec<BreakGlassReplayEntry>,
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0F)]));
+    }
+    out
+}
+
+fn load_break_glass_replay_store(state_dir: &Path) -> Result<BreakGlassReplayStore, String> {
+    let path = break_glass_replay_path(state_dir);
+    let Some(bytes) = read_regular_file_bounded_opt(&path, MAX_PERSISTED_CONFIG_BYTES)? else {
+        return Ok(BreakGlassReplayStore::default());
+    };
+    serde_json::from_slice::<BreakGlassReplayStore>(&bytes)
+        .map_err(|e| format!("corrupt break-glass replay store '{}': {e}", path.display()))
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedBreakGlassApproval {
+    approver_spiffe: String,
+    pubkey_bytes: [u8; 32],
+    ticket_id: String,
+}
+
+fn check_break_glass_replay(
+    state_dir: &Path,
+    verified: &[VerifiedBreakGlassApproval],
+    now_ms: u64,
+) -> Result<(), Status> {
+    let store = load_break_glass_replay_store(state_dir)
+        .map_err(|e| Status::internal(format!("break-glass replay store error: {e}")))?;
+    let active_tickets: HashSet<&str> = store
+        .entries
+        .iter()
+        .filter(|e| e.expires_unix_ms > now_ms)
+        .map(|e| e.ticket_id.as_str())
+        .collect();
+    for v in verified {
+        if active_tickets.contains(v.ticket_id.as_str()) {
+            return Err(Status::failed_precondition(format!(
+                "break-glass ticket '{}' has already been consumed (replay rejected)",
+                v.ticket_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn record_break_glass_replay(
+    state_dir: &Path,
+    verified: &[VerifiedBreakGlassApproval],
+    bundle_revision: u64,
+    bundle_expires_unix_ms: u64,
+    now_ms: u64,
+) -> Result<(), String> {
+    if verified.is_empty() {
+        return Ok(());
+    }
+    let mut store = load_break_glass_replay_store(state_dir)?;
+    store.entries.retain(|e| e.expires_unix_ms > now_ms);
+    let existing_tickets: HashSet<String> =
+        store.entries.iter().map(|e| e.ticket_id.clone()).collect();
+    for v in verified {
+        if existing_tickets.contains(&v.ticket_id) {
+            return Err(format!(
+                "break-glass ticket '{}' has already been consumed (replay rejected)",
+                v.ticket_id
+            ));
+        }
+    }
+    let retention_until =
+        bundle_expires_unix_ms.max(now_ms.saturating_add(BREAK_GLASS_REPLAY_RETENTION_MS));
+    if store.entries.len().saturating_add(verified.len()) > MAX_BREAK_GLASS_REPLAY_ENTRIES {
+        return Err(format!(
+            "break-glass replay store exceeded capacity ({MAX_BREAK_GLASS_REPLAY_ENTRIES} entries)"
+        ));
+    }
+    for v in verified {
+        store.entries.push(BreakGlassReplayEntry {
+            ticket_id: v.ticket_id.clone(),
+            approver_pubkey_hex: hex_encode_lower(&v.pubkey_bytes),
+            bundle_revision,
+            expires_unix_ms: retention_until,
+        });
+    }
+    let path = break_glass_replay_path(state_dir);
+    let mut encoded =
+        serde_json::to_vec_pretty(&store).map_err(|e| format!("serialize replay store: {e}"))?;
+    encoded.push(b'\n');
+    atomic_write_bytes_0600(&path, &encoded)
+}
+
 fn load_persisted_node_config(state_dir: &Path) -> Result<Option<PersistedNodeConfig>, Status> {
     let path = node_config_path(state_dir);
     match read_regular_file_bounded_opt(&path, MAX_PERSISTED_CONFIG_BYTES) {
@@ -571,29 +881,27 @@ fn load_persisted_node_config(state_dir: &Path) -> Result<Option<PersistedNodeCo
     }
 }
 
-/// Validates and verifies a `SignedPolicyBundle` against trust anchors, revision monotonicity,
-/// expiry, and `PolicyEvaluator::for_trust_domain(&trust_domain)?.with_additional_policies(...)`.
-///
-/// Rejects `expires_unix_ms == 0` whenever `issued_unix_ms > 0` so issuers cannot bypass expiry
-/// checks on timestamped bundles (only an explicitly untimestamped bundle with both timestamps
-/// zero skips expiry validation for non-break-glass bundles).
-pub fn validate_and_compile_policy_bundle(
+enum CompiledBundleStatus {
+    Active(Arc<PolicyEvaluator>),
+    Expired,
+}
+
+fn verify_policy_bundle_signature_and_compile(
     bundle: &SignedPolicyBundle,
     anchors: &PolicyTrustAnchors,
     trust_domain: &str,
-    min_exclusive_revision: u64,
+    node_id: &str,
     now_ms: u64,
-) -> Result<Arc<PolicyEvaluator>, Status> {
+) -> Result<CompiledBundleStatus, Status> {
     if anchors.is_empty() {
         return Err(Status::failed_precondition(
             "policy trust anchors are not configured (fail-closed)",
         ));
     }
-    if bundle.revision == 0 || bundle.revision <= min_exclusive_revision {
-        return Err(Status::failed_precondition(format!(
-            "policy bundle revision {} must be strictly greater than active revision {min_exclusive_revision}",
-            bundle.revision
-        )));
+    if bundle.revision == 0 {
+        return Err(Status::failed_precondition(
+            "policy bundle revision must be strictly positive",
+        ));
     }
     if bundle.policy_cedar.len() > MAX_POLICY_CEDAR_BYTES {
         return Err(Status::invalid_argument(format!(
@@ -617,58 +925,132 @@ pub fn validate_and_compile_policy_bundle(
             "policy bundle Ed25519 signature must be 64 bytes",
         ));
     }
+    if bundle.issued_unix_ms > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
+        return Err(Status::invalid_argument(format!(
+            "policy bundle issued_unix_ms {} is too far in the future (now={now_ms})",
+            bundle.issued_unix_ms
+        )));
+    }
+    let requires_break_glass = !bundle.break_glass_approvals.is_empty();
+    if requires_break_glass && (bundle.issued_unix_ms == 0 || bundle.expires_unix_ms == 0) {
+        return Err(Status::invalid_argument(
+            "break-glass policy bundle requires positive issued_unix_ms and expires_unix_ms",
+        ));
+    }
     if bundle.issued_unix_ms > 0 && bundle.expires_unix_ms == 0 {
         return Err(Status::invalid_argument(
             "policy bundle expires_unix_ms must be positive when issued_unix_ms is set",
         ));
     }
-    if bundle.expires_unix_ms > 0 {
-        if bundle.expires_unix_ms <= now_ms {
-            return Err(Status::failed_precondition(format!(
-                "policy bundle expired at {} (now={now_ms})",
-                bundle.expires_unix_ms
-            )));
-        }
-        if bundle.issued_unix_ms > 0 && bundle.expires_unix_ms <= bundle.issued_unix_ms {
-            return Err(Status::invalid_argument(
-                "policy bundle expires_unix_ms must be greater than issued_unix_ms",
-            ));
-        }
+    if bundle.expires_unix_ms > 0
+        && bundle.issued_unix_ms > 0
+        && bundle.expires_unix_ms <= bundle.issued_unix_ms
+    {
+        return Err(Status::invalid_argument(
+            "policy bundle expires_unix_ms must be greater than issued_unix_ms",
+        ));
     }
 
     let msg = canonical_policy_bundle_signing_message(
+        trust_domain,
+        node_id,
         bundle.revision,
         &bundle.policy_cedar,
         bundle.issued_unix_ms,
         bundle.expires_unix_ms,
-    );
+        requires_break_glass,
+    )
+    .map_err(Status::invalid_argument)?;
     UnparsedPublicKey::new(&ED25519, signer_key)
         .verify(&msg, &bundle.signature)
         .map_err(|_| {
             Status::permission_denied("policy bundle Ed25519 signature verification failed")
         })?;
 
+    if bundle.expires_unix_ms > 0 && bundle.expires_unix_ms <= now_ms {
+        return Ok(CompiledBundleStatus::Expired);
+    }
+
     let base = PolicyEvaluator::for_trust_domain(trust_domain)
         .map_err(|e| Status::internal(format!("baseline Cedar evaluator failed: {e}")))?;
     let compiled = base
         .with_additional_policies(&bundle.policy_cedar)
         .map_err(|e| Status::invalid_argument(format!("invalid Cedar policy bundle: {e}")))?;
-    Ok(Arc::new(compiled))
+    Ok(CompiledBundleStatus::Active(Arc::new(compiled)))
 }
 
-fn authorize_break_glass_if_present(
-    state: &NodeState,
-    ext: &tonic::Extensions,
+/// Validates and verifies a `SignedPolicyBundle` against trust anchors, `trust_domain`,
+/// `node_id`, `requires_break_glass`, revision monotonicity, expiry, and Cedar schema validation.
+///
+/// Rejects `expires_unix_ms == 0` whenever `issued_unix_ms > 0` or `break_glass_approvals` is
+/// non-empty, and rejects `issued_unix_ms` beyond [`MAX_CLOCK_SKEW_MS`] in the future.
+pub fn validate_and_compile_policy_bundle(
     bundle: &SignedPolicyBundle,
+    anchors: &PolicyTrustAnchors,
+    trust_domain: &str,
+    node_id: &str,
+    min_exclusive_revision: u64,
     now_ms: u64,
-) -> Result<(), Status> {
-    if bundle.break_glass_approvals.is_empty() {
-        return Ok(());
-    }
-    if state.policy_trust_anchors.is_empty() {
+) -> Result<Arc<PolicyEvaluator>, Status> {
+    if anchors.is_empty() {
         return Err(Status::failed_precondition(
-            "policy trust anchors are not configured for break-glass verification",
+            "policy trust anchors are not configured (fail-closed)",
         ));
+    }
+    if bundle.revision == 0 || bundle.revision <= min_exclusive_revision {
+        return Err(Status::failed_precondition(format!(
+            "policy bundle revision {} must be strictly greater than active revision {min_exclusive_revision}",
+            bundle.revision
+        )));
+    }
+    match verify_policy_bundle_signature_and_compile(
+        bundle,
+        anchors,
+        trust_domain,
+        node_id,
+        now_ms,
+    )? {
+        CompiledBundleStatus::Active(compiled) => Ok(compiled),
+        CompiledBundleStatus::Expired => Err(Status::failed_precondition(format!(
+            "policy bundle expired at {} (now={now_ms})",
+            bundle.expires_unix_ms
+        ))),
+    }
+}
+
+struct BreakGlassVerificationSummary {
+    verified: Vec<VerifiedBreakGlassApproval>,
+    ttl_seconds: i64,
+}
+
+fn verify_break_glass_approvals_sync(
+    bundle: &SignedPolicyBundle,
+    anchors: &PolicyTrustAnchors,
+    trust_domain: &str,
+    node_id: &str,
+    now_ms: u64,
+) -> Result<BreakGlassVerificationSummary, Status> {
+    if bundle.break_glass_approvals.len() > MAX_BREAK_GLASS_APPROVALS {
+        return Err(Status::invalid_argument(format!(
+            "break_glass_approvals count {} exceeds maximum {MAX_BREAK_GLASS_APPROVALS}",
+            bundle.break_glass_approvals.len()
+        )));
+    }
+    if !anchors.has_break_glass_approvers() {
+        return Err(Status::failed_precondition(
+            "break-glass approver keyring is not configured (fail-closed)",
+        ));
+    }
+    if bundle.issued_unix_ms == 0 {
+        return Err(Status::invalid_argument(
+            "break-glass policy bundle requires positive issued_unix_ms",
+        ));
+    }
+    if bundle.issued_unix_ms > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
+        return Err(Status::invalid_argument(format!(
+            "break-glass policy bundle issued_unix_ms {} is too far in the future (now={now_ms})",
+            bundle.issued_unix_ms
+        )));
     }
     if bundle.expires_unix_ms <= now_ms {
         return Err(Status::failed_precondition(format!(
@@ -681,48 +1063,124 @@ fn authorize_break_glass_if_present(
             "break-glass policy bundle expires_unix_ms must exceed issued_unix_ms",
         ));
     }
-    let delta_ms = bundle.expires_unix_ms - bundle.issued_unix_ms;
-    let ttl_seconds = i64::try_from(delta_ms.div_ceil(1000))
+    let effective_ttl_ms =
+        (bundle.expires_unix_ms - bundle.issued_unix_ms).max(bundle.expires_unix_ms - now_ms);
+    let ttl_seconds = i64::try_from(effective_ttl_ms.div_ceil(1000))
         .map_err(|_| Status::invalid_argument("break-glass TTL overflow"))?;
 
     let mut verified_approvers: HashSet<String> = HashSet::new();
-    let mut verified_keys: HashSet<String> = HashSet::new();
+    let mut verified_pubkeys: HashSet<[u8; 32]> = HashSet::new();
+    let mut verified: Vec<VerifiedBreakGlassApproval> = Vec::new();
 
     for approval in &bundle.break_glass_approvals {
-        if verify_single_break_glass_approval(
+        if let Some(record) = verify_single_break_glass_approval(
             approval,
             bundle,
-            &state.policy_trust_anchors,
-            &state.trust_domain,
+            anchors,
+            trust_domain,
+            node_id,
             now_ms,
-        ) {
-            let Some(proto_spiffe) = approval.approver.as_ref() else {
-                continue;
-            };
-            let Ok(spiffe) = SpiffeId::try_from(proto_spiffe) else {
-                continue;
-            };
-            let canon_spiffe = spiffe.to_string();
-            let key_id = approval.key_id.trim().to_owned();
-            if !verified_approvers.contains(&canon_spiffe) && !verified_keys.contains(&key_id) {
-                verified_approvers.insert(canon_spiffe);
-                verified_keys.insert(key_id);
-            }
+        ) && !verified_approvers.contains(&record.approver_spiffe)
+            && !verified_pubkeys.contains(&record.pubkey_bytes)
+        {
+            verified_approvers.insert(record.approver_spiffe.clone());
+            verified_pubkeys.insert(record.pubkey_bytes);
+            verified.push(record);
         }
     }
 
-    let verified_count = i64::try_from(verified_approvers.len()).unwrap_or(0);
-    let evaluator = state.active_evaluator();
+    Ok(BreakGlassVerificationSummary {
+        verified,
+        ttl_seconds,
+    })
+}
+
+fn finalize_break_glass_authorization(
+    state: &NodeState,
+    ext: &tonic::Extensions,
+    bundle: &SignedPolicyBundle,
+    summary: BreakGlassVerificationSummary,
+    now_ms: u64,
+    dry_run: bool,
+) -> Result<Vec<VerifiedBreakGlassApproval>, Status> {
+    let verified_count = i64::try_from(summary.verified.len()).unwrap_or(0);
+    let evaluator = state.active_evaluator_at(now_ms);
     let target = TargetResource::node(&state.node_id, &state.trust_domain);
-    authorize_request_with_context(
+    let caller_peer = authorize_request_with_context(
         &evaluator,
         ext,
         Action::BreakGlassOverride,
         &target,
-        RequestContext::with_break_glass(ttl_seconds, verified_count, REQUIRED_BREAK_GLASS_QUORUM),
+        RequestContext::with_break_glass(
+            summary.ttl_seconds,
+            verified_count,
+            REQUIRED_BREAK_GLASS_QUORUM,
+        ),
         state.backends.audit_log.as_deref(),
     )?;
-    Ok(())
+
+    check_break_glass_replay(&state.state_dir, &summary.verified, now_ms)?;
+
+    let mut approvers: Vec<&str> = summary
+        .verified
+        .iter()
+        .map(|v| v.approver_spiffe.as_str())
+        .collect();
+    approvers.sort_unstable();
+    let mut tickets: Vec<&str> = summary
+        .verified
+        .iter()
+        .map(|v| v.ticket_id.as_str())
+        .collect();
+    tickets.sort_unstable();
+    let detail = format!(
+        "caller={} revision={} ttl_seconds={} expires_unix_ms={} dry_run={} approvers={} tickets={}",
+        caller_peer.spiffe_id,
+        bundle.revision,
+        summary.ttl_seconds,
+        bundle.expires_unix_ms,
+        dry_run,
+        approvers.join(","),
+        tickets.join(","),
+    );
+    record_cedar_allow(
+        state.backends.audit_log.as_deref(),
+        &target,
+        Action::BreakGlassOverride,
+        &detail,
+    );
+    tracing::warn!(
+        caller = %caller_peer.spiffe_id,
+        revision = bundle.revision,
+        ttl_seconds = summary.ttl_seconds,
+        expires_unix_ms = bundle.expires_unix_ms,
+        dry_run,
+        approvers = %approvers.join(","),
+        tickets = %tickets.join(","),
+        "granted BreakGlassOverride policy bundle installation"
+    );
+    Ok(summary.verified)
+}
+
+#[cfg(test)]
+fn authorize_break_glass_if_present(
+    state: &NodeState,
+    ext: &tonic::Extensions,
+    bundle: &SignedPolicyBundle,
+    now_ms: u64,
+    dry_run: bool,
+) -> Result<Vec<VerifiedBreakGlassApproval>, Status> {
+    if bundle.break_glass_approvals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let summary = verify_break_glass_approvals_sync(
+        bundle,
+        &state.policy_trust_anchors,
+        &state.trust_domain,
+        &state.node_id,
+        now_ms,
+    )?;
+    finalize_break_glass_authorization(state, ext, bundle, summary, now_ms, dry_run)
 }
 
 fn verify_single_break_glass_approval(
@@ -730,51 +1188,71 @@ fn verify_single_break_glass_approval(
     bundle: &SignedPolicyBundle,
     anchors: &PolicyTrustAnchors,
     expected_trust_domain: &str,
+    expected_node_id: &str,
     now_ms: u64,
-) -> bool {
+) -> Option<VerifiedBreakGlassApproval> {
     let ticket_id = approval.ticket_id.trim();
     let key_id = approval.key_id.trim();
     if ticket_id.is_empty()
         || key_id.is_empty()
+        || ticket_id.len() > 128
+        || key_id.len() > 128
         || approval.ticket_id != ticket_id
         || approval.key_id != key_id
+        || ticket_id.bytes().any(|b| b.is_ascii_control())
+        || key_id.bytes().any(|b| b.is_ascii_control())
         || approval.approved_unix_ms == 0
         || approval.approved_unix_ms > now_ms
+        || now_ms.saturating_sub(approval.approved_unix_ms) > MAX_BREAK_GLASS_APPROVAL_AGE_MS
         || approval.signature.len() != 64
     {
-        return false;
+        return None;
     }
-    let Some(proto_spiffe) = approval.approver.as_ref() else {
-        return false;
-    };
-    let Ok(spiffe) = SpiffeId::try_from(proto_spiffe) else {
-        return false;
-    };
+    let proto_spiffe = approval.approver.as_ref()?;
+    let spiffe = SpiffeId::try_from(proto_spiffe).ok()?;
     if spiffe.trust_domain() != expected_trust_domain {
-        return false;
+        return None;
     }
-    let Some(pub_key) = anchors.signers.get(key_id) else {
-        return false;
-    };
+    if spiffe.role_from_path() != Some("operator") {
+        return None;
+    }
+    let pub_key = anchors.break_glass_approvers.get(key_id)?;
+    if anchors
+        .signers
+        .values()
+        .any(|signer_pk| signer_pk == pub_key)
+    {
+        return None;
+    }
     let approver_str = spiffe.to_string();
-    let Ok(msg) = canonical_break_glass_signing_message(
-        bundle.revision,
-        &bundle.policy_cedar,
-        &approver_str,
+    let msg = canonical_break_glass_signing_message(&BreakGlassSigningInput {
+        trust_domain: expected_trust_domain,
+        node_id: expected_node_id,
+        revision: bundle.revision,
+        policy_cedar: &bundle.policy_cedar,
+        issued_unix_ms: bundle.issued_unix_ms,
+        expires_unix_ms: bundle.expires_unix_ms,
+        approver_spiffe: &approver_str,
         key_id,
         ticket_id,
-        approval.approved_unix_ms,
-    ) else {
-        return false;
-    };
+        approved_unix_ms: approval.approved_unix_ms,
+    })
+    .ok()?;
     UnparsedPublicKey::new(&ED25519, pub_key)
         .verify(&msg, &approval.signature)
-        .is_ok()
+        .ok()?;
+    Some(VerifiedBreakGlassApproval {
+        approver_spiffe: approver_str,
+        pubkey_bytes: *pub_key,
+        ticket_id: ticket_id.to_owned(),
+    })
 }
 
 /// Reloads `<state_dir>/oquenad/policy-bundle.json` on startup if it exists and validates
-/// cleanly against `state.policy_trust_anchors`.
+/// cleanly against `state.policy_trust_anchors`. Always loads the persisted revision floor first
+/// so missing, corrupt, or expired bundles never reset `active_policy_revision` to `0`.
 pub(crate) fn reload_persisted_policy_bundle_for_state(state: &NodeState) -> Result<bool, String> {
+    let floor = sync_policy_revision_floor_for_state(state)?;
     let path = policy_bundle_path(&state.state_dir);
     let Some(raw) = read_regular_file_bounded_opt(&path, MAX_PERSISTED_CONFIG_BYTES)? else {
         return Ok(false);
@@ -788,15 +1266,18 @@ pub(crate) fn reload_persisted_policy_bundle_for_state(state: &NodeState) -> Res
         .map_err(|e| format!("parse persisted policy bundle '{}': {e}", path.display()))?;
     let proto = persisted.to_proto()?;
     let now_ms = now_unix_ms();
+    let min_exclusive = floor.saturating_sub(1);
     let compiled = validate_and_compile_policy_bundle(
         &proto,
         &state.policy_trust_anchors,
         &state.trust_domain,
-        0,
+        &state.node_id,
+        min_exclusive,
         now_ms,
     )
     .map_err(|s| s.message().to_owned())?;
-    swap_evaluator(state, compiled, proto.revision)?;
+    let next_rev = persist_policy_revision_floor(&state.state_dir, proto.revision, false)?;
+    swap_evaluator(state, compiled, next_rev, proto.expires_unix_ms)?;
     Ok(true)
 }
 
@@ -804,6 +1285,7 @@ fn swap_evaluator(
     state: &NodeState,
     next: Arc<PolicyEvaluator>,
     revision: u64,
+    expires_unix_ms: u64,
 ) -> Result<(), String> {
     let mut guard = state
         .evaluator
@@ -813,6 +1295,9 @@ fn swap_evaluator(
     state
         .active_policy_revision
         .store(revision, Ordering::SeqCst);
+    state
+        .active_policy_expires_unix_ms
+        .store(expires_unix_ms, Ordering::SeqCst);
     Ok(())
 }
 
@@ -924,13 +1409,14 @@ pub fn validate_node_config(cfg: &NodeConfig, state: &NodeState) -> Result<(), S
 /// Computes drift between `desired` and live node state (`DiffNodeConfig`).
 pub(crate) async fn diff_node_config(
     state: &NodeState,
+    ext: &tonic::Extensions,
     req: DiffNodeConfigRequest,
 ) -> Result<DiffNodeConfigResponse, Status> {
     let desired = req
         .desired
         .ok_or_else(|| Status::invalid_argument("DiffNodeConfigRequest.desired is required"))?;
     validate_node_config(&desired, state)?;
-    let (drifts, _) = compute_drifts(state, &desired).await?;
+    let (drifts, _) = compute_drifts(state, ext, &desired, Action::PisanRead).await?;
     Ok(DiffNodeConfigResponse {
         in_sync: drifts.is_empty(),
         drifts,
@@ -948,7 +1434,9 @@ struct DriftSnapshot {
 
 async fn compute_drifts(
     state: &NodeState,
+    ext: &tonic::Extensions,
     desired: &NodeConfig,
+    wg_authz_action: Action,
 ) -> Result<(Vec<ConfigDriftItem>, DriftSnapshot), Status> {
     let mut drifts = Vec::new();
 
@@ -966,6 +1454,15 @@ async fn compute_drifts(
         tokio::task::spawn_blocking(move || load_persisted_node_config(&state_dir_clone))
             .await
             .map_err(|e| Status::internal(format!("node-config load task failed: {e}")))??;
+
+    if desired.interfaces.is_empty()
+        && desired.wireguard_peers.is_empty()
+        && previous_persisted
+            .as_ref()
+            .is_some_and(|p| !p.wireguard_peers.is_empty())
+    {
+        state.authorize_node(ext, wg_authz_action)?;
+    }
 
     let live_interfaces = if !desired.interfaces.is_empty() {
         let ch = state
@@ -1364,6 +1861,59 @@ async fn dispatch_backend_op(
     }
 }
 
+async fn verify_and_compile_policy_for_rpc(
+    state: &Arc<NodeState>,
+    ext: &tonic::Extensions,
+    bundle: &SignedPolicyBundle,
+    dry_run: bool,
+) -> Result<(Arc<PolicyEvaluator>, Vec<VerifiedBreakGlassApproval>), Status> {
+    let now_ms = now_unix_ms();
+    let has_bg = !bundle.break_glass_approvals.is_empty();
+
+    let anchors = state.policy_trust_anchors.clone();
+    let trust_domain = state.trust_domain.clone();
+    let node_id = state.node_id.clone();
+    let state_dir = state.state_dir.clone();
+    let mem_rev = state.active_policy_revision.load(Ordering::SeqCst);
+    let bundle_clone = bundle.clone();
+
+    let (bg_summary, compiled) = tokio::task::spawn_blocking(move || {
+        let floor = load_policy_revision_floor(&state_dir)
+            .map_err(|e| Status::internal(format!("policy revision floor error: {e}")))?;
+        let active_rev = mem_rev.max(floor);
+        let bg_summary = if has_bg {
+            Some(verify_break_glass_approvals_sync(
+                &bundle_clone,
+                &anchors,
+                &trust_domain,
+                &node_id,
+                now_ms,
+            )?)
+        } else {
+            None
+        };
+        let compiled = validate_and_compile_policy_bundle(
+            &bundle_clone,
+            &anchors,
+            &trust_domain,
+            &node_id,
+            active_rev,
+            now_ms,
+        )?;
+        Ok::<_, Status>((bg_summary, compiled))
+    })
+    .await
+    .map_err(|e| Status::internal(format!("policy verification task failed: {e}")))??;
+
+    let verified_bg = if let Some(summary) = bg_summary {
+        finalize_break_glass_authorization(state, ext, bundle, summary, now_ms, dry_run)?
+    } else {
+        Vec::new()
+    };
+
+    Ok((compiled, verified_bg))
+}
+
 /// Executes `ApplyNodeConfig` using `tecus` saga `apply_node_config` with ordered reversible steps.
 pub(crate) async fn apply_node_config(
     state: &Arc<NodeState>,
@@ -1375,25 +1925,17 @@ pub(crate) async fn apply_node_config(
         .ok_or_else(|| Status::invalid_argument("ApplyNodeConfigRequest.desired is required"))?;
     validate_node_config(&desired, state)?;
 
-    let now_ms = now_unix_ms();
+    let _mutation_guard = state.config_mutation_lock.lock().await;
+
+    let (drifts, snapshot) = compute_drifts(state, ext, &desired, Action::PisanManage).await?;
+
     let compiled_policy = if let Some(bundle) = desired.policy_bundle.as_ref() {
-        authorize_break_glass_if_present(state, ext, bundle, now_ms)?;
-        let active_rev = state.active_policy_revision.load(Ordering::SeqCst);
-        Some((
-            bundle.clone(),
-            validate_and_compile_policy_bundle(
-                bundle,
-                &state.policy_trust_anchors,
-                &state.trust_domain,
-                active_rev,
-                now_ms,
-            )?,
-        ))
+        let (compiled, verified_bg) =
+            verify_and_compile_policy_for_rpc(state, ext, bundle, req.dry_run).await?;
+        Some((bundle.clone(), compiled, verified_bg))
     } else {
         None
     };
-
-    let (drifts, snapshot) = compute_drifts(state, &desired).await?;
 
     if req.dry_run {
         return Ok(ApplyNodeConfigResponse {
@@ -1463,19 +2005,32 @@ pub(crate) async fn apply_node_config(
         to_create: missing_volumes,
     };
 
-    let policy_step = compiled_policy.map(|(bundle, compiled)| InstallPolicyBundleStep {
-        state: Arc::clone(state),
-        bundle,
-        compiled,
-    });
-
-    let persist_step = PersistNodeConfigStep {
-        state_dir: state.state_dir.clone(),
-        next: PersistedNodeConfig::from_proto(
-            &desired,
-            state.active_policy_revision.load(Ordering::SeqCst),
-        ),
-    };
+    let active_rev_snapshot = state.active_policy_revision.load(Ordering::SeqCst);
+    let state_clone = Arc::clone(state);
+    let state_dir_clone = state.state_dir.clone();
+    let (policy_step, persist_step) = tokio::task::spawn_blocking(move || {
+        let policy_step = if let Some((bundle, compiled, verified_bg)) = compiled_policy {
+            Some(
+                InstallPolicyBundleStep::prepare(
+                    Arc::clone(&state_clone),
+                    bundle,
+                    compiled,
+                    verified_bg,
+                )
+                .map_err(Status::internal)?,
+            )
+        } else {
+            None
+        };
+        let persist_step = PersistNodeConfigStep::prepare(
+            state_dir_clone,
+            PersistedNodeConfig::from_proto(&desired, active_rev_snapshot),
+        )
+        .map_err(Status::internal)?;
+        Ok::<_, Status>((policy_step, persist_step))
+    })
+    .await
+    .map_err(|e| Status::internal(format!("saga preparation task failed: {e}")))??;
 
     let outcome = state
         .saga_runner
@@ -1515,30 +2070,29 @@ pub(crate) async fn install_policy_bundle(
     let bundle = req
         .bundle
         .ok_or_else(|| Status::invalid_argument("InstallPolicyBundleRequest.bundle is required"))?;
-    let now_ms = now_unix_ms();
-    authorize_break_glass_if_present(state, ext, &bundle, now_ms)?;
-    let active_rev = state.active_policy_revision.load(Ordering::SeqCst);
-    let compiled = validate_and_compile_policy_bundle(
-        &bundle,
-        &state.policy_trust_anchors,
-        &state.trust_domain,
-        active_rev,
-        now_ms,
-    )?;
+
+    let _mutation_guard = state.config_mutation_lock.lock().await;
+
+    let (compiled, verified_bg) =
+        verify_and_compile_policy_for_rpc(state, ext, &bundle, req.dry_run).await?;
 
     if req.dry_run {
         return Ok(InstallPolicyBundleResponse {
             installed: false,
-            active_revision: active_rev,
+            active_revision: state.active_policy_revision.load(Ordering::SeqCst),
             saga_id: String::new(),
         });
     }
 
-    let step = InstallPolicyBundleStep {
-        state: Arc::clone(state),
-        bundle: bundle.clone(),
-        compiled,
-    };
+    let state_clone = Arc::clone(state);
+    let bundle_clone = bundle.clone();
+    let step = tokio::task::spawn_blocking(move || {
+        InstallPolicyBundleStep::prepare(state_clone, bundle_clone, compiled, verified_bg)
+            .map_err(Status::internal)
+    })
+    .await
+    .map_err(|e| Status::internal(format!("policy saga preparation failed: {e}")))??;
+
     let outcome = state
         .saga_runner
         .execute_blocking(move |runner| {
@@ -1569,10 +2123,8 @@ struct ApplySagaCtx {
     added_wg_peers: Vec<(String, String)>,
     restored_wg_peers: Vec<ConfigureWireGuardPeerRequest>,
     created_volumes: Vec<String>,
-    prev_policy_eval: Option<Arc<PolicyEvaluator>>,
-    prev_policy_rev: Option<u64>,
-    prev_policy_file: Option<Option<Vec<u8>>>,
-    prev_node_config_file: Option<Option<Vec<u8>>>,
+    policy_step_mutated: bool,
+    node_config_mutated: bool,
 }
 
 struct ApplySysctlsStep {
@@ -1616,11 +2168,12 @@ impl SagaStep<ApplySagaCtx> for ApplySysctlsStep {
         Ok(())
     }
 
-    fn context_json(&self, ctx: &ApplySagaCtx) -> Option<serde_json::Value> {
-        let items: Vec<serde_json::Value> = ctx
-            .applied_sysctls
+    fn context_json(&self, _ctx: &ApplySagaCtx) -> Option<serde_json::Value> {
+        let items: Vec<serde_json::Value> = self
+            .entries
             .iter()
-            .map(|(k, v)| serde_json::json!({ "key": k, "previous": v }))
+            .filter(|(_, prev, _)| prev != "<missing>")
+            .map(|(k, prev, _)| serde_json::json!({ "key": k, "previous": prev }))
             .collect();
         Some(serde_json::json!({
             "sysroot": self.sysroot.display().to_string(),
@@ -1866,6 +2419,39 @@ struct InstallPolicyBundleStep {
     state: Arc<NodeState>,
     bundle: SignedPolicyBundle,
     compiled: Arc<PolicyEvaluator>,
+    verified_break_glass: Vec<VerifiedBreakGlassApproval>,
+    prev_policy_file: Option<Vec<u8>>,
+    prev_policy_eval: Arc<PolicyEvaluator>,
+    prev_policy_rev: u64,
+    prev_policy_expires_ms: u64,
+    prev_revision_floor: u64,
+}
+
+impl InstallPolicyBundleStep {
+    fn prepare(
+        state: Arc<NodeState>,
+        bundle: SignedPolicyBundle,
+        compiled: Arc<PolicyEvaluator>,
+        verified_break_glass: Vec<VerifiedBreakGlassApproval>,
+    ) -> Result<Self, String> {
+        let path = policy_bundle_path(&state.state_dir);
+        let prev_policy_file = read_regular_file_bounded_opt(&path, MAX_PERSISTED_CONFIG_BYTES)?;
+        let prev_revision_floor = load_policy_revision_floor(&state.state_dir)?;
+        let prev_policy_eval = state.active_evaluator();
+        let prev_policy_rev = state.active_policy_revision.load(Ordering::SeqCst);
+        let prev_policy_expires_ms = state.active_policy_expires_unix_ms.load(Ordering::SeqCst);
+        Ok(Self {
+            state,
+            bundle,
+            compiled,
+            verified_break_glass,
+            prev_policy_file,
+            prev_policy_eval,
+            prev_policy_rev,
+            prev_policy_expires_ms,
+            prev_revision_floor,
+        })
+    }
 }
 
 impl SagaStep<ApplySagaCtx> for InstallPolicyBundleStep {
@@ -1874,56 +2460,82 @@ impl SagaStep<ApplySagaCtx> for InstallPolicyBundleStep {
     }
 
     fn execute(&self, ctx: &mut ApplySagaCtx) -> Result<(), String> {
-        let path = policy_bundle_path(&self.state.state_dir);
-        let prev_bytes = read_regular_file_bounded_opt(&path, MAX_PERSISTED_CONFIG_BYTES)?;
-        let prev_eval = self.state.active_evaluator();
-        let prev_rev = self.state.active_policy_revision.load(Ordering::SeqCst);
+        let current_rev = self.state.active_policy_revision.load(Ordering::SeqCst);
+        let persisted_floor = load_policy_revision_floor(&self.state.state_dir)?;
+        let min_rev = current_rev.max(persisted_floor);
+        if self.bundle.revision == 0 || self.bundle.revision <= min_rev {
+            return Err(format!(
+                "policy bundle revision {} must be strictly greater than active revision {min_rev}",
+                self.bundle.revision
+            ));
+        }
 
+        let path = policy_bundle_path(&self.state.state_dir);
         let persisted = PersistedPolicyBundle::from(&self.bundle);
         let mut encoded =
             serde_json::to_vec_pretty(&persisted).map_err(|e| format!("serialize bundle: {e}"))?;
         encoded.push(b'\n');
+        if encoded.len() > MAX_PERSISTED_CONFIG_BYTES {
+            return Err(format!(
+                "serialized policy bundle ({} bytes) exceeds maximum {MAX_PERSISTED_CONFIG_BYTES} bytes",
+                encoded.len()
+            ));
+        }
+
+        if !self.verified_break_glass.is_empty() {
+            record_break_glass_replay(
+                &self.state.state_dir,
+                &self.verified_break_glass,
+                self.bundle.revision,
+                self.bundle.expires_unix_ms,
+                now_unix_ms(),
+            )?;
+        }
 
         atomic_write_bytes_0600(&path, &encoded)?;
+        let next_rev =
+            persist_policy_revision_floor(&self.state.state_dir, self.bundle.revision, false)?;
         swap_evaluator(
             &self.state,
             Arc::clone(&self.compiled),
-            self.bundle.revision,
+            next_rev,
+            self.bundle.expires_unix_ms,
         )?;
-
-        ctx.prev_policy_file = Some(prev_bytes);
-        ctx.prev_policy_eval = Some(prev_eval);
-        ctx.prev_policy_rev = Some(prev_rev);
+        ctx.policy_step_mutated = true;
         Ok(())
     }
 
     fn compensate(&self, ctx: &mut ApplySagaCtx) -> Result<(), String> {
+        if !ctx.policy_step_mutated {
+            return Ok(());
+        }
         let path = policy_bundle_path(&self.state.state_dir);
-        if let Some(prev_opt) = ctx.prev_policy_file.take() {
-            match prev_opt {
-                Some(bytes) => atomic_write_bytes_0600(&path, &bytes)?,
-                None => remove_file_if_exists(&path)?,
-            }
+        match &self.prev_policy_file {
+            Some(bytes) => atomic_write_bytes_0600(&path, bytes)?,
+            None => remove_file_if_exists(&path)?,
         }
-        if let (Some(prev_eval), Some(prev_rev)) =
-            (ctx.prev_policy_eval.take(), ctx.prev_policy_rev.take())
-        {
-            swap_evaluator(&self.state, prev_eval, prev_rev)?;
-        }
+        persist_policy_revision_floor(&self.state.state_dir, self.prev_revision_floor, true)?;
+        swap_evaluator(
+            &self.state,
+            Arc::clone(&self.prev_policy_eval),
+            self.prev_policy_rev,
+            self.prev_policy_expires_ms,
+        )?;
+        ctx.policy_step_mutated = false;
         Ok(())
     }
 
-    fn context_json(&self, ctx: &ApplySagaCtx) -> Option<serde_json::Value> {
+    fn context_json(&self, _ctx: &ApplySagaCtx) -> Option<serde_json::Value> {
         let path = policy_bundle_path(&self.state.state_dir);
-        let prev_str = ctx
+        let prev_str = self
             .prev_policy_file
             .as_ref()
-            .and_then(|opt| opt.as_ref())
             .and_then(|b| std::str::from_utf8(b).ok())
             .map(str::to_owned);
         Some(serde_json::json!({
             "bundle_path": path.display().to_string(),
-            "previous_revision": ctx.prev_policy_rev.unwrap_or(0),
+            "previous_revision": self.prev_policy_rev,
+            "previous_revision_floor": self.prev_revision_floor,
             "previous_json": prev_str,
         }))
     }
@@ -1932,6 +2544,20 @@ impl SagaStep<ApplySagaCtx> for InstallPolicyBundleStep {
 struct PersistNodeConfigStep {
     state_dir: PathBuf,
     next: PersistedNodeConfig,
+    prev_node_config_file: Option<Vec<u8>>,
+}
+
+impl PersistNodeConfigStep {
+    fn prepare(state_dir: PathBuf, next: PersistedNodeConfig) -> Result<Self, String> {
+        let path = node_config_path(&state_dir);
+        let prev_node_config_file =
+            read_regular_file_bounded_opt(&path, MAX_PERSISTED_CONFIG_BYTES)?;
+        Ok(Self {
+            state_dir,
+            next,
+            prev_node_config_file,
+        })
+    }
 }
 
 impl SagaStep<ApplySagaCtx> for PersistNodeConfigStep {
@@ -1941,32 +2567,38 @@ impl SagaStep<ApplySagaCtx> for PersistNodeConfigStep {
 
     fn execute(&self, ctx: &mut ApplySagaCtx) -> Result<(), String> {
         let path = node_config_path(&self.state_dir);
-        let prev_bytes = read_regular_file_bounded_opt(&path, MAX_PERSISTED_CONFIG_BYTES)?;
         let mut encoded = serde_json::to_vec_pretty(&self.next)
             .map_err(|e| format!("serialize node-config: {e}"))?;
         encoded.push(b'\n');
+        if encoded.len() > MAX_PERSISTED_CONFIG_BYTES {
+            return Err(format!(
+                "serialized node-config ({} bytes) exceeds maximum {MAX_PERSISTED_CONFIG_BYTES} bytes",
+                encoded.len()
+            ));
+        }
         atomic_write_bytes_0600(&path, &encoded)?;
-        ctx.prev_node_config_file = Some(prev_bytes);
+        ctx.node_config_mutated = true;
         Ok(())
     }
 
     fn compensate(&self, ctx: &mut ApplySagaCtx) -> Result<(), String> {
-        let path = node_config_path(&self.state_dir);
-        if let Some(prev_opt) = ctx.prev_node_config_file.take() {
-            match prev_opt {
-                Some(bytes) => atomic_write_bytes_0600(&path, &bytes)?,
-                None => remove_file_if_exists(&path)?,
-            }
+        if !ctx.node_config_mutated {
+            return Ok(());
         }
+        let path = node_config_path(&self.state_dir);
+        match &self.prev_node_config_file {
+            Some(bytes) => atomic_write_bytes_0600(&path, bytes)?,
+            None => remove_file_if_exists(&path)?,
+        }
+        ctx.node_config_mutated = false;
         Ok(())
     }
 
-    fn context_json(&self, ctx: &ApplySagaCtx) -> Option<serde_json::Value> {
+    fn context_json(&self, _ctx: &ApplySagaCtx) -> Option<serde_json::Value> {
         let path = node_config_path(&self.state_dir);
-        let prev_str = ctx
+        let prev_str = self
             .prev_node_config_file
             .as_ref()
-            .and_then(|opt| opt.as_ref())
             .and_then(|b| std::str::from_utf8(b).ok())
             .map(str::to_owned);
         Some(serde_json::json!({
@@ -1977,9 +2609,11 @@ impl SagaStep<ApplySagaCtx> for PersistNodeConfigStep {
 }
 
 /// Recovery step restoring sysctls during `NodeState::recover_incomplete_sagas`.
-pub(crate) struct SysctlRecoveryStep;
+pub(crate) struct SysctlRecoveryStep<'a> {
+    pub sysroot: &'a Path,
+}
 
-impl SagaStep<()> for SysctlRecoveryStep {
+impl SagaStep<()> for SysctlRecoveryStep<'_> {
     fn name(&self) -> &'static str {
         "apply_sysctls"
     }
@@ -2000,17 +2634,21 @@ impl SagaStep<()> for SysctlRecoveryStep {
         let Some(ctx) = persisted_context else {
             return Ok(());
         };
-        let Some(sysroot_str) = ctx.get("sysroot").and_then(serde_json::Value::as_str) else {
-            return Ok(());
-        };
-        let sysroot = Path::new(sysroot_str);
+        if let Some(sysroot_str) = ctx.get("sysroot").and_then(serde_json::Value::as_str)
+            && Path::new(sysroot_str) != self.sysroot
+        {
+            return Err(format!(
+                "refused mismatched WAL sysroot '{sysroot_str}' (expected '{}')",
+                self.sysroot.display()
+            ));
+        }
         if let Some(applied) = ctx.get("applied").and_then(serde_json::Value::as_array) {
             for item in applied.iter().rev() {
                 if let (Some(key), Some(prev)) = (
                     item.get("key").and_then(serde_json::Value::as_str),
                     item.get("previous").and_then(serde_json::Value::as_str),
                 ) {
-                    write_sysctl_value(sysroot, key, prev)?;
+                    write_sysctl_value(self.sysroot, key, prev)?;
                 }
             }
         }
@@ -2063,35 +2701,96 @@ impl SagaStep<()> for PolicyBundleRecoveryStep<'_> {
         let Some(ctx) = persisted_context else {
             return Ok(());
         };
-        let path = ctx
-            .get("bundle_path")
-            .and_then(serde_json::Value::as_str)
-            .map_or_else(|| policy_bundle_path(&self.state.state_dir), PathBuf::from);
-        let prev_rev = ctx
+        let canonical_path = policy_bundle_path(&self.state.state_dir);
+        if let Some(wal_path) = ctx.get("bundle_path").and_then(serde_json::Value::as_str)
+            && Path::new(wal_path) != canonical_path.as_path()
+        {
+            return Err(format!(
+                "refused mismatched WAL bundle_path '{wal_path}' (expected '{}')",
+                canonical_path.display()
+            ));
+        }
+        let persisted_floor = load_policy_revision_floor(&self.state.state_dir)?;
+        let current_rev = self.state.active_policy_revision.load(Ordering::SeqCst);
+        let explicit_prev_floor = ctx
+            .get("previous_revision_floor")
+            .and_then(serde_json::Value::as_u64);
+        let wal_prev_rev = ctx
             .get("previous_revision")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
+
         match ctx.get("previous_json").and_then(serde_json::Value::as_str) {
             Some(prev_json) => {
-                atomic_write_bytes_0600(&path, prev_json.as_bytes())?;
+                if prev_json.len() > MAX_PERSISTED_CONFIG_BYTES {
+                    return Err(format!(
+                        "recovered policy bundle ({} bytes) exceeds maximum {MAX_PERSISTED_CONFIG_BYTES} bytes",
+                        prev_json.len()
+                    ));
+                }
                 let persisted: PersistedPolicyBundle = serde_json::from_str(prev_json)
                     .map_err(|e| format!("parse recovered policy bundle: {e}"))?;
                 let proto = persisted.to_proto()?;
-                let base = PolicyEvaluator::for_trust_domain(&self.state.trust_domain)
-                    .map_err(|e| e.to_string())?;
-                let restored = Arc::new(
-                    base.with_additional_policies(&proto.policy_cedar)
-                        .map_err(|e| e.to_string())?,
-                );
-                swap_evaluator(self.state, restored, prev_rev)?;
+                let now_ms = now_unix_ms();
+                let compiled_status = verify_policy_bundle_signature_and_compile(
+                    &proto,
+                    &self.state.policy_trust_anchors,
+                    &self.state.trust_domain,
+                    &self.state.node_id,
+                    now_ms,
+                )
+                .map_err(|s| {
+                    format!(
+                        "recovered policy bundle failed verification: {}",
+                        s.message()
+                    )
+                })?;
+                let floor_target = proto
+                    .revision
+                    .max(explicit_prev_floor.unwrap_or(wal_prev_rev))
+                    .max(persisted_floor)
+                    .max(current_rev);
+                match compiled_status {
+                    CompiledBundleStatus::Active(restored) => {
+                        atomic_write_bytes_0600(&canonical_path, prev_json.as_bytes())?;
+                        let next_rev = persist_policy_revision_floor(
+                            &self.state.state_dir,
+                            floor_target,
+                            false,
+                        )?;
+                        swap_evaluator(self.state, restored, next_rev, proto.expires_unix_ms)?;
+                    }
+                    CompiledBundleStatus::Expired => {
+                        remove_file_if_exists(&canonical_path)?;
+                        let next_rev = persist_policy_revision_floor(
+                            &self.state.state_dir,
+                            floor_target,
+                            false,
+                        )?;
+                        swap_evaluator(
+                            self.state,
+                            Arc::clone(&self.state.baseline_evaluator),
+                            next_rev,
+                            0,
+                        )?;
+                    }
+                }
             }
             None => {
-                remove_file_if_exists(&path)?;
-                let baseline = Arc::new(
-                    PolicyEvaluator::for_trust_domain(&self.state.trust_domain)
-                        .map_err(|e| e.to_string())?,
-                );
-                swap_evaluator(self.state, baseline, 0)?;
+                remove_file_if_exists(&canonical_path)?;
+                let restored_floor =
+                    explicit_prev_floor.unwrap_or_else(|| persisted_floor.max(current_rev));
+                if explicit_prev_floor.is_some() {
+                    persist_policy_revision_floor(&self.state.state_dir, restored_floor, true)?;
+                } else {
+                    persist_policy_revision_floor(&self.state.state_dir, restored_floor, false)?;
+                }
+                swap_evaluator(
+                    self.state,
+                    Arc::clone(&self.state.baseline_evaluator),
+                    restored_floor,
+                    0,
+                )?;
             }
         }
         Ok(())
@@ -2124,13 +2823,28 @@ impl SagaStep<()> for PersistNodeConfigRecoveryStep<'_> {
         let Some(ctx) = persisted_context else {
             return Ok(());
         };
-        let path = ctx
-            .get("config_path")
-            .and_then(serde_json::Value::as_str)
-            .map_or_else(|| node_config_path(self.state_dir), PathBuf::from);
+        let canonical_path = node_config_path(self.state_dir);
+        if let Some(wal_path) = ctx.get("config_path").and_then(serde_json::Value::as_str)
+            && Path::new(wal_path) != canonical_path.as_path()
+        {
+            return Err(format!(
+                "refused mismatched WAL config_path '{wal_path}' (expected '{}')",
+                canonical_path.display()
+            ));
+        }
         match ctx.get("previous_json").and_then(serde_json::Value::as_str) {
-            Some(prev_json) => atomic_write_bytes_0600(&path, prev_json.as_bytes()),
-            None => remove_file_if_exists(&path),
+            Some(prev_json) => {
+                if prev_json.len() > MAX_PERSISTED_CONFIG_BYTES {
+                    return Err(format!(
+                        "recovered node-config ({} bytes) exceeds maximum {MAX_PERSISTED_CONFIG_BYTES} bytes",
+                        prev_json.len()
+                    ));
+                }
+                let _: serde_json::Value = serde_json::from_str(prev_json)
+                    .map_err(|e| format!("parse recovered node-config JSON: {e}"))?;
+                atomic_write_bytes_0600(&canonical_path, prev_json.as_bytes())
+            }
+            None => remove_file_if_exists(&canonical_path),
         }
     }
 }
@@ -2178,6 +2892,13 @@ fn read_regular_file_bounded_opt(path: &Path, max_bytes: usize) -> Result<Option
 }
 
 fn atomic_write_bytes_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > MAX_PERSISTED_CONFIG_BYTES {
+        return Err(format!(
+            "refusing to write '{}' ({} bytes exceeds maximum {MAX_PERSISTED_CONFIG_BYTES} bytes)",
+            path.display(),
+            bytes.len()
+        ));
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2192,35 +2913,8 @@ fn atomic_write_bytes_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!("refused symlink at '{}'", path.display()));
-    }
-    let seq = ATOMIC_CFG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("config");
-    let tmp = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
-    let res = (|| -> Result<(), String> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&tmp)
-            .map_err(|e| format!("create temp '{}': {e}", tmp.display()))?;
-        f.write_all(bytes)
-            .and_then(|()| f.sync_all())
-            .map_err(|e| format!("write temp '{}': {e}", tmp.display()))?;
-        drop(f);
-        fs::rename(&tmp, path).map_err(|e| format!("rename '{}': {e}", path.display()))
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
+    create_marker_file_atomic(path, bytes, 0o600)
+        .map_err(|e| format!("atomic write '{}': {e}", path.display()))
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<(), String> {
@@ -2478,17 +3172,22 @@ mod tests {
     fn sign_bundle(
         key_id: &str,
         kp: &Ed25519KeyPair,
+        node_id: &str,
         revision: u64,
         policy_cedar: &str,
-        issued_unix_ms: u64,
-        expires_unix_ms: u64,
+        times: (u64, u64),
+        requires_break_glass: bool,
     ) -> SignedPolicyBundle {
         let msg = canonical_policy_bundle_signing_message(
+            "ibitus.internal",
+            node_id,
             revision,
             policy_cedar,
-            issued_unix_ms,
-            expires_unix_ms,
-        );
+            times.0,
+            times.1,
+            requires_break_glass,
+        )
+        .unwrap();
         let sig = kp.sign(&msg);
         SignedPolicyBundle {
             revision,
@@ -2496,10 +3195,29 @@ mod tests {
             signer_key_id: key_id.to_owned(),
             signature_algorithm: "ed25519".to_owned(),
             signature: sig.as_ref().to_vec(),
-            issued_unix_ms,
-            expires_unix_ms,
+            issued_unix_ms: times.0,
+            expires_unix_ms: times.1,
             break_glass_approvals: Vec::new(),
         }
+    }
+
+    fn sign_bundle_default(
+        key_id: &str,
+        kp: &Ed25519KeyPair,
+        revision: u64,
+        policy_cedar: &str,
+        issued_unix_ms: u64,
+        expires_unix_ms: u64,
+    ) -> SignedPolicyBundle {
+        sign_bundle(
+            key_id,
+            kp,
+            "node-1",
+            revision,
+            policy_cedar,
+            (issued_unix_ms, expires_unix_ms),
+            false,
+        )
     }
 
     #[test]
@@ -2578,7 +3296,7 @@ mod tests {
     fn policy_bundle_verification_enforces_anchors_signatures_revisions_and_immutable_forbids() {
         let (kp, anchors) = test_signer("pol-k1");
         let now = 1_750_000_000_000u64;
-        let bundle = sign_bundle(
+        let bundle = sign_bundle_default(
             "pol-k1",
             &kp,
             1,
@@ -2592,6 +3310,7 @@ mod tests {
             &bundle,
             &PolicyTrustAnchors::default(),
             "ibitus.internal",
+            "node-1",
             0,
             now,
         )
@@ -2599,8 +3318,15 @@ mod tests {
         assert_eq!(err_no_anchors.code(), tonic::Code::FailedPrecondition);
 
         // Valid bundle compiles and preserves IMMUTABLE_FORBID_POLICY_SRC invariants.
-        let eval = validate_and_compile_policy_bundle(&bundle, &anchors, "ibitus.internal", 0, now)
-            .unwrap();
+        let eval = validate_and_compile_policy_bundle(
+            &bundle,
+            &anchors,
+            "ibitus.internal",
+            "node-1",
+            0,
+            now,
+        )
+        .unwrap();
         let op = SpiffeId::parse("spiffe://ibitus.internal/role/operator/alice").unwrap();
         let sys_cotis = TargetResource::system_cotis("oquenad", "ibitus.internal");
         assert!(
@@ -2615,10 +3341,44 @@ mod tests {
                 .allowed
         );
 
+        // Cross-node and cross-trust-domain replay fail signature verification.
+        assert_eq!(
+            validate_and_compile_policy_bundle(
+                &bundle,
+                &anchors,
+                "ibitus.internal",
+                "other-node",
+                0,
+                now,
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            validate_and_compile_policy_bundle(
+                &bundle,
+                &anchors,
+                "other.internal",
+                "node-1",
+                0,
+                now,
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+
         // Rollback revision (<= active) rejected.
-        let err_rev =
-            validate_and_compile_policy_bundle(&bundle, &anchors, "ibitus.internal", 1, now)
-                .unwrap_err();
+        let err_rev = validate_and_compile_policy_bundle(
+            &bundle,
+            &anchors,
+            "ibitus.internal",
+            "node-1",
+            1,
+            now,
+        )
+        .unwrap_err();
         assert_eq!(err_rev.code(), tonic::Code::FailedPrecondition);
 
         // Expired bundle rejected.
@@ -2626,22 +3386,76 @@ mod tests {
             &bundle,
             &anchors,
             "ibitus.internal",
+            "node-1",
             0,
             now + 120_000,
         )
         .unwrap_err();
         assert_eq!(err_exp.code(), tonic::Code::FailedPrecondition);
 
+        // Future issued_unix_ms beyond MAX_CLOCK_SKEW_MS rejected.
+        let future_bundle = sign_bundle_default(
+            "pol-k1",
+            &kp,
+            1,
+            "",
+            now + MAX_CLOCK_SKEW_MS + 1,
+            now + MAX_CLOCK_SKEW_MS + 60_000,
+        );
+        assert_eq!(
+            validate_and_compile_policy_bundle(
+                &future_bundle,
+                &anchors,
+                "ibitus.internal",
+                "node-1",
+                0,
+                now,
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // Stripping break_glass_approvals from a bundle signed with requires_break_glass=true fails.
+        let bg_signed = sign_bundle(
+            "pol-k1",
+            &kp,
+            "node-1",
+            3,
+            "",
+            (now - 1_000, now + 60_000),
+            true,
+        );
+        assert_eq!(
+            validate_and_compile_policy_bundle(
+                &bg_signed,
+                &anchors,
+                "ibitus.internal",
+                "node-1",
+                0,
+                now,
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+
         // Tampered policy_cedar fails Ed25519 signature check.
         let mut tampered = bundle.clone();
         tampered.policy_cedar.push_str("\n// tampered");
-        let err_sig =
-            validate_and_compile_policy_bundle(&tampered, &anchors, "ibitus.internal", 0, now)
-                .unwrap_err();
+        let err_sig = validate_and_compile_policy_bundle(
+            &tampered,
+            &anchors,
+            "ibitus.internal",
+            "node-1",
+            0,
+            now,
+        )
+        .unwrap_err();
         assert_eq!(err_sig.code(), tonic::Code::PermissionDenied);
 
         // Bundle trying to permit System Cotis debug still cannot bypass IMMUTABLE_FORBID_POLICY_SRC.
-        let bypass = sign_bundle(
+        let bypass = sign_bundle_default(
             "pol-k1",
             &kp,
             2,
@@ -2649,9 +3463,15 @@ mod tests {
             now - 1_000,
             now + 60_000,
         );
-        let bypass_eval =
-            validate_and_compile_policy_bundle(&bypass, &anchors, "ibitus.internal", 1, now)
-                .unwrap();
+        let bypass_eval = validate_and_compile_policy_bundle(
+            &bypass,
+            &anchors,
+            "ibitus.internal",
+            "node-1",
+            1,
+            now,
+        )
+        .unwrap();
         assert!(
             !bypass_eval
                 .authorize_spiffe_principal(
@@ -2667,35 +3487,70 @@ mod tests {
 
     #[test]
     fn break_glass_verification_counts_only_verified_distinct_same_domain_approvers() {
+        let dir = tempdir().unwrap();
+        let pkcs_pol = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp_pol = Ed25519KeyPair::from_pkcs8(pkcs_pol.as_ref()).unwrap();
         let pkcs1 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
         let kp1 = Ed25519KeyPair::from_pkcs8(pkcs1.as_ref()).unwrap();
         let pkcs2 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
         let kp2 = Ed25519KeyPair::from_pkcs8(pkcs2.as_ref()).unwrap();
 
-        let mut signers = BTreeMap::new();
-        signers.insert(
-            "op-alice".to_owned(),
-            kp1.public_key().as_ref().try_into().unwrap(),
-        );
-        signers.insert(
-            "op-bob".to_owned(),
-            kp2.public_key().as_ref().try_into().unwrap(),
-        );
-        let anchors = PolicyTrustAnchors::from_signers(signers);
+        let signers = BTreeMap::from([(
+            "pol-root".to_owned(),
+            kp_pol.public_key().as_ref().try_into().unwrap(),
+        )]);
+        let bg_approvers = BTreeMap::from([
+            (
+                "op-alice".to_owned(),
+                kp1.public_key().as_ref().try_into().unwrap(),
+            ),
+            (
+                "op-alice-alias".to_owned(),
+                kp1.public_key().as_ref().try_into().unwrap(),
+            ),
+            (
+                "op-bob".to_owned(),
+                kp2.public_key().as_ref().try_into().unwrap(),
+            ),
+            (
+                "pol-reused".to_owned(),
+                kp_pol.public_key().as_ref().try_into().unwrap(),
+            ),
+        ]);
+        let anchors = PolicyTrustAnchors::from_keyrings(signers, bg_approvers);
 
         let now = now_unix_ms();
-        let mut bundle = sign_bundle("op-alice", &kp1, 5, "", now - 5_000, now + 300_000);
+        let mut bundle = sign_bundle(
+            "pol-root",
+            &kp_pol,
+            "node-1",
+            5,
+            "",
+            (now - 5_000, now + 300_000),
+            true,
+        );
 
-        let mk_approval = |spiffe_td: &str, path: &str, key_id: &str, kp: &Ed25519KeyPair| {
+        let mk_approval = |target_bundle: &SignedPolicyBundle,
+                           td_node: (&str, &str),
+                           path: &str,
+                           key_id: &str,
+                           ticket_id: &str,
+                           approved_ms: u64,
+                           kp: &Ed25519KeyPair| {
+            let (spiffe_td, node_id) = td_node;
             let full = format!("spiffe://{spiffe_td}{path}");
-            let msg = canonical_break_glass_signing_message(
-                bundle.revision,
-                &bundle.policy_cedar,
-                &full,
+            let msg = canonical_break_glass_signing_message(&BreakGlassSigningInput {
+                trust_domain: spiffe_td,
+                node_id,
+                revision: target_bundle.revision,
+                policy_cedar: &target_bundle.policy_cedar,
+                issued_unix_ms: target_bundle.issued_unix_ms,
+                expires_unix_ms: target_bundle.expires_unix_ms,
+                approver_spiffe: &full,
                 key_id,
-                "INC-100",
-                now - 1_000,
-            )
+                ticket_id,
+                approved_unix_ms: approved_ms,
+            })
             .unwrap();
             BreakGlassApproval {
                 approver: Some(ProtoSpiffeId {
@@ -2703,140 +3558,311 @@ mod tests {
                     path: path.to_owned(),
                 }),
                 key_id: key_id.to_owned(),
-                ticket_id: "INC-100".to_owned(),
-                approved_unix_ms: now - 1_000,
+                ticket_id: ticket_id.to_owned(),
+                approved_unix_ms: approved_ms,
                 signature: kp.sign(&msg).as_ref().to_vec(),
             }
         };
 
-        let a_alice = mk_approval("ibitus.internal", "/role/operator/alice", "op-alice", &kp1);
-        let a_bob = mk_approval("ibitus.internal", "/role/operator/bob", "op-bob", &kp2);
-        let a_xdomain = mk_approval("evil.internal", "/role/operator/mallory", "op-bob", &kp2);
+        let a_alice = mk_approval(
+            &bundle,
+            ("ibitus.internal", "node-1"),
+            "/role/operator/alice",
+            "op-alice",
+            "INC-100",
+            now - 1_000,
+            &kp1,
+        );
+        let a_alice_alias = mk_approval(
+            &bundle,
+            ("ibitus.internal", "node-1"),
+            "/role/operator/alice-2",
+            "op-alice-alias",
+            "INC-100",
+            now - 1_000,
+            &kp1,
+        );
+        let a_bob = mk_approval(
+            &bundle,
+            ("ibitus.internal", "node-1"),
+            "/role/operator/bob",
+            "op-bob",
+            "INC-100",
+            now - 1_000,
+            &kp2,
+        );
+        let a_xdomain = mk_approval(
+            &bundle,
+            ("evil.internal", "node-1"),
+            "/role/operator/mallory",
+            "op-bob",
+            "INC-100",
+            now - 1_000,
+            &kp2,
+        );
+        let a_wrong_node = mk_approval(
+            &bundle,
+            ("ibitus.internal", "other-node"),
+            "/role/operator/bob",
+            "op-bob",
+            "INC-100",
+            now - 1_000,
+            &kp2,
+        );
+        let a_non_operator = mk_approval(
+            &bundle,
+            ("ibitus.internal", "node-1"),
+            "/role/auditor/bob",
+            "op-bob",
+            "INC-100",
+            now - 1_000,
+            &kp2,
+        );
+        let a_signer_key_reused = mk_approval(
+            &bundle,
+            ("ibitus.internal", "node-1"),
+            "/role/operator/bob",
+            "pol-reused",
+            "INC-100",
+            now - 1_000,
+            &kp_pol,
+        );
+        let a_stale = mk_approval(
+            &bundle,
+            ("ibitus.internal", "node-1"),
+            "/role/operator/bob",
+            "op-bob",
+            "INC-100",
+            now - MAX_BREAK_GLASS_APPROVAL_AGE_MS - 1_000,
+            &kp2,
+        );
         let mut a_forged = a_bob.clone();
         a_forged.signature[0] ^= 0xFF;
 
-        assert!(verify_single_break_glass_approval(
-            &a_alice,
-            &bundle,
-            &anchors,
-            "ibitus.internal",
-            now
-        ));
-        assert!(verify_single_break_glass_approval(
-            &a_bob,
-            &bundle,
-            &anchors,
-            "ibitus.internal",
-            now
-        ));
-        assert!(!verify_single_break_glass_approval(
+        assert!(
+            verify_single_break_glass_approval(
+                &a_alice,
+                &bundle,
+                &anchors,
+                "ibitus.internal",
+                "node-1",
+                now
+            )
+            .is_some()
+        );
+        assert!(
+            verify_single_break_glass_approval(
+                &a_bob,
+                &bundle,
+                &anchors,
+                "ibitus.internal",
+                "node-1",
+                now
+            )
+            .is_some()
+        );
+        for bad in [
             &a_xdomain,
-            &bundle,
-            &anchors,
-            "ibitus.internal",
-            now
-        ));
-        assert!(!verify_single_break_glass_approval(
+            &a_wrong_node,
+            &a_non_operator,
+            &a_signer_key_reused,
+            &a_stale,
             &a_forged,
-            &bundle,
-            &anchors,
-            "ibitus.internal",
-            now
-        ));
+        ] {
+            assert!(
+                verify_single_break_glass_approval(
+                    bad,
+                    &bundle,
+                    &anchors,
+                    "ibitus.internal",
+                    "node-1",
+                    now
+                )
+                .is_none()
+            );
+        }
 
         let store = Arc::new(InMemorySagaStore::new());
         let state = NodeState::new_synthetic("node-1", "ibitus.internal", SagaRunner::new(store))
             .unwrap()
+            .with_state_dir(dir.path().join("state"))
             .with_policy_trust_anchors(anchors);
         let mut ext = tonic::Extensions::new();
         ext.insert(crate::tls::PeerIdentity::from_spiffe_id(
             SpiffeId::parse("spiffe://ibitus.internal/role/operator/alice").unwrap(),
         ));
 
-        // Duplicate alice + forged bob -> only 1 verified distinct approver -> Cedar denies!
-        bundle.break_glass_approvals = vec![a_alice.clone(), a_alice.clone(), a_forged, a_xdomain];
+        // Alias-key Sybil (same pubkey under two key_ids + two SPIFFE IDs) counts as 1 -> denied!
+        bundle.break_glass_approvals = vec![
+            a_alice.clone(),
+            a_alice_alias,
+            a_forged,
+            a_xdomain,
+            a_non_operator,
+            a_signer_key_reused,
+            a_stale,
+        ];
         assert_eq!(
-            authorize_break_glass_if_present(&state, &ext, &bundle, now)
+            authorize_break_glass_if_present(&state, &ext, &bundle, now, true)
                 .unwrap_err()
                 .code(),
             tonic::Code::PermissionDenied
+        );
+
+        // Over MAX_BREAK_GLASS_APPROVALS rejected before Ed25519 verification.
+        let mut too_many = bundle.clone();
+        too_many.break_glass_approvals = vec![a_alice.clone(); MAX_BREAK_GLASS_APPROVALS + 1];
+        assert_eq!(
+            authorize_break_glass_if_present(&state, &ext, &too_many, now, true)
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
         );
 
         // Two distinct verified approvers within TTL -> Cedar allows!
         bundle.break_glass_approvals = vec![a_alice.clone(), a_bob.clone()];
-        authorize_break_glass_if_present(&state, &ext, &bundle, now).unwrap();
+        let verified = authorize_break_glass_if_present(&state, &ext, &bundle, now, false).unwrap();
+        assert_eq!(verified.len(), 2);
 
-        // Exact 900_000 ms (900.000s) is accepted.
-        let mut exact_900s =
-            sign_bundle("op-alice", &kp1, 6, "", now - 5_000, now - 5_000 + 900_000);
-        let mk_for = |rev: u64, spiffe_td: &str, path: &str, key_id: &str, kp: &Ed25519KeyPair| {
-            let full = format!("spiffe://{spiffe_td}{path}");
-            let msg = canonical_break_glass_signing_message(
-                rev,
-                "",
-                &full,
-                key_id,
-                "INC-101",
-                now - 1_000,
-            )
-            .unwrap();
-            BreakGlassApproval {
-                approver: Some(ProtoSpiffeId {
-                    trust_domain: spiffe_td.to_owned(),
-                    path: path.to_owned(),
-                }),
-                key_id: key_id.to_owned(),
-                ticket_id: "INC-101".to_owned(),
-                approved_unix_ms: now - 1_000,
-                signature: kp.sign(&msg).as_ref().to_vec(),
-            }
-        };
-        exact_900s.break_glass_approvals = vec![
-            mk_for(
-                6,
-                "ibitus.internal",
-                "/role/operator/alice",
-                "op-alice",
-                &kp1,
-            ),
-            mk_for(6, "ibitus.internal", "/role/operator/bob", "op-bob", &kp2),
-        ];
-        authorize_break_glass_if_present(&state, &ext, &exact_900s, now).unwrap();
-
-        // Regression test: 900_500 ms (> 900s) MUST round up to 901s and be rejected by Cedar!
-        let mut over_900s_subsec =
-            sign_bundle("op-alice", &kp1, 7, "", now - 5_000, now - 5_000 + 900_500);
-        over_900s_subsec.break_glass_approvals = vec![
-            mk_for(
-                7,
-                "ibitus.internal",
-                "/role/operator/alice",
-                "op-alice",
-                &kp1,
-            ),
-            mk_for(7, "ibitus.internal", "/role/operator/bob", "op-bob", &kp2),
-        ];
+        // Persisting replay store blocks replaying INC-100 on any subsequent check.
+        record_break_glass_replay(
+            &state.state_dir,
+            &verified,
+            bundle.revision,
+            bundle.expires_unix_ms,
+            now,
+        )
+        .unwrap();
+        let replay_mode = fs::metadata(break_glass_replay_path(&state.state_dir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(replay_mode, 0o600);
         assert_eq!(
-            authorize_break_glass_if_present(&state, &ext, &over_900s_subsec, now)
-                .unwrap_err()
-                .code(),
-            tonic::Code::PermissionDenied
-        );
-
-        // Expired or inverted break-glass timestamps fail closed.
-        let mut expired_bg = sign_bundle("op-alice", &kp1, 8, "", now - 10_000, now - 1_000);
-        expired_bg.break_glass_approvals = vec![a_alice.clone(), a_bob.clone()];
-        assert_eq!(
-            authorize_break_glass_if_present(&state, &ext, &expired_bg, now)
+            authorize_break_glass_if_present(&state, &ext, &bundle, now, false)
                 .unwrap_err()
                 .code(),
             tonic::Code::FailedPrecondition
         );
 
-        let mut inverted_bg = sign_bundle("op-alice", &kp1, 9, "", now + 20_000, now + 10_000);
+        // Exact 900_000 ms (900.000s) is accepted.
+        let mut exact_900s = sign_bundle(
+            "pol-root",
+            &kp_pol,
+            "node-1",
+            6,
+            "",
+            (now - 5_000, now - 5_000 + 900_000),
+            true,
+        );
+        exact_900s.break_glass_approvals = vec![
+            mk_approval(
+                &exact_900s,
+                ("ibitus.internal", "node-1"),
+                "/role/operator/alice",
+                "op-alice",
+                "INC-101",
+                now - 1_000,
+                &kp1,
+            ),
+            mk_approval(
+                &exact_900s,
+                ("ibitus.internal", "node-1"),
+                "/role/operator/bob",
+                "op-bob",
+                "INC-101",
+                now - 1_000,
+                &kp2,
+            ),
+        ];
+        authorize_break_glass_if_present(&state, &ext, &exact_900s, now, true).unwrap();
+
+        // Regression test: 900_500 ms (> 900s) MUST round up to 901s and be rejected by Cedar!
+        let mut over_900s_subsec = sign_bundle(
+            "pol-root",
+            &kp_pol,
+            "node-1",
+            7,
+            "",
+            (now - 5_000, now - 5_000 + 900_500),
+            true,
+        );
+        over_900s_subsec.break_glass_approvals = vec![
+            mk_approval(
+                &over_900s_subsec,
+                ("ibitus.internal", "node-1"),
+                "/role/operator/alice",
+                "op-alice",
+                "INC-102",
+                now - 1_000,
+                &kp1,
+            ),
+            mk_approval(
+                &over_900s_subsec,
+                ("ibitus.internal", "node-1"),
+                "/role/operator/bob",
+                "op-bob",
+                "INC-102",
+                now - 1_000,
+                &kp2,
+            ),
+        ];
+        assert_eq!(
+            authorize_break_glass_if_present(&state, &ext, &over_900s_subsec, now, true)
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // Future issued_unix_ms beyond clock skew cannot bypass the 900s TTL check.
+        let mut future_bg = sign_bundle(
+            "pol-root",
+            &kp_pol,
+            "node-1",
+            8,
+            "",
+            (now + 60_000, now + 600_000),
+            true,
+        );
+        future_bg.break_glass_approvals = vec![a_alice.clone(), a_bob.clone()];
+        assert_eq!(
+            authorize_break_glass_if_present(&state, &ext, &future_bg, now, true)
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // Expired or inverted break-glass timestamps fail closed.
+        let mut expired_bg = sign_bundle(
+            "pol-root",
+            &kp_pol,
+            "node-1",
+            9,
+            "",
+            (now - 10_000, now - 1_000),
+            true,
+        );
+        expired_bg.break_glass_approvals = vec![a_alice.clone(), a_bob.clone()];
+        assert_eq!(
+            authorize_break_glass_if_present(&state, &ext, &expired_bg, now, true)
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        let mut inverted_bg = sign_bundle(
+            "pol-root",
+            &kp_pol,
+            "node-1",
+            10,
+            "",
+            (now + 20_000, now + 10_000),
+            true,
+        );
         inverted_bg.break_glass_approvals = vec![a_alice, a_bob];
         assert_eq!(
-            authorize_break_glass_if_present(&state, &ext, &inverted_bg, now)
+            authorize_break_glass_if_present(&state, &ext, &inverted_bg, now, true)
                 .unwrap_err()
                 .code(),
             tonic::Code::InvalidArgument
@@ -2849,10 +3875,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            authorize_break_glass_if_present(&no_anchor_state, &ext, &exact_900s, now)
+            authorize_break_glass_if_present(&no_anchor_state, &ext, &exact_900s, now, true)
                 .unwrap_err()
                 .code(),
             tonic::Code::FailedPrecondition
+        );
+
+        // Keyring loader rejects wrapper containing only signers when loading break-glass keyring.
+        let only_signers_path = dir.path().join("only-signers.json");
+        fs::write(
+            &only_signers_path,
+            serde_json::json!({
+                "signers": { "pol-root": STANDARD.encode(kp_pol.public_key().as_ref()) }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(PolicyTrustAnchors::load_break_glass_from_path(&only_signers_path).is_err());
+
+        let bg_only_path = dir.path().join("bg-approvers.json");
+        fs::write(
+            &bg_only_path,
+            serde_json::json!({
+                "break_glass_approvers": { "op-alice": STANDARD.encode(kp1.public_key().as_ref()) }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            PolicyTrustAnchors::load_break_glass_from_path(&bg_only_path)
+                .unwrap()
+                .len(),
+            1
         );
     }
 
@@ -3068,147 +4122,326 @@ mod tests {
 
         // Policy bundle validation edge cases.
         let (kp, anchors) = test_signer("pol-k1");
-        let now = 1_750_000_000_000u64;
-        let mut bundle = sign_bundle("pol-k1", &kp, 1, "", now - 1000, now + 60_000);
+        let now = now_unix_ms();
+        let mut bundle = sign_bundle(
+            "pol-k1",
+            &kp,
+            "node-rec",
+            1,
+            "",
+            (now - 1000, now + 60_000),
+            false,
+        );
         bundle.signature_algorithm = "rsa".to_owned();
         assert_eq!(
-            validate_and_compile_policy_bundle(&bundle, &anchors, "ibitus.internal", 0, now)
-                .unwrap_err()
-                .code(),
+            validate_and_compile_policy_bundle(
+                &bundle,
+                &anchors,
+                "ibitus.internal",
+                "node-rec",
+                0,
+                now
+            )
+            .unwrap_err()
+            .code(),
             tonic::Code::InvalidArgument
         );
 
         bundle.signature_algorithm = "ed25519".to_owned();
         bundle.signer_key_id = "missing".to_owned();
         assert_eq!(
-            validate_and_compile_policy_bundle(&bundle, &anchors, "ibitus.internal", 0, now)
-                .unwrap_err()
-                .code(),
+            validate_and_compile_policy_bundle(
+                &bundle,
+                &anchors,
+                "ibitus.internal",
+                "node-rec",
+                0,
+                now
+            )
+            .unwrap_err()
+            .code(),
             tonic::Code::PermissionDenied
         );
 
         bundle.signer_key_id = "pol-k1".to_owned();
         bundle.signature = vec![1, 2, 3];
         assert_eq!(
-            validate_and_compile_policy_bundle(&bundle, &anchors, "ibitus.internal", 0, now)
-                .unwrap_err()
-                .code(),
+            validate_and_compile_policy_bundle(
+                &bundle,
+                &anchors,
+                "ibitus.internal",
+                "node-rec",
+                0,
+                now
+            )
+            .unwrap_err()
+            .code(),
             tonic::Code::PermissionDenied
         );
 
-        let mut zero_exp = sign_bundle("pol-k1", &kp, 1, "", now - 1000, 0);
+        let mut zero_exp = sign_bundle("pol-k1", &kp, "node-rec", 1, "", (now - 1000, 0), false);
         assert_eq!(
-            validate_and_compile_policy_bundle(&zero_exp, &anchors, "ibitus.internal", 0, now)
-                .unwrap_err()
-                .code(),
+            validate_and_compile_policy_bundle(
+                &zero_exp,
+                &anchors,
+                "ibitus.internal",
+                "node-rec",
+                0,
+                now
+            )
+            .unwrap_err()
+            .code(),
             tonic::Code::InvalidArgument
         );
         zero_exp.issued_unix_ms = now + 20_000;
         zero_exp.expires_unix_ms = now + 10_000;
         assert_eq!(
-            validate_and_compile_policy_bundle(&zero_exp, &anchors, "ibitus.internal", 0, now)
-                .unwrap_err()
-                .code(),
+            validate_and_compile_policy_bundle(
+                &zero_exp,
+                &anchors,
+                "ibitus.internal",
+                "node-rec",
+                0,
+                now
+            )
+            .unwrap_err()
+            .code(),
             tonic::Code::InvalidArgument
         );
 
         let bad_cedar = sign_bundle(
             "pol-k1",
             &kp,
+            "node-rec",
             2,
             "not valid cedar {",
-            now - 1000,
-            now + 60_000,
+            (now - 1000, now + 60_000),
+            false,
         );
         assert_eq!(
-            validate_and_compile_policy_bundle(&bad_cedar, &anchors, "ibitus.internal", 0, now)
-                .unwrap_err()
-                .code(),
+            validate_and_compile_policy_bundle(
+                &bad_cedar,
+                &anchors,
+                "ibitus.internal",
+                "node-rec",
+                0,
+                now
+            )
+            .unwrap_err()
+            .code(),
             tonic::Code::InvalidArgument
         );
 
-        // InstallPolicyBundleStep execute + compensate restoring previous policy file & revision,
-        // plus PolicyBundleRecoveryStep and PersistNodeConfigRecoveryStep with previous_json = Some.
+        // atomic_write_bytes_0600 rejects oversized payloads before touching disk.
         let dir = tempdir().unwrap();
+        let oversized_path = dir.path().join("too-big.json");
+        let oversized = vec![b'x'; MAX_PERSISTED_CONFIG_BYTES + 1];
+        assert!(atomic_write_bytes_0600(&oversized_path, &oversized).is_err());
+        assert!(!oversized_path.exists());
+
+        // InstallPolicyBundleStep prepare captures pre-mutation state BEFORE execute/StepStarted,
+        // and compensate restores previous policy file, revision floor, and expiry.
         let state_dir = dir.path().join("state");
+        let sysroot = dir.path().join("sysroot");
         let store = Arc::new(InMemorySagaStore::new());
         let state = Arc::new(
             NodeState::new_synthetic("node-rec", "ibitus.internal", SagaRunner::new(store))
                 .unwrap()
                 .with_state_dir(&state_dir)
+                .with_sysroot(&sysroot)
                 .with_policy_trust_anchors(anchors),
         );
 
         let b1 = sign_bundle(
             "pol-k1",
             &kp,
+            "node-rec",
             1,
-            "permit(principal, action == Ibitus::Action::\"NodeRead\", resource is Ibitus::Node);",
-            now - 1000,
-            now + 60_000,
+            "permit(principal, action == Ibitus::Action::\"NodeRead\", resource is Ibitus::Node) when { principal.roles.contains(\"customread\") };",
+            (now - 1000, now + 60_000),
+            false,
         );
         let c1 = validate_and_compile_policy_bundle(
             &b1,
             &state.policy_trust_anchors,
             "ibitus.internal",
+            "node-rec",
             0,
             now,
         )
         .unwrap();
-        let step1 = InstallPolicyBundleStep {
-            state: Arc::clone(&state),
-            bundle: b1.clone(),
-            compiled: c1,
-        };
+        let step1 =
+            InstallPolicyBundleStep::prepare(Arc::clone(&state), b1.clone(), c1, Vec::new())
+                .unwrap();
         let mut ctx1 = ApplySagaCtx::default();
+        assert_eq!(step1.context_json(&ctx1).unwrap()["previous_revision"], 0);
         step1.execute(&mut ctx1).unwrap();
         assert_eq!(state.active_policy_revision.load(Ordering::SeqCst), 1);
 
+        // Runtime expiry reverts evaluator to baseline while preserving revision floor 1!
+        let custom_principal =
+            SpiffeId::parse("spiffe://ibitus.internal/role/customread/alice").unwrap();
+        let target = TargetResource::node("node-rec", "ibitus.internal");
+        assert!(
+            state
+                .active_evaluator_at(now)
+                .authorize_spiffe_principal(
+                    &custom_principal,
+                    Action::NodeRead,
+                    &target,
+                    RequestContext::none(),
+                )
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            !state
+                .active_evaluator_at(b1.expires_unix_ms + 1)
+                .authorize_spiffe_principal(
+                    &custom_principal,
+                    Action::NodeRead,
+                    &target,
+                    RequestContext::none(),
+                )
+                .unwrap()
+                .allowed
+        );
+        assert_eq!(state.active_policy_revision.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.active_policy_expires_unix_ms.load(Ordering::SeqCst),
+            0
+        );
+
         let prev_bundle_json = fs::read_to_string(policy_bundle_path(&state_dir)).unwrap();
-        let b2 = sign_bundle("pol-k1", &kp, 2, "", now - 1000, now + 60_000);
+        let b2 = sign_bundle(
+            "pol-k1",
+            &kp,
+            "node-rec",
+            2,
+            "",
+            (now - 1000, now + 60_000),
+            false,
+        );
         let c2 = validate_and_compile_policy_bundle(
             &b2,
             &state.policy_trust_anchors,
             "ibitus.internal",
+            "node-rec",
             1,
             now,
         )
         .unwrap();
-        let step2 = InstallPolicyBundleStep {
-            state: Arc::clone(&state),
-            bundle: b2,
-            compiled: c2,
-        };
+        let step2 =
+            InstallPolicyBundleStep::prepare(Arc::clone(&state), b2, c2, Vec::new()).unwrap();
         let mut ctx2 = ApplySagaCtx::default();
+        // Pre-mutation context_json MUST already contain previous_revision == 1 and previous_json BEFORE execute().
+        let pre_ctx_json = step2.context_json(&ctx2).unwrap();
+        assert_eq!(pre_ctx_json["previous_revision"], 1);
+        assert_eq!(pre_ctx_json["previous_revision_floor"], 1);
+        assert!(pre_ctx_json["previous_json"].as_str().is_some());
+
         step2.execute(&mut ctx2).unwrap();
         assert_eq!(state.active_policy_revision.load(Ordering::SeqCst), 2);
-        let ctx_json = step2.context_json(&ctx2).unwrap();
-        assert_eq!(ctx_json["previous_revision"], 1);
         step2.compensate(&mut ctx2).unwrap();
         assert_eq!(state.active_policy_revision.load(Ordering::SeqCst), 1);
 
-        // Crash recovery restores previous_json when present.
+        // Pre-mutation context_json for ApplySysctlsStep and PersistNodeConfigStep populated before execute().
+        let sysctl_step = ApplySysctlsStep {
+            sysroot: sysroot.clone(),
+            entries: vec![(
+                "net.ipv4.ip_forward".to_owned(),
+                "0".to_owned(),
+                "1".to_owned(),
+            )],
+        };
+        assert_eq!(
+            sysctl_step.context_json(&ApplySagaCtx::default()).unwrap()["applied"][0]["key"],
+            "net.ipv4.ip_forward"
+        );
+        let cfg_path = node_config_path(&state_dir);
+        fs::write(&cfg_path, "{\"schema_version\":1}\n").unwrap();
+        let persist_step =
+            PersistNodeConfigStep::prepare(state_dir.clone(), PersistedNodeConfig::default())
+                .unwrap();
+        assert_eq!(
+            persist_step.context_json(&ApplySagaCtx::default()).unwrap()["previous_json"],
+            "{\"schema_version\":1}\n"
+        );
+
+        // Startup reload failure (corrupt policy-bundle.json) preserves persisted revision floor!
         fs::write(policy_bundle_path(&state_dir), "{\"corrupt\":true}\n").unwrap();
+        let restarted = NodeState::new_synthetic(
+            "node-rec",
+            "ibitus.internal",
+            SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+        )
+        .unwrap()
+        .with_state_dir(&state_dir)
+        .with_policy_trust_anchors(state.policy_trust_anchors.clone());
+        assert!(restarted.reload_persisted_policy_bundle().is_err());
+        assert_eq!(restarted.active_policy_revision.load(Ordering::SeqCst), 1);
+
+        // Recovery rejects mismatched WAL bundle_path and tampered previous_json.
         let rec_pol = PolicyBundleRecoveryStep { state: &state };
         rec_pol.execute(&mut ()).unwrap();
         rec_pol.compensate(&mut ()).unwrap();
+        assert!(
+            rec_pol
+                .compensate_recovered(
+                    &mut (),
+                    Some(&serde_json::json!({
+                        "bundle_path": dir.path().join("evil.json").display().to_string(),
+                        "previous_revision": 1,
+                        "previous_json": prev_bundle_json,
+                    })),
+                )
+                .is_err()
+        );
+        let mut tampered_prev: serde_json::Value = serde_json::from_str(&prev_bundle_json).unwrap();
+        tampered_prev["policy_cedar"] = serde_json::json!("// tampered");
+        assert!(
+            rec_pol
+                .compensate_recovered(
+                    &mut (),
+                    Some(&serde_json::json!({
+                        "bundle_path": policy_bundle_path(&state_dir).display().to_string(),
+                        "previous_revision": 1,
+                        "previous_json": tampered_prev.to_string(),
+                    })),
+                )
+                .is_err()
+        );
+        // Valid signed previous_json restores cleanly.
         rec_pol
             .compensate_recovered(
                 &mut (),
                 Some(&serde_json::json!({
                     "bundle_path": policy_bundle_path(&state_dir).display().to_string(),
                     "previous_revision": 1,
+                    "previous_revision_floor": 1,
                     "previous_json": prev_bundle_json,
                 })),
             )
             .unwrap();
         assert_eq!(state.active_policy_revision.load(Ordering::SeqCst), 1);
 
+        // PersistNodeConfigRecoveryStep rejects mismatched WAL config_path and restores valid path.
         let rec_cfg = PersistNodeConfigRecoveryStep {
             state_dir: &state_dir,
         };
         rec_cfg.execute(&mut ()).unwrap();
         rec_cfg.compensate(&mut ()).unwrap();
+        assert!(
+            rec_cfg
+                .compensate_recovered(
+                    &mut (),
+                    Some(&serde_json::json!({
+                        "config_path": dir.path().join("evil-cfg.json").display().to_string(),
+                        "previous_json": "{\"schema_version\":1}\n",
+                    })),
+                )
+                .is_err()
+        );
         rec_cfg
             .compensate_recovered(
                 &mut (),
@@ -3223,9 +4456,21 @@ mod tests {
             "{\"schema_version\":1}\n"
         );
 
-        let rec_sysctl = SysctlRecoveryStep;
+        // SysctlRecoveryStep rejects mismatched WAL sysroot.
+        let rec_sysctl = SysctlRecoveryStep { sysroot: &sysroot };
         rec_sysctl.execute(&mut ()).unwrap();
         rec_sysctl.compensate(&mut ()).unwrap();
+        assert!(
+            rec_sysctl
+                .compensate_recovered(
+                    &mut (),
+                    Some(&serde_json::json!({
+                        "sysroot": dir.path().join("other-sysroot").display().to_string(),
+                        "applied": [{ "key": "net.ipv4.ip_forward", "previous": "0" }],
+                    })),
+                )
+                .is_err()
+        );
         let rec_backend = BackendStepRecovery {
             step_name: "reconcile_volumes",
         };

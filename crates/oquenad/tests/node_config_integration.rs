@@ -17,8 +17,9 @@ use base64::engine::general_purpose::STANDARD;
 use hyper_util::rt::TokioIo;
 use ibitus_cotis_rt::{PeerAuthPolicy, now_unix_ms, serve_router_with_shutdown};
 use oquenad::{
-    BackendEndpoints, NodeState, PolicyTrustAnchors, TelemetryMode, build_mtls_server_config,
-    canonical_break_glass_signing_message, canonical_policy_bundle_signing_message, serve_tcp,
+    BackendEndpoints, BreakGlassSigningInput, NodeState, PolicyTrustAnchors, TelemetryMode,
+    build_mtls_server_config, canonical_break_glass_signing_message,
+    canonical_policy_bundle_signing_message, serve_tcp,
 };
 use pisasud::state::PisasuState;
 use quatiara::v0::cotis_service_client::CotisServiceClient;
@@ -433,27 +434,66 @@ fn gen_ed25519_keypair() -> Result<(Ed25519KeyPair, [u8; 32]), Box<dyn std::erro
 fn sign_policy(
     key_id: &str,
     kp: &Ed25519KeyPair,
+    node_id: &str,
     revision: u64,
     policy_cedar: &str,
-    issued_unix_ms: u64,
-    expires_unix_ms: u64,
-) -> SignedPolicyBundle {
+    times: (u64, u64),
+    requires_break_glass: bool,
+) -> Result<SignedPolicyBundle, String> {
     let msg = canonical_policy_bundle_signing_message(
+        "ibitus.internal",
+        node_id,
         revision,
         policy_cedar,
-        issued_unix_ms,
-        expires_unix_ms,
-    );
-    SignedPolicyBundle {
+        times.0,
+        times.1,
+        requires_break_glass,
+    )?;
+    Ok(SignedPolicyBundle {
         revision,
         policy_cedar: policy_cedar.to_owned(),
         signer_key_id: key_id.to_owned(),
         signature_algorithm: "ed25519".to_owned(),
         signature: kp.sign(&msg).as_ref().to_vec(),
-        issued_unix_ms,
-        expires_unix_ms,
+        issued_unix_ms: times.0,
+        expires_unix_ms: times.1,
         break_glass_approvals: Vec::new(),
-    }
+    })
+}
+
+fn sign_bg_approval(
+    bundle: &SignedPolicyBundle,
+    node_id: &str,
+    path: &str,
+    key_id: &str,
+    ticket_id: &str,
+    approved_unix_ms: u64,
+    kp: &Ed25519KeyPair,
+) -> Result<BreakGlassApproval, String> {
+    let trust_domain = "ibitus.internal";
+    let full = format!("spiffe://{trust_domain}{path}");
+    let msg = canonical_break_glass_signing_message(&BreakGlassSigningInput {
+        trust_domain,
+        node_id,
+        revision: bundle.revision,
+        policy_cedar: &bundle.policy_cedar,
+        issued_unix_ms: bundle.issued_unix_ms,
+        expires_unix_ms: bundle.expires_unix_ms,
+        approver_spiffe: &full,
+        key_id,
+        ticket_id,
+        approved_unix_ms,
+    })?;
+    Ok(BreakGlassApproval {
+        approver: Some(ProtoSpiffeId {
+            trust_domain: trust_domain.to_owned(),
+            path: path.to_owned(),
+        }),
+        key_id: key_id.to_owned(),
+        ticket_id: ticket_id.to_owned(),
+        approved_unix_ms,
+        signature: kp.sign(&msg).as_ref().to_vec(),
+    })
 }
 
 #[tokio::test]
@@ -525,11 +565,13 @@ async fn diff_apply_dry_run_convergence_rollback_and_policy_hotswap_work_end_to_
     let (kp_pol, pub_pol) = gen_ed25519_keypair().unwrap();
     let (kp_bg1, pub_bg1) = gen_ed25519_keypair().unwrap();
     let (kp_bg2, pub_bg2) = gen_ed25519_keypair().unwrap();
-    let anchors = PolicyTrustAnchors::from_signers(BTreeMap::from([
-        ("pol-root".to_owned(), pub_pol),
-        ("op-alice".to_owned(), pub_bg1),
-        ("op-bob".to_owned(), pub_bg2),
-    ]));
+    let anchors = PolicyTrustAnchors::from_keyrings(
+        BTreeMap::from([("pol-root".to_owned(), pub_pol)]),
+        BTreeMap::from([
+            ("op-alice".to_owned(), pub_bg1),
+            ("op-bob".to_owned(), pub_bg2),
+        ]),
+    );
 
     let wal_path = state_dir.join("tecus/oquenad.jsonl");
     let audit_log = dir.path().join("audit.jsonl");
@@ -608,11 +650,13 @@ permit (
     let bundle_rev1 = sign_policy(
         "pol-root",
         &kp_pol,
+        "node-01",
         1,
         extra_cedar,
-        now - 1_000,
-        now + 600_000,
-    );
+        (now - 1_000, now + 600_000),
+        false,
+    )
+    .unwrap();
 
     let desired = NodeConfig {
         schema_version: 1,
@@ -775,39 +819,51 @@ permit (
     assert!(applied_rm.applied);
     assert!(mock_pisan.wg_peers.lock().unwrap().is_empty());
 
-    // 6. InstallPolicyBundle with verified 2-of-N BreakGlassOverride succeeds, while forged/1-of-2 fails.
+    // 6. InstallPolicyBundle with verified 2-of-N BreakGlassOverride succeeds, while forged/1-of-2
+    //    and stripped break_glass_approvals fail, and allow-path audit + replay store are recorded.
     let mut bg_bundle = sign_policy(
         "pol-root",
         &kp_pol,
+        "node-01",
         2,
         extra_cedar,
-        now - 5_000,
-        now + 300_000,
+        (now - 5_000, now + 300_000),
+        true,
+    )
+    .unwrap();
+    let a1 = sign_bg_approval(
+        &bg_bundle,
+        "node-01",
+        "/role/operator/alice",
+        "op-alice",
+        "INC-777",
+        now - 1_000,
+        &kp_bg1,
+    )
+    .unwrap();
+    let a2 = sign_bg_approval(
+        &bg_bundle,
+        "node-01",
+        "/role/operator/bob",
+        "op-bob",
+        "INC-777",
+        now - 1_000,
+        &kp_bg2,
+    )
+    .unwrap();
+
+    // Stripping break_glass_approvals fails Ed25519 signature verification.
+    assert_eq!(
+        op_node
+            .install_policy_bundle(InstallPolicyBundleRequest {
+                bundle: Some(bg_bundle.clone()),
+                dry_run: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
     );
-    let mk_bg = |path: &str, key_id: &str, kp: &Ed25519KeyPair| {
-        let full = format!("spiffe://ibitus.internal{path}");
-        let msg = canonical_break_glass_signing_message(
-            bg_bundle.revision,
-            &bg_bundle.policy_cedar,
-            &full,
-            key_id,
-            "INC-777",
-            now - 1_000,
-        )
-        .unwrap();
-        BreakGlassApproval {
-            approver: Some(ProtoSpiffeId {
-                trust_domain: "ibitus.internal".to_owned(),
-                path: path.to_owned(),
-            }),
-            key_id: key_id.to_owned(),
-            ticket_id: "INC-777".to_owned(),
-            approved_unix_ms: now - 1_000,
-            signature: kp.sign(&msg).as_ref().to_vec(),
-        }
-    };
-    let a1 = mk_bg("/role/operator/alice", "op-alice", &kp_bg1);
-    let a2 = mk_bg("/role/operator/bob", "op-bob", &kp_bg2);
 
     bg_bundle.break_glass_approvals = vec![a1.clone()];
     assert_eq!(
@@ -834,58 +890,94 @@ permit (
     assert!(bg_resp.installed);
     assert_eq!(bg_resp.active_revision, 2);
 
+    // Allow-path audit entry recorded for BreakGlassOverride.
+    let audit_contents = fs::read_to_string(&audit_log).unwrap();
+    assert!(
+        audit_contents.contains("\"action\":\"BreakGlassOverride\"")
+            && audit_contents.contains("\"allowed\":true")
+            && audit_contents.contains("INC-777"),
+        "expected BreakGlassOverride allow audit record, got: {audit_contents}"
+    );
+
+    // Replaying consumed ticket INC-777 on a higher revision fails closed.
+    let mut bg_replay = sign_policy(
+        "pol-root",
+        &kp_pol,
+        "node-01",
+        3,
+        extra_cedar,
+        (now - 5_000, now + 300_000),
+        true,
+    )
+    .unwrap();
+    bg_replay.break_glass_approvals = vec![
+        sign_bg_approval(
+            &bg_replay,
+            "node-01",
+            "/role/operator/alice",
+            "op-alice",
+            "INC-777",
+            now - 1_000,
+            &kp_bg1,
+        )
+        .unwrap(),
+        sign_bg_approval(
+            &bg_replay,
+            "node-01",
+            "/role/operator/bob",
+            "op-bob",
+            "INC-777",
+            now - 1_000,
+            &kp_bg2,
+        )
+        .unwrap(),
+    ];
+    assert_eq!(
+        op_node
+            .install_policy_bundle(InstallPolicyBundleRequest {
+                bundle: Some(bg_replay),
+                dry_run: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(gw_state.active_policy_revision.load(Ordering::SeqCst), 2);
+
     // 6b. Break-glass bundle with 900_500 ms duration (> 900s) rounds up to 901s and is denied by Cedar.
     let mut bg_over_ttl = sign_policy(
         "pol-root",
         &kp_pol,
+        "node-01",
         3,
         extra_cedar,
-        now - 5_000,
-        now - 5_000 + 900_500,
-    );
-    let a1_over = {
-        let msg = canonical_break_glass_signing_message(
-            bg_over_ttl.revision,
-            &bg_over_ttl.policy_cedar,
-            "spiffe://ibitus.internal/role/operator/alice",
+        (now - 5_000, now - 5_000 + 900_500),
+        true,
+    )
+    .unwrap();
+    bg_over_ttl.break_glass_approvals = vec![
+        sign_bg_approval(
+            &bg_over_ttl,
+            "node-01",
+            "/role/operator/alice",
             "op-alice",
             "INC-778",
             now - 1_000,
+            &kp_bg1,
         )
-        .unwrap();
-        BreakGlassApproval {
-            approver: Some(ProtoSpiffeId {
-                trust_domain: "ibitus.internal".to_owned(),
-                path: "/role/operator/alice".to_owned(),
-            }),
-            key_id: "op-alice".to_owned(),
-            ticket_id: "INC-778".to_owned(),
-            approved_unix_ms: now - 1_000,
-            signature: kp_bg1.sign(&msg).as_ref().to_vec(),
-        }
-    };
-    let a2_over = {
-        let msg = canonical_break_glass_signing_message(
-            bg_over_ttl.revision,
-            &bg_over_ttl.policy_cedar,
-            "spiffe://ibitus.internal/role/operator/bob",
+        .unwrap(),
+        sign_bg_approval(
+            &bg_over_ttl,
+            "node-01",
+            "/role/operator/bob",
             "op-bob",
             "INC-778",
             now - 1_000,
+            &kp_bg2,
         )
-        .unwrap();
-        BreakGlassApproval {
-            approver: Some(ProtoSpiffeId {
-                trust_domain: "ibitus.internal".to_owned(),
-                path: "/role/operator/bob".to_owned(),
-            }),
-            key_id: "op-bob".to_owned(),
-            ticket_id: "INC-778".to_owned(),
-            approved_unix_ms: now - 1_000,
-            signature: kp_bg2.sign(&msg).as_ref().to_vec(),
-        }
-    };
-    bg_over_ttl.break_glass_approvals = vec![a1_over, a2_over];
+        .unwrap(),
+    ];
     assert_eq!(
         op_node
             .install_policy_bundle(InstallPolicyBundleRequest {
@@ -1300,4 +1392,492 @@ async fn open_debug_session_enforces_cedar_ulid_ttl_and_bidirectional_proxy() {
 
     h_gw2.shutdown().await.unwrap();
     h_stall_oca.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn conditional_nodeconfig_rbac_blocks_unauthorized_diff_and_apply_subdomains() {
+    let dir = tempdir().unwrap();
+    let sysroot = dir.path().join("sysroot");
+    fs::create_dir_all(sysroot.join("proc/sys/net/ipv4")).unwrap();
+    fs::write(sysroot.join("proc/sys/net/ipv4/ip_forward"), "0\n").unwrap();
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(state_dir.join("oquenad")).unwrap();
+
+    // Pre-persist a WireGuard peer so empty-WG requests still probe persisted WG state.
+    fs::write(
+        state_dir.join("oquenad/node-config.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "node_id": "node-rbac",
+            "trust_domain": "ibitus.internal",
+            "wireguard_peers": [{
+                "interface_name": "wg0",
+                "peer_public_key_b64": STANDARD.encode([0x55u8; 32]),
+                "endpoint": "198.51.100.1:51820",
+                "allowed_ips": ["10.99.0.0/16"],
+                "persistent_keepalive_secs": 25
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let pki = TestPki::new().unwrap();
+    let (srv_cert, srv_key) = pki
+        .issue_server("spiffe://ibitus.internal/system/oquenad")
+        .unwrap();
+    let (dbg_cert, dbg_key) = pki
+        .issue_client("spiffe://ibitus.internal/role/debugger/oncall")
+        .unwrap();
+    let (upd_cert, upd_key) = pki
+        .issue_client("spiffe://ibitus.internal/role/updater/ci")
+        .unwrap();
+    let (cfg_cert, cfg_key) = pki
+        .issue_client("spiffe://ibitus.internal/role/cfgonly/bot")
+        .unwrap();
+
+    let (kp_pol, pub_pol) = gen_ed25519_keypair().unwrap();
+    let anchors =
+        PolicyTrustAnchors::from_signers(BTreeMap::from([("pol-k1".to_owned(), pub_pol)]));
+
+    let (tls_cfg, _) = build_mtls_server_config(&pki.ca_pem, &srv_cert, &srv_key).unwrap();
+    let gw_state = Arc::new(
+        NodeState::with_backends(
+            "node-rbac",
+            "ibitus.internal",
+            SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+            TelemetryMode::Synthetic,
+            BackendEndpoints::empty(),
+        )
+        .unwrap()
+        .with_sysroot(&sysroot)
+        .with_state_dir(&state_dir)
+        .with_policy_trust_anchors(anchors),
+    );
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h_gw = serve_tcp(tcp, tls_cfg, gw_state.clone()).unwrap();
+    let addr = h_gw.local_addr().unwrap().to_string();
+
+    let mut dbg_node = NodeServiceClient::new(
+        connect_mtls(addr.clone(), &pki.ca_pem, &dbg_cert, &dbg_key)
+            .await
+            .unwrap(),
+    );
+    let mut upd_node = NodeServiceClient::new(
+        connect_mtls(addr.clone(), &pki.ca_pem, &upd_cert, &upd_key)
+            .await
+            .unwrap(),
+    );
+    let mut cfg_node = NodeServiceClient::new(
+        connect_mtls(addr, &pki.ca_pem, &cfg_cert, &cfg_key)
+            .await
+            .unwrap(),
+    );
+
+    let base_desired = NodeConfig {
+        schema_version: 1,
+        node_id: "node-rbac".to_owned(),
+        trust_domain: "ibitus.internal".to_owned(),
+        sysctls: vec![SysctlEntry {
+            key: "net.ipv4.ip_forward".to_owned(),
+            value: "1".to_owned(),
+        }],
+        interfaces: vec![],
+        wireguard_peers: vec![],
+        volumes: vec![],
+        policy_bundle: None,
+    };
+
+    // Debugger/updater cannot diff interfaces, WG peers, volumes, OR persisted WG peers.
+    for client in [&mut dbg_node, &mut upd_node] {
+        let mut with_iface = base_desired.clone();
+        with_iface.interfaces.push(NodeConfigInterface {
+            name: "eth0".to_owned(),
+            mtu: 1500,
+            cidr_addrs: vec![],
+            vlan_id: 0,
+            dhcp_v4: false,
+            slaac_v6: false,
+            dns_servers: vec![],
+        });
+        assert_eq!(
+            client
+                .diff_node_config(DiffNodeConfigRequest {
+                    desired: Some(with_iface),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+
+        let mut with_vol = base_desired.clone();
+        with_vol.volumes.push(NodeConfigVolume {
+            volume_id: "vol-1".to_owned(),
+            size_bytes: 4096,
+        });
+        assert_eq!(
+            client
+                .diff_node_config(DiffNodeConfigRequest {
+                    desired: Some(with_vol),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+
+        // Even with empty wireguard_peers in request, persisted WG peers require PisanRead!
+        assert_eq!(
+            client
+                .diff_node_config(DiffNodeConfigRequest {
+                    desired: Some(base_desired.clone()),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+    }
+
+    // Without persisted WG peers, sysctl-only diff succeeds with NodeRead alone.
+    fs::remove_file(state_dir.join("oquenad/node-config.json")).unwrap();
+    let ok_diff = dbg_node
+        .diff_node_config(DiffNodeConfigRequest {
+            desired: Some(base_desired.clone()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!ok_diff.in_sync);
+
+    // Custom role granted ONLY NodeConfigApply (no PisanManage / StorageManage).
+    let now = now_unix_ms();
+    let cfgonly_bundle = sign_policy(
+        "pol-k1",
+        &kp_pol,
+        "node-rbac",
+        1,
+        r#"permit(principal, action == Ibitus::Action::"NodeConfigApply", resource is Ibitus::Node) when { principal.roles.contains("cfgonly") && principal.trust_domain == resource.trust_domain };"#,
+        (now - 1_000, now + 60_000),
+        false,
+    )
+    .unwrap();
+    let eval = oquenad::node_config::validate_and_compile_policy_bundle(
+        &cfgonly_bundle,
+        &gw_state.policy_trust_anchors,
+        "ibitus.internal",
+        "node-rbac",
+        0,
+        now,
+    )
+    .unwrap();
+    {
+        let mut guard = gw_state.evaluator.write().unwrap();
+        *guard = eval;
+    }
+
+    // Re-create persisted WG peer to verify removal requires PisanManage.
+    fs::write(
+        state_dir.join("oquenad/node-config.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "node_id": "node-rbac",
+            "trust_domain": "ibitus.internal",
+            "wireguard_peers": [{
+                "interface_name": "wg0",
+                "peer_public_key_b64": STANDARD.encode([0x55u8; 32]),
+                "endpoint": "198.51.100.1:51820",
+                "allowed_ips": ["10.99.0.0/16"],
+                "persistent_keepalive_secs": 25
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut with_iface = base_desired.clone();
+    with_iface.interfaces.push(NodeConfigInterface {
+        name: "eth0".to_owned(),
+        mtu: 1400,
+        cidr_addrs: vec![],
+        vlan_id: 0,
+        dhcp_v4: false,
+        slaac_v6: false,
+        dns_servers: vec![],
+    });
+    assert_eq!(
+        cfg_node
+            .apply_node_config(ApplyNodeConfigRequest {
+                desired: Some(with_iface),
+                dry_run: true,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    let mut with_vol = base_desired.clone();
+    with_vol.volumes.push(NodeConfigVolume {
+        volume_id: "vol-1".to_owned(),
+        size_bytes: 4096,
+    });
+    assert_eq!(
+        cfg_node
+            .apply_node_config(ApplyNodeConfigRequest {
+                desired: Some(with_vol),
+                dry_run: true,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    // Clearing persisted WG peer via empty wireguard_peers also requires PisanManage.
+    assert_eq!(
+        cfg_node
+            .apply_node_config(ApplyNodeConfigRequest {
+                desired: Some(base_desired),
+                dry_run: true,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    h_gw.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_bundle_runtime_expiry_and_concurrent_install_serialization() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let pki = TestPki::new().unwrap();
+    let (srv_cert, srv_key) = pki
+        .issue_server("spiffe://ibitus.internal/system/oquenad")
+        .unwrap();
+    let (op_cert, op_key) = pki
+        .issue_client("spiffe://ibitus.internal/role/operator/alice")
+        .unwrap();
+    let (custom_cert, custom_key) = pki
+        .issue_client("spiffe://ibitus.internal/role/shortlived/bob")
+        .unwrap();
+
+    let (kp_pol, pub_pol) = gen_ed25519_keypair().unwrap();
+    let anchors =
+        PolicyTrustAnchors::from_signers(BTreeMap::from([("pol-k1".to_owned(), pub_pol)]));
+
+    let (tls_cfg, _) = build_mtls_server_config(&pki.ca_pem, &srv_cert, &srv_key).unwrap();
+    let gw_state = Arc::new(
+        NodeState::with_backends(
+            "node-conc",
+            "ibitus.internal",
+            SagaRunner::new(Arc::new(
+                JsonlSagaStore::open(state_dir.join("tecus/oquenad.jsonl")).unwrap(),
+            )),
+            TelemetryMode::Synthetic,
+            BackendEndpoints::empty(),
+        )
+        .unwrap()
+        .with_state_dir(&state_dir)
+        .with_policy_trust_anchors(anchors),
+    );
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h_gw = serve_tcp(tcp, tls_cfg, gw_state.clone()).unwrap();
+    let addr = h_gw.local_addr().unwrap().to_string();
+
+    let mut op1 = NodeServiceClient::new(
+        connect_mtls(addr.clone(), &pki.ca_pem, &op_cert, &op_key)
+            .await
+            .unwrap(),
+    );
+    let mut op2 = NodeServiceClient::new(
+        connect_mtls(addr.clone(), &pki.ca_pem, &op_cert, &op_key)
+            .await
+            .unwrap(),
+    );
+    let mut custom = NodeServiceClient::new(
+        connect_mtls(addr, &pki.ca_pem, &custom_cert, &custom_key)
+            .await
+            .unwrap(),
+    );
+
+    let now = now_unix_ms();
+    let short_cedar = r#"permit(principal, action == Ibitus::Action::"NodeRead", resource is Ibitus::Node) when { principal.roles.contains("shortlived") && principal.trust_domain == resource.trust_domain };"#;
+    let rev1 = sign_policy(
+        "pol-k1",
+        &kp_pol,
+        "node-conc",
+        1,
+        short_cedar,
+        (now - 1_000, now + 400),
+        false,
+    )
+    .unwrap();
+
+    // Concurrent InstallPolicyBundle with identical revision: exactly one succeeds, one fails!
+    let (r1, r2) = tokio::join!(
+        op1.install_policy_bundle(InstallPolicyBundleRequest {
+            bundle: Some(rev1.clone()),
+            dry_run: false,
+        }),
+        op2.install_policy_bundle(InstallPolicyBundleRequest {
+            bundle: Some(rev1.clone()),
+            dry_run: false,
+        }),
+    );
+    let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+    let err_count = usize::from(r1.is_err()) + usize::from(r2.is_err());
+    assert_eq!(ok_count, 1);
+    assert_eq!(err_count, 1);
+    assert_eq!(gw_state.active_policy_revision.load(Ordering::SeqCst), 1);
+
+    // Wait for runtime expiry -> custom role denied while revision floor remains 1!
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        custom
+            .get_node_info(quatiara::v0::GetNodeInfoRequest {})
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(gw_state.active_policy_revision.load(Ordering::SeqCst), 1);
+
+    // Replaying rev 1 after expiry is still rejected.
+    assert_eq!(
+        op1.install_policy_bundle(InstallPolicyBundleRequest {
+            bundle: Some(rev1),
+            dry_run: false,
+        })
+        .await
+        .unwrap_err()
+        .code(),
+        Code::FailedPrecondition
+    );
+
+    // Concurrent rev 2 vs rev 3 never downgrades final revision below 3.
+    let rev2 = sign_policy(
+        "pol-k1",
+        &kp_pol,
+        "node-conc",
+        2,
+        short_cedar,
+        (now - 500, now + 60_000),
+        false,
+    )
+    .unwrap();
+    let rev3 = sign_policy(
+        "pol-k1",
+        &kp_pol,
+        "node-conc",
+        3,
+        short_cedar,
+        (now - 500, now + 60_000),
+        false,
+    )
+    .unwrap();
+    let (c2, c3) = tokio::join!(
+        op1.install_policy_bundle(InstallPolicyBundleRequest {
+            bundle: Some(rev2),
+            dry_run: false,
+        }),
+        op2.install_policy_bundle(InstallPolicyBundleRequest {
+            bundle: Some(rev3),
+            dry_run: false,
+        }),
+    );
+    assert!(c2.is_ok() || c3.is_ok());
+    if c3.is_ok() {
+        assert_eq!(gw_state.active_policy_revision.load(Ordering::SeqCst), 3);
+    } else {
+        assert_eq!(gw_state.active_policy_revision.load(Ordering::SeqCst), 2);
+    }
+
+    h_gw.shutdown().await.unwrap();
+}
+
+#[test]
+fn recovers_step_started_policy_saga_without_losing_prior_signed_bundle() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(state_dir.join("oquenad")).unwrap();
+
+    let (kp_pol, pub_pol) = gen_ed25519_keypair().unwrap();
+    let anchors =
+        PolicyTrustAnchors::from_signers(BTreeMap::from([("pol-k1".to_owned(), pub_pol)]));
+    let now = now_unix_ms();
+    let rev1 = sign_policy(
+        "pol-k1",
+        &kp_pol,
+        "node-stepstart",
+        1,
+        "",
+        (now - 1_000, now + 60_000),
+        false,
+    )
+    .unwrap();
+    let prev_json = serde_json::json!({
+        "revision": rev1.revision,
+        "policy_cedar": rev1.policy_cedar,
+        "signer_key_id": rev1.signer_key_id,
+        "signature_algorithm": rev1.signature_algorithm,
+        "signature_b64": STANDARD.encode(&rev1.signature),
+        "issued_unix_ms": rev1.issued_unix_ms,
+        "expires_unix_ms": rev1.expires_unix_ms,
+        "break_glass_approvals": []
+    })
+    .to_string();
+
+    // Simulate a crash mid-step where policy-bundle.json on disk is corrupted/partial
+    // and only StepStarted (with pre-mutation context) reached the WAL.
+    fs::write(
+        state_dir.join("oquenad/policy-bundle.json"),
+        "{\"partial\":",
+    )
+    .unwrap();
+    let store = Arc::new(InMemorySagaStore::new());
+    let state = NodeState::new(
+        "node-stepstart",
+        "ibitus.internal",
+        SagaRunner::new(store.clone()),
+    )
+    .unwrap()
+    .with_state_dir(&state_dir)
+    .with_policy_trust_anchors(anchors);
+
+    let saga_id = SagaId::from_string("POL-STEPSTART-1");
+    store
+        .append(SagaEvent::new(
+            saga_id.clone(),
+            1,
+            SagaEventKind::Started {
+                saga_name: "install_policy_bundle".to_owned(),
+            },
+        ))
+        .unwrap();
+    store
+        .append(SagaEvent::new(
+            saga_id.clone(),
+            2,
+            SagaEventKind::StepStarted {
+                step: "install_policy_bundle".to_owned(),
+                context: Some(serde_json::json!({
+                    "bundle_path": state_dir.join("oquenad/policy-bundle.json").display().to_string(),
+                    "previous_revision": 1,
+                    "previous_revision_floor": 1,
+                    "previous_json": prev_json,
+                })),
+            },
+        ))
+        .unwrap();
+
+    let report = state.recover_incomplete_sagas().unwrap();
+    assert_eq!(report.recovered, vec![saga_id]);
+    assert!(report.failed.is_empty());
+    assert!(state_dir.join("oquenad/policy-bundle.json").exists());
+    assert_eq!(state.active_policy_revision.load(Ordering::SeqCst), 1);
 }
