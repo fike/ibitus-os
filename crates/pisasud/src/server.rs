@@ -169,18 +169,14 @@ where
     )
 }
 
-/// Initializes state directories and runs `pisasud` until `SIGTERM` or `SIGINT`.
-pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
-    let (sock_mode, parent_mode) =
-        parse_socket_mode(&args.socket_mode).map_err(|e| e.to_string())?;
-    let mut policy = PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids);
-    if !args.allowed_peer_cgroups.is_empty() {
-        policy = policy.with_cgroup_allowlist(args.allowed_peer_cgroups.clone());
-    }
-    let listener = bind_secure_uds(&args.uds, sock_mode, parent_mode).map_err(|e| e.to_string())?;
-    let verity_root_hash =
-        resolve_verity_root_hash(&args.verity_root_hash, Path::new("/proc/cmdline"));
-
+/// Builds and validates daemon-pinned Cosign verification trust configuration from CLI flags.
+///
+/// Fails closed when `--require-cosign` is enabled without either a non-empty `--cosign-pubkey`
+/// or the complete Fulcio keyless trio (`--fulcio-ca-bundle`, `--cosign-oidc-issuer`,
+/// `--cosign-identity-regexp`).
+pub(crate) fn build_cosign_trust_config(
+    args: &PisasudArgs,
+) -> Result<crate::oci::CosignTrustConfig, String> {
     let mut cosign_trust = crate::oci::CosignTrustConfig::default();
     if let Some(ca_path) = &args.fulcio_ca_bundle {
         cosign_trust.fulcio_ca_pem =
@@ -193,8 +189,26 @@ pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
     }
     if args.require_cosign {
         let trusted_public_key_pem = match &args.cosign_pubkey {
-            Some(p) => crate::ota::read_regular_bounded(p, 64 * 1024).map_err(|e| e.to_string())?,
-            None => Vec::new(),
+            Some(p) => {
+                let pem =
+                    crate::ota::read_regular_bounded(p, 64 * 1024).map_err(|e| e.to_string())?;
+                if pem.iter().all(u8::is_ascii_whitespace) {
+                    return Err("--cosign-pubkey file is empty or whitespace-only".to_owned());
+                }
+                pem
+            }
+            None => {
+                if args.fulcio_ca_bundle.is_none()
+                    || args.cosign_oidc_issuer.trim().is_empty()
+                    || args.cosign_identity_regexp.trim().is_empty()
+                {
+                    return Err(
+                        "--require-cosign requires either --cosign-pubkey or all three keyless flags (--fulcio-ca-bundle, --cosign-oidc-issuer, --cosign-identity-regexp)"
+                            .to_owned(),
+                    );
+                }
+                Vec::new()
+            }
         };
         cosign_trust.min_policy = Some(quatiara::v0::CosignVerificationPolicy {
             required: true,
@@ -204,6 +218,22 @@ pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
             require_rekor_tlog: args.cosign_require_rekor,
         });
     }
+    Ok(cosign_trust)
+}
+
+/// Initializes state directories and runs `pisasud` until `SIGTERM` or `SIGINT`.
+pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
+    let (sock_mode, parent_mode) =
+        parse_socket_mode(&args.socket_mode).map_err(|e| e.to_string())?;
+    let mut policy = PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids);
+    if !args.allowed_peer_cgroups.is_empty() {
+        policy = policy.with_cgroup_allowlist(args.allowed_peer_cgroups.clone());
+    }
+    let listener = bind_secure_uds(&args.uds, sock_mode, parent_mode).map_err(|e| e.to_string())?;
+    let verity_root_hash =
+        resolve_verity_root_hash(&args.verity_root_hash, Path::new("/proc/cmdline"));
+
+    let cosign_trust = build_cosign_trust_config(&args)?;
 
     let wal_path = args.state_dir.join("tecus/pisasud.jsonl");
     let store = Arc::new(JsonlSagaStore::open(&wal_path).map_err(|e| e.to_string())?);
@@ -367,5 +397,99 @@ mod tests {
             );
         }
         handle.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn build_cosign_trust_config_validates_static_and_keyless_modes() {
+        let dir = tempdir().unwrap();
+        let ca_path = dir.path().join("fulcio.pem");
+        let pub_path = dir.path().join("cosign.pub");
+        let empty_pub_path = dir.path().join("empty.pub");
+        fs::write(&ca_path, b"DUMMY-CA-PEM\n").unwrap();
+        fs::write(&pub_path, b"DUMMY-PUBKEY-PEM\n").unwrap();
+        fs::write(&empty_pub_path, b"   \n").unwrap();
+
+        let base = || PisasudArgs {
+            uds: dir.path().join("pisasud.sock"),
+            state_dir: dir.path().to_path_buf(),
+            os_version: "0.1.0".to_owned(),
+            verity_root_hash: "0".repeat(64),
+            allowed_peer_uids: Vec::new(),
+            allowed_peer_cgroups: Vec::new(),
+            socket_mode: "0600".to_owned(),
+            sysext_root: None,
+            luks_device: None,
+            luks_unlock_keyfile: None,
+            fulcio_ca_bundle: None,
+            rekor_pubkeys: Vec::new(),
+            require_cosign: true,
+            cosign_pubkey: None,
+            cosign_identity_regexp: String::new(),
+            cosign_oidc_issuer: String::new(),
+            cosign_require_rekor: false,
+        };
+
+        // Bare --require-cosign rejected.
+        assert!(build_cosign_trust_config(&base()).is_err());
+
+        // Partial keyless flags rejected.
+        assert!(
+            build_cosign_trust_config(&PisasudArgs {
+                fulcio_ca_bundle: Some(ca_path.clone()),
+                cosign_oidc_issuer: "https://token.actions.githubusercontent.com".to_owned(),
+                ..base()
+            })
+            .is_err()
+        );
+        assert!(
+            build_cosign_trust_config(&PisasudArgs {
+                fulcio_ca_bundle: Some(ca_path.clone()),
+                cosign_identity_regexp: "^https://github\\.com/fike/.*".to_owned(),
+                ..base()
+            })
+            .is_err()
+        );
+        assert!(
+            build_cosign_trust_config(&PisasudArgs {
+                cosign_oidc_issuer: "https://token.actions.githubusercontent.com".to_owned(),
+                cosign_identity_regexp: "^https://github\\.com/fike/.*".to_owned(),
+                ..base()
+            })
+            .is_err()
+        );
+
+        // Empty --cosign-pubkey rejected.
+        assert!(
+            build_cosign_trust_config(&PisasudArgs {
+                cosign_pubkey: Some(empty_pub_path),
+                ..base()
+            })
+            .is_err()
+        );
+
+        // Valid static-key config accepted.
+        let static_cfg = build_cosign_trust_config(&PisasudArgs {
+            cosign_pubkey: Some(pub_path),
+            ..base()
+        })
+        .unwrap();
+        assert_eq!(
+            static_cfg.min_policy.unwrap().trusted_public_key_pem,
+            b"DUMMY-PUBKEY-PEM\n"
+        );
+
+        // Valid keyless Fulcio trio accepted with empty trusted_public_key_pem.
+        let keyless_cfg = build_cosign_trust_config(&PisasudArgs {
+            fulcio_ca_bundle: Some(ca_path),
+            cosign_oidc_issuer: "https://token.actions.githubusercontent.com".to_owned(),
+            cosign_identity_regexp: "^https://github\\.com/fike/.*".to_owned(),
+            cosign_require_rekor: true,
+            ..base()
+        })
+        .unwrap();
+        let min = keyless_cfg.min_policy.unwrap();
+        assert!(min.required);
+        assert!(min.trusted_public_key_pem.is_empty());
+        assert!(min.require_rekor_tlog);
     }
 }
