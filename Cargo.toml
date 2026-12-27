@@ -49,6 +49,7 @@ base64 = "0.22"
 clap = { version = "4.5", features = ["derive", "env"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
+nix = { version = "0.32", default-features = false, features = ["socket", "net", "uio"] }
 prost = "0.14"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 rtime-clock = "0.17"

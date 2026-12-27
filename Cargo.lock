@@ -1704,6 +1704,7 @@ dependencies = [
  "clap",
  "hyper-util",
  "ibitus-cotis-rt",
+ "nix",
  "quatiara",
  "rustix",
  "serde",
