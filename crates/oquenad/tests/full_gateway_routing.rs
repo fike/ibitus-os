@@ -295,7 +295,25 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     fs::create_dir_all(reset_state.join("volumes")).unwrap();
     fs::create_dir_all(reset_state.join("aron")).unwrap();
     fs::write(reset_state.join("volumes/v1.json"), b"{}").unwrap();
-    fs::write(reset_state.join("aron/factotum.sealed"), b"secret").unwrap();
+    let reset_tpm = arond::tpm::MockTpmDevice::healthy();
+    let pre_reset_sealed_signer =
+        arond::jwt::FactotumSigner::load_or_generate_with_tpm(&reset_state, &reset_tpm).unwrap();
+    let pre_reset_sealed_pub = pre_reset_sealed_signer.public_key_bytes().to_vec();
+    assert!(
+        reset_state
+            .join(ibitus_cotis_rt::ARON_JWT_SIGNER_SEALED_REL)
+            .exists()
+    );
+    fs::write(
+        reset_state.join(ibitus_cotis_rt::ARON_JWT_SIGNER_PKCS8_REL),
+        b"legacy-raw-pkcs8",
+    )
+    .unwrap();
+    fs::write(
+        reset_state.join(ibitus_cotis_rt::ARON_AK_BLOB_REL),
+        b"ak-blob",
+    )
+    .unwrap();
     fs::write(&reset_sealed, b"sealed").unwrap();
     let mut synthetic_luks = vec![0x22u8; 65_536];
     synthetic_luks[0..6].copy_from_slice(b"LUKS\xba\xbe");
@@ -983,7 +1001,24 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
         .into_inner();
     assert!(reset_ok.accepted);
     assert!(!reset_sealed.exists());
+    assert!(
+        !reset_state
+            .join(ibitus_cotis_rt::ARON_JWT_SIGNER_SEALED_REL)
+            .exists()
+    );
+    assert!(
+        !reset_state
+            .join(ibitus_cotis_rt::ARON_JWT_SIGNER_PKCS8_REL)
+            .exists()
+    );
+    assert!(!reset_state.join(ibitus_cotis_rt::ARON_AK_BLOB_REL).exists());
     assert!(!reset_state.join("volumes").exists());
+    let post_reset_sealed_signer =
+        arond::jwt::FactotumSigner::load_or_generate_with_tpm(&reset_state, &reset_tpm).unwrap();
+    assert_ne!(
+        post_reset_sealed_signer.public_key_bytes(),
+        pre_reset_sealed_pub.as_slice()
+    );
     assert_ne!(&fs::read(&reset_luks).unwrap()[0..6], b"LUKS\xba\xbe");
     assert!(reset_marker.exists());
     assert_eq!(
@@ -1054,4 +1089,48 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
     h_pisan.shutdown().await.unwrap();
     h_aron.shutdown().await.unwrap();
     h_pisasu.shutdown().await.unwrap();
+}
+
+#[test]
+fn reset_node_shreds_factotum_signer_sealed_and_software_keys() {
+    let tpm = arond::tpm::MockTpmDevice::healthy();
+
+    // 1. TPM-sealed Factotum key persisted by arond is wiped by clear_tpm_seal_artifacts.
+    let sealed_dir = tempfile::tempdir().unwrap();
+    let sealed_state = sealed_dir.path().join("state");
+    let sealed_luks = sealed_dir.path().join("state-luks.sealed");
+    fs::write(&sealed_luks, b"luks-sealed").unwrap();
+    let before_sealed =
+        arond::jwt::FactotumSigner::load_or_generate_with_tpm(&sealed_state, &tpm).unwrap();
+    let before_sealed_pub = before_sealed.public_key_bytes().to_vec();
+    let sealed_key_path = sealed_state.join(ibitus_cotis_rt::ARON_JWT_SIGNER_SEALED_REL);
+    assert!(sealed_key_path.exists());
+
+    oquenad::reset::clear_tpm_seal_artifacts(&sealed_luks, &sealed_state).unwrap();
+    assert!(!sealed_luks.exists());
+    assert!(!sealed_key_path.exists());
+
+    let after_sealed =
+        arond::jwt::FactotumSigner::load_or_generate_with_tpm(&sealed_state, &tpm).unwrap();
+    assert_ne!(
+        after_sealed.public_key_bytes(),
+        before_sealed_pub.as_slice()
+    );
+
+    // 2. Software-custody PKCS#8 Factotum key persisted by arond is wiped without wiping state_dir.
+    let sw_dir = tempfile::tempdir().unwrap();
+    let sw_state = sw_dir.path().join("state");
+    let sw_luks = sw_dir.path().join("state-luks.sealed");
+    fs::write(&sw_luks, b"luks-sealed").unwrap();
+    let before_sw = arond::jwt::FactotumSigner::load_or_generate(&sw_state).unwrap();
+    let before_sw_pub = before_sw.public_key_bytes().to_vec();
+    let sw_key_path = sw_state.join(ibitus_cotis_rt::ARON_JWT_SIGNER_PKCS8_REL);
+    assert!(sw_key_path.exists());
+
+    oquenad::reset::clear_tpm_seal_artifacts(&sw_luks, &sw_state).unwrap();
+    assert!(!sw_luks.exists());
+    assert!(!sw_key_path.exists());
+
+    let after_sw = arond::jwt::FactotumSigner::load_or_generate(&sw_state).unwrap();
+    assert_ne!(after_sw.public_key_bytes(), before_sw_pub.as_slice());
 }

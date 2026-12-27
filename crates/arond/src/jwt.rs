@@ -139,9 +139,9 @@ impl FactotumSigner {
         tpm: Option<&dyn TpmBackend>,
         policy: KeyCustodyPolicy,
     ) -> Result<Self, JwtError> {
-        let aron_dir = ensure_secure_aron_dir(state_dir)?;
-        let sealed_path = aron_dir.join("jwt-signer.sealed");
-        let raw_path = aron_dir.join("jwt-signer.pkcs8");
+        let _aron_dir = ensure_secure_aron_dir(state_dir)?;
+        let sealed_path = state_dir.join(ibitus_cotis_rt::ARON_JWT_SIGNER_SEALED_REL);
+        let raw_path = state_dir.join(ibitus_cotis_rt::ARON_JWT_SIGNER_PKCS8_REL);
         let rng = SystemRandom::new();
 
         let pkcs8_bytes: Zeroizing<Vec<u8>> = if fs::symlink_metadata(&sealed_path).is_ok() {

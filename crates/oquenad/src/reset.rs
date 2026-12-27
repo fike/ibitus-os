@@ -260,9 +260,9 @@ pub fn clear_tpm_seal_artifacts(
         sealed_blob_path.to_path_buf(),
         state_dir.join("pisasu/luks-tpm2.token"),
         state_dir.join("pisasu/recovery-escrow.json"),
-        state_dir.join("aron/factotum.sealed"),
-        state_dir.join("aron/factotum.key"),
-        state_dir.join("aron/ak.blob"),
+        state_dir.join(ibitus_cotis_rt::ARON_JWT_SIGNER_SEALED_REL),
+        state_dir.join(ibitus_cotis_rt::ARON_JWT_SIGNER_PKCS8_REL),
+        state_dir.join(ibitus_cotis_rt::ARON_AK_BLOB_REL),
         state_dir.join("oquenad/server.key"),
     ];
     let mut removed = 0usize;
@@ -755,7 +755,21 @@ mod tests {
         fs::create_dir_all(state_dir.join("oquenad")).unwrap();
         fs::create_dir_all(state_dir.join("custom-dir")).unwrap();
         fs::write(state_dir.join("pisasu/luks-tpm2.token"), b"tok").unwrap();
-        fs::write(state_dir.join("aron/factotum.sealed"), b"key").unwrap();
+        fs::write(
+            state_dir.join(ibitus_cotis_rt::ARON_JWT_SIGNER_SEALED_REL),
+            b"sealed-key",
+        )
+        .unwrap();
+        fs::write(
+            state_dir.join(ibitus_cotis_rt::ARON_JWT_SIGNER_PKCS8_REL),
+            b"raw-key",
+        )
+        .unwrap();
+        fs::write(
+            state_dir.join(ibitus_cotis_rt::ARON_AK_BLOB_REL),
+            b"ak-blob",
+        )
+        .unwrap();
         fs::write(state_dir.join("oquenad/server.key"), b"srv").unwrap();
         // > 1 MiB file must still be shredded and unlinked.
         fs::write(
@@ -776,7 +790,17 @@ mod tests {
         assert!(clear_tpm_seal_artifacts(&sealed, &state_dir).is_err());
         assert!(victim.exists());
         assert!(!state_dir.join("pisasu/luks-tpm2.token").exists());
-        assert!(!state_dir.join("aron/factotum.sealed").exists());
+        assert!(
+            !state_dir
+                .join(ibitus_cotis_rt::ARON_JWT_SIGNER_SEALED_REL)
+                .exists()
+        );
+        assert!(
+            !state_dir
+                .join(ibitus_cotis_rt::ARON_JWT_SIGNER_PKCS8_REL)
+                .exists()
+        );
+        assert!(!state_dir.join(ibitus_cotis_rt::ARON_AK_BLOB_REL).exists());
         assert!(!state_dir.join("oquenad/server.key").exists());
 
         // Wipes arbitrary non-hardcoded subdirs and leaves state_dir intact.
