@@ -456,6 +456,13 @@ impl PisasuState {
         self
     }
 
+    /// Configures the host power request path written for `CommitUpdate { reboot_immediately: true }`.
+    #[must_use]
+    pub fn with_power_request_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.power_request_path = Some(path.into());
+        self
+    }
+
     /// Configures daemon-pinned Fulcio CA bundle, Rekor log keys, and minimum Cosign policy.
     #[must_use]
     pub fn with_cosign_trust(mut self, trust: crate::oci::CosignTrustConfig) -> Self {

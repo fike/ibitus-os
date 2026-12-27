@@ -39,7 +39,10 @@ const MAX_MANIFEST_LAYERS: usize = 64;
 const MAX_REKOR_BUNDLE_BYTES: usize = 256 * 1024;
 const MAX_REKOR_BODY_BYTES: usize = 64 * 1024;
 const MAX_FULCIO_CHAIN_CERTS: usize = 8;
-const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_HTTP_TOTAL_TIMEOUT: Duration = Duration::from_secs(1_800);
+const FILE_STREAM_CHANNEL_CAPACITY: usize = 8;
 const P256_SPKI_PREFIX: &[u8; 26] = &[
     0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
     0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
@@ -169,19 +172,36 @@ pub struct OciPullResult {
 #[derive(Clone)]
 pub struct OciHttpClient {
     tls_config: Option<Arc<ClientConfig>>,
-    timeout: Duration,
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+    total_timeout: Duration,
 }
 
 impl Default for OciHttpClient {
     fn default() -> Self {
         Self {
             tls_config: None,
-            timeout: DEFAULT_HTTP_TIMEOUT,
+            connect_timeout: DEFAULT_HTTP_CONNECT_TIMEOUT,
+            idle_timeout: DEFAULT_HTTP_IDLE_TIMEOUT,
+            total_timeout: DEFAULT_HTTP_TOTAL_TIMEOUT,
         }
     }
 }
 
 impl OciHttpClient {
+    /// Overrides connect, per-read/write idle, and overall transfer timeout ceilings.
+    #[must_use]
+    pub const fn with_timeouts(
+        mut self,
+        connect_timeout: Duration,
+        idle_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.idle_timeout = idle_timeout;
+        self.total_timeout = total_timeout;
+        self
+    }
     /// Constructs a client enforcing TLS 1.3 only with an explicit CA bundle (and optional mTLS).
     pub fn with_tls_pem(
         ca_pem: &[u8],
@@ -227,7 +247,9 @@ impl OciHttpClient {
         };
         Ok(Self {
             tls_config: Some(Arc::new(cfg)),
-            timeout: DEFAULT_HTTP_TIMEOUT,
+            connect_timeout: DEFAULT_HTTP_CONNECT_TIMEOUT,
+            idle_timeout: DEFAULT_HTTP_IDLE_TIMEOUT,
+            total_timeout: DEFAULT_HTTP_TOTAL_TIMEOUT,
         })
     }
 
@@ -299,11 +321,107 @@ impl OciHttpClient {
         Ok(out)
     }
 
+    /// Streams a bounded `GET` response for an `https://` or numeric-loopback `http://` URL
+    /// directly into a newly created `0o600` file via a bounded `mpsc` + `spawn_blocking` writer,
+    /// returning `(bytes_written, lowercase_sha256_hex)`. Removes `dst_path` on any error.
+    pub async fn get_url_to_hashed_file(
+        &self,
+        url: &str,
+        max_bytes: u64,
+        accept: &[&str],
+        dst_path: &Path,
+    ) -> Result<(u64, String), StateError> {
+        let (use_tls, host, port, path) = parse_http_url(url)?;
+        if !use_tls && !is_loopback_host(&host) {
+            return Err(StateError::PreconditionFailed(format!(
+                "refusing plaintext HTTP to non-loopback host '{host}'"
+            )));
+        }
+        let target = HttpGetTarget {
+            host: &host,
+            port,
+            use_tls,
+            path: &path,
+            max_bytes,
+            accept,
+        };
+        let dst_owned = dst_path.to_path_buf();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(FILE_STREAM_CHANNEL_CAPACITY);
+        let writer_task =
+            tokio::task::spawn_blocking(move || -> Result<(u64, String), StateError> {
+                let fd = open(
+                    &dst_owned,
+                    OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::WRONLY
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .map_err(|e| {
+                    StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+                })?;
+                let mut file = File::from(fd);
+                let mut ctx = digest::Context::new(&digest::SHA256);
+                let mut written = 0u64;
+                while let Some(chunk) = rx.blocking_recv() {
+                    if let Err(err) = file.write_all(&chunk) {
+                        drop(file);
+                        let _ = fs::remove_file(&dst_owned);
+                        return Err(StateError::Io(err.to_string()));
+                    }
+                    ctx.update(&chunk);
+                    written = written.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+                }
+                if let Err(err) = file.sync_all() {
+                    drop(file);
+                    let _ = fs::remove_file(&dst_owned);
+                    return Err(StateError::Io(err.to_string()));
+                }
+                Ok((written, encode_hex_lower(ctx.finish().as_ref())))
+            });
+
+        let fetch_res = self.get_parts_to_channel(&target, &tx).await;
+        drop(tx);
+        let writer_res = writer_task
+            .await
+            .map_err(|e| StateError::Io(e.to_string()))?;
+        if let Err(err) = fetch_res {
+            let _ = fs::remove_file(dst_path);
+            return Err(err);
+        }
+        match writer_res {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                let _ = fs::remove_file(dst_path);
+                Err(err)
+            }
+        }
+    }
+
+    async fn get_parts_to_channel(
+        &self,
+        target: &HttpGetTarget<'_>,
+        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<u64, StateError> {
+        let mut sink = ChunkSink::<std::io::Sink>::Channel(tx);
+        self.get_parts_to_sink(target, &mut sink).await
+    }
+
     /// Streams a bounded HTTP/1.1 `GET` response directly into `writer`.
     pub async fn get_parts_to_writer<W: Write>(
         &self,
         target: &HttpGetTarget<'_>,
         writer: &mut W,
+    ) -> Result<u64, StateError> {
+        let mut sink = ChunkSink::Writer(writer);
+        self.get_parts_to_sink(target, &mut sink).await
+    }
+
+    async fn get_parts_to_sink<W: Write>(
+        &self,
+        target: &HttpGetTarget<'_>,
+        sink: &mut ChunkSink<'_, W>,
     ) -> Result<u64, StateError> {
         validate_request_components(
             target.host,
@@ -313,7 +431,7 @@ impl OciHttpClient {
             target.accept,
         )?;
         let addr = format_host_port(target.host, target.port);
-        let stream = tokio::time::timeout(self.timeout, TcpStream::connect(&addr))
+        let stream = tokio::time::timeout(self.connect_timeout, TcpStream::connect(&addr))
             .await
             .map_err(|_| StateError::Io(format!("connect timeout to {addr}")))?
             .map_err(|e| StateError::Io(format!("connect {addr}: {e}")))?;
@@ -339,26 +457,28 @@ impl OciHttpClient {
             })?;
             let connector = TlsConnector::from(tls_cfg);
             let mut tls_stream =
-                tokio::time::timeout(self.timeout, connector.connect(server_name, stream))
+                tokio::time::timeout(self.connect_timeout, connector.connect(server_name, stream))
                     .await
                     .map_err(|_| StateError::Io(format!("TLS handshake timeout to {addr}")))?
                     .map_err(|e| StateError::Io(format!("TLS handshake {addr}: {e}")))?;
-            exchange_http1_to_writer(
+            exchange_http1_to_sink(
                 &mut tls_stream,
                 req.as_bytes(),
                 target.max_bytes,
-                self.timeout,
-                writer,
+                self.idle_timeout,
+                self.total_timeout,
+                sink,
             )
             .await
         } else {
             let mut plain = stream;
-            exchange_http1_to_writer(
+            exchange_http1_to_sink(
                 &mut plain,
                 req.as_bytes(),
                 target.max_bytes,
-                self.timeout,
-                writer,
+                self.idle_timeout,
+                self.total_timeout,
+                sink,
             )
             .await
         }
@@ -1492,27 +1612,6 @@ fn persist_blob_readonly(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
     finalize_blob_readonly(&tmp, file, path, parent)
 }
 
-struct HashingFileWriter {
-    file: File,
-    ctx: digest::Context,
-    written: u64,
-}
-
-impl Write for HashingFileWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.file.write(buf)?;
-        if let Some(s) = buf.get(..n) {
-            self.ctx.update(s);
-        }
-        self.written = self.written.saturating_add(u64::try_from(n).unwrap_or(0));
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
-}
-
 async fn stream_blob_readonly(
     client: &OciHttpClient,
     oci_ref: &OciReference,
@@ -1521,14 +1620,36 @@ async fn stream_blob_readonly(
     hex: &str,
     max_bytes: u64,
 ) -> Result<u64, StateError> {
-    let (tmp, file) = create_temp_blob_file(store_dir, hex)?;
-    let mut sink = HashingFileWriter {
-        file,
-        ctx: digest::Context::new(&digest::SHA256),
-        written: 0,
-    };
+    let store_owned = store_dir.to_path_buf();
+    let hex_owned = hex.to_owned();
+    let (tmp, init_res) =
+        tokio::task::spawn_blocking(move || create_temp_blob_file(&store_owned, &hex_owned))
+            .await
+            .map_err(|e| StateError::Io(e.to_string()))??;
+    let dst = store_dir.join(hex);
+    let tmp_clone = tmp.clone();
+    let store_clone = store_dir.to_path_buf();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(FILE_STREAM_CHANNEL_CAPACITY);
+    let writer_task = tokio::task::spawn_blocking(move || -> Result<(u64, String), StateError> {
+        let mut file = init_res;
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        let mut written = 0u64;
+        while let Some(chunk) = rx.blocking_recv() {
+            if let Err(err) = file.write_all(&chunk) {
+                drop(file);
+                let _ = fs::remove_file(&tmp_clone);
+                return Err(StateError::Io(err.to_string()));
+            }
+            ctx.update(&chunk);
+            written = written.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+        }
+        let got_hex = encode_hex_lower(ctx.finish().as_ref());
+        Ok((written, got_hex))
+    });
+
+    let _drop_guard = (tmp.clone(), store_clone.clone());
     let fetch_res = client
-        .get_parts_to_writer(
+        .get_parts_to_channel(
             &HttpGetTarget {
                 host: &oci_ref.host,
                 port: oci_ref.port,
@@ -1537,25 +1658,38 @@ async fn stream_blob_readonly(
                 max_bytes,
                 accept: &[],
             },
-            &mut sink,
+            &tx,
         )
         .await;
+    drop(tx);
+    let writer_res = writer_task
+        .await
+        .map_err(|e| StateError::Io(e.to_string()))?;
     if let Err(err) = fetch_res {
-        drop(sink);
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    let HashingFileWriter { file, ctx, written } = sink;
-    let sum = ctx.finish();
-    let got_hex = encode_hex_lower(sum.as_ref());
+    let (written, got_hex) = writer_res?;
     if got_hex != hex {
-        drop(file);
         let _ = fs::remove_file(&tmp);
         return Err(StateError::InvalidDigest(format!(
             "OCI blob digest mismatch: expected sha256:{hex}, got sha256:{got_hex}"
         )));
     }
-    finalize_blob_readonly(&tmp, file, &store_dir.join(hex), store_dir)?;
+    let tmp_fin = tmp.clone();
+    tokio::task::spawn_blocking(move || {
+        let file = rustix::fs::open(
+            &tmp_fin,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+        })?;
+        finalize_blob_readonly(&tmp_fin, File::from(file), &dst, &store_clone)
+    })
+    .await
+    .map_err(|e| StateError::Io(e.to_string()))??;
     Ok(written)
 }
 
@@ -1756,33 +1890,63 @@ struct ParsedHttpResponse {
     chunked: bool,
 }
 
-async fn exchange_http1_to_writer<S, W>(
+enum ChunkSink<'a, W> {
+    Writer(&'a mut W),
+    Channel(&'a tokio::sync::mpsc::Sender<Vec<u8>>),
+}
+
+impl<W: Write> ChunkSink<'_, W> {
+    async fn push(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Writer(w) => w
+                .write_all(bytes)
+                .map_err(|e| StateError::Io(e.to_string())),
+            Self::Channel(tx) => tx
+                .send(bytes.to_vec())
+                .await
+                .map_err(|_| StateError::Io("streaming file writer terminated early".to_owned())),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), StateError> {
+        match self {
+            Self::Writer(w) => w.flush().map_err(|e| StateError::Io(e.to_string())),
+            Self::Channel(_) => Ok(()),
+        }
+    }
+}
+
+async fn exchange_http1_to_sink<S, W>(
     stream: &mut S,
     req: &[u8],
     max_bytes: u64,
-    timeout: Duration,
-    writer: &mut W,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+    sink: &mut ChunkSink<'_, W>,
 ) -> Result<u64, StateError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     W: Write,
 {
-    tokio::time::timeout(timeout, async {
-        stream
-            .write_all(req)
+    tokio::time::timeout(total_timeout, async {
+        tokio::time::timeout(idle_timeout, stream.write_all(req))
             .await
+            .map_err(|_| StateError::Io("HTTP request write idle timeout".to_owned()))?
             .map_err(|e| StateError::Io(e.to_string()))?;
-        stream
-            .flush()
+        tokio::time::timeout(idle_timeout, stream.flush())
             .await
+            .map_err(|_| StateError::Io("HTTP request flush idle timeout".to_owned()))?
             .map_err(|e| StateError::Io(e.to_string()))?;
 
         let mut buf = Vec::with_capacity(4_096);
         let mut scratch = [0u8; 8_192];
         let header_end = loop {
-            let n = stream
-                .read(&mut scratch)
+            let n = tokio::time::timeout(idle_timeout, stream.read(&mut scratch))
                 .await
+                .map_err(|_| StateError::Io("HTTP header read idle timeout".to_owned()))?
                 .map_err(|e| StateError::Io(e.to_string()))?;
             if n == 0 {
                 return Err(StateError::Io(
@@ -1817,7 +1981,7 @@ where
 
         let initial = buf.split_off(header_end.saturating_add(4));
         if parsed.chunked {
-            stream_chunked_body(stream, initial, max_bytes, writer).await
+            stream_chunked_body(stream, initial, max_bytes, idle_timeout, sink).await
         } else if let Some(expected_len) = parsed.content_length {
             if expected_len > max_bytes {
                 return Err(StateError::PreconditionFailed(
@@ -1831,18 +1995,16 @@ where
                 ));
             }
             let mut written = u64::try_from(initial.len()).unwrap_or(0);
-            writer
-                .write_all(&initial)
-                .map_err(|e| StateError::Io(e.to_string()))?;
+            sink.push(&initial).await?;
             while written < expected_len {
                 let remain = expected_len.saturating_sub(written);
                 let cap = usize::try_from(remain.min(8_192)).unwrap_or(8_192);
                 let slice = scratch
                     .get_mut(..cap)
                     .ok_or_else(|| StateError::Io("scratch buffer bounds error".to_owned()))?;
-                let n = stream
-                    .read(slice)
+                let n = tokio::time::timeout(idle_timeout, stream.read(slice))
                     .await
+                    .map_err(|_| StateError::Io("HTTP body read idle timeout".to_owned()))?
                     .map_err(|e| StateError::Io(e.to_string()))?;
                 if n == 0 {
                     return Err(StateError::Io(
@@ -1852,12 +2014,10 @@ where
                 let chunk = slice
                     .get(..n)
                     .ok_or_else(|| StateError::Io("read slice bounds error".to_owned()))?;
-                writer
-                    .write_all(chunk)
-                    .map_err(|e| StateError::Io(e.to_string()))?;
+                sink.push(chunk).await?;
                 written = written.saturating_add(u64::try_from(n).unwrap_or(0));
             }
-            writer.flush().map_err(|e| StateError::Io(e.to_string()))?;
+            sink.flush()?;
             Ok(written)
         } else {
             let mut written = u64::try_from(initial.len()).unwrap_or(u64::MAX);
@@ -1866,13 +2026,11 @@ where
                     "HTTP response body exceeded max_bytes".to_owned(),
                 ));
             }
-            writer
-                .write_all(&initial)
-                .map_err(|e| StateError::Io(e.to_string()))?;
+            sink.push(&initial).await?;
             loop {
-                let n = stream
-                    .read(&mut scratch)
+                let n = tokio::time::timeout(idle_timeout, stream.read(&mut scratch))
                     .await
+                    .map_err(|_| StateError::Io("HTTP body read idle timeout".to_owned()))?
                     .map_err(|e| StateError::Io(e.to_string()))?;
                 if n == 0 {
                     break;
@@ -1886,17 +2044,15 @@ where
                 let chunk = scratch
                     .get(..n)
                     .ok_or_else(|| StateError::Io("read slice bounds error".to_owned()))?;
-                writer
-                    .write_all(chunk)
-                    .map_err(|e| StateError::Io(e.to_string()))?;
+                sink.push(chunk).await?;
                 written = next_total;
             }
-            writer.flush().map_err(|e| StateError::Io(e.to_string()))?;
+            sink.flush()?;
             Ok(written)
         }
     })
     .await
-    .map_err(|_| StateError::Io("HTTP exchange timed out".to_owned()))?
+    .map_err(|_| StateError::Io("HTTP transfer exceeded total timeout".to_owned()))?
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -2007,11 +2163,12 @@ fn parse_http_headers(raw: &str) -> Result<ParsedHttpResponse, StateError> {
 async fn read_more<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut Vec<u8>,
+    idle_timeout: Duration,
 ) -> Result<usize, StateError> {
     let mut scratch = [0u8; 8_192];
-    let n = stream
-        .read(&mut scratch)
+    let n = tokio::time::timeout(idle_timeout, stream.read(&mut scratch))
         .await
+        .map_err(|_| StateError::Io("HTTP chunk read idle timeout".to_owned()))?
         .map_err(|e| StateError::Io(e.to_string()))?;
     if n > 0
         && let Some(s) = scratch.get(..n)
@@ -2025,6 +2182,7 @@ async fn read_crlf_line<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut Vec<u8>,
     max_len: usize,
+    idle_timeout: Duration,
 ) -> Result<String, StateError> {
     loop {
         if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
@@ -2044,7 +2202,7 @@ async fn read_crlf_line<S: AsyncRead + Unpin>(
         if buf.len() > max_len {
             return Err(StateError::Io("HTTP line exceeded bound".to_owned()));
         }
-        if read_more(stream, buf).await? == 0 {
+        if read_more(stream, buf, idle_timeout).await? == 0 {
             return Err(StateError::Io(
                 "unexpected EOF reading chunked line".to_owned(),
             ));
@@ -2056,7 +2214,8 @@ async fn stream_chunked_body<S, W>(
     stream: &mut S,
     mut buf: Vec<u8>,
     max_bytes: u64,
-    writer: &mut W,
+    idle_timeout: Duration,
+    sink: &mut ChunkSink<'_, W>,
 ) -> Result<u64, StateError>
 where
     S: AsyncRead + Unpin,
@@ -2065,7 +2224,8 @@ where
     let mut written = 0u64;
     let mut trailer_bytes = 0usize;
     loop {
-        let size_line = read_crlf_line(stream, &mut buf, MAX_CHUNK_LINE_BYTES).await?;
+        let size_line =
+            read_crlf_line(stream, &mut buf, MAX_CHUNK_LINE_BYTES, idle_timeout).await?;
         let hex = match size_line.split_once(';') {
             Some((h, ext)) => {
                 if ext.bytes().any(|b| b < 0x20 || b == 0x7F) {
@@ -2082,14 +2242,15 @@ where
             .map_err(|_| StateError::Io(format!("invalid chunk size '{hex}'")))?;
         if size == 0 {
             loop {
-                let trailer = read_crlf_line(stream, &mut buf, MAX_HTTP_HEADER_BYTES).await?;
+                let trailer =
+                    read_crlf_line(stream, &mut buf, MAX_HTTP_HEADER_BYTES, idle_timeout).await?;
                 if trailer.is_empty() {
                     if !buf.is_empty() {
                         return Err(StateError::PreconditionFailed(
                             "unexpected trailing bytes after chunked terminator".to_owned(),
                         ));
                     }
-                    writer.flush().map_err(|e| StateError::Io(e.to_string()))?;
+                    sink.flush()?;
                     return Ok(written);
                 }
                 trailer_bytes = trailer_bytes.saturating_add(trailer.len().saturating_add(2));
@@ -2108,22 +2269,20 @@ where
 
         let mut remaining = size;
         while remaining > 0 {
-            if buf.is_empty() && read_more(stream, &mut buf).await? == 0 {
+            if buf.is_empty() && read_more(stream, &mut buf, idle_timeout).await? == 0 {
                 return Err(StateError::Io("truncated chunk payload".to_owned()));
             }
             let take = usize::try_from(remaining.min(u64::try_from(buf.len()).unwrap_or(u64::MAX)))
                 .unwrap_or(buf.len());
             let chunk: Vec<u8> = buf.drain(..take).collect();
-            writer
-                .write_all(&chunk)
-                .map_err(|e| StateError::Io(e.to_string()))?;
+            sink.push(&chunk).await?;
             let delta = u64::try_from(chunk.len()).unwrap_or(0);
             written = written.saturating_add(delta);
             remaining = remaining.saturating_sub(delta);
         }
 
         while buf.len() < 2 {
-            if read_more(stream, &mut buf).await? == 0 {
+            if read_more(stream, &mut buf, idle_timeout).await? == 0 {
                 return Err(StateError::Io(
                     "missing CRLF after chunk payload".to_owned(),
                 ));
@@ -2141,12 +2300,21 @@ where
 #[cfg(test)]
 fn decode_chunked_body(raw: &[u8], max_bytes: u64) -> Result<Vec<u8>, StateError> {
     let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .map_err(|e| StateError::Io(e.to_string()))?;
     rt.block_on(async {
         let mut cursor = std::io::Cursor::new(raw);
         let mut out = Vec::new();
-        stream_chunked_body(&mut cursor, Vec::new(), max_bytes, &mut out).await?;
+        let mut sink = ChunkSink::Writer(&mut out);
+        stream_chunked_body(
+            &mut cursor,
+            Vec::new(),
+            max_bytes,
+            DEFAULT_HTTP_IDLE_TIMEOUT,
+            &mut sink,
+        )
+        .await?;
         Ok(out)
     })
 }
