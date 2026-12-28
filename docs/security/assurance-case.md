@@ -19,4 +19,9 @@ This assurance case maps top-level security claims for **IbitusOS** to concrete 
 - **Support bundle redaction limits (`maiand`):** Pattern-based cursor-safe redaction scrubs known credential formats (PEM keys, bearer tokens, env secrets), but operators should still review custom application logs before external sharing; `--no-sanitize` requires `InspectExportUnsanitized` **and** `SO_PEERCRED` matching `oquenad`'s gateway UID.
 - **Open PoC-1 soak criteria:** Long-duration soak tests (`100,000` sequential RPC calls and `24 h` sustained TLS stability) remain pending hardware validation — see [PoC Gates & Verification Status](../reference/poc-gates-and-status.md).
 - **Lab vs. production posture:** Minimal PoC-1 and `ext4` Dogfood runs omit `ntpd-rs` or LUKS2 encryption where explicitly noted; strict production readiness requires passing all 7 checks in `ibctl doctor`.
-- **Related references:** [STRIDE Threat Model](./threat-model.md) · [Verification, Mutation & Fuzzing](../how-to/verification-mutation-and-fuzzing.md) · [Core Concepts & Glossary](../explanation/concepts-and-glossary.md)
+
+## Next Steps
+
+- [STRIDE Threat Model](./threat-model.md)
+- [Verification, Mutation & Fuzzing](../how-to/verification-mutation-and-fuzzing.md)
+- [Core Concepts & Glossary](../explanation/concepts-and-glossary.md)

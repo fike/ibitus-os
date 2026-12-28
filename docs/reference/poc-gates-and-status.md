@@ -31,3 +31,9 @@ Executed via `monangar/scripts/run-poc1-functional.sh` on Ubuntu `x86_64` with Q
 | **PoC-3** | `ocad` Multi-Tier (`trampoline.rs` Tier 1 51-syscall seccomp-BPF & Debug PTY `pivot_root` active; `youki`, Firecracker, Cloud Hypervisor, Wasmtime Phase 3) | H1, POSIX Conciliation | Firecracker wake `< 100 ms` with `Writeback` disk cache + clock resync; Cloud Hypervisor `p99 < 25 ms` under contention; WASI 0.3 zero ambient filesystem access | **Tier 1 `v0.2.0` PASS · VMMs & WASI Planned (Phase 3)** |
 | **PoC-4** | `pisand` (`NETLINK_ROUTE`, live WireGuard Generic Netlink, DHCPv4/SLAAC/DNS live) + `raicus` eBPF (`sockmap`/`sk_msg`) + `asoium` | H3, H4 | `>= 30%` local TCP latency drop via authorized intra-tenant `sockmap`; `<= 15%` p99 overhead on `asoium` at 3,200 RPS; `virtio-fs` DAX `> 10x` over 9P2000.L; `iceoryx2` `< 1 µs` | **`pisand` `v0.2.0` PASS · `raicus`/`asoium` Planned (Phase 2–3)** |
 | **PoC-5** | `maiand` (`InspectService`, `pstore`/NVMe/EDAC/thermal, `WatchEvents`, OpenMetrics/OTLP, LSM JSONL, `ustar` bundles live) + interactive Debug PTY + `raicus` KRSI eBPF | H5 | Diagnose 3 injected faults in `< 5 min` without SSH; automatic Debug Cotis TTL expiry; `EPERM` + KRSI audit event on `io_uring_setup` escape attempt | **Zero-SSH `v0.2.0` PASS · KRSI eBPF Planned (Phase 3)** |
+
+## Next Steps
+
+- [Phased Engineering Roadmap](../explanation/roadmap.md)
+- [Empirical Precedents & Benchmark Protocol](../explanation/benchmarks-and-precedents.md)
+- [Quickstart: PoC-1 in QEMU/KVM](../tutorials/quickstart-poc1.md)

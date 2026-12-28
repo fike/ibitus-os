@@ -9,3 +9,9 @@
 | **Phase 2: HA Identity & eBPF/L4 Data Plane** | Eliminate static secrets & enable mesh networking | **PoC-2 & PoC-4:** `arond` (`/dev/tpmrm0` CRB, `ntpd-rs` NTS gate, quotes, auto SVID rotation & `ibitus-cotis-rt` `SO_PEERCRED` **shipped in `v0.2.0`**; **Planned:** dual-SPIRE HA server cluster), `pisand` (live WireGuard Generic Netlink + DHCPv4/SLAAC/DNS **shipped in `v0.2.0`**; **Planned:** eBPF loader), `raicus` (`aya` `sockmap`/`connect*`), `asoium` L4 mTLS proxy | **`v0.2.0` Core Shipped; HA SPIRE & eBPF Planned** |
 | **Phase 3: Multi-Tier Engine & Zero-SSH Obs** | Full production workloads & remote API debugging | **PoC-3 & PoC-5:** `ocad` (Tier 1 51-syscall seccomp-BPF, Ed25519 attestation & interactive Debug PTY `pivot_root` **shipped in `v0.2.0`**; **Planned:** `youki`, Firecracker, Cloud Hypervisor, Wasmtime WASI 0.3, `ocad-guest`), `maiand` (`pstore`/hardware/`WatchEvents`/OpenMetrics/OTLP/`ustar` **shipped in `v0.2.0`**; **Planned:** KRSI/USDT eBPF probes), live `boasaba` verified | **Tier 1 & Zero-SSH Shipped; VMMs/WASI/KRSI Planned** |
 | **Phase 4: Fleet Scale, Audit & Framekernel** | External audit, TEEs & Horizon 2 evaluation | External security review, AMD SEV-SNP / Intel TDX attestation integration, experimental `ipisd` + `oquenad` + Tier 1 evaluation on Rust Framekernel ([Horizon 2 guide](./horizon-2-framekernel.md)) | **Planned (Additive Horizon 2)** |
+
+## Next Steps
+
+- [PoC Gates & Measured Status](../reference/poc-gates-and-status.md)
+- [Horizon 2: Rust Framekernel Evolution](./horizon-2-framekernel.md)
+- [Component Architecture](./components-deep-dive.md)

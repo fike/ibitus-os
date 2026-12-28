@@ -22,7 +22,10 @@ IbitusOS fixes both problems by keeping its host image tiny, read-only, and spli
 | **IncusOS** | Removed (API-only) | Immutable A/B image | `systemd`-based host | System containers & VMs |
 | **IbitusOS (`v0.2.0`)** | **Zero shells, zero SSH, zero SUID** | **Signed UKI + `zstd` EROFS + `dm-verity` A/B (`systemd-boot` 3-fail rollback)** | **Minimal synchronous `ipisd` (`1.28–1.39 MiB` RSS; zero async/TLS/RPC)** | **6 System Cotes + Tier 1 OCI (Tiers 2–3 MicroVM/WASI Planned Ph. 3)** |
 
-> **When NOT to adopt IbitusOS yet (honest `v0.2.0` status):** Production-ready building blocks (immutable boot, 6 System Cotes, mTLS + Cedar authz, LUKS2 TPM unseal, streaming OTA, `sysext`, WireGuard netlink, `ntpd-rs` NTS clock gate, and zero-SSH observability) are shipped and verified in `v0.2.0`. However, **Firecracker / Cloud Hypervisor MicroVMs**, **Wasmtime WASI 0.3**, **dual-SPIRE HA server clusters**, **`raicus` kernel eBPF**, **`asoium` L4 proxy**, and **full remote TUF metadata orchestration** are still **Planned (Phases 2–3)**. Use IbitusOS `v0.2.0` today to evaluate, contribute, or test sovereign Linux control planes, not yet for untrusted multi-tenant VMM production.
+> **When NOT to adopt IbitusOS yet (honest `v0.2.0` status):**
+> - **Ready today:** Immutable boot, 6 System Cotes, mTLS + Cedar authz, LUKS2 TPM unseal, streaming OTA, `sysext`, WireGuard netlink, `ntpd-rs` NTS clock gate, and zero-SSH observability.
+> - **Still Planned (Phases 2–3):** Firecracker / Cloud Hypervisor MicroVMs, Wasmtime WASI 0.3, dual-SPIRE HA server clusters, `raicus` kernel eBPF, `asoium` L4 proxy, and full remote TUF metadata orchestration.
+> - **Bottom line:** Use `v0.2.0` to evaluate, contribute, or test sovereign Linux control planes — not yet for untrusted multi-tenant VMM production.
 
 ---
 

@@ -8,7 +8,11 @@ IbitusOS enforces **zero unauthenticated endpoints**. Every gRPC call entering `
 2. **Authorization (`oquenad::auth` + `quatiara::policy`):** Extracts the peer's single `spiffe://` Uniform Resource Identifier (URI) SAN via `x509-parser`, validates `principal.trust_domain == resource.trust_domain`, derives role attributes from the SPIFFE path, and evaluates Cedar default-deny policies (`default-deny.cedar`) merged unconditionally with `immutable-forbid.cedar` (or hot-swapped via an Ed25519-signed `SignedPolicyBundle`).
 3. **Internal UDS Peer Attestation (`ibitus-cotis-rt`):** After Cedar permits an RPC, `oquenad` forwards it over hardened `0600`/`0660` Unix Domain Sockets (`0700`/`0750` parent dirs, symlink refusal) to backend System Cotes, which verify kernel `SO_PEERCRED` effective UID (and optional exact or hierarchical `/proc/<pid>/cgroup` path-component boundaries, never raw substrings) via `PeerAuthPolicy` *before* accepting gRPC frames. Delegated `arond` `MintJwtSvid` calls additionally require matching `--gateway-peer-uid`.
 
-> **Concrete walkthrough:** An operator presenting `spiffe://ibitus.internal/role/operator/alice` calls `ibctl cotis debug --target web-01 --image local://diag --ttl 300`. `oquenad` verifies PQ-TLS 1.3, extracts `roles = ["operator"]` and `trust_domain = "ibitus.internal"`, checks `default-deny.cedar` (`CotisDebug` allowed for `operator`), confirms `immutable-forbid.cedar` does not match (`web-01` is not a System Cotis or host root and `1 <= 300 <= 900`), and dispatches to `ocad` over UDS. If Alice targeted `oquenad` or passed `--ttl 1200`, `immutable-forbid.cedar` overrides `permit` and returns `PermissionDenied`.
+> **Concrete walkthrough:**
+> 1. An operator with `spiffe://ibitus.internal/role/operator/alice` runs `ibctl cotis debug --target web-01 --image local://diag --ttl 300`.
+> 2. `oquenad` verifies PQ-TLS 1.3, extracts `roles = ["operator"]` and `trust_domain = "ibitus.internal"`, and confirms `default-deny.cedar` permits `CotisDebug`.
+> 3. `immutable-forbid.cedar` checks `web-01` is not a System Cotis or host root and `1 <= 300 <= 900`, then dispatches to `ocad`.
+> 4. Targeting `oquenad` or passing `--ttl 1200` triggers `immutable-forbid.cedar` and returns `PermissionDenied`.
 
 ![IbitusOS PQ-mTLS Gateway, Cedar Default-Deny Engine, and arond Factotum Custody](../assets/authz-mtls-cedar-arond.svg)
 

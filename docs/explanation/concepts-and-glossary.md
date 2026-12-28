@@ -65,7 +65,10 @@ Every operator, orchestrator bridge, and System Cotis identifies itself using a 
 
 ### Post-Quantum Hybrid TLS 1.3 (`ML-KEM`) & `SIGHUP` Rotation
 
-`oquenad` runs `rustls` backed by `aws-lc-rs` with TLS 1.3 client authentication (`WebPkiClientVerifier`) and zero TLS 1.2 or plaintext fallback. By default (`--require-pq true`), TLS 1.3 key exchange is restricted strictly to hybrid post-quantum ML-KEM groups (`X25519MLKEM768`, `SECP256R1MLKEM768`); pass `--require-pq false` only for older peers lacking ML-KEM. On `SIGHUP` (or via a 1 s file watcher), `ReloadableCertResolver` swaps the leaf certificate, private key, and CA trust bundle atomically without dropping listeners or restarting `oquenad` (`100` consecutive rotations verified with `0` handshake errors).
+`oquenad` runs `rustls` + `aws-lc-rs` with TLS 1.3 client auth (`WebPkiClientVerifier`) and zero TLS 1.2 or plaintext fallback.
+
+- **Default (`--require-pq true`):** Key exchange uses hybrid ML-KEM groups only (`X25519MLKEM768`, `SECP256R1MLKEM768`); pass `--require-pq false` only for legacy peers.
+- **Hot reload (`SIGHUP` or 1 s watcher):** `ReloadableCertResolver` swaps leaf certs, keys, and CA bundles atomically (`100` consecutive rotations, `0` errors).
 
 ### Cedar Default-Deny PEP, `immutable-forbid.cedar` & Break-Glass
 
@@ -107,7 +110,11 @@ Placing TLS, HTTP clients, or dynamic allocators inside PID 1 turns any leak int
 
 ### Crash-Safe `tecus` Sagas (CRC32C WAL v1) & Bidirectional Migrations
 
-Multi-step state changes (boot confirmation, staging/committing/rolling back A/B updates, node power transitions) execute through **`tecus`**, an append-only **CRC32C-framed** JSON Lines Write-Ahead Log (`SCHEMA_VERSION = 1`) flushed with `File::sync_data()`, `flock(2)`, and `O_NOFOLLOW`. Bidirectional `MigrationRegistry` steps (`N <-> N + 1`) preserve forward-version keys across A/B rollbacks. On reopen after a crash, uncommitted trailing torn lines (missing `\n`) are truncated safely, while mid-file corruption fails closed. If any forward step fails, `tecus` executes registered undo compensations in reverse order (`N..1`).
+Multi-step state changes (boot confirmation, A/B updates, power transitions) run through **`tecus`**, an append-only **CRC32C-framed** JSONL WAL (`SCHEMA_VERSION = 1`) flushed with `File::sync_data()`, `flock(2)`, and `O_NOFOLLOW`.
+
+- Bidirectional `MigrationRegistry` (`N <-> N + 1`) preserves forward-version keys across A/B rollbacks.
+- Trailing torn lines lacking `\n` truncate safely on reopen; mid-file corruption fails closed.
+- On step failure, registered undo compensations run in reverse order (`N..1`).
 
 ![End-to-End RPC Request Lifecycle and pisasud A/B Slot State Machine](../assets/ab-slot-update-and-request-lifecycle.svg)
 
@@ -122,7 +129,7 @@ IbitusOS trades interactive SSH debugging for structured read-only APIs:
 ### Two-Horizon Kernel Evolution
 
 - **Horizon 1 (Production Foundation — `v0.2.0` Verified):** Hardened Linux `6.12+` LTS (`KSPP`, `lockdown=integrity`, `kernel.io_uring_disabled = 2`, pure cgroup v2) delivers datacenter driver support, KVM hypervisors, and `dm-verity` today.
-- **Horizon 2 (Research Path — Phase 4):** Because `quatiara` contracts and typed RPC boundaries remain decoupled from kernel internals, IbitusOS preserves an additive migration path toward a memory-safe **Rust Framekernel** (referencing `Asterinas` / `OSTD`, isolating `unsafe` hardware primitives inside a compact OS framework crate — ~14% of Asterinas's VM-scope kernel LOC in the USENIX ATC 2025 evaluation). See [Horizon 2: Rust Framekernel Evolution](./horizon-2-framekernel.md) for the exact `v0.2.0` crate coupling audit, incremental stages, and Go/No-Go gates.
+- **Horizon 2 (Research Path — Phase 4):** Decoupled `quatiara` RPC boundaries keep an additive path open toward a **Rust Framekernel** (`Asterinas` / `OSTD`, isolating `unsafe` inside ~14% of VM-scope kernel LOC in USENIX ATC 2025). See [Horizon 2: Rust Framekernel Evolution](./horizon-2-framekernel.md).
 
 ---
 

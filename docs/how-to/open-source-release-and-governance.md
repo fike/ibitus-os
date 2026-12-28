@@ -2,6 +2,8 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
+> **Audience:** For maintainers preparing public releases or updating repository governance.
+
 Every IbitusOS repository follows **OpenSSF Best Practices**, **Apache License 2.0**, and **Developer Certificate of Origin (DCO)** sign-off (`git commit -s`). This guide covers pre-publish verification, the mandatory creation order across the four sibling repositories, GitHub security hardening, and cutting verifiable SemVer releases.
 
 ## 1. Pre-Publish Governance Checklist (All Four Repositories)
@@ -11,7 +13,9 @@ Before publishing or tagging any repository (`quatiara`, `ibitus-os`, `monangar`
 - **Legal & Governance Files:** `LICENSE` (`Apache-2.0`), `NOTICE`, `SECURITY.md`, `GOVERNANCE.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `.github/CODEOWNERS`.
 - **Supply-Chain & Policy Manifests:** `deny.toml` (Rust license/advisory allowlists in `quatiara`, `ibitus-os`, `boasaba`), `uirapia.toml` (`fail_on = "medium"`, `git_history = "auto"`, and `[advisories]` across all four repositories), and `.uirapia-baseline.json` (OpenVEX v0.2.0 audited triage for transitive advisories in the three Rust repositories).
 - **Automated Steward & Harness:** Every repository includes `.agents/subagents/release-governance-steward.md`, `.agents/subagents/uirapia-appsec-reviewer.md`, `.agents/skills/oss-governance-and-release/SKILL.md`, and the Uirapia v0.3.0 AppSec skills pack, projected cleanly via `./scripts/test-sync-agents.sh`.
-- **Two-Plane Hybrid CI/CD (Sumex Primary + Minimal GitHub Actions OIDC):** All four repositories run their primary verification, AppSec SARIF (`uirapia scan . --format sarif` with `distiller: "sarif"`), local OpenSSF Scorecard (`scripts/run-scorecard.sh`), offline deterministic release packaging / CycloneDX 1.6 SBOM (`scripts/package-release.sh --offline`), optional `post_merge` Code Scanning SARIF upload (`scripts/upload-sarif.sh`), and `gh-pages` publishing (`ibitus-os/scripts/publish-gh-pages.sh`) from `.sumex/pipeline.ts` (`pre_pr` -> `post_merge` -> `release` -> `scheduled`). GitHub Actions retains `.github/workflows/dco.yml`, `.github/workflows/scorecard.yml` (official OIDC publication to `api.securityscorecards.dev`), `.github/workflows/codeql.yml` (`SAST`), and `.github/workflows/release.yml` (keyless Cosign OIDC + GitHub SLSA Attestations), with actions pinned to 40-character commit SHAs and minimal `permissions`.
+- **Two-Plane Hybrid CI/CD (Sumex Primary + Minimal GitHub Actions OIDC):**
+  - **Sumex (`.sumex/pipeline.ts`):** Runs `pre_pr` -> `post_merge` -> `release` -> `scheduled` — verification, AppSec SARIF (`uirapia scan . --format sarif`, `distiller: "sarif"`), local Scorecard (`scripts/run-scorecard.sh`), offline release packaging / CycloneDX 1.6 SBOM (`scripts/package-release.sh --offline`), optional SARIF upload (`scripts/upload-sarif.sh`), and `gh-pages` publishing (`ibitus-os/scripts/publish-gh-pages.sh`).
+  - **GitHub Actions:** Retains `.github/workflows/{dco,scorecard,codeql,release}.yml` (OIDC Scorecard, CodeQL SAST, keyless Cosign + SLSA Attestations), pinned to 40-char commit SHAs with minimal `permissions`.
 
 Run the unified pre-PR and pre-release gates per repository:
 

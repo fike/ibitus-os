@@ -35,4 +35,10 @@ Every first-party IbitusOS component carries a cohesive Latinized Old Tupi name 
 | **pisand** | *pysã* | Net | `NETLINK_ROUTE`, live WireGuard Generic Netlink, DHCPv4 / RFC 4861 SLAAC / DNS & sysfs telemetry | **Shipped (`v0.2.0`)**; `raicus` eBPF loader Phase 2 |
 | **maiand** | *maîána* | Watcher, guard | `/proc`/cgroup/`/dev/kmsg`/`pstore`/NVMe/EDAC/thermal telemetry, `WatchEvents`, OpenMetrics/OTLP & redacted `ustar` bundles | **Shipped (`v0.2.0`)**; live `raicus` KRSI/USDT probes Phase 3 |
 | **asoium** | *aso'í* | Cover | Transparent per-node L4 mTLS proxy | Planned (Phase 2) |
-| **raicus** | *raíka* | Nerve, vein | Nightly Rust `aya` eBPF suite (`sockmap`, `sk_msg`, `connect*`, LSM) | Skeleton (`ebpf/raicus/README.md`) |
+| **raicus** | *raíka* | Nerve, vein | Nightly Rust `aya` eBPF suite (`sockmap`, `sk_msg`, `connect*`, LSM) | Skeleton ([`ebpf/raicus/README.md`](https://github.com/fike/ibitus-os/blob/main/ebpf/raicus/README.md)) |
+
+## Next Steps
+
+- [Quatiara Contracts, WIT & Cedar](./contracts-quatiara.md)
+- [Component Architecture: What Each Component Does](../explanation/components-deep-dive.md)
+- [CLI, PID 1 & All 6 System Cotes](./cli-and-daemons.md)

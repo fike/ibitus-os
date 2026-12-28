@@ -2,6 +2,8 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
+> **Audience:** For contributors and maintainers running quality gates, mutation testing, and fuzzers.
+
 Every IbitusOS repository maintains uniform staged CI (`pre_pr` -> `post_merge` -> `release` -> `scheduled`) via `.sumex/pipeline.ts`, compiler anti-panic lints (`deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)` in Rust production code), mutation-testing floors, and AppSec scanning (`uirapia.toml`).
 
 ## Unified Verification & Pre-Release Gates (`verify.sh`, `release-check.sh`)

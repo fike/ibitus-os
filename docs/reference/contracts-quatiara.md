@@ -76,3 +76,9 @@ Illustrative CRC32C-framed WAL JSONL line (`<8-hex-crc32c>:<json>`):
 ```text
 9a4f1c2e:{"schema_version":1,"saga_id":"01JEX...","event":{"type":"Started","name":"confirm-boot"}}
 ```
+
+## Next Steps
+
+- [CLI, PID 1 & All 6 System Cotes](./cli-and-daemons.md)
+- [PQ-mTLS & Cedar Authorization](../how-to/cedar-spiffe-authorization.md)
+- [Using `quatiara` as a Rust Crate](https://github.com/fike/quatiara/blob/main/docs/using-quatiara.md)

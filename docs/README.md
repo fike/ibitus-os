@@ -11,7 +11,9 @@ Welcome to the canonical **IbitusOS** engineering documentation: an immutable, z
 - **Operating a `v0.2.0` node day to day:** Jump to [Day-2 Node Operations (`v0.2.0`)](./how-to/day2-node-operations.md) and [CLI, PID 1 & All 6 System Cotes](./reference/cli-and-daemons.md).
 - **Connecting Kubernetes/Nomad or auditing security:** Go to [Boasaba](./how-to/external-orchestrators-boasaba.md), [Security Assurance Case](./security/assurance-case.md), or [Threat Model](./security/threat-model.md).
 
-> **Implementation honesty (`v0.2.0`):** Contracts (`quatiara`), all 10 `ibitus-os` crates (`ipisd`, `ibitus-cotis-rt`, `tecus`, `oquenad`, `pisasud`, `arond`, `pisand`, `ocad` + `ibitus-cotis-probe`, `maiand`, `ibctl`), `monangar` (8 GiB GPT A/B, `systemd-boot` 3-fail rollback, `ntpd-rs 1.9.0`, Day-0 seed, LUKS2 TPM2 unseal, signed `sysext`), and live `boasaba::BoasabaClient` mTLS bridging are shipped and verified. Hardware hypervisor VMMs (`Firecracker`, `Cloud Hypervisor`), `Wasmtime` WASI 0.3, `raicus` eBPF programs, `asoium` L4 proxy, dual-SPIRE HA server clusters, full remote TUF metadata orchestration, and Horizon 2 Asterinas/OSTD research remain explicitly labeled as **Planned (Phases 2–4)**.
+> **Implementation honesty (`v0.2.0`):**
+> - **Shipped & verified:** `quatiara` contracts, all 10 `ibitus-os` crates (`ipisd`, `ibitus-cotis-rt`, `tecus`, `oquenad`, `pisasud`, `arond`, `pisand`, `ocad` + `ibitus-cotis-probe`, `maiand`, `ibctl`), `monangar` (8 GiB GPT A/B, 3-fail rollback, `ntpd-rs 1.9.0`, Day-0 seed, LUKS2 TPM2 unseal, signed `sysext`), and live `boasaba::BoasabaClient` mTLS bridging.
+> - **Planned (Phases 2–4):** Hardware hypervisors (`Firecracker`, `Cloud Hypervisor`), `Wasmtime` WASI 0.3, `raicus` eBPF programs, `asoium` L4 proxy, dual-SPIRE HA server clusters, full remote TUF orchestration, and Horizon 2 Asterinas/OSTD research.
 
 ## Tutorials (Learning-Oriented)
 

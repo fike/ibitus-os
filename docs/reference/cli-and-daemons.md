@@ -285,3 +285,9 @@ Serves `/proc`, cgroup v2 stats, non-blocking `/dev/kmsg`, Cedar/LSM JSONL event
 | :--- | :--- |
 | **`ibitus-cotis-rt`** (`#![forbid(unsafe_code)]`) | `parse_socket_mode`: allows only `0600` (dir `0700`) or `0660` (dir `0750`); `bind_secure_uds`: rejects symlinks and non-socket files; `PeerAuthPolicy`: kernel `SO_PEERCRED` UID + optional exact/hierarchical `/proc/<pid>/cgroup` path-component boundary (never raw substrings), verified with `pidfd_open` + EUID; `DEFAULT_AUDIT_LOG_MAX_BYTES = 4 MiB` exclusive `flock(2)` JSONL rotation to `<path>.1`; graceful `SIGTERM`/`SIGINT` shutdown propagating `JoinError`. |
 | **`tecus`** (`#![forbid(unsafe_code)]`) | `SCHEMA_VERSION = 1` append-only **CRC32C-framed** (Castagnoli, RFC 3720) JSONL WAL flushed via `File::sync_data()`, `flock(2)`, and `O_NOFOLLOW` (`0600`); sortable ULID `SagaId`; state machine `Running` -> `Completed` \| `Compensating` -> `Compensated` \| `Failed`; `MigrationRegistry` for bidirectional (`N <-> N + 1`) JSON schema migrations preserving `_ibitus_forward_extensions` plus CRC32C-verified `StateSnapshotManifest`; `JsonlSagaStore::open` truncates trailing torn lines lacking `\n` and fails closed on mid-file CRC32C/JSON corruption or unknown schema versions. |
+
+## Next Steps
+
+- [Day-2 Node Operations (`v0.2.0`)](../how-to/day2-node-operations.md)
+- [Quatiara Contracts, WIT & Cedar](./contracts-quatiara.md)
+- [Component Architecture](../explanation/components-deep-dive.md)

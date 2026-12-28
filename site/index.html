@@ -95,11 +95,11 @@
 
           <div class="install-console" aria-label="Quick local verification and PoC-1 VM boot">
             <div class="install-console-head">
-              <span>RUST 2024 WORKSPACE + MONANGAR QEMU/KVM PoC-1</span>
+              <span>RUST 2024 WORKSPACE (optional: uirapia scan) + MONANGAR PoC-1</span>
               <span>APACHE-2.0</span>
             </div>
             <div class="install-row">
-              <pre><code id="cmd-verify-ws">cd ibitus-os &amp;&amp; cargo test --workspace --locked &amp;&amp; uirapia scan .</code></pre>
+              <pre><code id="cmd-verify-ws">cd ibitus-os &amp;&amp; cargo test --workspace --locked</code></pre>
               <span class="copy">
                 <button type="button" class="copy-button" command="--copy" commandfor="cmd-verify-ws" aria-label="Copy workspace test command">
                   <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -131,17 +131,17 @@
               </span>
             </div>
             <div class="install-console-foot">
-              <a href="./docs/tutorials/ibitusos-in-5-minutes.html">IbitusOS in 5 Minutes</a>
-              <a href="./docs/tutorials/quickstart-poc1.html">QEMU/KVM PoC-1 Tutorial</a>
-              <a href="./docs/reference/contracts-quatiara.html">Quatiara gRPC &amp; WIT</a>
-              <a href="./docs/security/assurance-case.html">Security Assurance</a>
+              <a href="./docs/how-to/day2-node-operations.html">Day-2 Operations</a>
+              <a href="./docs/explanation/concepts-and-glossary.html">Concepts &amp; Glossary</a>
+              <a href="./docs/security/threat-model.html">Threat Model</a>
+              <a href="./docs/explanation/horizon-2-framekernel.html">Horizon 2 Framekernel</a>
             </div>
           </div>
 
           <div class="hero-actions">
-            <a id="hero-primary-cta" class="btn-primary" href="./docs/tutorials/quickstart-poc1.html">Read PoC-1 Quickstart</a>
+            <a id="hero-primary-cta" class="btn-primary" href="./docs/tutorials/ibitusos-in-5-minutes.html">IbitusOS in 5 Minutes</a>
+            <a class="btn-secondary" href="./docs/tutorials/quickstart-poc1.html">PoC-1 Quickstart</a>
             <a class="btn-secondary" href="./docs/">Browse Documentation</a>
-            <a class="btn-secondary" href="./docs/reference/poc-gates-and-status.html">PoC-1..5 Gates</a>
           </div>
         </div>
 
@@ -691,8 +691,8 @@
             <p>Step-by-step QEMU/KVM PoC-1 bring-up, Cedar + SPIFFE authorization rules, Quatiara Protobuf/WIT catalogs, security assurance records, and ADRs <code>0001–0008</code>.</p>
           </div>
           <div class="hero-actions">
-            <a class="btn-primary" href="./docs/">Open Documentation Portal</a>
-            <a class="btn-secondary" href="./docs/explanation/components-deep-dive.html">Component Architecture</a>
+            <a class="btn-primary" href="./docs/tutorials/ibitusos-in-5-minutes.html">IbitusOS in 5 Minutes</a>
+            <a class="btn-secondary" href="./docs/">Open Documentation Portal</a>
             <a class="btn-secondary" href="./docs/reference/cli-and-daemons.html">CLI &amp; Daemon Reference</a>
           </div>
         </div>

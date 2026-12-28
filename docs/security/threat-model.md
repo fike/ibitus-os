@@ -66,3 +66,9 @@ To avoid false confidence, IbitusOS intentionally does **not** claim protection 
 ## Vulnerability Disclosure
 
 Report security issues confidentially following [`SECURITY.md`](https://github.com/fike/ibitus-os/blob/main/SECURITY.md) or GitHub Private Vulnerability Reporting.
+
+## Next Steps
+
+- [Security Assurance Case](./assurance-case.md)
+- [PQ-mTLS & Cedar Authorization](../how-to/cedar-spiffe-authorization.md)
+- [Day-2 Node Operations (`v0.2.0`)](../how-to/day2-node-operations.md)

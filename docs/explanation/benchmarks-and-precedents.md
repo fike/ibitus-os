@@ -35,3 +35,9 @@ All IbitusOS system benchmarks (`monangar/benchmarks/README.md`) enforce four ma
 2. Report *(a)* cold start, *(b)* snapshot restore, and *(c)* steady-state saturation (`40–100` concurrent Cotes) separately across `p50`, `p95`, `p99`, `p99.9`, and `max`.
 3. Compare equivalent distroless roots including setup, networking, and steady/peak RSS (`EROFS` vs `SquashFS` including Merkle trees).
 4. Execute abrupt `SIGKILL` crash-consistency checks (`0` lost commits) before publishing any stateful throughput metric.
+
+## Next Steps
+
+- [PoC Gates & Measured Status](../reference/poc-gates-and-status.md)
+- [Architecture Synthesis & Two-Horizon Evolution](./architecture-and-two-horizons.md)
+- [Horizon 2: Rust Framekernel Evolution](./horizon-2-framekernel.md)

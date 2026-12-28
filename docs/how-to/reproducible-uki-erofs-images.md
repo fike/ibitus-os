@@ -46,7 +46,11 @@ Key flags applied internally:
   --out-dir out
 ```
 
-The script invokes `/usr/bin/python3 /usr/bin/ukify` (preventing virtualenv/pyenv `pefile` shadowing), deterministically signs `systemd-boot` and Slot A/B UKIs with `sbsign` / `sbverify` (with optional `--day0-seed`, `--slot-b-tries`, and `--luks-keyfile`), asserts via `ukify inspect` that `dm-mod.create` kept its quotes intact, partitions an **8 GiB** sparse file (`ESP` 512 MiB, `root-a` 2 GiB, `verity-a` 64 MiB, `root-b` 2 GiB, `verity-b` 64 MiB, `state` ~3.37 GiB), builds a rootless FAT32 ESP with `mkfs.vfat` + `mcopy`, and writes partition payloads directly via `dd conv=notrunc seek=`.
+How `build-uki-disk.sh` packs the disk deterministically without root:
+
+- Calls `/usr/bin/python3 /usr/bin/ukify` (avoiding virtualenv/pyenv `pefile` shadowing) and asserts `dm-mod.create` kept its quotes via `ukify inspect`.
+- Signs `systemd-boot` and Slot A/B UKIs with `sbsign`/`sbverify` (supports `--day0-seed`, `--slot-b-tries`, and `--luks-keyfile`).
+- Partitions an **8 GiB** sparse file (`ESP` 512 MiB, `root-a` 2 GiB, `verity-a` 64 MiB, `root-b` 2 GiB, `verity-b` 64 MiB, `state` ~3.37 GiB) using `mkfs.vfat` + `mcopy` and direct `dd conv=notrunc seek=` writes.
 
 > **Build defaults to know:**
 > - `--extra-cmdline` defaults to the QEMU SLIRP address (`ip=10.0.2.15::10.0.2.2:255.255.255.0:ibitus-poc1:eth0:off`); override it for bare-metal or bridged LAN deployments.
