@@ -4,7 +4,9 @@
 
 IbitusOS replaces the traditional monolithic server OS stack (mutable package manager, `systemd`-sized PID 1, SSH daemon, interactive shells, global `root`) with small, single-purpose Rust components backed by strict contracts in [`quatiara`](../reference/contracts-quatiara.md). Every daemon runs inside its own cgroup v2 leaf, communicates over typed gRPC/Protobuf, and drops privileges before serving requests.
 
-> **Implementation honesty (`v0.2.0`):** All **10 `ibitus-os` workspace crates** (`ipisd`, `ibitus-cotis-rt`, `tecus`, `oquenad`, `arond`, `pisasud`, `pisand`, `ocad` + `ibitus-cotis-probe`, `maiand`, `ibctl`), **`quatiara`**, **`monangar`**, and **`boasaba`** (`TierMapper`, `DefaultCriTranslator`, and live mTLS `BoasabaClient`) are implemented and verified in PoC-1 / Dogfood MVP (with LUKS2 TPM 2.0 unseal, streaming OTA, signed detached-verity `sysext`, and 3-fail UEFI A/B rollback shipped in `v0.2.0`). Capabilities marked **Planned (Phases 2–4)**—dual-SPIRE HA server clusters, `raicus` kernel eBPF programs, `asoium` L4 proxy, Tier 2 Firecracker/Cloud Hypervisor VMMs, `ocad-guest`, Tier 3 Wasmtime WASI 0.3, full remote TUF metadata orchestration, and Horizon 2 Asterinas/OSTD—are explicitly labeled throughout.
+> **Implementation honesty (`v0.2.0`):**
+> - **Shipped & verified:** All **10 `ibitus-os` crates** (`ipisd`, `ibitus-cotis-rt`, `tecus`, `oquenad`, `arond`, `pisasud`, `pisand`, `ocad` + `ibitus-cotis-probe`, `maiand`, `ibctl`), `quatiara`, `monangar` (LUKS2 TPM2 unseal, streaming OTA, signed `sysext`, 3-fail UEFI rollback), and `boasaba` (`TierMapper`, `DefaultCriTranslator`, mTLS `BoasabaClient`).
+> - **Planned (Phases 2–4):** Dual-SPIRE HA, `raicus` eBPF, `asoium` L4 proxy, Tier 2 Firecracker/Cloud Hypervisor VMMs, `ocad-guest`, Tier 3 Wasmtime WASI 0.3, remote TUF metadata repo orchestration, and Horizon 2 Asterinas/OSTD.
 
 ![System Cotes Runtime Topology, Cgroup v2 Hierarchy and SO_PEERCRED UDS Mesh](../assets/system-cotes-ipc-and-cgroup-tree.svg)
 
@@ -14,11 +16,11 @@ IbitusOS replaces the traditional monolithic server OS stack (mutable package ma
 
 ### `ipisd` (*ypy* — "beginning, first") · PID 1 Supervisor
 
-- **Location:** `ibitus-os/crates/ipisd/` · **Safety:** `#![deny(unsafe_code)]`, synchronous `rustix` only (zero `tokio`, TLS, or Protobuf)
+- **Location:** `ibitus-os/crates/ipisd/` · **Safety:** `#![forbid(unsafe_code)]`, synchronous `rustix` only (zero `tokio`, TLS, or Protobuf)
 - **What it does:** Serves as the minimal Linux PID 1 process launched directly by the signed UKI (`init=/usr/libexec/ibitus/ipisd`) without an initramfs. Isolating network, TLS, and reconciliation loops out of PID 1 eliminates the monolithic PID 1 heap-exhaustion failure class (Talos Linux `#12822`).
 - **Exact responsibilities:**
-  1. Parses and validates `/usr/lib/ibitus/system-cotes.toml` (falling back to `/etc/ibitus/system-cotes.toml`, `schema_version = 1`) **before** mounting writable `tmpfs` over `/etc`, rejecting relative paths, `..`, duplicate names, zero cgroup caps, forbidden shells/interpreters/privilege-escalation binaries, and disallowed Linux capabilities.
-  2. Executes the declarative `BootPlan` mounts: `/proc` (`hidepid=invisible`), `/sys`, `/sys/fs/cgroup` (`nsdelegate`), `/run`, `/etc` (`tmpfs`), optional read-only `/sys/firmware/efi/efivars` (`efivarfs` for Secure Boot telemetry), verifies optional signed Day-0 Ed25519 seed, unlocks TPM 2.0-sealed **LUKS2** when `--require-luks2` is enabled, mounts `/var/lib/ibitus` (`ext4` on `--state-device`, default `/dev/vda6`, `NOSUID|NODEV`, falling back to `tmpfs` only with `--allow-ephemeral-state`), and arms `/dev/watchdog0`.
+  1. Parses and validates `/usr/lib/ibitus/system-cotes.toml` (falling back to `/etc/ibitus/system-cotes.toml`, `schema_version = 1`; `/etc` remains immutable on the read-only rootfs), rejecting relative paths, `..`, duplicate names, zero cgroup caps, forbidden shells/interpreters/privilege-escalation binaries, and disallowed Linux capabilities.
+  2. Executes the declarative `BootPlan` mounts: `/proc` (`hidepid=invisible,gid=1010`), `/sys`, `/sys/fs/cgroup` (`nsdelegate`), and `/run` (`mode=0755,size=64m`), plus optional read-only `/sys/firmware/efi/efivars` (`efivarfs` for Secure Boot telemetry), verifies optional signed Day-0 Ed25519 seed, unlocks TPM 2.0-sealed **LUKS2** when `--require-luks2` is enabled, mounts `/var/lib/ibitus` (`ext4` on `--state-device`, default `/dev/vda6`, `NOSUID|NODEV`, falling back to `tmpfs` only with `--allow-ephemeral-state`), and arms `/dev/watchdog`.
   3. Applies **7 KSPP sysctls** (`kernel.io_uring_disabled = 2`, `kernel.kptr_restrict = 2`, `kernel.dmesg_restrict = 1`, `kernel.unprivileged_bpf_disabled = 1`, `fs.protected_hardlinks = 1`, `fs.protected_symlinks = 1`, and `kernel.sysrq = 0`, skipping `kernel.sysrq` cleanly when `CONFIG_MAGIC_SYSRQ` is compiled out).
   4. Migrates PID 1 into `/sys/fs/cgroup/init.scope` (exempting Linux kernel threads reporting `Kthread: 1` in `/proc/<pid>/status`), initializes `/sys/fs/cgroup/workloads`, and delegates `+cpu +memory +io +pids`.
   5. Spawns every System Cotis inside `/sys/fs/cgroup/system/<name>` via `--cotis-exec` privilege dropping (**12-capability allowlist** including `CAP_SYS_TIME` for `ntpd-rs`, reading `/proc/sys/kernel/cap_last_cap` bounded to `63`, UID/GID/supplementary GID transition, `PR_SET_NO_NEW_PRIVS`).
@@ -57,7 +59,7 @@ Every System Cotis runs as a separate process under `/sys/fs/cgroup/system/<name
 - **UDS / TCP:** `--uds /run/ibitus/oquenad.sock` and/or `--listen <ADDR>` (e.g., `0.0.0.0:7443`)
 - **What it does:** Acts as the sole network-facing control-plane gateway. Exposes **zero plaintext endpoints** and gates every RPC in `quatiara.v0` behind mutual TLS 1.3 and Cedar authorization before dispatching locally over `ibitus-cotis-rt` UDS sockets.
 - **Exact responsibilities:**
-  - Enforces TLS 1.3 mTLS (`rustls` + `aws-lc-rs`, `WebPkiClientVerifier`), with opt-in strict hybrid post-quantum key exchange (`--require-pq` restricting to `X25519MLKEM768` / `SECP256R1MLKEM768`).
+  - Enforces TLS 1.3 mTLS (`rustls` + `aws-lc-rs`, `WebPkiClientVerifier`), with strict hybrid post-quantum key exchange enabled by default (`--require-pq true`, restricting to `X25519MLKEM768` / `SECP256R1MLKEM768`; pass `--require-pq false` to opt out).
   - Hot-reloads server leaf certificates and keys atomically on **`SIGHUP`** via `ReloadableCertResolver` (verified across `100` consecutive rotations with `0` failed handshakes).
   - Extracts exactly one `spiffe://` URI SAN (`x509-parser`), maps roles (`operator`, `auditor`, `updater`, `debugger`), evaluates `quatiara::policy::PolicyEvaluator` default-deny + compiled-in `immutable-forbid.cedar` rules, supports hot-swapped signed **`SignedPolicyBundle`** updates and **M-of-N `BreakGlassOverride`** quorum tokens (`>= 2` approvers, `1..=900 s`), and appends denials to `--audit-log` (4 MiB rotating JSONL consumed by `maiand`).
   - Serves `NodeService` directly from live host telemetry (`/proc/sys/kernel/osrelease`, `/dev/tpmrm0`, read-only EFI `SecureBoot`, `/proc/self/mountinfo` + `/sys/block/dm-*`, `/proc/1/status` `VmRSS`, live `arond` clock check, Day-0 seed status, and System Cotis PIDs under `/sys/fs/cgroup/system/<name>/cgroup.procs`), plus declarative **`NodeConfig`** (`Apply`/`DiffNodeConfig`) and Cedar-gated **`ResetNode`**.
@@ -100,7 +102,7 @@ Every System Cotis runs as a separate process under `/sys/fs/cgroup/system/<name
 
 - **UDS:** `/run/ibitus/ocad.sock` · **WAL:** `/var/lib/ibitus/tecus/ocad.jsonl` · **Audit:** `/run/ibitus/audit-events.jsonl`
 - **What it does:** Owns `CotisService`—validating workload specs fail-closed (including optional Ed25519 `trust_attestation` verification), enforcing Tier 1 Linux isolation without `unsafe`, managing `/sys/fs/cgroup/workloads/<cotis-id>`, and auto-reaping ephemeral Debug Cotes (`1..=900 s` TTL) with isolated `pivot_root` **interactive Debug PTY** (`OpenDebugSession`).
-- **Two-stage Tier 1 trampoline (`trampoline.rs`):** Instead of trusting a monolithic OCI runtime or unsafe `pre_exec` hooks, `ocad` re-executes itself in two clean stages (`--cotis-trampoline` -> `--cotis-trampoline-stage2`, plus `--debug-exec-trampoline[-stage2]`) receiving validated JSON over `stdin` with an empty pre-isolation environment, enforcing 6 Linux namespaces (optional `CLONE_NEWUSER`), `pivot_root`, non-zero UID/GID, capability drop, `PR_SET_NO_NEW_PRIVS`, and a **`51`-syscall `x86_64` `seccompiler` BPF `EPERM` deny filter** (48 common + `iopl`/`ioperm`/`modify_ldt`) plus conditional `clone(CLONE_NEW*)` and x32 ABI rejection.
+- **Two-stage Tier 1 trampoline (`trampoline.rs`):** Self-re-executes (`--cotis-trampoline` -> `--cotis-trampoline-stage2`, plus `--debug-exec-trampoline[-stage2]`) with validated JSON on `stdin` and an empty pre-isolation env. Applies 6 Linux namespaces (optional `CLONE_NEWUSER`), `pivot_root`, non-zero UID/GID, capability drop, `PR_SET_NO_NEW_PRIVS`, and a `51`-syscall `x86_64` `seccompiler` BPF `EPERM` filter (+ `clone(CLONE_NEW*)` and x32 ABI reject).
 - **`ibitus-cotis-probe`:** Minimal companion test binary (`crates/ocad/src/bin/ibitus-cotis-probe.rs`) executed inside Dogfood E2E runs to report its live PID, UID, GID, `NoNewPrivs`, seccomp filter count, effective capabilities, blocked `unshare`, and environment sentinel.
 - **Planned (Phase 3):** `youki` / `libcontainer` integration, **Tier 2A Firecracker** ephemeral MicroVMs, **Tier 2B Cloud Hypervisor** stateful MicroVMs (`virtio-fs` DAX, hotplug, VFIO), `ocad-guest` snapshot clock-resync agent, and **Tier 3 Wasmtime WASI 0.3** components.
 
@@ -112,7 +114,7 @@ Every System Cotis runs as a separate process under `/sys/fs/cgroup/system/<name
 - **What it does:** Owns `InspectService`, replacing SSH login troubleshooting with typed read-only API streams, structured telemetry export, and redacted offline diagnostic bundles.
 - **Exact responsibilities:**
   - Lists running processes and RSS/FD telemetry from `/proc`, reads per-cgroup v2 metrics (`memory`, `pids`, CPU), and inspects **NVMe/EDAC/thermal hardware health** plus durable **`/sys/fs/pstore`** crash-dump archival.
-  - Streams kernel ring-buffer messages non-blockingly from `/dev/kmsg`, structured Cedar/LSM JSONL denial events from `/run/ibitus/audit-events.jsonl`, and **`WatchNodeEvents`** (`SlotChange`, `SvidExpiryWarning`, clock skew alerts).
+  - Streams kernel ring-buffer messages non-blockingly from `/dev/kmsg`, structured Cedar/LSM JSONL denial events from `/run/ibitus/audit-events.jsonl`, and **`WatchEvents`** (`SlotChange`, `SvidExpiryWarning`, clock skew alerts).
   - Exports **OpenMetrics** (optional PQ-TLS 1.3 mTLS listener) and **OTLP/gRPC** snapshots.
   - Builds standard POSIX **`ustar`** `.tar` forensic support bundles purely in memory (`CHUNK_SIZE_BYTES = 32 KiB` per gRPC chunk, `MAX_ARCHIVE_BYTES = 32 MiB`, `MAX_USTAR_FILE_SIZE = 8 GiB - 1`), applying cursor-safe redaction to strip PEM private keys, JWTs, `Bearer` tokens, and `secret=` key/value pairs before streaming them to `ibctl`.
 - **Planned (Phase 3):** `raicus` KRSI/USDT eBPF event probes and live scoped `TC`/`XDP` packet capture.
@@ -134,18 +136,18 @@ Every System Cotis runs as a separate process under `/sys/fs/cgroup/system/<name
 ### `monangar` (*monhangara* — "maker, builder") · Image Factory & QEMU Harness
 
 - **Repository:** [`fike/monangar`](https://github.com/fike/monangar)
-- **What it does:** Builds the hardened **Linux `6.12.121` KSPP kernel** (SHA-256 verified against `cdn.kernel.org`, `lockdown=integrity`, zero DRM/SND/BT/WLAN/cgroup v1) and static `musl` **`ntpd-rs` `v1.9.0`**, enforces zero SUID/SGID binaries and zero shells before packing deterministic `zstd` **EROFS** + SHA-256 **`dm-verity`** (and signed **`sysext`** extensions), signs `systemd-boot` and Slot A/B **UKIs** (`sbsign`/`sbverify`), assembles a rootless **8 GiB A/B GPT** disk image with `ext4` or LUKS2 `/dev/vda6` state, and runs QEMU/KVM + OVMF + `swtpm` suites (`run-poc1-functional.sh`, `run-dogfood-e2e.sh`, `run-v020-substrate-e2e.sh` 3-fail rollback `28.662 s`, and `run-sysext-e2e.sh`).
+- **What it does:** Builds the hardened Linux `6.12.121` KSPP kernel (SHA-256 verified, zero DRM/SND/BT/WLAN/cgroup v1) and static `musl` `ntpd-rs 1.9.0`. Packs deterministic `zstd` EROFS + `dm-verity` (and signed `sysext` images), signs `systemd-boot` + Slot A/B UKIs into a rootless **8 GiB A/B GPT** disk, and runs the QEMU/KVM + OVMF + `swtpm` suites (`run-poc1-functional.sh`, `run-dogfood-e2e.sh`, `run-v020-substrate-e2e.sh`, `run-sysext-e2e.sh`).
 
 ### `boasaba` (*boasaba* — "bridge") · External Orchestrator Adapter
 
 - **Repository:** [`fike/boasaba`](https://github.com/fike/boasaba) · **Safety:** `#![forbid(unsafe_code)]`
-- **What it does:** Translates external cluster orchestrator requests (Kubernetes CRI / Nomad) into node-sovereign `quatiara.v0.CotisService` calls while depending on **`quatiara`** (plus standard crypto/transport crates)—with **zero `ibitus-os` dependencies**. Provides fail-closed `TierMapper::map`, `DefaultCriTranslator` (`virtio_fs_dax` allowed only when `read_only = true`, never 9P; Ed25519 `trust_attestation` forwarding), and the live PQ-TLS 1.3 mTLS `BoasabaClient`.
+- **What it does:** Translates external cluster orchestrator requests (Kubernetes CRI / Nomad) into node-sovereign Protobuf `ibitus.v0.CotisService` calls (Rust `quatiara::v0`) while depending on **`quatiara`** (plus standard crypto/transport crates)—with **zero `ibitus-os` dependencies**. Provides fail-closed `TierMapper::map_verified`, `DefaultCriTranslator` (`virtio_fs_dax` fails closed unless `read_only == true` on a MicroVM tier, never 9P; Ed25519 `trust_attestation` forwarding), and the live PQ-TLS 1.3 mTLS `BoasabaClient`.
 
 ---
 
 ## 4. Planned Kernel & Mesh Data Plane (Phases 2–3)
 
-- **`raicus` (*raíka* — "nerve, vein"):** Isolated nightly Rust `aya` eBPF suite excluded from the stable `ibitus-os` workspace (`ebpf/raicus/README.md`). Planned modules: `sockops` + `sk_msg` (`BPF_MAP_TYPE_SOCKHASH` intra-node TCP short-circuit), `cgroup/connect4` & `cgroup/connect6` (transparent redirection to `asoium`), per-Cotis `TC`/`XDP` packet capture, and `LSM`/KRSI security denial telemetry feeding `maiand`.
+- **`raicus` (*raíka* — "nerve, vein"):** Isolated nightly Rust `aya` eBPF suite excluded from the stable `ibitus-os` workspace ([`ebpf/raicus/README.md`](https://github.com/fike/ibitus-os/blob/main/ebpf/raicus/README.md)). Planned modules: `sockops` + `sk_msg` (`BPF_MAP_TYPE_SOCKHASH` intra-node TCP short-circuit), `cgroup/connect4` & `cgroup/connect6` (transparent redirection to `asoium`), per-Cotis `TC`/`XDP` packet capture, and `LSM`/KRSI security denial telemetry feeding `maiand`.
 - **`asoium` (*aso'í* — "cover"):** Planned transparent per-node L4 mTLS proxy encapsulating workload-to-workload traffic with SPIFFE X.509-SVIDs without injecting sidecar proxies into every workload compartment.
 
 ---
@@ -154,8 +156,20 @@ Every System Cotis runs as a separate process under `/sys/fs/cgroup/system/<name
 
 ![End-to-End RPC Request Lifecycle and pisasud A/B Slot State Machine](../assets/ab-slot-update-and-request-lifecycle.svg)
 
-1. **Every operator or orchestrator RPC traverses 6 fail-closed hops:** `ibctl` or `boasaba` opens PQ-TLS 1.3 mTLS verifying `spiffe://<trust_domain>/system/oquenad` -> `oquenad` validates the client chain (and ML-KEM group under `--require-pq`) -> extracts a single `spiffe://` URI SAN and evaluates Cedar default-deny + `immutable-forbid.cedar` rules (logging denials to the rotating JSONL log) -> forwards over an `ibitus-cotis-rt` `0600`/`0660` UDS where the target System Cotis re-checks kernel `SO_PEERCRED` UID and cgroup v2 path -> executes domain logic with CRC32C-framed `tecus` WAL v1 `sync_data()` durability where stateful -> returns a typed Protobuf response with zero host shells involved.
-2. **Every A/B OS update follows a durable `pisasud` state machine:** `StageUpdate` records the inactive slot's URI and `dm-verity` root hash -> `CommitUpdate` schedules next boot (`boot_confirmed = false`, `boot_attempts_remaining = 3`) -> after reboot, `ConfirmBootHealth` executes a `tecus` saga promoting the slot to confirmed active; if unhealthy, either manual `RollbackUpdate` or **live `systemd-boot` 3-failure automatic rollback (`28.662 s` verified in `v0.2.0`)** restores the previous slot cleanly. Remote TUF metadata repository orchestration lands in **Phase 2**.
+### RPC Request Lifecycle (6 Fail-Closed Hops)
+
+1. `ibctl` or `boasaba` opens PQ-TLS 1.3 mTLS verifying `spiffe://<trust_domain>/system/oquenad`.
+2. `oquenad` validates the client chain (hybrid ML-KEM under `--require-pq`) and extracts one `spiffe://` URI SAN.
+3. Cedar evaluates default-deny + `immutable-forbid.cedar` (denials log to rotating JSONL).
+4. `oquenad` forwards over `ibitus-cotis-rt` `0600`/`0660` UDS; the target System Cotis re-checks `SO_PEERCRED` UID and cgroup v2 path.
+5. Stateful mutations persist via CRC32C-framed `tecus` WAL v1 `sync_data()`.
+6. A typed Protobuf response returns with zero host shells involved.
+
+### A/B OS Update State Machine (`pisasud`)
+
+1. `StageUpdate` records the inactive slot URI and `dm-verity` root hash.
+2. `CommitUpdate` schedules next boot (`boot_confirmed = false`, `boot_attempts_remaining = 3`).
+3. `ConfirmBootHealth` commits via `tecus` saga — otherwise manual `RollbackUpdate` or **live `systemd-boot` 3-fail rollback (`28.662 s`)** restores the previous slot. Remote TUF metadata repo orchestration lands in **Phase 2**.
 
 ---
 

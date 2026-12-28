@@ -134,10 +134,10 @@
   <text x="72" y="124" class="ct-sm">init.scope · PID 1</text>
   <text x="52" y="137.5" class="role-sig">ipisd · Supervisor (1.39 MiB)</text>
   <line x1="52" y1="143.5" x2="302" y2="143.5" class="rule"/>
-  <text x="52" y="157.0" class="mono-acc">#![deny(unsafe_code)] · rustix</text>
+  <text x="52" y="157.0" class="mono-acc">#![forbid(unsafe_code)] · rustix</text>
   <text x="52" y="172.0" class="body">• Exempts Kthread: 1 migration</text>
   <text x="52" y="187.0" class="body">• Delegates +cpu +memory +io +pids</text>
-  <text x="52" y="202.0" class="body">• Day-0, LUKS2 TPM2, watchdog0</text>
+  <text x="52" y="202.0" class="body">• Day-0, LUKS2 TPM2, watchdog</text>
   <text x="52" y="217.0" class="body">• --cotis-exec (12 caps + drop)</text>
   <text x="52" y="232.0" class="body">• Polls /run/ibitus/power.request</text>
   <path d="M177 256 V278" class="w-ink" marker-end="url(#arr-ink)"/>
@@ -255,7 +255,7 @@
   <line x1="745" y1="433.5" x2="1068" y2="433.5" class="rule"/>
   <text x="745" y="447.0" class="mono">maiand.sock · read-only telemetry</text>
   <text x="745" y="460.5" class="body">/proc, cgroup v2, /dev/kmsg, pstore, NVMe/EDAC/therm</text>
-  <text x="745" y="474.0" class="body">WatchNodeEvents + OpenMetrics / OTLP export</text>
+  <text x="745" y="474.0" class="body">WatchEvents + OpenMetrics / OTLP export</text>
   <text x="745" y="487.5" class="body">Redacted POSIX ustar forensic support bundles</text>
   <path d="M544 496 V508 H906 V498" class="w-sig" marker-end="url(#arr-sig)"/>
   <rect x="628.4" y="499.5" width="193.2" height="17" class="pill-wire"/>

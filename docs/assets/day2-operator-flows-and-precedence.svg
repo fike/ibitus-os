@@ -1,0 +1,242 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" role="img" aria-labelledby="day2-flow-title day2-flow-desc">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="day2-flow-title">ibctl Connection Precedence, Fleet Fan-Out &amp; 7 Doctor Gates</title>
+  <desc id="day2-flow-desc">Operational diagram showing ibctl two-mode connection precedence (Mode A pinned context ignores ambient IBITUS_* env vars; Mode B no context falls back to IBITUS_* env vars), bounded concurrent --nodes fleet fan-out (max 64 unique nodes, concurrency 8, exit codes 0/1/2), and the 7 strict production readiness checks evaluated by ibctl doctor.</desc>
+  <style>
+    :root {
+      --bg: #f4f3ef;
+      --surface: #fcfbf8;
+      --surface-alt: #e8e6df;
+      --ink: #14181f;
+      --ink-muted: #3f4956;
+      --rule: #c8c6bd;
+      --control: #646f7e;
+      --rule-strong: #18202c;
+      --accent: #0d5c75;
+      --accent-tint: #dff1f7;
+      --signal: #a63a14;
+      --signal-tint: #f8e5dc;
+      --badge-ink: #ffffff;
+      --grid: #dcd9cf;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0f14;
+        --surface: #141922;
+        --surface-alt: #1b2230;
+        --ink: #edf0f5;
+        --ink-muted: #9aa7b8;
+        --rule: #273142;
+        --control: #63738a;
+        --rule-strong: #ced6e2;
+        --accent: #48c6e8;
+        --accent-tint: #0e2a36;
+        --signal: #f59669;
+        --signal-tint: #2e1912;
+        --badge-ink: #06161d;
+        --grid: #1d2534;
+      }
+    }
+    .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
+    .hdr-bg { fill: var(--surface-alt); }
+    .ftr-bg { fill: var(--surface-alt); }
+    .band { fill: var(--bg); stroke: var(--rule); stroke-width: 1; }
+    .band-grid { fill: url(#bp-grid); }
+    .card { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .card-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.4; }
+    .card-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.4; }
+    .card-sub { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .stripe-accent { fill: var(--accent); }
+    .stripe-signal { fill: var(--signal); }
+    .chip-accent { fill: var(--accent); }
+    .chip-signal { fill: var(--signal); }
+    .pill-bg-accent { fill: var(--accent); }
+    .pill-bg-sigwash { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1; }
+    .pill-bg-wash { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1; }
+    .title { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 16.5px; font-weight: 700; fill: var(--ink); letter-spacing: -0.015em; }
+    .subtitle { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11px; fill: var(--ink-muted); }
+    .sec { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.8px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .ct-sm { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11.5px; font-weight: 700; fill: var(--ink); }
+    .role { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9px; font-weight: 600; fill: var(--accent); }
+    .body { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 9.8px; fill: var(--ink-muted); }
+    .body-ink { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 9.8px; font-weight: 600; fill: var(--ink); }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9px; fill: var(--ink-muted); font-variant-numeric: tabular-nums; }
+    .mono-ink { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9px; font-weight: 600; fill: var(--ink); font-variant-numeric: tabular-nums; }
+    .mono-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9px; font-weight: 600; fill: var(--accent); font-variant-numeric: tabular-nums; }
+    .mono-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9px; font-weight: 600; fill: var(--signal); font-variant-numeric: tabular-nums; }
+    .pill-txt { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.3px; font-weight: 700; letter-spacing: 0.05em; fill: var(--badge-ink); }
+    .pill-txt-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.3px; font-weight: 700; letter-spacing: 0.05em; fill: var(--accent); }
+    .pill-txt-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.3px; font-weight: 700; letter-spacing: 0.05em; fill: var(--signal); }
+    .rule { stroke: var(--rule); stroke-width: 1; }
+    .w-acc { stroke: var(--accent); stroke-width: 1.5; fill: none; }
+    .w-ink { stroke: var(--rule-strong); stroke-width: 1.3; fill: none; }
+  </style>
+  <defs>
+    <pattern id="bp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.7" fill="var(--grid)"/>
+    </pattern>
+    <marker id="arr-acc" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="arr-ink" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--rule-strong)"/>
+    </marker>
+  </defs>
+
+  <rect x="0.75" y="0.75" width="1118.5" height="558.5" class="canvas"/>
+  <rect x="1.5" y="1.5" width="1117" height="55" class="hdr-bg"/>
+  <rect x="1.5" y="1.5" width="4" height="55" class="stripe-accent"/>
+  <text x="24" y="27" class="title">ibctl Connection Precedence, Fleet Fan-Out &amp; 7 Doctor Gates</text>
+  <text x="24" y="44" class="subtitle">How ibctl isolates pinned contexts from ambient env vars, bounds multi-node calls, and enforces strict production readiness checks</text>
+  <rect x="974" y="18" width="122" height="22" class="pill-bg-accent"/>
+  <text x="1035" y="32.5" text-anchor="middle" class="pill-txt">v0.2.0 VERIFIED</text>
+  <line x1="1.5" y1="56.5" x2="1118.5" y2="56.5" class="rule"/>
+
+  <!-- BAND 1: TWO-MODE PRECEDENCE -->
+  <rect x="24" y="72" width="1072" height="156" class="band"/>
+  <rect x="25" y="73" width="1070" height="154" class="band-grid"/>
+  <text x="38" y="90" class="sec">01 · TWO-MODE CONNECTION PRECEDENCE (crates/ibctl/src/contexts.rs)</text>
+
+  <!-- Mode A -->
+  <rect x="40" y="102" width="510" height="110" class="card"/>
+  <rect x="40" y="102" width="3" height="110" class="stripe-accent"/>
+  <rect x="402" y="111" width="136" height="16" class="pill-bg-sigwash"/>
+  <text x="470" y="122" text-anchor="middle" class="pill-txt-sig">IBITUS_* ENV IGNORED</text>
+  <text x="54" y="123" class="ct-sm">Mode A · Context Profile Pinned</text>
+  <text x="54" y="137" class="role">Trigger: --context, --nodes, or active_context in contexts.toml</text>
+  <line x1="54" y1="143" x2="536" y2="143" class="rule"/>
+
+  <rect x="54" y="156" width="128" height="38" class="card-accent"/>
+  <text x="118" y="172" text-anchor="middle" class="mono-ink">1. CLI Flags</text>
+  <text x="118" y="186" text-anchor="middle" class="body">--ca-cert, --endpoint</text>
+  <path d="M182 175 H206" class="w-acc" marker-end="url(#arr-acc)"/>
+
+  <rect x="208" y="156" width="144" height="38" class="card"/>
+  <text x="280" y="172" text-anchor="middle" class="mono-ink">2. Pinned Context</text>
+  <text x="280" y="186" text-anchor="middle" class="body">0600 contexts.toml</text>
+  <path d="M352 175 H376" class="w-acc" marker-end="url(#arr-acc)"/>
+
+  <rect x="378" y="156" width="156" height="38" class="card-sub"/>
+  <text x="456" y="172" text-anchor="middle" class="mono-ink">3. Built-in Defaults</text>
+  <text x="456" y="186" text-anchor="middle" class="body">unix:// · ibitus.internal</text>
+
+  <!-- Mode B -->
+  <rect x="570" y="102" width="510" height="110" class="card"/>
+  <rect x="570" y="102" width="3" height="110" class="stripe-signal"/>
+  <rect x="954" y="111" width="114" height="16" class="pill-bg-wash"/>
+  <text x="1011" y="122" text-anchor="middle" class="pill-txt-acc">NO CONTEXT SET</text>
+  <text x="584" y="123" class="ct-sm">Mode B · Direct / Ephemeral Env Fallback</text>
+  <text x="584" y="137" class="role">Trigger: no --context, no --nodes, and no active_context</text>
+  <line x1="584" y1="143" x2="1066" y2="143" class="rule"/>
+
+  <rect x="584" y="156" width="128" height="38" class="card-accent"/>
+  <text x="648" y="172" text-anchor="middle" class="mono-ink">1. CLI Flags</text>
+  <text x="648" y="186" text-anchor="middle" class="body">Explicit override</text>
+  <path d="M712 175 H736" class="w-acc" marker-end="url(#arr-acc)"/>
+
+  <rect x="738" y="156" width="146" height="38" class="card-signal"/>
+  <text x="811" y="172" text-anchor="middle" class="mono-ink">2. IBITUS_* Env</text>
+  <text x="811" y="186" text-anchor="middle" class="body">ENDPOINT, CA/CERT/KEY</text>
+  <path d="M884 175 H908" class="w-acc" marker-end="url(#arr-acc)"/>
+
+  <rect x="910" y="156" width="156" height="38" class="card-sub"/>
+  <text x="988" y="172" text-anchor="middle" class="mono-ink">3. Built-in Defaults</text>
+  <text x="988" y="186" text-anchor="middle" class="body">unix:// · ibitus.internal</text>
+
+  <!-- BAND 2 LEFT: FLEET FAN-OUT & EXIT CODES -->
+  <rect x="24" y="246" width="444" height="252" class="band"/>
+  <rect x="25" y="247" width="442" height="250" class="band-grid"/>
+  <text x="38" y="264" class="sec">02 · BOUNDED --nodes FLEET FAN-OUT &amp; EXIT CODES</text>
+
+  <rect x="40" y="276" width="412" height="36" class="card"/>
+  <rect x="40" y="276" width="18" height="36" class="chip-accent"/>
+  <text x="49" y="298" text-anchor="middle" class="pill-txt">1</text>
+  <text x="68" y="293" class="mono-ink">--nodes node-a,node-b,node-c</text>
+  <text x="68" y="305" class="body">Conflicts with --endpoint &amp; --context · Dedup &lt;= 64 unique</text>
+  <path d="M246 312 V326" class="w-ink" marker-end="url(#arr-ink)"/>
+
+  <rect x="40" y="328" width="412" height="36" class="card-accent"/>
+  <rect x="40" y="328" width="18" height="36" class="chip-accent"/>
+  <text x="49" y="350" text-anchor="middle" class="pill-txt">2</text>
+  <text x="68" y="345" class="mono-ink">Bounded Concurrency = 8 (MAX_FANOUT_CONCURRENCY)</text>
+  <text x="68" y="357" class="body">Excludes --follow, capture, bundle, escrow --out, debug PTY</text>
+  <path d="M246 364 V378" class="w-ink" marker-end="url(#arr-ink)"/>
+
+  <rect x="40" y="380" width="412" height="36" class="card"/>
+  <rect x="40" y="380" width="18" height="36" class="chip-accent"/>
+  <text x="49" y="402" text-anchor="middle" class="pill-txt">3</text>
+  <text x="68" y="397" class="mono-ink">Deterministic Output in Input Order</text>
+  <text x="68" y="409" class="body">JSON: [{node, ok, result|error}] · Prints ALL before failing</text>
+
+  <rect x="40" y="430" width="412" height="54" class="card-sub"/>
+  <text x="52" y="446" class="role">EXIT CODES (crates/ibctl/src/main.rs)</text>
+  <text x="52" y="462" class="mono-acc">0</text><text x="68" y="462" class="body">All targets OK</text>
+  <text x="170" y="462" class="mono-sig">1</text><text x="186" y="462" class="body">RPC / doctor / partial fail</text>
+  <text x="348" y="462" class="mono-ink">2</text><text x="364" y="462" class="body">clap parse error</text>
+  <text x="52" y="476" class="mono">contexts.toml cap: 64 KiB · O_NOFOLLOW · atomic 0600 write</text>
+
+  <!-- BAND 2 RIGHT: 7 DOCTOR GATES -->
+  <rect x="486" y="246" width="610" height="252" class="band"/>
+  <rect x="487" y="247" width="608" height="250" class="band-grid"/>
+  <text x="500" y="264" class="sec">03 · 7 STRICT PRODUCTION GATES — ibctl doctor (ALL 7 REQUIRED FOR EXIT 0)</text>
+
+  <!-- Row 1 (2 cards) -->
+  <rect x="502" y="276" width="282" height="40" class="card"/>
+  <rect x="502" y="276" width="18" height="40" class="chip-accent"/>
+  <text x="511" y="300" text-anchor="middle" class="pill-txt">1</text>
+  <text x="530" y="293" class="mono-ink">mtls_node_info</text>
+  <text x="530" y="307" class="body">Non-empty node_id &amp; trust_domain over PQ-mTLS</text>
+
+  <rect x="798" y="276" width="282" height="40" class="card"/>
+  <rect x="798" y="276" width="18" height="40" class="chip-accent"/>
+  <text x="807" y="300" text-anchor="middle" class="pill-txt">2</text>
+  <text x="826" y="293" class="mono-ink">node_health</text>
+  <text x="826" y="307" class="body">HEALTHY + dm_verity + watchdog OK</text>
+
+  <!-- Row 2 (2 cards) -->
+  <rect x="502" y="324" width="282" height="40" class="card"/>
+  <rect x="502" y="324" width="18" height="40" class="chip-signal"/>
+  <text x="511" y="348" text-anchor="middle" class="pill-txt">3</text>
+  <text x="530" y="341" class="mono-ink">clock_readiness</text>
+  <text x="530" y="355" class="body">synchronized &amp;&amp; nts_verified (ntpd-rs NTS)</text>
+
+  <rect x="798" y="324" width="282" height="40" class="card"/>
+  <rect x="798" y="324" width="18" height="40" class="chip-accent"/>
+  <text x="807" y="348" text-anchor="middle" class="pill-txt">4</text>
+  <text x="826" y="341" class="mono-ink">aron_attestation</text>
+  <text x="826" y="355" class="body">tpm_resource_manager_ok &amp;&amp; SVID unexpired</text>
+
+  <!-- Row 3 (2 cards) -->
+  <rect x="502" y="372" width="282" height="40" class="card"/>
+  <rect x="502" y="372" width="18" height="40" class="chip-signal"/>
+  <text x="511" y="396" text-anchor="middle" class="pill-txt">5</text>
+  <text x="530" y="389" class="mono-ink">state_partition</text>
+  <text x="530" y="403" class="body">encrypted &amp;&amp; tpm_pcr_sealed (LUKS2 + TPM2)</text>
+
+  <rect x="798" y="372" width="282" height="40" class="card"/>
+  <rect x="798" y="372" width="18" height="40" class="chip-accent"/>
+  <text x="807" y="396" text-anchor="middle" class="pill-txt">6</text>
+  <text x="826" y="389" class="mono-ink">pisasu_slot</text>
+  <text x="826" y="403" class="body">boot_confirmed == true (tecus saga committed)</text>
+
+  <!-- Row 4 (full width card 7) -->
+  <rect x="502" y="420" width="578" height="34" class="card"/>
+  <rect x="502" y="420" width="18" height="34" class="chip-accent"/>
+  <text x="511" y="441" text-anchor="middle" class="pill-txt">7</text>
+  <text x="530" y="441" class="mono-ink">system_cotes</text>
+  <text x="618" y="441" class="body">6/6 running &amp; HEALTHY (arond, oquenad, ocad, pisand, maiand, pisasud)</text>
+
+  <rect x="502" y="460" width="578" height="24" class="card-signal"/>
+  <text x="791" y="476" text-anchor="middle" class="mono-sig">Dev-VM note: Minimal PoC-1 / ext4 Dogfood VMs fail checks #3 (NTS), #5 (LUKS2), and/or #7 by design</text>
+
+  <!-- FOOTER -->
+  <rect x="1.5" y="525" width="1117" height="33.5" class="ftr-bg"/>
+  <line x1="1.5" y1="525" x2="1118.5" y2="525" class="rule"/>
+  <rect x="22" y="536" width="14" height="10" class="card-accent"/>
+  <rect x="22" y="536" width="3" height="10" class="stripe-accent"/>
+  <text x="43" y="545" class="body">Primary / always-checked gate</text>
+  <rect x="242" y="536" width="14" height="10" class="card-signal"/>
+  <rect x="242" y="536" width="3" height="10" class="stripe-signal"/>
+  <text x="263" y="545" class="body">Prod-only / env-isolation rule</text>
+  <text x="1096" y="545" text-anchor="end" class="mono">ibctl doctor runs all 7 checks in parallel via tokio::join! (no short-circuit)</text>
+</svg>

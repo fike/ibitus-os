@@ -172,14 +172,14 @@
   <text x="308" y="137.5" class="role-sig">PID 1 Supervisor · init.scope</text>
   <line x1="308" y1="143.5" x2="496" y2="143.5" class="rule"/>
   <text x="308" y="157.0" class="mono-ink">1.28–1.39 MiB VmRSS (&lt;8 MiB)</text>
-  <text x="308" y="175.2" class="mono-acc">#![deny(unsafe_code)] · rustix</text>
+  <text x="308" y="175.2" class="mono-acc">#![forbid(unsafe_code)] · rustix</text>
   <text x="308" y="193.4" class="body">Zero tokio · TLS · Protobuf</text>
   <text x="308" y="211.6" class="body"></text>
   <text x="308" y="229.8" class="body-ink">Early Boot Sequence:</text>
   <text x="308" y="248.0" class="body">• Mounts /proc /sys cgroup2 ro</text>
   <text x="308" y="266.2" class="body">• Day-0 Ed25519 seed verify</text>
   <text x="308" y="284.4" class="body">• LUKS2 TPM2 unseal / ext4</text>
-  <text x="308" y="302.6" class="body">• /dev/watchdog0 hardware feed</text>
+  <text x="308" y="302.6" class="body">• /dev/watchdog hardware feed</text>
   <text x="308" y="320.8" class="body">• 7 KSPP sysctls (io_uring=2)</text>
   <text x="308" y="339.0" class="body">• Kthread:1 exempt + init.scope</text>
   <text x="308" y="357.2" class="body">• --cotis-exec (12-cap drop)</text>

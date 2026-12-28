@@ -6,7 +6,7 @@ Closes #
 
 ## Summary
 
-- Summarize the change concisely (`tecus`, `ipisd`, `oquenad`, `ibctl`, or `ebpf/raicus`).
+- Summarize the change concisely (`tecus`, `ibitus-cotis-rt`, `ipisd`, `oquenad`, `pisasud`, `arond`, `pisand`, `ocad`, `maiand`, `ibctl`, or `ebpf/raicus`).
 - Confirm whether a `quatiara` contract/ADR update precedes this PR.
 
 ## Verification Checklist

@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "IbitusOS multi-tier Cotis execution runtime (fail-closed policy gate, Tier 1 namespace/cgroup v2/NoNewPrivs isolation, debug TTL reaper)"
+description = "IbitusOS multi-tier Cotis runtime (fail-closed policy, Ed25519 trust attestation, 2-stage Tier 1 trampoline, 51-syscall seccomp-BPF, pivot_root Debug PTY)"
 
 [dependencies]
 aws-lc-rs = { workspace = true }

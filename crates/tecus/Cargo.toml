@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Transactional saga execution engine with durable schema-versioned JSONL WAL for IbitusOS"
+description = "Transactional saga engine with CRC32C-framed JSONL WAL v1, bidirectional migrations, and rollback snapshots for IbitusOS"
 
 [dependencies]
 rustix.workspace = true

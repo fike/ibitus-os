@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Shared System Cotis runtime: 0600/0660 UDS binding, SO_PEERCRED auth, SIGTERM shutdown, and tracing"
+description = "Shared System Cotis runtime: 0600/0660 UDS binding, SO_PEERCRED UID/cgroup policy, SIGTERM shutdown, 4 MiB rotating flock(2) audit logger, and tracing"
 
 [dependencies]
 libc = { workspace = true }

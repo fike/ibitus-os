@@ -8,7 +8,7 @@
 
 | Repository | Crate(s) / Artifacts | Responsibility & Dependency Rule | Current Phase Status |
 | :--- | :--- | :--- | :--- |
-| **`quatiara`** | `quatiara` (`#![forbid(unsafe_code)]`), `proto/`, `wit/`, `policy/cedar/`, `fuzz/` | Contract standard library, SPIFFE parser, Cedar PEP, ADRs, Threat Model | **Phase 0 Complete** |
+| **`quatiara`** | `quatiara` (`#![forbid(unsafe_code)]`), `proto/`, `wit/`, `policy/cedar/`, `fuzz/` | Contract standard library, SPIFFE parser, shared validators, PQ-mTLS client transport, Cedar PEP, ADRs, Threat Model | **`v0.2.0` Verified (Phase 0–1)** |
 | **`ibitus-os`** | `tecus`, `ibitus-cotis-rt`, `ipisd`, `pisasud`, `arond`, `pisand`, `ocad` (+ `ibitus-cotis-probe`), `maiand`, `oquenad`, `ibctl`, `ebpf/raicus` (isolated), `fuzz/`, `site/`, `docs/` | Host control/data plane (10 workspace crates) sharing one `Cargo.lock`; consumes `quatiara` | **Dogfood MVP Verified** (`ipisd` + `ibitus-cotis-rt` + all 6 System Cotes + `tecus` + `ibctl`); VMM/WASI/eBPF Phases 2–3 |
 | **`monangar`** | `kernel/`, `image/`, `toolchain/`, `scripts/`, `benchmarks/` | Reproducible Linux 6.12 KSPP kernel, EROFS + `dm-verity` + signed UKI A/B + `ext4`/LUKS2 pipeline & QEMU harness | **PoC-1 (`5.723 s` / `1.28 MiB`) & Dogfood E2E (`5.475 s` / `1.39 MiB`) Verified** |
 | **`boasaba`** | `boasaba` (`#![forbid(unsafe_code)]`), `fuzz/` | Optional external orchestrator bridge (CRI/Nomad) with zero `ibitus-os` dependencies | **Tier Mapper, Fuzz & Live mTLS `BoasabaClient` Verified** (`93.43%` cov, `181/221` mutants) |
@@ -35,4 +35,10 @@ Every first-party IbitusOS component carries a cohesive Latinized Old Tupi name 
 | **pisand** | *pysã* | Net | `NETLINK_ROUTE`, live WireGuard Generic Netlink, DHCPv4 / RFC 4861 SLAAC / DNS & sysfs telemetry | **Shipped (`v0.2.0`)**; `raicus` eBPF loader Phase 2 |
 | **maiand** | *maîána* | Watcher, guard | `/proc`/cgroup/`/dev/kmsg`/`pstore`/NVMe/EDAC/thermal telemetry, `WatchEvents`, OpenMetrics/OTLP & redacted `ustar` bundles | **Shipped (`v0.2.0`)**; live `raicus` KRSI/USDT probes Phase 3 |
 | **asoium** | *aso'í* | Cover | Transparent per-node L4 mTLS proxy | Planned (Phase 2) |
-| **raicus** | *raíka* | Nerve, vein | Nightly Rust `aya` eBPF suite (`sockmap`, `sk_msg`, `connect*`, LSM) | Skeleton (`ebpf/raicus/README.md`) |
+| **raicus** | *raíka* | Nerve, vein | Nightly Rust `aya` eBPF suite (`sockmap`, `sk_msg`, `connect*`, LSM) | Skeleton ([`ebpf/raicus/README.md`](https://github.com/fike/ibitus-os/blob/main/ebpf/raicus/README.md)) |
+
+## Next Steps
+
+- [Quatiara Contracts, WIT & Cedar](./contracts-quatiara.md)
+- [Component Architecture: What Each Component Does](../explanation/components-deep-dive.md)
+- [CLI, PID 1 & All 6 System Cotes](./cli-and-daemons.md)

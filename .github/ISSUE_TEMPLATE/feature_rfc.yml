@@ -13,7 +13,7 @@ body:
     id: problem
     attributes:
       label: Problem Statement & Roadmap Phase
-      description: Describe the target phase and hypothesis (H1–H5).
+      description: Describe the target phase and hypothesis (H1–H5; see docs/reference/poc-gates-and-status.md).
     validations:
       required: true
   - type: textarea

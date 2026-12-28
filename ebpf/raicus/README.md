@@ -15,3 +15,9 @@
 2. **`cgroup/connect4` & `cgroup/connect6`:** Transparent redirection into `asoium` L4 mTLS proxy without workload sidecars.
 3. **`TC` / `XDP`:** Per-Cotis scoped packet capture controlled by `maiand` (`InspectService.StartPacketCapture`).
 4. **`LSM` / KRSI:** Kernel security enforcement & denial telemetry streamed to `maiand` (`InspectService.StreamLsmEvents`), auditing `io_uring_setup` -> `EPERM` blocks.
+
+## Next Steps
+
+- [Component Architecture](https://fike.github.io/ibitus-os/docs/explanation/components-deep-dive.html)
+- [Horizon 2: Rust Framekernel Evolution](https://fike.github.io/ibitus-os/docs/explanation/horizon-2-framekernel.html)
+- [Phased Engineering Roadmap](https://fike.github.io/ibitus-os/docs/explanation/roadmap.html)

@@ -2,15 +2,25 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
+> **Audience:** Planned **Phase 4 Research** — read this if you are evaluating Horizon 2 Rust Framekernel evolution beyond Linux `6.12+` LTS.
+
 This guide explains **why** IbitusOS keeps an additive evolution path beyond hardened Linux (**Hypothesis H1**), **which exact parts** of the `v0.2.0` codebase are already decoupled vs. hard-wired to Linux ABI surfaces, **how** transition proceeds incrementally without a "big bang" rewrite, and **what falsifiable gates** govern promotion.
 
-> **Implementation honesty & non-lock-in commitment:** **Horizon 2 is Planned (Phase 4 Research)**—zero Horizon 2 kernel code exists today. **Horizon 1 (hardened Linux `6.12+` LTS KSPP)** is a permanent, complete, first-class production operating system. Horizon 2 is strictly additive and will only ship for roles where it passes every Go/No-Go gate below. **Asterinas / `OSTD`** serves as the concrete architectural reference for the Framekernel model (USENIX ATC 2025), without locking IbitusOS to a single upstream kernel project.
+> **Implementation honesty & non-lock-in commitment:**
+> - **Horizon 2 is Planned (Phase 4 Research):** Zero Horizon 2 kernel code exists today.
+> - **Horizon 1 stays first-class:** Hardened Linux `6.12+` LTS KSPP is a permanent production OS; Horizon 2 is additive and ships only where every Go/No-Go gate below passes.
+> - **No single-kernel lock-in:** **Asterinas / `OSTD`** serves as the concrete Framekernel reference (USENIX ATC 2025).
 
 ---
 
 ## 1. Why Horizon 2 Exists: The Structural TCB Ceiling of Horizon 1
 
-In **Horizon 1** (`v0.2.0` verified), IbitusOS removes avoidable attack surface at the source: zero shells/SSH/SUID binaries, `#![forbid(unsafe_code)]` across 9 workspace crates (`#![deny(unsafe_code)]` in `ipisd`), `dm-verity` read-only EROFS root (`restart_on_corruption`) + signed `sysext` + TPM2 LUKS2 state, `lockdown=integrity`, `kernel.io_uring_disabled = 2`, cgroup v1 compiled out, `12`-cap System Cotis allowlist (`cap_last_cap <= 63`), `seccomp-BPF` (`51` syscalls blocked on `x86_64` in Tier 1 + conditional `clone(CLONE_NEW*)` & x32 ABI reject), and planned hardware KVM isolation for untrusted workloads (Phase 3).
+In **Horizon 1** (`v0.2.0` verified), IbitusOS strips avoidable attack surface at build and boot time:
+
+- Zero shells/SSH/SUID binaries and `#![forbid(unsafe_code)]` across all 10 workspace crates.
+- `dm-verity` read-only EROFS root (`restart_on_corruption`), signed `sysext`, and TPM2 LUKS2 state.
+- `lockdown=integrity`, `kernel.io_uring_disabled = 2`, cgroup v1 disabled (`cgroup_no_v1=all`), and `12`-cap System Cotis allowlist (`cap_last_cap <= 63`).
+- `seccomp-BPF` (`51` syscalls blocked on `x86_64` in Tier 1 + `clone(CLONE_NEW*)` & x32 ABI reject), plus planned KVM isolation (Phase 3).
 
 Yet Horizon 1 hits an irreducible structural ceiling: the kernel Trusted Computing Base (TCB) remains **millions of lines of C** (VFS, networking, scheduler, namespaces, drivers). Hardening and MicroVMs *contain* memory-safety bugs (use-after-free, out-of-bounds access, data races), but cannot eliminate them by construction.
 
@@ -23,9 +33,9 @@ Yet Horizon 1 hits an irreducible structural ceiling: the kernel Trusted Computi
 | **Rust Framekernel** *(`Asterinas` / `OSTD` — Horizon 2)* | Compile-time Rust type-system boundary inside **one address space** | Native ELF / Linux syscall ABI target | Eliminates microkernel IPC tax while confining `unsafe` hardware primitives to a compact framework crate (`OSTD`). |
 
 > **Honest limits of the Framekernel model:**
-> - **The `~14%` figure is a VM-scope snapshot, not a constant:** In the USENIX ATC 2025 Asterinas paper (Peng et al.), `OSTD` accounted for ~14% (~15k LOC) of a **VM-targeted** kernel (~210+ syscalls, Virtio drivers). Adding bare-metal NVMe/NIC DMA, IOMMU/VFIO, multi-socket NUMA, ACPI/UEFI, TPM CRB/MMIO, and KVM/VMX hypervisor support will expand the privileged `unsafe` framework.
-> - **Memory safety is not total security:** Framekernels target memory-safety bugs in the safe service/driver layer—not logic flaws, authorization bugs, or CPU side channels.
-> - **Soundness beats raw `% LOC`:** A single soundness defect in `OSTD`'s safe abstractions breaks memory safety for every Ring-0 caller. Formal/manual soundness auditing of the framework APIs matters more than keeping an arbitrary percentage headline.
+> - **The `~14%` figure is VM-scope only:** In USENIX ATC 2025 (Peng et al.), `OSTD` was ~14% (~15k LOC) of a VM-targeted kernel (~210+ syscalls, Virtio). Bare-metal NVMe/NIC DMA, IOMMU/VFIO, NUMA, ACPI/UEFI, TPM CRB, and KVM/VMX will enlarge the `unsafe` framework.
+> - **Memory safety ≠ total security:** Framekernels target safe-layer memory bugs — not logic flaws, authorization bugs, or CPU side channels.
+> - **Soundness beats `% LOC`:** One soundness defect in `OSTD`'s safe abstractions breaks safety for every Ring-0 caller.
 
 ---
 
@@ -43,9 +53,9 @@ An audit of `ibitus-os` (`v0.2.0`) shows **four distinct coupling buckets**—no
 | **4. Heavy Datacenter & Isolation Bottlenecks** | `ocad` + `ibitus-cotis-probe`, `monangar`, `raicus` | Deep Linux-specific surfaces: 2-stage Tier 1 & Debug PTY trampoline (6 NS + `CLONE_NEWUSER`, `pivot_root`, `cap_last_cap <= 63` clearing, **`51`-syscall `x86_64` `seccompiler` cBPF filter** + conditional `clone(CLONE_NEW*)` & x32 ABI reject), planned Phase 3 `/dev/kvm`/VFIO, initramfs-free `dm-mod.create` `dm-verity` + EROFS + signed `systemd-boot` 3-fail UKI + `sysext` + LUKS2, and planned `raicus` eBPF (`sockmap`/KRSI/TC/XDP). |
 
 > **Hidden `ipisd` boot-blocking trap & ELF baseline:**
-> 1. **`SysctlPlan::default()` fails closed on 6 of 7 KSPP sysctls:** Only `kernel.sysrq` sets `optional_when_absent: true`. Entries such as `kernel.io_uring_disabled = 2` and `kernel.unprivileged_bpf_disabled = 1` are **mandatory** (`optional_when_absent: false`). A Framekernel that intentionally omits `io_uring` and eBPF without exposing compatibility `/proc/sys` files will cause `ipisd` to abort boot until refactored behind explicit kernel-capability awareness.
-> 2. **Static-pie `musl` ELF assumption:** Guest binaries built by `monangar` (including static `ntpd-rs`) target `x86_64-unknown-linux-musl` `static-pie` (`ET_DYN` with no `PT_INTERP`, relying on ELF `auxv` self-relocation, `arch_prctl(ARCH_SET_FS)` TLS, `aws-lc-rs` CPU feature probing, and `tokio`). Bring-up must test this exact binary profile empirically rather than assuming "Linux ELF ABI" means zero bugs.
-> 3. **Current Framekernel ecosystem gaps (e.g., Asterinas):** Asterinas has strong progress on Linux ELF ABI (`musl`/NixOS), ~210+ syscalls, `ext4`, `overlayfs`, `virtio-fs`, `vsock`, early EROFS, foundational cgroup v2/namespaces, and early VMX/`tpm-core` work—but still lacks initramfs-free `dm-verity`, detached `sysext`, full `NETLINK_ROUTE` + WireGuard Generic Netlink, full `51`-syscall `seccomp-BPF` + capability bounding, full cgroup v2 (`memory.max`/`memory.events`/`io`/`cgroup.freeze`/`cgroup.kill`/`nsdelegate`), `/dev/tpmrm0` multiplexing, `adjtimex(2)`, `/dev/kmsg` + `/sys/fs/pstore` + `efivarfs`, and bare-metal NIC/NVMe/IOMMU/NUMA/`/dev/kvm` host maturity.
+> - **`SysctlPlan::default()` fails closed on 6 of 7 KSPP sysctls:** Only `kernel.sysrq` sets `optional_when_absent: true`. Entries like `kernel.io_uring_disabled = 2` and `kernel.unprivileged_bpf_disabled = 1` are mandatory — a Framekernel omitting them without compatibility `/proc/sys` files will abort boot until refactored behind capability detection.
+> - **Static-pie `musl` ELF assumption:** `monangar` builds `x86_64-unknown-linux-musl` `static-pie` (`ET_DYN`, no `PT_INTERP`), relying on `auxv` self-relocation, `arch_prctl(ARCH_SET_FS)`, `aws-lc-rs` CPU probing, and `tokio`. Bring-up must test this exact binary profile empirically.
+> - **Current Framekernel gaps (e.g., Asterinas):** Strong on ELF ABI, ~210+ syscalls, `ext4`/`overlayfs`/`virtio-fs`/`vsock`, early EROFS, and early VMX/`tpm-core`; still lacks initramfs-free `dm-verity`, detached `sysext`, full `NETLINK_ROUTE` + WireGuard, `51`-syscall `seccomp-BPF`, full cgroup v2 (`memory.max`, `io`, `freeze`, `kill`, `nsdelegate`), `/dev/tpmrm0`, `adjtimex(2)`, `/dev/kmsg`/`pstore`/`efivarfs`, and bare-metal NIC/NVMe/IOMMU/NUMA/`/dev/kvm`.
 
 ### Rethinking `raicus`: Safe-Rust Kernel Hooks vs. Emulating Linux eBPF
 

@@ -175,7 +175,7 @@
   <text x="75" y="225" class="ct-sm">ipisd · PID 1</text>
   <text x="47" y="238.5" class="role-sig">1.28–1.39 MiB · init.scope</text>
   <line x1="47" y1="244.5" x2="269" y2="244.5" class="rule"/>
-  <text x="47" y="258.0" class="body">Day-0 Ed25519 + watchdog0</text>
+  <text x="47" y="258.0" class="body">Day-0 Ed25519 + /dev/watchdog</text>
   <text x="47" y="271.0" class="body">io_uring=2 · 12-cap allowlist</text>
   <path d="M281 242 H301" class="w-acc" marker-end="url(#arr-acc)"/>
   <rect x="303" y="203" width="246" height="78" class="card"/>
