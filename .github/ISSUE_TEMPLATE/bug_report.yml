@@ -15,9 +15,15 @@ body:
     attributes:
       label: Affected Crate / Subsystem
       options:
-        - crates/tecus (Transactional saga engine & WAL)
+        - crates/tecus (Transactional saga engine, WAL v1 & migrations)
+        - crates/ibitus-cotis-rt (Shared hardened UDS, SO_PEERCRED & audit logger)
         - crates/ipisd (Minimalist PID 1 supervisor)
-        - crates/oquenad (TLS 1.3 mTLS gRPC gateway & Cedar PEP)
+        - crates/oquenad (PQ-TLS 1.3 mTLS gRPC gateway & Cedar PEP)
+        - crates/pisasud (A/B OTA updates, sysext, storage & LUKS2 escrow)
+        - crates/arond (TPM 2.0 CRB, attestation quotes, NTS clock & Factotum)
+        - crates/pisand (NETLINK_ROUTE, WireGuard, DHCPv4/SLAAC/DNS)
+        - crates/ocad (Multi-tier Cotis runtime, Tier 1 trampoline & Debug PTY)
+        - crates/maiand (Zero-SSH observability, pstore, metrics & bundles)
         - crates/ibctl (Remote operator CLI)
         - ebpf/raicus (Isolated eBPF boundary)
     validations:

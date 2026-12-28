@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "IbitusOS networking System Cotis (pure-Rust NETLINK_ROUTE, sysfs discovery, WireGuard peer config, and datapath telemetry)"
+description = "IbitusOS networking System Cotis (NETLINK_ROUTE, live WireGuard Generic Netlink, DHCPv4, RFC 4861 SLAAC, DNS, and sysfs telemetry)"
 
 [dependencies]
 aws-lc-rs = { workspace = true }

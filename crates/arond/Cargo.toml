@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "IbitusOS Factotum identity, TPM 2.0 resource-manager attestation, clock gate, and ES256 JWT-SVID System Cotis"
+description = "IbitusOS Factotum identity System Cotis (/dev/tpmrm0 CRB, encrypted HMAC unseal, attestation quotes, ntpd-rs NTS clock gate, ES256 JWT-SVID, and auto SVID renewal)"
 
 [features]
 default = []

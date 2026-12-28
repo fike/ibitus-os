@@ -14,7 +14,7 @@
 
 - Use [Conventional Commits](https://www.conventionalcommits.org/) with DCO sign-off (`git commit -s`).
 - Keep changes atomic and scoped to a single linked GitHub Issue.
-- Contract changes belong in [`quatiara`](../quatiara) first via an ADR and `.proto`/Cedar update.
+- Contract changes belong in [`quatiara`](https://github.com/fike/quatiara) first via an ADR and `.proto`/Cedar update.
 
 ## Mandatory Local Verification (`.sumex/pipeline.ts`)
 

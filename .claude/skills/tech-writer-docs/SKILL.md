@@ -15,7 +15,7 @@ license: Apache-2.0
    - **Website (`Persuade` mode):** Edit `site/index.html`, `site/404.html`, `site/styles/main.css`, `site/scripts/main.js`, or `site/mdbook/theme/` while honoring `PRODUCT.md` and `DESIGN.md`.
 
 2. **Audit Ground Truth Before Writing:**
-   - Verify CLI flags directly in `crates/{ibctl,oquenad,ipisd}/src/cli.rs` and RPC/policy contracts in `../quatiara/{proto,wit,policy}`.
+   - Verify CLI flags directly in `crates/ibctl/src/main.rs`, `crates/{oquenad,ipisd}/src/cli.rs`, and `crates/{arond,pisasud,pisand,ocad,maiand}/src/server.rs`, and RPC/policy contracts in `https://github.com/fike/quatiara` (`proto/`, `wit/`, `policy/`).
    - Cross-check PoC-1 & Dogfood measurements against `../monangar/benchmarks/poc1-gate.toml` and verified test outputs (`5.723 s` PoC-1 / `5.475 s` 6-Cotis Dogfood cold boot, `1.28–1.39 MiB` `ipisd` RSS, Linux `6.12.121` KSPP). Always label Phase 2–4 capabilities explicitly as planned.
 
 3. **Keep Navigation & Cross-Links Synchronized:**
