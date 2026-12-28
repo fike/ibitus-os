@@ -36,8 +36,41 @@ Even if an Ed25519-signed `SignedPolicyBundle` is hot-swapped via `ibctl node in
 
 ## Hot Certificate & Policy Rotation Without Restarting `oquenad`
 
+![IbitusOS Trust Chain, Separate Keyrings and Key Custody Boundaries](../assets/trust-chain-and-key-custody.svg)
+
 - **Manual `SIGHUP` reload (`oquenad`):** Wraps `rustls::server::ResolvesServerCert` in `ReloadableCertResolver`. Sending **`SIGHUP`** re-reads `--server-cert` and `--server-key` and swaps the leaf chain atomically without dropping listeners (`100` consecutive rotations verified with zero failed handshakes).
 - **Automatic X.509-SVID rotation (`arond`, `v0.2.0`):** With `--acme-endpoint`, `--svid-cert`, and `--svid-key`, `arond` renews leaf certificates at `1/3` lifetime remaining, validates the CA chain, writes atomically with rollback on failure, and signals `SIGHUP`.
 - **Dynamic Policy Bundles (`v0.2.0`):** `ibctl node install-policy --file <PATH>` verifies monotonic `revision` and Ed25519 signatures before swapping active `permit` rules live while keeping `immutable-forbid.cedar` pinned.
+
+## Authoring Custom Cedar Policies & `SignedPolicyBundle`s
+
+Use Cedar `permit` rules scoped to `Ibitus::Principal`, `Ibitus::Action`, and `Ibitus::Node`/`Ibitus::Cotis` from `ibitus.cedarschema`. Every custom policy set passes `ValidationMode::Strict`, rejects Cedar policy templates (`?principal` / `?resource`), and is always merged with `immutable-forbid.cedar`:
+
+```cedar
+// Allow read-only hardware inventory for a dedicated "sre-ro" role in the same trust domain
+permit (
+    principal,
+    action in [Ibitus::Action::"NodeRead", Ibitus::Action::"HardwareRead"],
+    resource is Ibitus::Node
+) when {
+    principal.roles.contains("sre-ro") && principal.trust_domain == resource.trust_domain
+};
+```
+
+| Rust Loader (`quatiara::policy`) | Behavior on `default-deny.cedar` | Behavior on `immutable-forbid.cedar` |
+| :--- | :--- | :--- |
+| `PolicyEvaluator::from_sources(...)` | **Replaces** baseline `permit` rules with your custom Cedar text | **Always pinned** (cannot be removed) |
+| `PolicyEvaluator::with_additional_policies(...)` | **Additive** — keeps baseline `permit` rules and adds yours | **Always pinned** (cannot be removed) |
+
+When shipping a dynamic update to `oquenad`:
+
+1. Keep policy source `<= 256 KiB` and strictly valid against `ibitus.cedarschema` (no `?principal` templates).
+2. Sign the canonical payload prefixed with **`ibitus-policy-bundle-v2\0`** using a key registered in `--policy-trust-anchors` (never reuse a key from `--break-glass-trust-anchors`).
+3. Increment `revision` monotonically and verify offline before applying:
+
+```bash
+ibctl node install-policy --file signed-policy-bundle.json --dry-run
+ibctl node install-policy --file signed-policy-bundle.json
+```
 
 > **Testing rule:** Never commit static PEM certificates or private keys in source or fixtures. All integration tests generate ephemeral certificates at runtime with `rcgen`.

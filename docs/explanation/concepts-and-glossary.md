@@ -38,10 +38,12 @@ Borrowed from Plan 9 (`rfork`, `bind`), every Cotis sees only the mount points, 
 
 No single isolation boundary optimizes boot latency, host CPU cost, syscall compatibility, and tail latency simultaneously. IbitusOS routes workloads fail-closed across four tiers (`quatiara`, `ocad::policy`, `boasaba::TierMapper`):
 
-- **Tier 1 — OCI Cotis (`ocad` trampoline active; `youki` Ph. 3):** Trusted first-party workloads only; rejects `trusted = false` and `io_uring = true`.
-- **Tier 2A — Ephemeral MicroVM (`Firecracker`, Planned Ph. 3):** Hardware KVM isolation for untrusted code, CI runners, and AI sandboxes; enforces `Writeback` or stricter disk cache durability (never `Unsafe`) and post-restore clock resync (ADR-0006).
-- **Tier 2B — Stateful MicroVM (`Cloud Hypervisor`, Planned Ph. 3):** Low `p99` tail latency under sustained contention, live vCPU/RAM hotplug, VFIO passthrough, and `virtio-fs` DAX.
-- **Tier 3 — Capability Cotis (`Wasmtime` WASI 0.3, Planned Ph. 3):** Zero ambient filesystem authority via typed WIT handles, no `fork`/`exec`, rejects `io_uring`.
+| Workload Need | Choose Tier | Status (`v0.2.0`) | Key Rule / Guardrail |
+| :--- | :--- | :--- | :--- |
+| Attested first-party Linux binary, no `io_uring` | **Tier 1 — OCI Cotis** (`ocad` trampoline; `youki` Ph. 3) | **Active** | Requires `VerifiedTrustProof`; rejects `trusted = false` and `io_uring = true` |
+| Untrusted code, CI runner, AI sandbox, or `io_uring` | **Tier 2A — Ephemeral MicroVM** (`Firecracker`) | Planned Ph. 3 | KVM isolation; `Writeback` or stricter disk cache + clock resync (`ADR-0006`) |
+| Stateful multi-tenant DB, low `p99`, hotplug, `VFIO`, `virtio-fs` DAX | **Tier 2B — Stateful MicroVM** (`Cloud Hypervisor`) | Planned Ph. 3 | Hardware KVM; read-only `virtio-fs` DAX (no 9P) |
+| Zero ambient filesystem authority, plugin/serverless logic | **Tier 3 — Capability Cotis** (`Wasmtime` WASI 0.3) | Planned Ph. 3 | Typed WIT handles (`ibitus:cotis@0.1.0`), no `fork`/`exec`, rejects `io_uring` |
 
 ### Unsafe-Free Two-Stage Trampoline & Privilege Drop
 
@@ -126,34 +128,71 @@ IbitusOS trades interactive SSH debugging for structured read-only APIs:
 
 ## 4. Quick-Reference Glossary
 
-| Term | Short Definition | Deep Reference |
+Strictly alphabetical glossary expanding acronyms used across IbitusOS documentation (with direct links to deep explanations).
+
+| Term | Plain Definition | Deep Reference |
 | :--- | :--- | :--- |
-| **`adjtimex(2)` Clock Gate** | Fail-closed check blocking SVID minting on `TIME_ERROR`, `STA_UNSYNC`, pre-2024 epoch, or `> 500 ms` skew. | [`arond` deep-dive](./components-deep-dive.md) |
-| **Bottom Turtle SPIFFE HA** | Planned Phase 2 dual-SPIRE architecture using TPM-pinned `a.pem`/`b.pem` roots without shared DBs or VIPs. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
-| **Cedar Default-Deny PEP** | Embedded policy engine in `oquenad` denying every RPC unless explicitly permitted and never `forbid`-blocked. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
-| **Cotis *(pl. Cotes)*** | Atomic compartment of namespaces, cgroup v2 caps, and identity (`System`, `Workload`, or TTL-bounded `Debug`). | [Component Architecture](./components-deep-dive.md) |
-| **`BreakGlassOverride`** | Emergency M-of-N (`>= 2` approvers, `1..=900 s`) Cedar override gated by dedicated trust anchors. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
-| **Day-0 Seed** | Signed bootstrap payload (`SMBIOS_OEM`, `EFI_COMPANION`, `NOCLOUD_VERIFIED`) verified by `ipisd` before attestation. | [Day-2 Operations](../how-to/day2-node-operations.md) |
-| **`dm-verity`** | Kernel block-layer SHA-256 Merkle integrity check enforcing immutable read-only `/dev/dm-0` EROFS root. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
-| **eBPF `sockmap` (`raicus`)** | Planned Phase 2–3 kernel-space intra-node TCP short-circuiting and LSM/KRSI audit hooks (`aya`). | [Roadmap](./roadmap.md) |
-| **EROFS** | Read-only compressed (`zstd`) filesystem packed deterministically with fixed `SOURCE_DATE_EPOCH`. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
-| **Factotum Custody** | Plan 9 pattern keeping private keys and TPM access confined inside `arond`; workloads receive only short-lived tokens. | [`arond` deep-dive](./components-deep-dive.md) |
+| **`adjtimex(2)` Clock Gate** | Fail-closed Linux clock check blocking SVID minting on `TIME_ERROR`, `STA_UNSYNC`, pre-2024 epoch, or `> 500 ms` skew. | [`#fail-closed-clock-gate`](./concepts-and-glossary.md#fail-closed-clock-gate-adjtimex2--ntpd-rs-nts--bottom-turtle-spiffe-ha-phase-2) |
+| **AEAD** | Authenticated Encryption with Associated Data (AES-256-GCM), protecting sealed Factotum key material against tampering. | [`arond` deep-dive](./components-deep-dive.md#arond-arõ--watch-guard--factotum-identity--tpm-20-custody) |
+| **Aurae** | Precedent Rust distributed runtime daemon (by Kris Nóva et al.) influencing IbitusOS's typed gRPC node control model. | [Benchmarks & Precedents](./benchmarks-and-precedents.md) |
+| **Bottom Turtle SPIFFE HA** | Planned Phase 2 dual-SPIRE architecture using TPM-pinned `a.pem`/`b.pem` roots without shared databases or VIPs. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
+| **`BreakGlassOverride`** | Emergency M-of-N (`>= 2` distinct approvers, `1..=900 s` TTL) Cedar override gated by its own Ed25519 keyring. | [Day-2 Operations](../how-to/day2-node-operations.md#dynamic-policy-bundles--m-of-n-break-glass) |
+| **Cedar Default-Deny PEP** | Policy Enforcement Point inside `oquenad` denying every RPC unless permitted and never blocked by `forbid`. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
+| **Cosign / Fulcio / Rekor** | Sigstore supply-chain stack: Fulcio issues short-lived signing certs, Rekor logs transparency SETs, and Cosign verifies them offline. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
+| **Cotis *(pl. Cotes)*** | Atomic compartment of namespaces, cgroup v2 caps, and identity (`System`, `Workload`, or TTL-bounded `Debug`). | [`#cotis`](./concepts-and-glossary.md#cotis-pl-cotes-koty--compartment) |
+| **CRC32C** | Castagnoli cyclic redundancy check (RFC 3720) framing every `tecus` WAL record and snapshot manifest to catch torn writes. | [Contracts & WAL](../reference/contracts-quatiara.md) |
+| **Day-0 Seed** | Signed bootstrap payload (`SMBIOS_OEM`, `EFI_COMPANION`, `NOCLOUD_VERIFIED`) verified by `ipisd` before attestation. | [Day-2 Operations](../how-to/day2-node-operations.md#day-0-bootstrap-seed-signedday0seedenvelope) |
+| **`dm-verity`** | Kernel block-layer SHA-256 Merkle integrity check enforcing immutable read-only `/dev/dm-0` EROFS root and `sysext` mounts. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
+| **eBPF `sockmap` (`raicus`)** | Planned Phase 2–3 kernel-space intra-node TCP short-circuiting and LSM/KRSI audit hooks built with `aya`. | [Roadmap](./roadmap.md) |
+| **EDAC** | Error Detection and Correction kernel telemetry reporting corrected/uncorrected RAM ECC faults via `maiand`. | [CLI & Daemons](../reference/cli-and-daemons.md) |
+| **EROFS** | Enhanced Read-Only File System compressed with `zstd` and packed deterministically using fixed `SOURCE_DATE_EPOCH`. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
+| **Factotum Custody** | Plan 9 pattern keeping private keys and TPM access confined inside `arond`; workloads receive only short-lived tokens. | [`arond` deep-dive](./components-deep-dive.md#arond-arõ--watch-guard--factotum-identity--tpm-20-custody) |
 | **Framekernel (`OSTD`)** | Rust kernel design isolating `unsafe` MMU/IOMMU primitives inside a compact framework crate (Horizon 2 research). | [Horizon 2 Guide](./horizon-2-framekernel.md) |
-| **`init.scope`** | Cgroup v2 leaf housing `ipisd` (PID 1) so `+cpu +memory +io +pids` can be delegated cleanly to children. | [`ipisd` reference](../reference/cli-and-daemons.md) |
-| **Least Awareness** | Design rule ensuring nodes never store cluster-scheduler schemas; external control lives strictly in `boasaba`. | [Taxonomy & Repos](../reference/taxonomy-and-repositories.md) |
-| **ML-KEM (`--require-pq`)** | Post-quantum hybrid TLS 1.3 key-exchange groups (`X25519MLKEM768`, `SECP256R1MLKEM768`) via `aws-lc-rs`. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
+| **H1–H5** | Five empirical engineering hypotheses tracked across PoC-1 through PoC-5 (boot speed, PID 1 RSS, latency, isolation). | [PoC Gates](../reference/poc-gates-and-status.md) |
+| **`init.scope`** | Cgroup v2 leaf housing `ipisd` (PID 1) so `+cpu +memory +io +pids` can be delegated cleanly to child cgroups. | [`ipisd` reference](../reference/cli-and-daemons.md) |
+| **`io_uring`** | High-throughput Linux async I/O ring disabled on the host (`kernel.io_uring_disabled=2`) and blocked outside Tier 2 MicroVMs. | [Threat Model](../security/threat-model.md) |
+| **JWKS** | JSON Web Key Set serving public ES256 verification keys at optional `arond` endpoint `GET /.well-known/jwks.json`. | [`arond` reference](../reference/cli-and-daemons.md) |
+| **KRSI** | Kernel Runtime Security Instrumentation — eBPF hooks attached to Linux LSM points for runtime audit/enforcement (Ph. 3). | [Threat Model](../security/threat-model.md) |
+| **KSPP** | Kernel Self Protection Project hardening configuration baseline merged into Linux `6.12.121` by `monangar`. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
+| **Least Awareness** | Rule ensuring nodes never store cluster-scheduler schemas; external orchestration lives strictly in `boasaba`. | [Taxonomy & Repos](../reference/taxonomy-and-repositories.md) |
+| **LSM** | Linux Security Module framework enforcing mandatory access control (Landlock, BPF LSM, lockdown). | [Threat Model](../security/threat-model.md) |
+| **LUKS2 / `IBESC1\0`** | Linux Unified Key Setup v2 encryption for `/var/lib/ibitus` plus EC P-256 wrapped offline recovery key escrow format. | [Day-2 Operations](../how-to/day2-node-operations.md) |
+| **ML-KEM (`--require-pq`)** | Module-Lattice Key Encapsulation Mechanism — hybrid post-quantum TLS 1.3 key exchange (`X25519MLKEM768`, `SECP256R1MLKEM768`). | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
+| **`NETLINK_ROUTE`** | Linux kernel socket interface used directly by `pisand` for links, routes, CIDRs, and VLANs without shelling out to `ip`. | [`pisand` reference](../reference/cli-and-daemons.md) |
+| **`NodeConfig`** | Declarative node configuration (`schema_version = 1`, 11 allowlisted sysctls) reconciled via `ibctl diff` / `apply`. | [Day-2 Operations](../how-to/day2-node-operations.md#2-apply-declarative-nodeconfig-changes-diff--apply) |
+| **`ntpd-rs` NTS Gate** | Static `musl` Network Time Security (authenticated NTP over TLS) daemon feeding `arond`'s clock verification (`--require-nts`). | [`arond` reference](../reference/cli-and-daemons.md) |
+| **NVMe** | Non-Volatile Memory Express storage health metrics (SMART, wear, temperature) reported by `maiand::GetHardwareHealth`. | [CLI & Daemons](../reference/cli-and-daemons.md) |
+| **OTLP / OpenMetrics** | Standard telemetry formats exported optionally by `maiand` over PQ-mTLS (`otlp-grpc` push or `/metrics` scrape). | [CLI & Daemons](../reference/cli-and-daemons.md) |
+| **OVMF** | Open Virtual Machine Firmware — open-source UEFI firmware image used in QEMU/KVM PoC-1 and Secure Boot tests. | [Quickstart](../tutorials/quickstart-poc1.md) |
+| **PCR (0–23)** | TPM 2.0 Platform Configuration Registers measuring firmware, Secure Boot (`PCR 7`), and UKI sections (`PCR 11/12`). | [Day-2 Operations](../how-to/day2-node-operations.md#4-verify-remote-attestation-quotes-tpm-20) |
+| **PE (Portable Executable)** | Windows/UEFI executable container format used for `BOOTX64.EFI` and Authenticode-signed Unified Kernel Images. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
+| **PEP** | Policy Enforcement Point — the gate (`oquenad` + Cedar) deciding allow/deny on every RPC before forwarding. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
+| **`pivot_root`** | Linux syscall swapping a Cotis's root directory away from host `/` before dropping privileges and entering `seccomp-BPF`. | [Component Architecture](./components-deep-dive.md) |
+| **PoC-1** | First end-to-end empirical Proof of Concept validating QEMU/KVM boot `< 10 s`, `ipisd` RSS `< 8 MiB`, `dm-verity`, and mTLS. | [PoC Gates](../reference/poc-gates-and-status.md) |
+| **`pstore` / `ramoops`** | Persistent kernel crash-dump storage surviving reboots, harvested and archived by `maiand` for zero-SSH forensics. | [CLI & Daemons](../reference/cli-and-daemons.md) |
+| **`ResetNode`** | Cedar-gated factory reset wiping persistent state, TPM seal (`IBESC1\0`/SRK blobs), and optionally rebooting to maintenance. | [CLI & Daemons](../reference/cli-and-daemons.md) |
+| **SAN** | Subject Alternative Name — X.509 certificate extension carrying the peer's single required `spiffe://` URI identity. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
+| **`seccomp-BPF`** | Linux syscall filter (51 denied syscalls + x32/namespace block) compiled by `seccompiler` inside `ocad`'s Tier 1 trampoline. | [Component Architecture](./components-deep-dive.md) |
+| **`SignedPolicyBundle`** | Ed25519-signed Cedar `permit` policy update (`<= 256 KiB`, monotonic `revision`) merged live with `immutable-forbid.cedar`. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md#authoring-custom-cedar-policies--signedpolicybundles) |
+| **SLAAC** | Stateless Address Autoconfiguration (RFC 4861/4862) for IPv6 interface addressing managed directly by `pisand`. | [`pisand` reference](../reference/cli-and-daemons.md) |
+| **SLSA** | Supply-chain Levels for Software Artifacts — signed build provenance attached to `v0.2.0` GitHub Releases. | [Release & Governance](../how-to/open-source-release-and-governance.md) |
 | **`SO_PEERCRED`** | Kernel-verified Unix socket peer UID/GID/PID (+ `/proc/<pid>/cgroup`) enforced by `ibitus-cotis-rt`. | [CLI & Daemons](../reference/cli-and-daemons.md) |
-| **SPIFFE / SVID** | Cryptographic URI identity (`spiffe://<domain>/<path>`) carried in X.509 SANs or short-lived ES256 JWTs. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
+| **SPIFFE / SVID** | Secure Production Identity Framework for Everyone (`spiffe://` URI) and its Verifiable Identity Document (X.509 or ES256 JWT). | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
+| **SRK (`0x81008006`)** | TPM 2.0 Storage Root Key (persistent handle used in `arond` sealing tests) protecting the Factotum AES-256-GCM KEK. | [`arond` deep-dive](./components-deep-dive.md#arond-arõ--watch-guard--factotum-identity--tpm-20-custody) |
+| **Sumex** | Declarative TypeScript CI/CD DAG runner executing repository pipelines defined in `.sumex/pipeline.ts`. | [Release & Governance](../how-to/open-source-release-and-governance.md) |
+| **`swtpm`** | Software TPM 2.0 emulator providing `/dev/tpmrm0` CRB attestation and sealing during QEMU/KVM lab runs. | [Quickstart](../tutorials/quickstart-poc1.md) |
+| **`sysext`** | Read-only `/usr` overlay extension packed as EROFS + detached `dm-verity` v1 with an Ed25519 `ibitus-sysext-v1` signature. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md#4-authoring--mounting-a-custom-signed-sysext-extension-v020) |
 | **`tecus` Saga** | Durable ULID-keyed WAL v1 workflow executing reverse-order compensations upon step failure or crash replay. | [Contracts & WAL](../reference/contracts-quatiara.md) |
-| **`tpm2-srk-aead`** | `arond` envelope sealing the ES256 Factotum private key with AES-256-GCM under a TPM 2.0 SRK-protected KEK. | [Component Architecture](./components-deep-dive.md) |
-| **LUKS2 / `IBESC1\0`** | TPM 2.0-sealed encrypted `/var/lib/ibitus` state partition and EC P-256 wrapped offline recovery key escrow format. | [Day-2 Operations](../how-to/day2-node-operations.md) |
-| **`NodeConfig`** | Declarative TOML/JSON node configuration applied via `ibctl diff` and `ibctl apply`. | [Day-2 Operations](../how-to/day2-node-operations.md) |
-| **`ntpd-rs` NTS Gate** | Static `musl` Network Time Security daemon feeding `arond`'s fail-closed clock verification (`--require-nts`). | [`arond` deep-dive](./components-deep-dive.md) |
-| **`ResetNode`** | Cedar-gated factory reset wiping persistent state, TPM seal, and optionally rebooting to maintenance. | [CLI & Daemons](../reference/cli-and-daemons.md) |
-| **`SignedPolicyBundle`** | Ed25519-signed dynamic Cedar policy bundle with monotonic revision merged with `immutable-forbid.cedar`. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
-| **`sysext`** | Read-only Ed25519-signed EROFS + detached `dm-verity` v1 system extension mounted by `pisasud`. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
+| **`tpm2-srk-aead`** | `arond` envelope sealing the ES256 Factotum private key with AES-256-GCM under a TPM 2.0 SRK-protected KEK. | [`arond` deep-dive](./components-deep-dive.md#arond-arõ--watch-guard--factotum-identity--tpm-20-custody) |
+| **TUF** | The Update Framework — planned Phase 2 metadata/role-rotation repo layer complementing `pisasud`'s Cosign checks. | [Roadmap](./roadmap.md) |
 | **Two-Stage Trampoline** | Unsafe-free `ocad` self-re-exec sequence enforcing cgroup join, 6 NS, `pivot_root`, UID drop, and 51-syscall `x86_64` seccomp. | [Component Architecture](./components-deep-dive.md) |
+| **Uirapia** | Static/SAST/secrets/agentic security scanner configured by `uirapia.toml` across all four IbitusOS repositories. | [Verification Guide](../how-to/verification-mutation-and-fuzzing.md) |
+| **UKI** | Unified Kernel Image — Authenticode-signed PE (`BOOTX64.EFI`) bundling Linux kernel, EFI stub, and immutable `.cmdline`. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
+| **ULID** | Universally Unique Lexicographically Sortable Identifier used for `tecus` saga IDs and audit correlation. | [Contracts & WAL](../reference/contracts-quatiara.md) |
+| **`ustar` Bundle** | Redacted POSIX `.tar` diagnostic archive built in memory by `maiand` and streamed over gRPC without SSH. | [`maiand` deep-dive](./components-deep-dive.md#maiand-maîána--watcher-guard--zero-ssh-observability--forensics) |
+| **VFIO** | Virtual Function I/O passthrough enabling planned Tier 2B Cloud Hypervisor MicroVMs to attach host PCI devices safely. | [Component Architecture](./components-deep-dive.md) |
+| **`virtio-fs` / DAX** | Shared host-to-MicroVM filesystem replacing `9P`, with Direct Access (DAX) permitted read-only only in `boasaba`. | [External Orchestrators](../how-to/external-orchestrators-boasaba.md) |
+| **WAL** | Write-Ahead Log — append-only CRC32C-framed JSONL file flushed with `File::sync_data()` before acknowledging mutations. | [Contracts & WAL](../reference/contracts-quatiara.md) |
+| **WASI** | WebAssembly System Interface (0.3) providing zero-ambient-authority capability handles for planned Tier 3 Cotes. | [Contracts & WAL](../reference/contracts-quatiara.md) |
 | **`WatchEvents`** | Typed server stream emitting slot changes, SVID expiry warnings, and clock-skew alerts from `maiand`. | [CLI & Daemons](../reference/cli-and-daemons.md) |
-| **UKI** | Authenticode-signed PE (`BOOTX64.EFI`) combining Linux kernel, EFI stub, and immutable `.cmdline`. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
-| **`ustar` Bundle** | Redacted POSIX `.tar` diagnostic archive built in memory by `maiand` and streamed over gRPC without SSH. | [`maiand` deep-dive](./components-deep-dive.md) |
-| **WIT (`ibitus:cotis@0.1.0`)** | WASI 0.3 Component Model capability interface for planned Phase 3 Tier 3 zero-ambient-authority workloads. | [Contracts & WAL](../reference/contracts-quatiara.md) |
+| **WIT (`ibitus:cotis@0.1.0`)** | WebAssembly Interface Type contract defining `identity`, `telemetry`, and `lifecycle` imports for Tier 3 Cotes. | [Contracts & WAL](../reference/contracts-quatiara.md) |

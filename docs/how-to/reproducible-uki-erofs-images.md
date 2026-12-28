@@ -48,12 +48,45 @@ Key flags applied internally:
 
 The script invokes `/usr/bin/python3 /usr/bin/ukify` (preventing virtualenv/pyenv `pefile` shadowing), deterministically signs `systemd-boot` and Slot A/B UKIs with `sbsign` / `sbverify` (with optional `--day0-seed`, `--slot-b-tries`, and `--luks-keyfile`), asserts via `ukify inspect` that `dm-mod.create` kept its quotes intact, partitions an **8 GiB** sparse file (`ESP` 512 MiB, `root-a` 2 GiB, `verity-a` 64 MiB, `root-b` 2 GiB, `verity-b` 64 MiB, `state` ~3.37 GiB), builds a rootless FAT32 ESP with `mkfs.vfat` + `mcopy`, and writes partition payloads directly via `dd conv=notrunc seek=`.
 
-## 4. Signed Detached-Verity `sysext` Extensions (`v0.2.0`)
+> **Build defaults to know:**
+> - `--extra-cmdline` defaults to the QEMU SLIRP address (`ip=10.0.2.15::10.0.2.2:255.255.255.0:ibitus-poc1:eth0:off`); override it for bare-metal or bridged LAN deployments.
+> - `--luks-keyfile` uses `--pbkdf pbkdf2 --pbkdf-force-iterations 1000` inside the offline builder for deterministic CI/test KDF speed; production nodes should re-enroll TPM2-sealed keyslots with stronger KDF parameters.
+> - `--format-state` initializes `/dev/vda6` as `ext4` (`--state-seed-dir` pre-populates files such as `pisasu/slots.json` or public configs without root loopback mounts).
 
-Build reproducible read-only `/usr` extensions with Ed25519 `ibitus-sysext-v1` signatures, CMS-verified `.ko`/`.ko.zst` modules (`--kernel-cert`), and strict `dm-verity` v1 superblock/Merkle root parity with `pisasud`:
+## 4. Authoring & Mounting a Custom Signed `sysext` Extension (`v0.2.0`)
+
+Build reproducible read-only `/usr` extensions with Ed25519 `ibitus-sysext-v1` signatures, CMS-verified `.ko`/`.ko.zst` modules (`--kernel-cert`, mandatory whenever any `.ko*` file is present), and strict `dm-verity` v1 superblock/Merkle root parity with `pisasud`:
+
+> **Prerequisite:** `monangar/scripts/build-sysext.sh` requires **Python 3.14** (stdlib `compression.zstd`) for deterministic module inspection/compression.
 
 ```bash
-./scripts/build-sysext.sh --dry-run
+# 1. Stage read-only files under /usr (zero shells, zero SUID/SGID, non-executable firmware)
+mkdir -p out/sysext-src/usr/bin
+cp /path/to/my-tool out/sysext-src/usr/bin/my-tool
+
+# 2. Generate an Ed25519 signing key outside the repo (never commit private keys)
+openssl genpkey -algorithm ED25519 -out /tmp/sysext-ed25519.pem
+
+# 3. Pack & sign deterministically (emits 7 files in out/sysext/)
+./scripts/build-sysext.sh \
+  --name net-tools \
+  --version 1.0.0 \
+  --src-dir out/sysext-src \
+  --signing-key /tmp/sysext-ed25519.pem \
+  --key-id ibitus-sysext-1 \
+  --out-dir out/sysext
+# Pass --kernel-cert /path/to/kernel-signing-cert.pem if shipping .ko / .ko.zst modules
+```
+
+`build-sysext.sh` emits **7 artifacts** per extension: `<name>.erofs`, `<name>.verity`, `<name>.roothash`, `<name>.verity.env`, `<name>.sig`, `<name>.raw.sig`, and `<name>.manifest.json`. Configure `pisasud` with `--sysext-root` and `--sysext-trust-anchors`, then mount via `ibctl`:
+
+```bash
+ibctl pisasu sysext mount \
+  --name net-tools \
+  --image /var/lib/ibitus/sysext/net-tools.erofs \
+  --verity-hash "$(cat out/sysext/net-tools.roothash)" \
+  --signature /var/lib/ibitus/sysext/net-tools.sig
+
 ./scripts/run-sysext-e2e.sh         # Pre-pack negative audits, reproducibility & live QEMU mount/tamper test
 ./scripts/run-v020-substrate-e2e.sh # ntpd-rs, Day-0 seed, watchdog, LUKS2 & 3-fail UEFI rollback (28.662 s)
 ```

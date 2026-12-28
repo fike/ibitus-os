@@ -10,6 +10,8 @@ This reference documents the exact implemented flags, environment variables, man
 
 Replaces interactive SSH sessions and local shells. Connects exclusively over TLS 1.3 post-quantum mTLS to `unix:///...` or `https://host:port` endpoints (`#![forbid(unsafe_code)]`).
 
+![ibctl Connection Precedence, Fleet Fan-Out and 7 Doctor Gates](../assets/day2-operator-flows-and-precedence.svg)
+
 ### Command Group Cheat Sheet
 
 | Group | What it controls | Common starting command |
@@ -155,6 +157,22 @@ Each `[[cotes]]` table in `crates/ipisd/src/manifest.rs` accepts:
 | `supplementary_gids` | `Vec<u32>` | `[]` | Optional supplementary GIDs for group-scoped UDS IPC |
 | `capabilities` | `Vec<String>` | `[]` | Must be a subset of the **12 allowlisted caps**: `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, `CAP_SYS_ADMIN`, `CAP_DAC_READ_SEARCH`, `CAP_SYSLOG`, `CAP_KILL`, `CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP`, `CAP_CHOWN`, `CAP_FOWNER`, `CAP_SYS_TIME` (`ntpd-rs`) |
 
+Minimal valid `system-cotes.toml` snippet:
+
+```toml
+schema_version = 1
+
+[[cotes]]
+name = "oquenad"
+exec_path = "/usr/libexec/ibitus/oquenad"
+args = ["--listen", "0.0.0.0:7443", "--ca-cert", "/usr/lib/ibitus/certs/ca.pem", "--server-cert", "/usr/lib/ibitus/certs/server.pem", "--server-key", "/var/lib/ibitus/certs/server.key"]
+memory_max_bytes = 134217728
+pids_max = 128
+restart_on_failure = true
+uid = 1001
+gid = 1001
+```
+
 ### Early Boot & Supervision Sequence (`crates/ipisd/src/bootstrap.rs`)
 
 1. Refuses normal supervision when `is_pid_one()` is `false` (unless `--dry-run` is passed).
@@ -194,6 +212,8 @@ All five backend daemons share `ibitus-cotis-rt` hardened UDS binding and `SO_PE
 | `--socket-mode <MODE>` | `0600` | Hardened UDS mode (`0600` or `0660`) |
 | `--jwks-listen <ADDR>` | *(none)* | Optional read-only HTTP address serving `GET /.well-known/jwks.json` |
 
+> **Subtle `arond` behaviors:** `--require-nts` strictly overrides `--allow-unsynced-rtc` (a stale `ntpd-rs` snapshot `> 120 s` fails closed). `--allow-software-key-custody` only falls back on `TpmError::Io` during **initial** key generation—never when `jwt-signer.sealed` already exists.
+
 ### `pisasud` — A/B Updates & Persistent Storage (`crates/pisasud/src/server.rs`)
 
 Persists `pisasu/slots.json` and writes durable WAL events to `<state-dir>/tecus/pisasud.jsonl`.
@@ -210,6 +230,8 @@ Persists `pisasu/slots.json` and writes durable WAL events to `<state-dir>/tecus
 | `--ota-trust-anchors <PATH>` / `--ota-file-root <PATH>` / `--slot-{a,b}-{root,verity}` / `--esp-linux-dir <PATH>` / `--oci-tls-{ca,cert,key}` / `--power-request-path <PATH>` / `--booted-slot <SLOT>` *(v0.2.0)* | `/dev/vda2..5`, `/boot/efi/EFI/Linux`, `auto` | Streaming OTA verification, A/B slot device paths, OCI mTLS client materials, reboot trigger, and booted-slot reconciliation |
 | `--allowed-peer-uid <UID>` / `--allowed-peer-cgroup <PATH>` | *(current UID)* / `[]` | Repeatable `SO_PEERCRED` UID and cgroup v2 path allowlists |
 | `--socket-mode <MODE>` | `0600` | Hardened UDS mode (`0600` or `0660`) |
+
+> **Subtle `pisasud` behavior:** `--require-cosign` requires either a static `--cosign-pubkey` or the complete keyless triple (`--fulcio-ca-bundle`, `--cosign-oidc-issuer`, `--cosign-identity-regexp`). RPC callers can tighten verification per request, never weaken the daemon's minimum policy.
 
 ### `pisand` — Networking & WireGuard Control (`crates/pisand/src/server.rs`)
 
@@ -237,6 +259,8 @@ Writes saga state to `<state-dir>/tecus/ocad.jsonl`. Also provides self-re-exec 
 | `--allowed-peer-uid <UID>` / `--allowed-peer-cgroup <PATH>` | *(current UID)* / `[]` | Repeatable `SO_PEERCRED` UID and cgroup v2 path allowlists |
 | `--socket-mode <MODE>` | `0600` | Hardened UDS mode (`0600` or `0660`) |
 
+> **Debug PTY limits (`ocad`):** Dimensions `1..=1024` cols × `1..=512` rows (default `80x24`), `64 KiB`/frame stdin, `8 MiB` stdout cap, `64` stdin audit events per session, and exit code **`124`** on TTL expiry.
+
 ### `maiand` — Zero-SSH Observability (`crates/maiand/src/server.rs`)
 
 Serves `/proc`, cgroup v2 stats, non-blocking `/dev/kmsg`, Cedar/LSM JSONL events, NVMe/EDAC/thermal/`pstore` telemetry, OpenMetrics/OTLP snapshots, and redacted POSIX `ustar` `.tar` bundles (`32 KiB` gRPC chunks, `32 MiB` archive cap).
@@ -250,6 +274,8 @@ Serves `/proc`, cgroup v2 stats, non-blocking `/dev/kmsg`, Cedar/LSM JSONL event
 | `--openmetrics-listen <ADDR>` / `--openmetrics-interval-seconds <N>` / `--otlp-endpoint <URL>` / `--otlp-interval-seconds <N>` / `--otlp-expected-spiffe <URI>` / `--tls-{ca-cert,cert,key}` / `--policy-bundle <PATH>` | *(none)* / `15 s` / `30 s` / `spiffe://<td >/system/otel-collector` / `<state-dir>/oquenad/policy-bundle.json` | Optional PQ-TLS 1.3 mTLS OpenMetrics scrape listener and OTLP/gRPC exporter |
 | `--allowed-peer-uid <UID>` / `--allowed-peer-cgroup <PATH>` / `--gateway-peer-uid <UID>` / `--gateway-peer-cgroup <PATH>` | *(current UID)* / `[]` | Repeatable UDS peer allowlists (gateway allowlist gates unsanitized support bundles) |
 | `--socket-mode <MODE>` | `0600` | Hardened UDS mode (`0600` or `0660`) |
+
+> **Subtle `maiand` behaviors:** `x-ibitus-allow-unsanitized` (for `--no-sanitize` support bundles) requires kernel `SO_PEERCRED` matching `--gateway-peer-uid` (never merely `--allowed-peer-uid`). OpenMetrics `/metrics` requires **both** `InspectRead` and `HardwareRead` and hot-reloads `<state_dir>/oquenad/policy-bundle.json`.
 
 ---
 

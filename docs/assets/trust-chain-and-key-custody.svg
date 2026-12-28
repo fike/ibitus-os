@@ -1,0 +1,242 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 580" width="1120" height="580" role="img" aria-labelledby="trust-custody-title trust-custody-desc">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="trust-custody-title">IbitusOS Cryptographic Trust Chain &amp; Key Custody Split</title>
+  <desc id="trust-custody-desc">Three-column architecture mapping external/offline signers (UEFI db, Ed25519 Day-0/sysext/Policy/dedicated Break-Glass M-of-N/Tier-1 trust_attestation v2, Sigstore Fulcio+Rekor, operator EC P-256 wrap key) through strict on-node custody separation (RO EROFS with zero private keys, LUKS2 /var/lib/ibitus for sealed keys and WAL, TPM 2.0 /dev/tpmrm0 for SRK and IBESC1\0 recovery escrow) to each fail-closed verifier (OVMF+dm-verity, ipisd, pisasud, oquenad+immutable-forbid.cedar, ocad, arond).</desc>
+  <style>
+    :root {
+      --bg: #f4f3ef;
+      --surface: #fcfbf8;
+      --surface-alt: #e8e6df;
+      --ink: #14181f;
+      --ink-muted: #3f4956;
+      --rule: #c8c6bd;
+      --control: #646f7e;
+      --rule-strong: #18202c;
+      --accent: #0d5c75;
+      --accent-tint: #dff1f7;
+      --signal: #a63a14;
+      --signal-tint: #f8e5dc;
+      --badge-ink: #ffffff;
+      --grid: #dcd9cf;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0f14;
+        --surface: #141922;
+        --surface-alt: #1b2230;
+        --ink: #edf0f5;
+        --ink-muted: #9aa7b8;
+        --rule: #273142;
+        --control: #63738a;
+        --rule-strong: #ced6e2;
+        --accent: #48c6e8;
+        --accent-tint: #0e2a36;
+        --signal: #f59669;
+        --signal-tint: #2e1912;
+        --badge-ink: #06161d;
+        --grid: #1d2534;
+      }
+    }
+    .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
+    .hdr-bg { fill: var(--surface-alt); }
+    .ftr-bg { fill: var(--surface-alt); }
+    .band { fill: var(--bg); stroke: var(--rule); stroke-width: 1; }
+    .band-grid { fill: url(#bp-grid); }
+    .card { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .card-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.4; }
+    .card-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.4; }
+    .stripe-accent { fill: var(--accent); }
+    .stripe-signal { fill: var(--signal); }
+    .pill-bg-accent { fill: var(--accent); }
+    .pill-bg-wash { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1; }
+    .pill-bg-sigwash { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1; }
+    .title { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 16.5px; font-weight: 700; fill: var(--ink); letter-spacing: -0.015em; }
+    .subtitle { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11px; fill: var(--ink-muted); }
+    .sec { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.8px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .sec-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.8px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .ct-sm { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11.2px; font-weight: 700; fill: var(--ink); }
+    .role { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.8px; font-weight: 600; fill: var(--accent); }
+    .role-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.8px; font-weight: 600; fill: var(--signal); }
+    .body { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 9.5px; fill: var(--ink-muted); }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.7px; fill: var(--ink-muted); font-variant-numeric: tabular-nums; }
+    .mono-ink { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.7px; font-weight: 600; fill: var(--ink); font-variant-numeric: tabular-nums; }
+    .mono-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.7px; font-weight: 600; fill: var(--signal); font-variant-numeric: tabular-nums; }
+    .pill-txt { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.3px; font-weight: 700; letter-spacing: 0.05em; fill: var(--badge-ink); }
+    .pill-txt-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.3px; font-weight: 700; letter-spacing: 0.05em; fill: var(--accent); }
+    .pill-txt-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.3px; font-weight: 700; letter-spacing: 0.05em; fill: var(--signal); }
+    .rule { stroke: var(--rule); stroke-width: 1; }
+    .w-acc { stroke: var(--accent); stroke-width: 1.4; fill: none; }
+    .w-sig { stroke: var(--signal); stroke-width: 1.4; fill: none; }
+  </style>
+  <defs>
+    <pattern id="bp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.7" fill="var(--grid)"/>
+    </pattern>
+    <marker id="arr-acc" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="arr-sig" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--signal)"/>
+    </marker>
+  </defs>
+
+  <rect x="0.75" y="0.75" width="1118.5" height="578.5" class="canvas"/>
+  <rect x="1.5" y="1.5" width="1117" height="55" class="hdr-bg"/>
+  <rect x="1.5" y="1.5" width="4" height="55" class="stripe-accent"/>
+  <text x="24" y="27" class="title">Cryptographic Trust Chain &amp; Key Custody Separation</text>
+  <text x="24" y="44" class="subtitle">Separated signing authorities prevent a single compromised key from bypassing firmware, kernel, policy, or TPM custody boundaries</text>
+  <rect x="974" y="18" width="122" height="22" class="pill-bg-accent"/>
+  <text x="1035" y="32.5" text-anchor="middle" class="pill-txt">v0.2.0 VERIFIED</text>
+  <line x1="1.5" y1="56.5" x2="1118.5" y2="56.5" class="rule"/>
+
+  <!-- COLUMN 1: OFFLINE / EXTERNAL SIGNERS -->
+  <rect x="24" y="72" width="336" height="450" class="band"/>
+  <rect x="25" y="73" width="334" height="448" class="band-grid"/>
+  <text x="38" y="90" class="sec">01 · OFFLINE &amp; EXTERNAL SIGNERS</text>
+
+  <rect x="40" y="104" width="304" height="58" class="card"/>
+  <rect x="40" y="104" width="3" height="58" class="stripe-accent"/>
+  <text x="52" y="122" class="ct-sm">UEFI Secure Boot db + Kernel Cert</text>
+  <text x="52" y="136" class="role">RSA / ECDSA Authenticode + CMS</text>
+  <text x="52" y="150" class="body">Signs systemd-boot, Slot A/B UKIs &amp; .ko modules</text>
+
+  <rect x="40" y="172" width="304" height="58" class="card"/>
+  <rect x="40" y="172" width="3" height="58" class="stripe-accent"/>
+  <text x="52" y="190" class="ct-sm">Day-0 Provisioner Key</text>
+  <text x="52" y="204" class="role">Ed25519 · ibitus-day0-seed-v1\0</text>
+  <text x="52" y="218" class="body">One-shot seed (expires_unix_ms required)</text>
+
+  <rect x="40" y="240" width="304" height="58" class="card"/>
+  <rect x="40" y="240" width="3" height="58" class="stripe-accent"/>
+  <text x="52" y="258" class="ct-sm">OTA / sysext / OCI Release Signers</text>
+  <text x="52" y="272" class="role">Ed25519 ibitus-sysext-v1 · Cosign</text>
+  <text x="52" y="286" class="body">Fulcio CA + Rekor SET (or pinned static key)</text>
+
+  <rect x="40" y="308" width="304" height="62" class="card-signal"/>
+  <rect x="40" y="308" width="3" height="62" class="stripe-signal"/>
+  <text x="52" y="326" class="ct-sm">Policy &amp; Break-Glass Signers</text>
+  <text x="52" y="340" class="role-sig">SEPARATE Ed25519 KEYRINGS (NO REUSE)</text>
+  <text x="52" y="354" class="body">ibitus-policy-bundle-v2\0 · M-of-N (&gt;= 2)</text>
+
+  <rect x="40" y="380" width="304" height="58" class="card"/>
+  <rect x="40" y="380" width="3" height="58" class="stripe-accent"/>
+  <text x="52" y="398" class="ct-sm">Workload Attestation Signer</text>
+  <text x="52" y="412" class="role">Ed25519 · trust_attestation v2</text>
+  <text x="52" y="426" class="body">Image pinned @sha256 · TTL 5–15 min</text>
+
+  <rect x="40" y="448" width="304" height="58" class="card"/>
+  <rect x="40" y="448" width="3" height="58" class="stripe-accent"/>
+  <text x="52" y="466" class="ct-sm">SPIFFE CA &amp; Operator Wrap Key</text>
+  <text x="52" y="480" class="role">X.509-SVID + EC P-256 SPKI</text>
+  <text x="52" y="494" class="body">Client mTLS certs &amp; offline DR recovery wrap</text>
+
+  <!-- COLUMN 2: ON-NODE CUSTODY SPLIT -->
+  <rect x="392" y="72" width="336" height="450" class="band"/>
+  <rect x="393" y="73" width="334" height="448" class="band-grid"/>
+  <text x="406" y="90" class="sec-sig">02 · ON-NODE KEY CUSTODY SPLIT</text>
+
+  <rect x="408" y="104" width="304" height="126" class="card-accent"/>
+  <rect x="408" y="104" width="3" height="126" class="stripe-accent"/>
+  <rect x="610" y="113" width="90" height="15" class="pill-bg-sigwash"/>
+  <text x="655" y="123.6" text-anchor="middle" class="pill-txt-sig">0 PRIV KEYS</text>
+  <text x="420" y="125" class="ct-sm">Read-Only EROFS (/)</text>
+  <text x="420" y="139" class="role">dm-verity /dev/dm-0 (public anchors only)</text>
+  <line x1="420" y1="145" x2="700" y2="145" class="rule"/>
+  <text x="420" y="162" class="mono">• /usr/lib/ibitus/certs/ca.pem, server.pem</text>
+  <text x="420" y="177" class="mono">• day0-signers.json (Ed25519 pubkeys)</text>
+  <text x="420" y="192" class="mono">• Fulcio CA, Rekor &amp; sysext keyrings</text>
+  <text x="420" y="207" class="mono">• immutable-forbid.cedar (compiled-in)</text>
+  <text x="420" y="221" class="mono-sig">Pre-pack check blocks *.key &amp; PEM priv</text>
+
+  <rect x="408" y="244" width="304" height="132" class="card"/>
+  <rect x="408" y="244" width="3" height="132" class="stripe-accent"/>
+  <rect x="616" y="253" width="84" height="15" class="pill-bg-wash"/>
+  <text x="658" y="263.6" text-anchor="middle" class="pill-txt-acc">ENCRYPTED</text>
+  <text x="420" y="265" class="ct-sm">/var/lib/ibitus (p6 state)</text>
+  <text x="420" y="279" class="role">TPM2-sealed LUKS2 + ext4 (NOSUID|NODEV)</text>
+  <line x1="420" y1="285" x2="700" y2="285" class="rule"/>
+  <text x="420" y="302" class="mono">• aron/jwt-signer.sealed (tpm2-srk-aead)</text>
+  <text x="420" y="317" class="mono">• oquenad server.key (0600, rotatable)</text>
+  <text x="420" y="332" class="mono">• policy-revision &amp; break-glass replay</text>
+  <text x="420" y="347" class="mono">• ipis/day0-consumed.json (one-shot)</text>
+  <text x="420" y="362" class="mono">• tecus WAL v1 + CRC32C snapshots</text>
+
+  <rect x="408" y="390" width="304" height="116" class="card-signal"/>
+  <rect x="408" y="390" width="3" height="116" class="stripe-signal"/>
+  <rect x="616" y="399" width="84" height="15" class="pill-bg-sigwash"/>
+  <text x="658" y="409.6" text-anchor="middle" class="pill-txt-sig">HARDWARE</text>
+  <text x="420" y="411" class="ct-sm">TPM 2.0 (/dev/tpmrm0)</text>
+  <text x="420" y="425" class="role-sig">Exclusive ownership inside arond</text>
+  <line x1="420" y1="431" x2="700" y2="431" class="rule"/>
+  <text x="420" y="448" class="mono">• PCR 7, 11, 12 measured boot seal</text>
+  <text x="420" y="463" class="mono">• Encrypted HMAC TPM2_Unseal session</text>
+  <text x="420" y="478" class="mono">• Factotum key never leaves arond</text>
+  <text x="420" y="493" class="mono">• Offline DR: IBESC1\0 LUKS2 keyslot 1</text>
+
+  <!-- COLUMN 3: FAIL-CLOSED VERIFIERS -->
+  <rect x="760" y="72" width="336" height="450" class="band"/>
+  <rect x="761" y="73" width="334" height="448" class="band-grid"/>
+  <text x="774" y="90" class="sec">03 · FAIL-CLOSED VERIFIERS</text>
+
+  <rect x="776" y="104" width="304" height="58" class="card"/>
+  <rect x="776" y="104" width="3" height="58" class="stripe-accent"/>
+  <text x="788" y="122" class="ct-sm">OVMF + Linux Kernel dm-verity</text>
+  <text x="788" y="136" class="role">Boot &amp; Block Layer</text>
+  <text x="788" y="150" class="body">Aborts tamper via restart_on_corruption</text>
+
+  <rect x="776" y="172" width="304" height="58" class="card"/>
+  <rect x="776" y="172" width="3" height="58" class="stripe-accent"/>
+  <text x="788" y="190" class="ct-sm">ipisd (PID 1 Early Boot)</text>
+  <text x="788" y="204" class="role">Day-0 &amp; LUKS2 Unseal</text>
+  <text x="788" y="218" class="body">Rejects expired, replayed, or unsigned seeds</text>
+
+  <rect x="776" y="240" width="304" height="58" class="card"/>
+  <rect x="776" y="240" width="3" height="58" class="stripe-accent"/>
+  <text x="788" y="258" class="ct-sm">pisasud (Updates &amp; Extensions)</text>
+  <text x="788" y="272" class="role">OTA, OCI Cosign &amp; sysext</text>
+  <text x="788" y="286" class="body">Enforces min Cosign policy &amp; verity v1 parity</text>
+
+  <rect x="776" y="308" width="304" height="62" class="card-signal"/>
+  <rect x="776" y="308" width="3" height="62" class="stripe-signal"/>
+  <text x="788" y="326" class="ct-sm">oquenad (Gateway + Cedar PEP)</text>
+  <text x="788" y="340" class="role-sig">PQ-mTLS + immutable-forbid.cedar</text>
+  <text x="788" y="354" class="body">Single spiffe:// SAN; forbids always win</text>
+
+  <rect x="776" y="380" width="304" height="58" class="card"/>
+  <rect x="776" y="380" width="3" height="58" class="stripe-accent"/>
+  <text x="788" y="398" class="ct-sm">boasaba::cri + ocad</text>
+  <text x="788" y="412" class="role">Tier 1 Admission Gate</text>
+  <text x="788" y="426" class="body">Double-verifies Ed25519 envelope + scope</text>
+
+  <rect x="776" y="448" width="304" height="58" class="card"/>
+  <rect x="776" y="448" width="3" height="58" class="stripe-accent"/>
+  <text x="788" y="466" class="ct-sm">arond (Identity &amp; Quotes)</text>
+  <text x="788" y="480" class="role">Clock Gate + Factotum Signer</text>
+  <text x="788" y="494" class="body">Mints JWT-SVIDs &amp; PCR quotes; ResetNode shreds</text>
+
+  <!-- HORIZONTAL FLOW ARROWS -->
+  <path d="M344 133 H406" class="w-acc" marker-end="url(#arr-acc)"/>
+  <path d="M344 201 H406" class="w-acc" marker-end="url(#arr-acc)"/>
+  <path d="M344 269 H406" class="w-acc" marker-end="url(#arr-acc)"/>
+  <path d="M344 339 H406" class="w-sig" marker-end="url(#arr-sig)"/>
+  <path d="M344 409 H406" class="w-acc" marker-end="url(#arr-acc)"/>
+  <path d="M344 477 H406" class="w-acc" marker-end="url(#arr-acc)"/>
+
+  <path d="M712 133 H774" class="w-acc" marker-end="url(#arr-acc)"/>
+  <path d="M712 201 H774" class="w-acc" marker-end="url(#arr-acc)"/>
+  <path d="M712 269 H774" class="w-acc" marker-end="url(#arr-acc)"/>
+  <path d="M712 339 H774" class="w-sig" marker-end="url(#arr-sig)"/>
+  <path d="M712 409 H774" class="w-acc" marker-end="url(#arr-acc)"/>
+  <path d="M712 477 H774" class="w-acc" marker-end="url(#arr-acc)"/>
+
+  <!-- FOOTER -->
+  <rect x="1.5" y="545" width="1117" height="33.5" class="ftr-bg"/>
+  <line x1="1.5" y1="545" x2="1118.5" y2="545" class="rule"/>
+  <rect x="22" y="556" width="14" height="10" class="card-accent"/>
+  <rect x="22" y="556" width="3" height="10" class="stripe-accent"/>
+  <text x="43" y="565" class="body">Immutable / public-only trust root</text>
+  <rect x="256" y="556" width="14" height="10" class="card-signal"/>
+  <rect x="256" y="556" width="3" height="10" class="stripe-signal"/>
+  <text x="277" y="565" class="body">High-sensitivity custody / quorum rule</text>
+  <text x="1096" y="565" text-anchor="end" class="mono">ResetNode wipes LUKS2 headers, sealed blobs &amp; Factotum keys</text>
+</svg>

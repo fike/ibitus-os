@@ -8,11 +8,25 @@ Once an IbitusOS node is booted and answering PQ-TLS 1.3 mTLS calls on `:7443`, 
 
 ## 1. Manage Contexts, Fleet Fan-Out & Health Checks (`ibctl doctor`)
 
-Save named endpoint/certificate profiles locally (`0600`, atomic writes) so you do not have to pass five TLS flags on every invocation:
+Save named endpoint/certificate profiles locally (`0600`, `0700` parent dir, `O_NOFOLLOW`, atomic writes, `64 KiB` cap) so you do not have to pass five TLS flags on every invocation. By default `ibctl` reads `--contexts-file` > `$XDG_CONFIG_HOME/ibitus/contexts.toml` > `$HOME/.config/ibitus/contexts.toml`:
+
+```toml
+# ~/.config/ibitus/contexts.toml (example)
+active_context = "lab"
+
+[contexts.lab]
+endpoint = "https://127.0.0.1:17443" # required: unix:///abs/path or https://host:port
+trust_domain = "ibitus.internal"     # optional (default: ibitus.internal)
+ca_cert = "/path/to/ca.pem"          # optional
+client_cert = "/path/to/operator.pem" # optional
+client_key = "/path/to/operator.key"  # optional
+server_name = "localhost"            # optional TLS SNI override
+```
+
+![ibctl Connection Precedence, Fleet Fan-Out and 7 Doctor Gates](../assets/day2-operator-flows-and-precedence.svg)
 
 ```bash
-# Save and activate a context (pinned context/nodes: CLI flags > context > defaults; IBITUS_* env ignored.
-# Without any context: CLI flags > IBITUS_* env > defaults)
+# Save and activate a context
 ibctl context set lab \
   --endpoint https://127.0.0.1:17443 \
   --server-name localhost \
@@ -22,11 +36,26 @@ ibctl context set lab \
   --use
 
 ibctl context use lab        # Switch active context later
-ibctl doctor                 # 7 strict prod gates: mtls_node_info, node_health, clock_readiness (NTS), aron_attestation, state_partition (LUKS2+PCR), pisasu_slot, system_cotes (6/6)
+ibctl doctor                 # 7 strict prod gates run in parallel via tokio::join!
 ibctl completions zsh        # Prints shell completions (bash | zsh | fish)
 ```
 
-To run a command across multiple nodes in deterministic order with bounded fan-out and partial-failure reporting, pass `--nodes`:
+> **Exit codes (`crates/ibctl/src/main.rs`):** `0` = success (all targets passed), `2` = CLI argument/parse error (`clap`), `1` = all other failures (RPC, I/O, JSON, invalid argument, unhealthy `doctor`, or partial `--nodes` fan-out failure after printing every node's result).
+
+Example `ibctl doctor` output (illustrative shape — minimal PoC-1 and `ext4` Dogfood VMs intentionally fail checks #3, #5, and/or #7 because they omit `ntpd-rs`, LUKS2, or full 6-Cotis manifests):
+
+```text
+CHECK              STATUS  DETAIL
+mtls_node_info     PASS    node_id=ibitus-node-01 trust_domain=ibitus.internal
+node_health        PASS    HEALTHY dm_verity_enforced=true watchdog_healthy=true
+clock_readiness    FAIL    synchronized=true nts_verified=false
+aron_attestation   PASS    tpm_resource_manager_ok=true svid_unexpired=true
+state_partition    FAIL    encrypted=false tpm_pcr_sealed=false
+pisasu_slot        PASS    active_slot=SLOT_A boot_confirmed=true
+system_cotes       PASS    6/6 running & HEALTHY
+```
+
+To run a command across multiple nodes in deterministic input order with bounded fan-out (`<= 64` unique nodes, concurrency `8`, excluding streaming/`--follow`/capture/bundle/`escrow --out`/debug PTY), pass `--nodes`:
 
 ```bash
 ibctl --nodes node-a,node-b,node-c node info --output json
@@ -38,16 +67,67 @@ ibctl --nodes node-a,node-b,node-c node info --output json
 
 Preview drift before mutating a node, then apply declaratively via `oquenad` + `tecus` sagas:
 
+```toml
+# node-config.toml (minimal example; schema_version = 1)
+schema_version = 1
+
+[sysctls]
+"net.core.somaxconn" = "4096"
+"vm.swappiness" = "10"
+```
+
 ```bash
+# Before -> after preview, then atomic apply with diff output
 ibctl diff --file node-config.toml
+# Illustrative drift:
+#   sysctl net.core.somaxconn: "128" -> "4096"
+#   sysctl vm.swappiness:      "60"  -> "10"
+
 ibctl apply --file node-config.toml --diff
 ```
+
+Only the **11 allowlisted runtime sysctl keys** (`crates/oquenad/src/node_config.rs`) are accepted (non-negative integers within exact bounds; any other key fails closed):
+
+| Sysctl Key | Allowed Range | Sysctl Key | Allowed Range |
+| :--- | :--- | :--- | :--- |
+| `net.ipv4.ip_forward` | `0..=1` | `net.ipv4.tcp_keepalive_probes` | `1..=100` |
+| `net.ipv6.conf.all.forwarding` | `0..=1` | `vm.swappiness` | `0..=100` |
+| `net.core.somaxconn` | `1..=1048576` | `vm.max_map_count` | `65530..=2147483647` |
+| `net.core.netdev_max_backlog` | `1..=1048576` | `fs.inotify.max_user_watches` | `1024..=1048576` |
+| `net.ipv4.tcp_keepalive_time` | `1..=86400` | `fs.inotify.max_user_instances` | `64..=65536` |
+| `net.ipv4.tcp_keepalive_intvl` | `1..=3600` | | |
 
 If any step fails mid-apply, `tecus` executes registered reverse compensation steps automatically so the node does not get stranded with half-applied networking or sysctl state.
 
 ---
 
-## 3. Hot-Swap Policy Bundles & Break-Glass Overrides
+## 3. Day-0 Seed, Hot-Swap Policy Bundles & Break-Glass Overrides
+
+### Day-0 Bootstrap Seed (`SignedDay0SeedEnvelope`)
+
+Before first-boot attestation, `ipisd` checks `/boot/efi/EFI/ibitus/day0-seed.json` or SMBIOS Type 11 OEM strings against `/usr/lib/ibitus/certs/day0-signers.json` (`MAX_DAY0_SEED_BYTES = 64 KiB`, domain prefix `ibitus-day0-seed-v1\0`, `expires_unix_ms = 0` rejected fail-closed). Consumed seeds write a one-shot marker at `/var/lib/ibitus/ipis/day0-consumed.json` to block replay:
+
+```json
+{
+  "schema_version": 1,
+  "key_id": "fleet-day0-2026",
+  "signature_b64": "<BASE64_ED25519_SIG_OVER_DOMAIN_PREFIXED_CANONICAL_PAYLOAD>",
+  "payload": {
+    "node_id": "ibitus-node-01",
+    "trust_domain": "ibitus.internal",
+    "issued_unix_ms": 1765641600000,
+    "expires_unix_ms": 1765728000000,
+    "nts_servers": ["time.example:4460"],
+    "operator_bindings": [
+      { "spiffe_id": "spiffe://ibitus.internal/role/operator/alice" }
+    ]
+  }
+}
+```
+
+Inspect verification status anytime via `ibctl node day0-status`.
+
+### Dynamic Policy Bundles & M-of-N Break-Glass
 
 `oquenad` pins `quatiara`'s `immutable-forbid.cedar` unconditionally so no bundle can disable host-root protection, System Cotis debug denial, or cross-trust-domain checks. Push Ed25519-signed policy updates without restarting `oquenad`:
 
@@ -55,7 +135,12 @@ If any step fails mid-apply, `tecus` executes registered reverse compensation st
 ibctl node install-policy --file signed-policy-bundle.json
 ```
 
-When an emergency requires a temporary override, **`BreakGlassOverride`** requires **M-of-N approvals** (`quorum >= 2`, `approvals >= quorum`) and a strict TTL (`1..=900 s`). Every attempt is written to the rotating `audit-events.jsonl` log.
+`oquenad` enforces strict separation between the **policy bundle signer keyring** (`--policy-trust-anchors`) and the **break-glass approver keyring** (`--break-glass-trust-anchors`) — policy signer keys cannot be reused as `break_glass_approvers`:
+
+- **Signing domains:** `ibitus-policy-bundle-v2\0` (bundles) and `ibitus-break-glass-v2\0` (emergency approvals).
+- **Bundle bounds:** `policy_cedar <= 256 KiB`, strictly monotonic `revision`, forward clock skew `<= 30 s`.
+- **Break-glass bounds:** `BreakGlassOverride` requires `quorum >= 2`, distinct operator SPIFFE IDs & keys (`<= 16` entries checked per bundle), approval age `<= 15 min`, and TTL `1..=900 s`.
+- **Replay protection:** Each `ticket_id` is single-use, retained for `max(expires, now + 24 h)` up to `1,024` entries, and logged to `audit-events.jsonl`.
 
 ---
 
@@ -123,6 +208,19 @@ ibctl pisasu sysext unmount --name net-tools
 ---
 
 ## 7. Zero-SSH Diagnostics: `WatchEvents`, Metrics, Bundles & Debug PTY
+
+### When to Pick Which Diagnostic Tool
+
+| Goal | Command | Output / Boundary |
+| :--- | :--- | :--- |
+| Check production node readiness fast | `ibctl doctor` | 7 parallel PASS/FAIL checks (`exit 1` on any failure) |
+| Inspect NVMe, EDAC, thermal, `pstore` dumps | `ibctl inspect hardware` | Read-only sysfs + archived crash telemetry |
+| Watch live restarts, Cedar denials, slot/SVID events | `ibctl inspect watch --tail 50 --follow` | Typed event stream from `maiand` |
+| Scrape/export counters to monitoring | `ibctl inspect metrics --format openmetrics` | Also supports `--format otlp-grpc` (PQ-mTLS) |
+| Hand logs + metadata to another engineer | `ibctl inspect bundle --out support-bundle.tar` | `0600` redacted POSIX `ustar` archive (`<= 32 MiB`) |
+| Debug **one** Workload Cotis interactively | `ibctl cotis debug --target <ID> --interactive` | Isolated `pivot_root` PTY (`1..=900 s`; never host/System Cotis) |
+
+![Network Exposure and Air-Gapped Offline Boundary](../assets/node-network-and-offline-boundary.svg)
 
 Stream live lifecycle, Cedar denial, slot transition, SVID rotation, and hardware health (`pstore`, NVMe, EDAC, thermal) events:
 

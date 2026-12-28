@@ -40,6 +40,27 @@ Tier 3 Capability Cotes target `package ibitus:cotis@0.1.0;` (`world workload-co
 - **Actions (`24` total):** Baseline (`NodeRead`, `NodeAdmin`, `AronRead`, `AronMintJwt`, `PisanManage`, `InspectRead`, `PisasuRead`, `PisasuUpdate`, `StorageManage`, `CotisManage`, `CotisDebug`) plus `v0.2.0` (`NodeReset`, `NodeConfigApply`, `PolicyBundleInstall`, `BreakGlassOverride`, `HardwareRead`, `AronAttest`, `PisanRead`, `PisasuSysextManage`, `StorageRead`, `StorageRecoveryEscrow`, `CotisRead`, `InspectExportUnsanitized`, `InspectCapture`).
 - **Pinned invariants (`immutable-forbid.cedar` + `quatiara::validation`):** Compiled-in forbids always override hot-swapped `SignedPolicyBundle` rules (cross-trust-domain deny, System Cotis/host-root debug deny, `CotisDebug` & `BreakGlassOverride` TTL `1..=900 s`, M-of-N `quorum >= 2`).
 
+Example baseline rule (`policy/cedar/default-deny.cedar`):
+
+```cedar
+permit (
+    principal,
+    action in [Ibitus::Action::"NodeRead", Ibitus::Action::"HardwareRead"],
+    resource is Ibitus::Node
+) when {
+    principal.roles.contains("auditor") && principal.trust_domain == resource.trust_domain
+};
+```
+
+### Shared Workload Validation (`quatiara::validation` & `RESERVED_COTIS_NAMES`)
+
+Every Cotis creation path (`boasaba`, `ocad`, `ibctl`) shares the same fail-closed validation bounds:
+
+- **Commands & loaders:** `77` forbidden basenames (shells, interpreters, `busybox`, `ssh`, `sudo`, debuggers), `4` dynamic-loader prefixes (`ld-linux`, `ld-musl`, `ld.so`, `ld64.so`), and `24` versioned stems (e.g., `python3`, `bash-*`).
+- **Environment:** `11` forbidden prefixes (`LD_`, `DYLD_`, `PYTHON`, `NODE_`, `JAVA_`, etc.) and `38` exact keys (incl. `TMPDIR`, `TZDIR`, `ENV`, `NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`).
+- **Private mounts (`MAX_MOUNTS = 64`):** Only `3` allowed source prefixes (`/var/lib/ibitus/{volumes,images,shared}/`; `2` are strictly read-only: `images/`, `shared/`); `13` forbidden source prefixes (`/proc`, `/sys`, `/dev`, `/run`, `/etc`, `/boot`, `/var/lib/ibitus/{aron,tecus,pisasu,pisan}`, etc.); `5` forbidden destination prefixes (`/proc`, `/sys`, `/dev`, `/.old_root`, `/run`).
+- **Reserved names:** `20` `RESERVED_COTIS_NAMES` (incl. all `8` `SYSTEM_COTIS_NAMES`: `ipisd`, `arond`, `oquenad`, `ocad`, `pisand`, `maiand`, `pisasud`, `ntpd-rs`, plus role/scope identifiers such as `root`, `host`, `system`, `node`, `init.scope`, `workloads`). Bare SPIFFE prefixes (`/role`, `/role/<r>`, `/workload`, `/system`, `/node`) are rejected.
+
 ## 4. `tecus` Durable WAL & Bidirectional Migrations (`crates/tecus`, `SCHEMA_VERSION = 1`)
 
 ![IbitusOS Durable tecus Saga Recovery and Zero-SSH Diagnostics Pipeline](../assets/tecus-saga-and-zero-ssh-debug.svg)
@@ -49,3 +70,9 @@ Tier 3 Capability Cotes target `package ibitus:cotis@0.1.0;` (`world workload-co
 - State machine: `Running` -> `Completed` | `Compensating` -> `Compensated` | `Failed`.
 - On `JsonlSagaStore::open(path)`, uncommitted trailing torn lines (missing terminating `\n`) are truncated automatically so cross-A/B crash replay never concatenates corrupted tails onto new events, while mid-file corruption or unknown schema versions fail closed.
 - **`v0.2.0` Migrations & Snapshots (`tecus::migration`):** `MigrationRegistry` runs forward and reverse `SchemaMigrationStep` transitions while `StateSnapshotManifest` (`SNAPSHOT_MANIFEST_SCHEMA_VERSION = 1`, `FORWARD_EXTENSIONS_KEY`) verifies CRC32C checksums for safe A/B rollbacks.
+
+Illustrative CRC32C-framed WAL JSONL line (`<8-hex-crc32c>:<json>`):
+
+```text
+9a4f1c2e:{"schema_version":1,"saga_id":"01JEX...","event":{"type":"Started","name":"confirm-boot"}}
+```
