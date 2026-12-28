@@ -86,7 +86,7 @@ Follow the lifecycle of a single IbitusOS server from power-on to live debugging
 
 ## 4. Choose Your Reading Path
 
-- **Evaluating the architecture (10 min):** Read [Component Architecture](../explanation/components-deep-dive.md) and [Architecture & Two-Horizon Evolution](../explanation/architecture-and-two-horizons.md).
+- **Evaluating the architecture & design lineage (Plan 9, Aurae, Oxide, Talos, Bottlerocket, Asterinas):** Read [Architecture & Two-Horizon Evolution](../explanation/architecture-and-two-horizons.md) and [Component Architecture](../explanation/components-deep-dive.md).
 - **Booting a real VM today:** Follow [Quickstart: Boot IbitusOS PoC-1 in QEMU/KVM](./quickstart-poc1.md).
 - **Operating a `v0.2.0` node day to day:** Jump to [Day-2 Node Operations (`v0.2.0`)](../how-to/day2-node-operations.md) and the [CLI & Daemons Reference](../reference/cli-and-daemons.md).
 - **Building custom images & signed extensions (`sysext`):** Read [Reproducible UKI, EROFS & `dm-verity` Images](../how-to/reproducible-uki-erofs-images.md).

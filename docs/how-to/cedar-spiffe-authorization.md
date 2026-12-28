@@ -30,7 +30,7 @@ In `quatiara/src/spiffe.rs`, `SpiffeId::parse` rejects malformed trust domains (
 
 ## Non-Negotiable Pinned `forbid` Guardrails (`immutable-forbid.cedar`)
 
-Even if an Ed25519-signed `SignedPolicyBundle` is hot-swapped via `ibctl node install-policy`, `quatiara/policy/cedar/immutable-forbid.cedar` is compiled in and merged unconditionally into every `PolicyEvaluator`. In Cedar, `forbid` always overrides `permit`:
+Even if an Ed25519-signed `SignedPolicyBundle` is hot-swapped via `ibctl node install-policy`, `quatiara/policy/cedar/immutable-forbid.cedar` is compiled in and merged unconditionally into every `PolicyEvaluator`. IbitusOS chose **AWS Cedar** for strict schema validation, fast non-Turing-complete evaluation, and formal semantics where **`forbid` always overrides `permit`** (unlike ad-hoc RBAC or general-purpose scripting engines):
 
 - **Cross-trust-domain deny:** Rejects any request where `principal.trust_domain != resource.trust_domain`.
 - **Host-root protection (all actions):** Rejects **every** action targeting `resource.is_host_root` on both `Ibitus::Node` and `Ibitus::Cotis`.

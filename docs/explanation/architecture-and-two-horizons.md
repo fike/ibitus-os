@@ -10,6 +10,22 @@ For a component-by-component breakdown of all 10 `ibitus-os` crates and companio
 
 ![System Cotes Runtime Topology, Cgroup v2 Hierarchy and SO_PEERCRED UDS Mesh](../assets/system-cotes-ipc-and-cgroup-tree.svg)
 
+## Architectural Lineage: Concepts Borrowed & Reshaped
+
+IbitusOS combines proven ideas from several systems while explicitly rejecting patterns that conflicted with zero-root immutability, latency, or PID 1 resilience:
+
+| Source Project | Borrowed / Adapted | Replaced / Rejected | Realized In |
+| :--- | :--- | :--- | :--- |
+| **Plan 9** *(Bell Labs)* | Private per-process namespaces (`rfork`, `bind`), `factotum(4)` key custody, no global `root` | Synchronous `9P2000.L` lockstep I/O and untyped `/dev/ctl` files | Linux namespaces + `pivot_root`, `arond`, `quatiara` gRPC, `virtio-fs` DAX, planned `raicus` IPC |
+| **Aurae** | Rust control plane, `.proto` contracts, SPIFFE mTLS over UDS, *Least Awareness*, *Cells* → **Cotes** | Monolithic `auraed` PID 1 and embedded Deno JS runtime in host image | Synchronous `ipisd` PID 1 + 6 System Cotes + `ibctl` |
+| **Oxide (`Helios` / `Omicron` / `steno`)** | Transactional Sagas with reverse undo, Hardware RoT, structured observability | Proprietary rack hardware (`Gimlet`/`Tofino`) and `illumos` coupling | `tecus` CRC32C WAL v1 sagas & `maiand` |
+| **Talos Linux** | Deterministic UKI + A/B boot, API-only zero-SSH operator CLI (`talosctl`) | Kubernetes coupling and monolithic PID 1 (`machined #12822`) | `monangar` + `ibctl` + isolated `ipisd` |
+| **AWS Bottlerocket** | `dm-verity` root integrity and verified A/B updates (TUF/Cosign) | `sheltie` root admin container and writable `tmpfs /etc` | `1..=900 s` workload-only Debug Cotis; immutable `/etc` on EROFS |
+| **IncusOS** | UEFI Secure Boot, TPM 2.0-sealed LUKS2 state, bare-metal server focus | Heavy `systemd`/Debian userland and single-hypervisor lock-in | `ipisd` + `pisasud` + multi-tier `ocad` |
+| **`systemd-boot` & `systemd-sysext`** | UEFI `+3` auto-rollback boot counting and read-only `/usr` extension format | `systemd` as PID 1 init (zero `systemd` daemon runs) | `BOOTX64.EFI` + `pisasud` EROFS/`dm-verity` `sysext` |
+| **SPIFFE/SPIRE (*Bottom Turtle*) & AWS Cedar** | Hardware TPM + immutable `a.pem`/`b.pem` root; formal `default-deny` PEP (`forbid` > `permit`) | Static secrets on disk; ad-hoc RBAC or Turing-complete policy scripts | `arond` (+ Ph. 2 dual-SPIRE HA) & `oquenad` + `immutable-forbid.cedar` |
+| **Asterinas / `OSTD`** *(USENIX ATC 2025)* | Compile-time Rust Framekernel isolating `unsafe` inside a compact framework crate | "Big bang" rewrite replacing Linux `6.12+` LTS | Additive Phase 4 **Horizon 2** path ([Horizon 2 guide](./horizon-2-framekernel.md)) |
+
 ## The Four Synthesis Pillars
 
 1. **"Everything is a File" -> "Everything is a Typed Resource in a Private Namespace":** Retain private per-Cotis mount/network/PID/IPC/cgroup views while separating control paths (gRPC/Protobuf via `quatiara` and `oquenad`), local high-frequency paths (non-forgeable handles / zero-copy IPC), and VM file trees (`virtio-fs` DAX replacing `virtio-9p`).
@@ -32,4 +48,13 @@ For the ground-truth `v0.2.0` crate-by-crate Linux coupling audit (`15` OS/HW/au
 
 ## Compartmentalized PID 1 (`ipisd`) Rationale (H2)
 
-Production telemetry from Talos Linux (`machined` issue `#12822`, 2026) showed how placing network clients, reconciliation loops, TLS certificate reloading, and heap allocations directly inside PID 1 turns application leaks into unrecoverable PID 1 heap exhaustion or kernel panics. `ipisd` executes zero async runtimes, TLS stacks, or network listeners—measuring **`1.28–1.39 MiB` RSS** in live QEMU PoC-1/Dogfood runs while isolating API, identity, network, observability, and update loops inside restartable cgroup-capped System Cotes.
+Production telemetry from Talos Linux (`machined` issue `#12822`, 2026) showed how placing network clients, reconciliation loops, TLS certificate reloading, and heap allocations directly inside PID 1 turns application leaks into unrecoverable PID 1 heap exhaustion or kernel panics.
+
+- **Why PID 1 matters in Linux:** If PID 1 exits or triggers an OOM kill, the Linux kernel panics the entire host immediately. `ipisd` executes zero async runtimes, TLS stacks, or network listeners — measuring **`1.28–1.39 MiB` RSS** in live QEMU PoC-1/Dogfood runs while isolating all six System Cotes inside restartable cgroup-capped compartments.
+- **Why `systemd-boot` and `sysext` appear without `systemd`:** `systemd-boot` is a standalone UEFI bootloader (`BOOTX64.EFI`) implementing `+3` boot-attempt counting, and `sysext` is a read-only `/usr` image-extension format mounted by `pisasud`. Zero `systemd` PID 1 daemon runs on IbitusOS.
+
+## Next Steps
+
+- [Core Concepts & Systems Glossary](./concepts-and-glossary.md)
+- [Empirical Precedents & Benchmark Protocol](./benchmarks-and-precedents.md)
+- [Horizon 2: Rust Framekernel Evolution](./horizon-2-framekernel.md)
