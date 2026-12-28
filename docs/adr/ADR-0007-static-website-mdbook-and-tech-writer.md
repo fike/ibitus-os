@@ -28,7 +28,7 @@ IbitusOS spans four coordinated repositories (`quatiara`, `ibitus-os`, `monangar
    - `site/mdbook/book.toml` sets `src = "../../docs"` so `docs/` serves both GitHub browsing and the compiled `/docs/` portal using shared theme overrides (`ibitus-book.{css,js}`).
 3. **Deterministic Assembly & GitHub Pages Workflow (`scripts/build-site.sh` + Sumex CI):**
    - `scripts/build-site.sh` cleans `.site-dist/`, copies static assets, builds `mdbook`, stamps deterministic content hashes onto CSS/JS links across HTML files, validates required outputs, and verifies every local link across `docs/` and `.site-dist/`.
-   - Sumex CI (`.sumex/pipeline.ts`) runs `verify-site` on pull requests and `publish-gh-pages` to publish to `gh-pages` on release tags or manual dispatch.
+   - Sumex CI (`.sumex/pipeline.ts`) runs `verify-site` on pull requests and `publish-gh-pages` to publish to `gh-pages` automatically on `main` `post_merge` (without requiring a release tag) or manual dispatch.
 4. **Cross-Repo Tech Writer Harness & Empirical Truth Rules (`PRODUCT.md`, `DESIGN.md`, `.agents/`):**
    - Repository-tailored `tech-writer` subagents and `tech-writer-docs` skills across `ibitus-os`, `quatiara`, `monangar`, and `boasaba` enforce factual separation between implemented capabilities (`ipisd`, `oquenad`, `pisasud`, `arond`, `pisand`, `ocad` Tier 1, `maiand`, `tecus`, `ibctl`, `quatiara`, `monangar` UKI/`dm-verity`/`ext4`, `boasaba` mTLS bridge) and remaining Phase 2–4 capabilities (Firecracker/Cloud Hypervisor VMMs, WASI 0.3 runtime, `raicus` eBPF `sockmap`/LSM, `asoium` L4 proxy, dual-SPIRE HA servers, LUKS2 PCR sealing, TUF download client, and Horizon 2 Asterinas).
 
