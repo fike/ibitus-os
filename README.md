@@ -11,7 +11,7 @@
 
 ## Why IbitusOS
 
-- **Minimalist Synchronous PID 1 (`1.28–1.39 MiB` RSS):** `ipisd` (PID 1 supervisor) runs synchronously on `rustix` (`#![deny(unsafe_code)]`) with zero async runtimes, TLS libraries, or Protobuf parsers—isolating compartmentalized System Cotes under cgroup v2 (`init.scope`) so control-plane failures cannot panic PID 1.
+- **Minimalist Synchronous PID 1 (`1.28–1.39 MiB` RSS):** `ipisd` (PID 1 supervisor) runs synchronously on `rustix` (`#![forbid(unsafe_code)]`) with zero async runtimes, TLS libraries, or Protobuf parsers—isolating compartmentalized System Cotes under cgroup v2 (`init.scope`) so control-plane failures cannot panic PID 1.
 - **Zero Host Shells, Zero SSH, Zero Global `root`:** Immutable `zstd` EROFS + `dm-verity` (`/dev/dm-0` read-only root without initramfs), `systemd-boot` 3-fail A/B rollback, and signed Unified Kernel Images (`monangar`, the OS image factory) remove `/bin/sh`, `sshd`, `sudo`, SUID binaries, and desktop/sound drivers at build time.
 - **Mandatory Post-Quantum TLS 1.3 mTLS + Cedar PEP (`oquenad` + `tecus`):** `oquenad` (API gateway) enforces PQ-TLS 1.3 (`aws_lc_rs`), extracts single `spiffe://` SAN URIs, evaluates Cedar *default-deny* policies plus pinned `immutable-forbid.cedar` rules from `quatiara` (contracts & policy), supports hot `SignedPolicyBundle` swaps and `100` consecutive cert rotations, and commits sagas via `tecus` (crash-safe WAL + bidirectional migrations).
 - **Two-Horizon Substrate Strategy:** Anchors production immediately on hardened Linux `6.12+` LTS (Horizon 1) while maintaining strict ABI/RPC boundaries in `quatiara` toward a future memory-safe Rust Framekernel (`Asterinas`/`OSTD`, Horizon 2).
@@ -41,7 +41,7 @@
 | :--- | :--- | :--- | :--- |
 | [`tecus`](./crates/tecus) | Transactional saga engine: WAL v1, bidirectional migrations & CRC32C rollback snapshots | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** |
 | [`ibitus-cotis-rt`](./crates/ibitus-cotis-rt) | Shared hardened UDS (`0600`/`0660`), kernel `SO_PEERCRED` UID/cgroup policy, `SIGTERM`/`SIGINT` & 4 MiB rotating `flock(2)` JSONL logging | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** |
-| [`ipisd`](./crates/ipisd) | Synchronous PID 1 supervisor (Day-0 Ed25519 seed, TPM2 LUKS2 unseal, `/dev/watchdog0`, `--cotis-exec` 12-cap drop, `--pisasud-uid`) | `#![deny(unsafe_code)]`, zero async runtime | **Shipped (`v0.2.0`)** |
+| [`ipisd`](./crates/ipisd) | Synchronous PID 1 supervisor (Day-0 Ed25519 seed, TPM2 LUKS2 unseal, `/dev/watchdog`, `--cotis-exec` 12-cap drop, `--pisasud-uid`) | `#![forbid(unsafe_code)]`, zero async runtime | **Shipped (`v0.2.0`)** |
 | [`oquenad`](./crates/oquenad) | API Gateway & Cedar PEP (PQ-TLS 1.3, `NodeConfig`, `SignedPolicyBundle`, M-of-N break-glass, `ResetNode`, 7-service routing) | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** |
 | [`pisasud`](./crates/pisasud) | Streaming HTTP OTA, OCI v2 Cosign keyless pull, detached-verity `sysext`, 3-fail UEFI A/B rollback & LUKS2 recovery escrow | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** *(remote TUF repo Ph. 2)* |
 | [`arond`](./crates/arond) | `/dev/tpmrm0` CRB, encrypted HMAC `TPM2_Unseal`, `GetAttestationQuote`, `ntpd-rs` NTS clock gate, ES256 Factotum & auto SVID rotation | `#![forbid(unsafe_code)]` | **Shipped (`v0.2.0`)** *(dual-SPIRE HA Ph. 2)* |

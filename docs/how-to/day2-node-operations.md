@@ -11,16 +11,18 @@ Once an IbitusOS node is booted and answering PQ-TLS 1.3 mTLS calls on `:7443`, 
 Save named endpoint/certificate profiles locally (`0600`, atomic writes) so you do not have to pass five TLS flags on every invocation:
 
 ```bash
-# Save a context pointing to one node (precedence: CLI flags > env > context > defaults)
-ibctl context add lab \
+# Save and activate a context (pinned context/nodes: CLI flags > context > defaults; IBITUS_* env ignored.
+# Without any context: CLI flags > IBITUS_* env > defaults)
+ibctl context set lab \
   --endpoint https://127.0.0.1:17443 \
   --server-name localhost \
   --ca-cert out/poc1-pki/ca.pem \
   --client-cert out/poc1-pki/operator.pem \
-  --client-key out/poc1-pki/operator.key
+  --client-key out/poc1-pki/operator.key \
+  --use
 
-ibctl context use lab
-ibctl doctor                 # Checks 7 health gates: kernel/verity, TPM, clock, cotes, state, slots, watchdog
+ibctl context use lab        # Switch active context later
+ibctl doctor                 # 7 strict prod gates: mtls_node_info, node_health, clock_readiness (NTS), aron_attestation, state_partition (LUKS2+PCR), pisasu_slot, system_cotes (6/6)
 ibctl completions zsh        # Prints shell completions (bash | zsh | fish)
 ```
 
@@ -37,8 +39,8 @@ ibctl --nodes node-a,node-b,node-c node info --output json
 Preview drift before mutating a node, then apply declaratively via `oquenad` + `tecus` sagas:
 
 ```bash
-ibctl node diff node-config.toml
-ibctl node apply node-config.toml
+ibctl diff --file node-config.toml
+ibctl apply --file node-config.toml --diff
 ```
 
 If any step fails mid-apply, `tecus` executes registered reverse compensation steps automatically so the node does not get stranded with half-applied networking or sysctl state.
@@ -50,7 +52,7 @@ If any step fails mid-apply, `tecus` executes registered reverse compensation st
 `oquenad` pins `quatiara`'s `immutable-forbid.cedar` unconditionally so no bundle can disable host-root protection, System Cotis debug denial, or cross-trust-domain checks. Push Ed25519-signed policy updates without restarting `oquenad`:
 
 ```bash
-ibctl node install-policy --bundle signed-policy-bundle.json
+ibctl node install-policy --file signed-policy-bundle.json
 ```
 
 When an emergency requires a temporary override, **`BreakGlassOverride`** requires **M-of-N approvals** (`quorum >= 2`, `approvals >= quorum`) and a strict TTL (`1..=900 s`). Every attempt is written to the rotating `audit-events.jsonl` log.
@@ -79,15 +81,16 @@ Pair this with `ibctl aron clock` to confirm the `ntpd-rs` NTS clock gate (`--re
 When running with TPM 2.0-sealed LUKS2 state (`ipisd --require-luks2`), enroll and export a wrapped recovery key (`IBESC1\0` envelope encrypted to an operator wrapping key):
 
 ```bash
-ibctl storage escrow-key --wrap-pub operator-wrap.pub --output recovery-escrow.json
+ibctl storage escrow-key --wrapping-pubkey operator-wrap.pub --out recovery-escrow.bin
 ```
 
-> **Note:** `escrow-key` refuses table output mode so key material is never printed accidentally to terminal logs; use `--output` or `--output json`.
+> **Note:** `--out` writes raw `0600` `IBESC1\0` wrapped bytes (or pass `-o json` without `--out` to emit `wrapped_recovery_key_b64`). `escrow-key` refuses default `table` output mode so key material is never printed accidentally to terminal logs.
 
-To decommission a node cryptographically (`ResetNode` — wipes LUKS2 headers/keyslots, shreds Factotum signer keys, and removes TPM-sealed blobs):
+To decommission a node cryptographically (`ResetNode`, which wipes LUKS2 headers/keyslots, shreds Factotum signer keys, and removes TPM-sealed blobs; top-level alias `ibctl reset`):
 
 ```bash
-ibctl node reset --confirm-wipe
+ibctl node reset --confirm-token RESET:<NODE_ID> --wipe-state true --clear-tpm-seal true
+# Optional: append --reboot-to-maintenance to restart into Maintenance Mode
 ```
 
 ---
@@ -97,7 +100,7 @@ ibctl node reset --confirm-wipe
 `pisasud` streams HTTP/OCI updates straight to the inactive slot while verifying SHA-256 hashes and Cosign keyless signatures (Fulcio CA + Rekor SET) with bounded timeouts:
 
 ```bash
-ibctl pisasu stage --target https://updates.example/update.json --root-hash <64_HEX_CHARS>
+ibctl pisasu stage --uri https://updates.example/update.json --verity-hash <64_HEX_CHARS>
 ibctl pisasu commit --reboot
 # After reboot succeeds and probes pass:
 ibctl pisasu confirm-boot --notes "v0.2.0 upgrade verified"
@@ -109,7 +112,11 @@ To extend `/usr` safely without modifying the immutable base image, mount signed
 
 ```bash
 ibctl pisasu sysext list
-ibctl pisasu sysext mount --name net-tools --version 0.2.0
+ibctl pisasu sysext mount \
+  --name net-tools \
+  --image /var/lib/ibitus/sysext/net-tools.erofs \
+  --verity-hash <64_HEX_CHARS> \
+  --signature /var/lib/ibitus/sysext/net-tools.sig
 ibctl pisasu sysext unmount --name net-tools
 ```
 
@@ -126,10 +133,13 @@ ibctl inspect metrics --format openmetrics    # or --format otlp-grpc
 ibctl inspect bundle --out support-bundle.tar # 0600 redacted POSIX ustar archive
 ```
 
-To troubleshoot a **single** Workload Cotis interactively (never System Cotes or host root), attach an ephemeral Debug Cotis and open a `pivot_root`-isolated PTY session bounded to `1..=900 s`:
+To troubleshoot a **single** Workload Cotis interactively (never System Cotes or host root), attach an ephemeral Debug Cotis and open a `pivot_root`-isolated PTY session bounded to `1..=900 s` (choose **one** of the two alternative workflows below):
 
 ```bash
+# Option A (1-step): attach and open the interactive Debug PTY immediately
 ibctl cotis debug --target <WORKLOAD_ID> --image local://diag --ttl 300 --interactive
+
+# Option B (2-step): attach first, then connect separately with the returned ID
 ibctl cotis debug-session --id <DEBUG_COTIS_ID> --ttl 300
 ```
 

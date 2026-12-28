@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-**IbitusOS (`ibitus-os`)** implements the compartmentalized Rust PID 1 (`ipisd`), System Cotes (`oquenad`, and Phase 2–3 `arond`, `ocad`, `pisand`, `maiand`, `pisasud`), L4 data-plane components (`asoium`, `raicus`), saga engine (`tecus`), and remote operator CLI (`ibctl`). It is governed in alignment with **The Apache Way** and **OpenSSF Best Practices**.
+**IbitusOS (`ibitus-os`)** implements the compartmentalized Rust PID 1 (`ipisd`), all 6 shipped System Cotes (`oquenad`, `arond`, `ocad`, `pisand`, `maiand`, `pisasud`), shared runtime (`ibitus-cotis-rt`), planned L4 data-plane components (`asoium`, `raicus`), saga engine (`tecus`), and remote operator CLI (`ibctl`). It is governed in alignment with **The Apache Way** and **OpenSSF Best Practices**.
 
 ## 1. Mission & Non-Negotiable Principles
 

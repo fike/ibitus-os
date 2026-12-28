@@ -8,7 +8,7 @@
 
 ## 1. Node-Sovereign gRPC Contracts (`proto/ibitus/v0/`)
 
-All RPC contracts obey the **Principle of Least Awareness**: every message models local node hardware, Cotes, networking, observability, storage, or atomic A/B slots — never multi-node cluster schedulers.
+All **8 `.proto` files** (`common.proto` plus **7 gRPC services**, **61 RPCs total**) obey the **Principle of Least Awareness**: every message models local node hardware, Cotes, networking, observability, storage, or atomic A/B slots — never multi-node cluster schedulers.
 
 | Protobuf File | Service Name | Defined RPC Methods / Shared Types |
 | :--- | :--- | :--- |
@@ -25,7 +25,7 @@ All RPC contracts obey the **Principle of Least Awareness**: every message model
 
 Tier 3 Capability Cotes target `package ibitus:cotis@0.1.0;` (`world workload-cotis`):
 
-- `interface identity`: `self-spiffe-id() -> string`, `mint-jwt-svid(audience: list<string>) -> result<string, string>` (X.509 private keys stay strictly inside `arond`).
+- `interface identity`: `self-spiffe-id() -> string`, `mint-jwt-svid(audience: list<string>) -> result<jwt-svid, string>` where `record jwt-svid { token: string, spiffe-id: string, expires-unix-ms: u64 }` (X.509 private keys stay strictly inside `arond`).
 - `interface telemetry`: structured `emit-event(level, target, message)` and `record-counter(metric-name, delta)` routed directly to `maiand` without shell pipelines.
 - `interface lifecycle`: `signal-ready()` and `shutdown-deadline-ms() -> option<u64>`.
 - `export run: func() -> result<_, string>`.
@@ -33,7 +33,9 @@ Tier 3 Capability Cotes target `package ibitus:cotis@0.1.0;` (`world workload-co
 ## 3. Cedar Schema (`policy/cedar/ibitus.cedarschema`)
 
 - **Principals (`Ibitus::Principal`):** `spiffe_id: String`, `trust_domain: String`, `roles: Set<String>`.
-- **Resources (`Ibitus::Node`, `Ibitus::Cotis`):** `trust_domain: String`, `is_system_cotis: Bool`, `is_host_root: Bool`.
+- **Resources:**
+  - `Ibitus::Node`: `trust_domain: String`, `is_host_root: Bool`.
+  - `Ibitus::Cotis`: `trust_domain: String`, `is_system_cotis: Bool`, `is_host_root: Bool`.
 - **Context:** `{ ttl_seconds: Long, break_glass_approvals: Long, break_glass_quorum: Long }`.
 - **Actions (`24` total):** Baseline (`NodeRead`, `NodeAdmin`, `AronRead`, `AronMintJwt`, `PisanManage`, `InspectRead`, `PisasuRead`, `PisasuUpdate`, `StorageManage`, `CotisManage`, `CotisDebug`) plus `v0.2.0` (`NodeReset`, `NodeConfigApply`, `PolicyBundleInstall`, `BreakGlassOverride`, `HardwareRead`, `AronAttest`, `PisanRead`, `PisasuSysextManage`, `StorageRead`, `StorageRecoveryEscrow`, `CotisRead`, `InspectExportUnsanitized`, `InspectCapture`).
 - **Pinned invariants (`immutable-forbid.cedar` + `quatiara::validation`):** Compiled-in forbids always override hot-swapped `SignedPolicyBundle` rules (cross-trust-domain deny, System Cotis/host-root debug deny, `CotisDebug` & `BreakGlassOverride` TTL `1..=900 s`, M-of-N `quorum >= 2`).

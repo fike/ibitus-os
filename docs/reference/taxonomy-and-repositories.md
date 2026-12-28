@@ -8,7 +8,7 @@
 
 | Repository | Crate(s) / Artifacts | Responsibility & Dependency Rule | Current Phase Status |
 | :--- | :--- | :--- | :--- |
-| **`quatiara`** | `quatiara` (`#![forbid(unsafe_code)]`), `proto/`, `wit/`, `policy/cedar/`, `fuzz/` | Contract standard library, SPIFFE parser, Cedar PEP, ADRs, Threat Model | **Phase 0 Complete** |
+| **`quatiara`** | `quatiara` (`#![forbid(unsafe_code)]`), `proto/`, `wit/`, `policy/cedar/`, `fuzz/` | Contract standard library, SPIFFE parser, shared validators, PQ-mTLS client transport, Cedar PEP, ADRs, Threat Model | **`v0.2.0` Verified (Phase 0–1)** |
 | **`ibitus-os`** | `tecus`, `ibitus-cotis-rt`, `ipisd`, `pisasud`, `arond`, `pisand`, `ocad` (+ `ibitus-cotis-probe`), `maiand`, `oquenad`, `ibctl`, `ebpf/raicus` (isolated), `fuzz/`, `site/`, `docs/` | Host control/data plane (10 workspace crates) sharing one `Cargo.lock`; consumes `quatiara` | **Dogfood MVP Verified** (`ipisd` + `ibitus-cotis-rt` + all 6 System Cotes + `tecus` + `ibctl`); VMM/WASI/eBPF Phases 2–3 |
 | **`monangar`** | `kernel/`, `image/`, `toolchain/`, `scripts/`, `benchmarks/` | Reproducible Linux 6.12 KSPP kernel, EROFS + `dm-verity` + signed UKI A/B + `ext4`/LUKS2 pipeline & QEMU harness | **PoC-1 (`5.723 s` / `1.28 MiB`) & Dogfood E2E (`5.475 s` / `1.39 MiB`) Verified** |
 | **`boasaba`** | `boasaba` (`#![forbid(unsafe_code)]`), `fuzz/` | Optional external orchestrator bridge (CRI/Nomad) with zero `ibitus-os` dependencies | **Tier Mapper, Fuzz & Live mTLS `BoasabaClient` Verified** (`93.43%` cov, `181/221` mutants) |

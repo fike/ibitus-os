@@ -31,8 +31,8 @@ Welcome to the canonical **IbitusOS** engineering documentation: an immutable, z
 ## Reference (Specification-Oriented)
 
 - [CLI, PID 1 & All 6 System Cotes](./reference/cli-and-daemons.md): Exact flags, environment variables, `system-cotes.toml` schema, `ibitus-cotis-rt` / `tecus` constants, and exit invariants verified against source.
-- [Quatiara Contracts, WIT World, Cedar Schema & Tecus WAL](./reference/contracts-quatiara.md): All 7 `.proto` gRPC services, `ibitus:cotis@0.1.0` WASI 0.3 world, Cedar entity schema (`immutable-forbid.cedar`), and `tecus` WAL v1 + bidirectional migrations.
-- [Repository Topology & Old Tupi Taxonomy](./reference/taxonomy-and-repositories.md): Naming etymology across all 16 first-party components and four-repository separation.
+- [Quatiara Contracts, WIT World, Cedar Schema & Tecus WAL](./reference/contracts-quatiara.md): All 8 `.proto` files (7 gRPC services, 61 RPCs), `ibitus:cotis@0.1.0` WASI 0.3 world, Cedar entity schema (`immutable-forbid.cedar`), and `tecus` WAL v1 + bidirectional migrations.
+- [Repository Topology & Old Tupi Taxonomy](./reference/taxonomy-and-repositories.md): Naming etymology across all 17 taxonomy entries and four-repository separation.
 - [PoC Gates (PoC-1 to PoC-5) & Measured Status](./reference/poc-gates-and-status.md): Quantitative acceptance criteria and observed QEMU/KVM PoC-1 metrics.
 
 ## Explanation & Security (Understanding-Oriented)

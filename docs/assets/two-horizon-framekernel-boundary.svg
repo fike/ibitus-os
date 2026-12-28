@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="1120" height="620" role="img" aria-labelledby="two-horizon-title two-horizon-desc">
   <!-- SPDX-License-Identifier: Apache-2.0 -->
   <title id="two-horizon-title">Two-Horizon Kernel Strategy: v0.2.0 Coupling Audit &amp; Ring-0 TCB</title>
-  <desc id="two-horizon-desc">Three-layer view comparing Horizon 1 hardened Linux 6.12.121 LTS KSPP against planned Phase 4 Horizon 2 Rust Framekernel (Asterinas/OSTD model). Layer 1 keeps quatiara, ibctl, boasaba, and tecus invariant. Layer 2 shows the v0.2.0 crate coupling audit (14 OS/HW traits today vs 4 in v0.1.0, hard-wired Linux ABI surfaces, and heavy datacenter bottlenecks including 51-syscall seccomp-BPF). Layer 3 contrasts monolithic C Ring-0 against split safe-Rust / compact unsafe OSTD.</desc>
+  <desc id="two-horizon-desc">Three-layer view comparing Horizon 1 hardened Linux 6.12.121 LTS KSPP against planned Phase 4 Horizon 2 Rust Framekernel (Asterinas/OSTD model). Layer 1 keeps quatiara, ibctl, boasaba, and tecus invariant. Layer 2 shows the v0.2.0 crate coupling audit (15 OS/HW traits today vs 4 in v0.1.0, hard-wired Linux ABI surfaces, and heavy datacenter bottlenecks including 51-syscall seccomp-BPF). Layer 3 contrasts monolithic C Ring-0 against split safe-Rust / compact unsafe OSTD.</desc>
   <style>
     :root {
       --bg: #f4f3ef;
@@ -134,13 +134,13 @@
   <text x="36" y="125.0" class="body">7 ibitus.v0 gRPC services · WASI 0.3 world.wit · Cedar + immutable-forbid · SpiffeId + validation · Linux-named v0 fields generalize additively in v1</text>
   <rect x="24" y="160" width="1072" height="190" class="band"/>
   <rect x="25" y="161" width="1070" height="188" class="band-grid"/>
-  <text x="38" y="178" class="sec">ACTUAL CRATE COUPLING AUDIT IN IBITUS-OS v0.2.0 (GREW FROM 4 TRAITS IN v0.1.0 TO 14 OS/HW TRAITS)</text>
+  <text x="38" y="178" class="sec">ACTUAL CRATE COUPLING AUDIT IN IBITUS-OS v0.2.0 (GREW FROM 4 TRAITS IN v0.1.0 TO 15 OS/HW TRAITS)</text>
   <rect x="40" y="188" width="336" height="146" class="card"/>
   <rect x="40" y="188" width="3" height="146" class="stripe-accent"/>
   <g transform="translate(52,197)" class="ic"><rect x="3.5" y="3.5" width="7" height="7"/><path d="M5.5 1v2.5M8.5 1v2.5M5.5 10.5V13M8.5 10.5V13M1 5.5h2.5M1 8.5h2.5M10.5 5.5H13M10.5 8.5H13"/></g>
   <rect x="303.7" y="197.0" width="63.3" height="15" class="pill-bg-wash"/>
-  <text x="335.3" y="207.6" text-anchor="middle" class="pill-txt-acc">14 TRAITS</text>
-  <text x="72" y="210" class="ct-sm">14 OS / HW Traits Today</text>
+  <text x="335.3" y="207.6" text-anchor="middle" class="pill-txt-acc">15 TRAITS</text>
+  <text x="72" y="210" class="ct-sm">15 OS / HW Traits Today</text>
   <text x="52" y="223.5" class="role">Swappable seams tested via mocks</text>
   <line x1="52" y1="229.5" x2="364" y2="229.5" class="rule"/>
   <text x="52" y="243.0" class="body">• ipisd (5): Process, Watchdog, LUKS,</text>

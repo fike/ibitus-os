@@ -45,7 +45,7 @@ No single isolation boundary optimizes boot latency, host CPU cost, syscall comp
 
 ### Unsafe-Free Two-Stage Trampoline & Privilege Drop
 
-To avoid both unsafe `pre_exec` Rust hooks and monolithic external container shims, `ocad` isolates Tier 1 workloads using a self-re-exec two-stage trampoline (`#![forbid(unsafe_code)]`), while `ipisd` confines System Cotes using `--cotis-exec` (`#![deny(unsafe_code)]`):
+To avoid both unsafe `pre_exec` Rust hooks and monolithic external container shims, `ocad` isolates Tier 1 workloads using a self-re-exec two-stage trampoline (`#![forbid(unsafe_code)]`), while `ipisd` confines System Cotes using `--cotis-exec` (`#![forbid(unsafe_code)]`):
 
 ![Unsafe-Free Isolation: ocad Two-Stage Tier 1 Trampoline and ipisd --cotis-exec](../assets/tier1-trampoline-and-privilege-drop.svg)
 
@@ -63,7 +63,7 @@ Every operator, orchestrator bridge, and System Cotis identifies itself using a 
 
 ### Post-Quantum Hybrid TLS 1.3 (`ML-KEM`) & `SIGHUP` Rotation
 
-`oquenad` runs `rustls` backed by `aws-lc-rs` with TLS 1.3 client authentication (`WebPkiClientVerifier`) and zero TLS 1.2 or plaintext fallback. Passing `--require-pq` restricts TLS 1.3 key exchange strictly to hybrid post-quantum ML-KEM groups (`X25519MLKEM768`, `SECP256R1MLKEM768`). On `SIGHUP`, `ReloadableCertResolver` swaps the leaf certificate and private key atomically without dropping listeners or restarting `oquenad` (`100` consecutive rotations verified with `0` handshake errors).
+`oquenad` runs `rustls` backed by `aws-lc-rs` with TLS 1.3 client authentication (`WebPkiClientVerifier`) and zero TLS 1.2 or plaintext fallback. By default (`--require-pq true`), TLS 1.3 key exchange is restricted strictly to hybrid post-quantum ML-KEM groups (`X25519MLKEM768`, `SECP256R1MLKEM768`); pass `--require-pq false` only for older peers lacking ML-KEM. On `SIGHUP` (or via a 1 s file watcher), `ReloadableCertResolver` swaps the leaf certificate, private key, and CA trust bundle atomically without dropping listeners or restarting `oquenad` (`100` consecutive rotations verified with `0` handshake errors).
 
 ### Cedar Default-Deny PEP, `immutable-forbid.cedar` & Break-Glass
 
@@ -93,7 +93,7 @@ Inside the node, `oquenad` reaches backend System Cotes over hardened Unix Domai
 
 ### Principle of Least Awareness (ADR-0001)
 
-Each IbitusOS node knows strictly about its own hardware, Cotes, local networking, observability, storage, and A/B slots. Cluster schedulers (Kubernetes, Nomad) never enter `quatiara` or `ibitus-os`; optional external orchestration is isolated in `boasaba`, which imports **only** `quatiara`.
+Each IbitusOS node knows strictly about its own hardware, Cotes, local networking, observability, storage, and A/B slots. Cluster schedulers (Kubernetes, Nomad) never enter `quatiara` or `ibitus-os`; optional external orchestration is isolated in `boasaba`, which depends on `quatiara` plus standard crypto/transport crates with **zero `ibitus-os` dependencies**.
 
 ### Measured Immutable Boot: UKI + EROFS + `dm-verity`
 
@@ -109,18 +109,18 @@ Multi-step state changes (boot confirmation, staging/committing/rolling back A/B
 
 ![End-to-End RPC Request Lifecycle and pisasud A/B Slot State Machine](../assets/ab-slot-update-and-request-lifecycle.svg)
 
-### Zero-SSH Observability, `pstore`, `WatchNodeEvents` & Redacted Forensic Bundles
+### Zero-SSH Observability, `pstore`, `WatchEvents` & Redacted Forensic Bundles
 
 IbitusOS trades interactive SSH debugging for structured read-only APIs:
 
 - Cedar denials (`oquenad`) and Cotis security events (`ocad`) append to `/run/ibitus/audit-events.jsonl` via `ibitus-cotis-rt`'s `flock(2)`-protected rotating writer (`4 MiB` cap -> `.1`).
-- `maiand` streams `/proc` tables, cgroup v2 stats, `/dev/kmsg`, hardware health (NVMe/EDAC/thermal/`pstore`), `WatchNodeEvents`, OpenMetrics/OTLP snapshots, and audit JSONL, and generates in-memory POSIX `ustar` `.tar` support bundles (`32 KiB` chunks, `32 MiB` max) with cursor-safe redaction.
+- `maiand` streams `/proc` tables, cgroup v2 stats, `/dev/kmsg`, hardware health (NVMe/EDAC/thermal/`pstore`), `WatchEvents`, OpenMetrics/OTLP snapshots, and audit JSONL, and generates in-memory POSIX `ustar` `.tar` support bundles (`32 KiB` chunks, `32 MiB` max) with cursor-safe redaction.
 - Interactive troubleshooting runs inside an isolated `pivot_root` ephemeral Debug PTY (`OpenDebugSession`, `1..=900 s` TTL)—never a host shell.
 
 ### Two-Horizon Kernel Evolution
 
 - **Horizon 1 (Production Foundation — `v0.2.0` Verified):** Hardened Linux `6.12+` LTS (`KSPP`, `lockdown=integrity`, `kernel.io_uring_disabled = 2`, pure cgroup v2) delivers datacenter driver support, KVM hypervisors, and `dm-verity` today.
-- **Horizon 2 (Research Path — Phase 4):** Because `quatiara` contracts and typed RPC boundaries remain decoupled from kernel internals, IbitusOS preserves an additive migration path toward a memory-safe **Rust Framekernel** (referencing `Asterinas` / `OSTD`, isolating `unsafe` hardware primitives inside a compact OS framework crate — ~14% of Asterinas's VM-scope kernel LOC in the USENIX ATC 2025 evaluation). See [Horizon 2: Rust Framekernel Evolution](./horizon-2-framekernel.md) for the exact `v0.1.0` crate coupling audit, incremental stages, and Go/No-Go gates.
+- **Horizon 2 (Research Path — Phase 4):** Because `quatiara` contracts and typed RPC boundaries remain decoupled from kernel internals, IbitusOS preserves an additive migration path toward a memory-safe **Rust Framekernel** (referencing `Asterinas` / `OSTD`, isolating `unsafe` hardware primitives inside a compact OS framework crate — ~14% of Asterinas's VM-scope kernel LOC in the USENIX ATC 2025 evaluation). See [Horizon 2: Rust Framekernel Evolution](./horizon-2-framekernel.md) for the exact `v0.2.0` crate coupling audit, incremental stages, and Go/No-Go gates.
 
 ---
 
@@ -153,7 +153,7 @@ IbitusOS trades interactive SSH debugging for structured read-only APIs:
 | **`SignedPolicyBundle`** | Ed25519-signed dynamic Cedar policy bundle with monotonic revision merged with `immutable-forbid.cedar`. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
 | **`sysext`** | Read-only Ed25519-signed EROFS + detached `dm-verity` v1 system extension mounted by `pisasud`. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
 | **Two-Stage Trampoline** | Unsafe-free `ocad` self-re-exec sequence enforcing cgroup join, 6 NS, `pivot_root`, UID drop, and 51-syscall `x86_64` seccomp. | [Component Architecture](./components-deep-dive.md) |
-| **`WatchNodeEvents`** | Typed server stream emitting slot changes, SVID expiry warnings, and clock-skew alerts from `maiand`. | [CLI & Daemons](../reference/cli-and-daemons.md) |
+| **`WatchEvents`** | Typed server stream emitting slot changes, SVID expiry warnings, and clock-skew alerts from `maiand`. | [CLI & Daemons](../reference/cli-and-daemons.md) |
 | **UKI** | Authenticode-signed PE (`BOOTX64.EFI`) combining Linux kernel, EFI stub, and immutable `.cmdline`. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
 | **`ustar` Bundle** | Redacted POSIX `.tar` diagnostic archive built in memory by `maiand` and streamed over gRPC without SSH. | [`maiand` deep-dive](./components-deep-dive.md) |
 | **WIT (`ibitus:cotis@0.1.0`)** | WASI 0.3 Component Model capability interface for planned Phase 3 Tier 3 zero-ambient-authority workloads. | [Contracts & WAL](../reference/contracts-quatiara.md) |

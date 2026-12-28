@@ -6,7 +6,7 @@ This tutorial walks through running the complete Phase 1 / PoC-1 pipeline on an 
 
 ![IbitusOS Measured Immutable Boot Chain and 8 GiB GPT A/B Layout](../assets/boot-chain-immutable-ab.svg)
 
-> **New to IbitusOS?** Read [IbitusOS in 5 Minutes](./ibitusos-in-5-minutes.md) first if you only want the plain-English architecture. This tutorial builds Linux `6.12.121` from source (~10–15 min cold, cached afterward), uses ~10 GiB disk, and boots a live QEMU/KVM VM (`/dev/kvm` required; falls back to TCG if unavailable).
+> **New to IbitusOS?** Read [IbitusOS in 5 Minutes](./ibitusos-in-5-minutes.md) first if you only want the plain-English architecture. This tutorial builds Linux `6.12.121` from source (~10–15 min cold, cached afterward), uses ~10 GiB disk, and boots a live QEMU/KVM VM (**`x86_64` and `/dev/kvm` required**; there is no TCG fallback).
 
 ## Prerequisites
 
@@ -33,7 +33,7 @@ Expected check footer:
 
 ```text
 ==> Check complete (0 optional host tools delegated to container toolchain).
-PASS: All kernel KSPP, cmdline, A/B partition, and rootfs manifest checks succeeded.
+PASS: All kernel KSPP, cmdline, supply-chain pinning, A/B partition, GPT UUID, and rootfs manifest checks succeeded.
 ```
 
 ## Run the End-to-End PoC-1 Pipeline
@@ -46,9 +46,9 @@ Execute the orchestrator script inside `monangar/`:
 
 What the pipeline executes automatically:
 
-1. **Kernel build (`scripts/build-kernel.sh`):** Downloads Linux `6.12.121` from `cdn.kernel.org`, verifies its SHA-256 digest against `sha256sums.asc`, merges `x86_64_defconfig` with `kernel/linux-6.12-kspp.config`, asserts critical KSPP flags (`CONFIG_DM_INIT=y`, `CONFIG_EROFS_FS=y`, `CONFIG_DM_VERITY=y`, `CONFIG_CGROUP_SCHED=y`, `# CONFIG_DRM is not set`, `# CONFIG_CGROUP_V1 is not set`), and builds `cache/vmlinuz-6.12.121-ibitus` (cached on subsequent runs).
+1. **Kernel build (`scripts/build-kernel.sh`):** Downloads Linux `6.12.121` from `cdn.kernel.org`, verifies its PGP signature and SHA-256 digest against `sha256sums.asc`, merges `x86_64_defconfig` with `kernel/linux-6.12-kspp.config`, asserts critical KSPP flags (`CONFIG_DM_INIT=y`, `CONFIG_EROFS_FS=y`, `CONFIG_DM_VERITY=y`, `CONFIG_CGROUP_SCHED=y`, `# CONFIG_DRM is not set`, and disabled cgroup v1 symbols including `CONFIG_MEMCG_V1`, `CONFIG_CPUSETS_V1`, `CONFIG_CGROUP_CPUACCT` plus `cgroup_no_v1=all`), and builds `cache/vmlinuz-6.12.121-ibitus` (cached on subsequent runs).
 2. **Static musl daemons + host CLI:** Builds `ipisd` and `oquenad` in `../ibitus-os` targeting `x86_64-unknown-linux-musl` (`CC_x86_64_unknown_linux_musl=musl-gcc`) so the guest rootfs needs zero dynamic shared libraries, and builds host `ibctl`.
-3. **Ephemeral PKI + zero-shell staging:** Generates an ephemeral EC P-256 CA, `oquenad` server SVID, authorized operator SVID, untrusted workload SVID, and UEFI dev signing key under `out/poc1-pki/`. Stages binaries, `/usr/lib/ibitus/certs/*`, `/etc/ibitus/system-cotes.toml`, and empty mount directories (`/proc`, `/sys`, `/dev`, `/run`, `/etc`, `/tmp`, `/var`).
+3. **Ephemeral PKI + zero-shell staging:** Generates an ephemeral EC P-256 CA, `oquenad` server SVID, authorized operator SVID, and untrusted workload SVID under `out/poc1-pki/`, and signs UEFI artifacts with `/usr/share/ovmf/PkKek-1-snakeoil.{key,pem}` (override via `IBITUS_UEFI_KEY` / `IBITUS_UEFI_CERT`). Stages binaries, `/usr/lib/ibitus/certs/*`, `/usr/lib/ibitus/system-cotes.toml`, and empty mount directories (`/proc`, `/sys`, `/dev`, `/run`, `/tmp`, `/var`).
 4. **EROFS + `dm-verity` + signed UKI + GPT A/B disk (`scripts/build-erofs-verity.sh`, `scripts/build-uki-disk.sh`):** Verifies zero SUID/SGID bits, zero private keys, and zero forbidden shells (`/bin/sh`, `sshd`, `sudo`), creates deterministic `zstd` EROFS + SHA-256 `dm-verity` Merkle tree, embeds `PARTUUID`-pinned `dm-mod.waitfor` + `dm-mod.create="verity-root,... 1 restart_on_corruption"` in signed Slot A/B UKIs + `systemd-boot`, and writes the 8 GiB GPT disk rootlessly into `out/ibitus-disk.img` (seeding `server.key` exclusively onto the `state` partition, never inside EROFS, with default manifest `/usr/lib/ibitus/system-cotes.toml`).
 5. **QEMU/KVM + OVMF + `swtpm` boot + verification (`scripts/run-qemu-poc1.sh`):** Boots QEMU (`q35,smm=on,accel=kvm`), forwards host `127.0.0.1:17443` to guest `:7443`, polls `ibctl` over HTTPS PQ-mTLS, asserts PoC-1 gates, checks `pisasu confirm-boot`, verifies Cedar denies the untrusted SPIFFE ID, and inspects serial logs (`out/poc1-serial.log`).
 
@@ -57,9 +57,10 @@ What the pipeline executes automatically:
 A reference run measured on Linux `x86_64` produces output matching:
 
 ```text
-PASS [PoC-1 JSON gates]: boot=5.723s (<10s), kernel=6.12.121, tpm_ready=True, dm_verity_enforced=True, ipisd_rss=1.28 MiB (<8 MiB), oquenad_pid=82, saga_id=01M9R8VDFQ19B5SFDN86WKM07G
+PASS [PoC-1 JSON gates]: boot=5.723s (<10s), kernel=6.12.121, secure_boot_enabled=True, tpm_ready=True, dm_verity_enforced=True, ipisd_rss=1.28 MiB (<8 MiB), oquenad_pid=82, saga_id=01M9R8VDFQ19B5SFDN86WKM07G
 PASS [PoC-1 negative authz]: untrusted SPIFFE ID denied -> ibctl error: gRPC error: code: 'The caller does not have permission to execute the specified operation', message: "SPIFFE principal 'spiffe://ibitus.internal/workload/untrusted' denied by Cedar policy"
-PASS [PoC-1 serial log]: clean PID 1 + oquenad boot with zero kernel panics.
+PASS [PoC-1 negative dm-verity]: tampered root-a block aborted/restarted fail-closed without reaching userspace!
+PASS [PoC-1 serial log]: clean PID 1 + efivarfs(ro) + oquenad boot with zero kernel panics.
 PASS: Full PoC-1 end-to-end functional test succeeded!
 ```
 

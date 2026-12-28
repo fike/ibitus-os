@@ -21,7 +21,7 @@ Run the unified pre-PR and pre-release gates per repository:
 ./scripts/release-check.sh --tag v0.2.0
 ```
 
-Look up per-check details in `AGENTS.md` and `.sumex/pipeline.ts` (`pre_pr` -> `release` -> `scheduled` stages).
+Look up per-check details in `AGENTS.md` and `.sumex/pipeline.ts` (`pre_pr` -> `post_merge` -> `release` -> `scheduled` stages).
 
 ## 2. Mandatory Public Launch Order (`quatiara` First)
 
@@ -71,6 +71,7 @@ When executed, `./scripts/bootstrap-github-repos.sh --execute` configures the fo
    To sync live OSV/EPSS/KEV advisories and inspect a standalone CycloneDX 1.6 SBOM with VEX directly (requires `uirapia >= 0.3.0`):
 
    ```bash
+   mkdir -p .site-dist
    uirapia advisories sync .
    uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json --output .site-dist/sbom.cdx.json
    ```
@@ -82,10 +83,15 @@ When executed, `./scripts/bootstrap-github-repos.sh --execute` configures the fo
    git push origin v0.2.0
    ```
 
-4. Wait for `.github/workflows/release.yml` to publish the deterministic release archive, CycloneDX 1.6 SBOM (`<repo>-vX.Y.Z.cdx.json`), `SHA256SUMS.txt`, GitHub **SLSA Build Provenance** attestation, and keyless **Sigstore Cosign** bundle (`SHA256SUMS.txt.sigstore.json`, with automatic failover to Sigstore Rekor v2 + TSA). Verify downloaded artifacts locally:
+4. Wait for `.github/workflows/release.yml` to publish the deterministic release archive (`ibitus-os-v0.2.0-x86_64-linux.tar.gz`), CycloneDX 1.6 SBOM (`ibitus-os-v0.2.0.cdx.json`), `SHA256SUMS.txt`, GitHub **SLSA Build Provenance** attestations (for the archive and SBOM subjects inside `SHA256SUMS.txt`), and keyless **Sigstore Cosign** bundle (`SHA256SUMS.txt.sigstore.json`, with automatic failover to Sigstore Rekor v2 + TSA). Note that `scripts/package-release.sh --publish` (Sumex/local plane) signs with keyed `COSIGN_KEY` and does **not** emit GitHub SLSA Build Provenance. Verify GitHub Actions release artifacts locally:
 
    ```bash
    sha256sum -c SHA256SUMS.txt
-   gh attestation verify SHA256SUMS.txt --repo fike/ibitus-os
-   cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
+   gh attestation verify ibitus-os-v0.2.0-x86_64-linux.tar.gz --repo fike/ibitus-os
+   gh attestation verify ibitus-os-v0.2.0.cdx.json --repo fike/ibitus-os
+   cosign verify-blob \
+     --bundle SHA256SUMS.txt.sigstore.json \
+     --certificate-identity-regexp '^https://github\.com/fike/ibitus-os/\.github/workflows/release\.yml@refs/tags/v0\.2\.0$' \
+     --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+     SHA256SUMS.txt
    ```

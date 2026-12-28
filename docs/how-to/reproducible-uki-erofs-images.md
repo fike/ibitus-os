@@ -11,7 +11,7 @@
 `monangar/kernel/linux-6.12-kspp.config` applies Kernel Self Protection Project defaults on top of `x86_64_defconfig` via `scripts/build-kernel.sh` (with optional signed kernel modules via `linux-6.12-kspp-signed-modules.config`):
 
 - **Early Boot & Integrity:** `CONFIG_EFI_STUB=y`, `CONFIG_DEVTMPFS_MOUNT=y`, `CONFIG_EROFS_FS=y`, `CONFIG_EROFS_FS_ZIP_ZSTD=y`, `CONFIG_DM_INIT=y`, `CONFIG_DM_VERITY=y`, `CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y`.
-- **Cgroup v2, Hardware Telemetry & Encryption (`v0.2.0`):** `# CONFIG_CGROUP_V1 is not set`, `CONFIG_CGROUPS=y`, `CONFIG_CGROUP_SCHED=y`, `CONFIG_FAIR_GROUP_SCHED=y`, `CONFIG_MEMCG=y`, `CONFIG_BLK_CGROUP=y`, `CONFIG_CGROUP_PIDS=y`, `CONFIG_SECURITY_LANDLOCK=y`, `CONFIG_BPF_LSM=y`, `CONFIG_SECCOMP_FILTER=y`, plus `pstore`, hardware watchdog, EDAC, DMI sysfs, and LUKS2/TPM crypto support.
+- **Cgroup v2, Hardware Telemetry & Encryption (`v0.2.0`):** Disables legacy cgroup v1 symbols (`CONFIG_MEMCG_V1`, `CONFIG_CPUSETS_V1`, `CONFIG_CGROUP_CPUACCT`, `CONFIG_CGROUP_DEBUG`, `CONFIG_CGROUP_DEVICE`, `CONFIG_CGROUP_NET_CLASSID`, `CONFIG_NET_CLS_CGROUP`, `CONFIG_CGROUP_NET_PRIO` unset + `cgroup_no_v1=all` on cmdline), enables `CONFIG_CGROUPS=y`, `CONFIG_CGROUP_SCHED=y`, `CONFIG_FAIR_GROUP_SCHED=y`, `CONFIG_MEMCG=y`, `CONFIG_BLK_CGROUP=y`, `CONFIG_CGROUP_PIDS=y`, `CONFIG_SECURITY_LANDLOCK=y`, `CONFIG_BPF_LSM=y`, `CONFIG_SECCOMP_FILTER=y`, plus `pstore`, hardware watchdog, EDAC, DMI sysfs, and LUKS2/TPM crypto support.
 - **Attack-Surface Removal:** Explicitly unsets `CONFIG_DRM`, `CONFIG_SOUND`, `CONFIG_SND`, `CONFIG_BT`, `CONFIG_WLAN`, `CONFIG_WIRELESS`, `CONFIG_FB`, and `CONFIG_VT`.
 - **Time Sync (`scripts/build-ntpd-rs.sh`):** Verifies pinned `ntpd-rs 1.9.0` SHA-256 and cross-compiles static-pie `musl` `ntp-daemon` and `ntp-ctl` (NTS enabled) for the `arond` clock gate.
 
@@ -39,8 +39,10 @@ Key flags applied internally:
   --erofs out/ibitus-rootfs.erofs \
   --verity out/ibitus-rootfs.verity \
   --verity-env out/ibitus-rootfs.verity.env \
-  --uefi-key out/poc1-pki/uefi-dev.key \
-  --uefi-cert out/poc1-pki/uefi-dev.crt \
+  --uefi-key /usr/share/ovmf/PkKek-1-snakeoil.key \
+  --uefi-cert /usr/share/ovmf/PkKek-1-snakeoil.pem \
+  --format-state \
+  --state-seed-dir out/state-seed \
   --out-dir out
 ```
 
@@ -56,4 +58,4 @@ Build reproducible read-only `/usr` extensions with Ed25519 `ibitus-sysext-v1` s
 ./scripts/run-v020-substrate-e2e.sh # ntpd-rs, Day-0 seed, watchdog, LUKS2 & 3-fail UEFI rollback (28.662 s)
 ```
 
-> **Important bootstrap detail (`ipisd` mounts):** `ipisd` reads `/usr/lib/ibitus/system-cotes.toml` (falling back to `/etc/ibitus/system-cotes.toml`) *before* mounting writable `tmpfs` over `/etc`. Only **public** certificates (`ca.pem`, `server.pem`) live in immutable EROFS under `/usr/lib/ibitus/certs/`; private keys never enter EROFS and reside exclusively on persistent `/var/lib/ibitus` (`ext4` or TPM2-sealed LUKS2), alongside durable `tecus` WAL logs under `/var/lib/ibitus/tecus/`.
+> **Important bootstrap detail (`ipisd` mounts):** `ipisd` reads `/usr/lib/ibitus/system-cotes.toml` (falling back to `/etc/ibitus/system-cotes.toml`) and keeps **`/etc` immutable on the read-only rootfs** (it does **not** mount writable `tmpfs` over `/etc`). Only **public** certificates (`ca.pem`, `server.pem`) live in immutable EROFS under `/usr/lib/ibitus/certs/`; private keys never enter EROFS and reside exclusively on persistent `/var/lib/ibitus` (`ext4` or TPM2-sealed LUKS2), alongside durable `tecus` WAL logs under `/var/lib/ibitus/tecus/`.

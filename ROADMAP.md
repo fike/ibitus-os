@@ -16,8 +16,8 @@
 - `raicus` & `asoium`: `sockmap`/`sk_msg` and `cgroup/connect*` eBPF plus transparent per-node L4 TLS 1.3 mTLS proxy (live `pisand` WireGuard netlink shipped in `v0.2.0`)
 
 ## Phase 3 — Multi-Tier Execution (`ocad`) & Zero-SSH Observability (`maiand`)
-- `ocad` + `ocad-guest`: Tier 1 (`youki`/Landlock/seccomp), Tier 2A (Firecracker Writeback + clock resync), Tier 2B (Cloud Hypervisor hotplug/VFIO/`virtio-fs` DAX), Tier 3 (Wasmtime WASI 0.3)
-- `maiand`: eBPF KRSI/LSM telemetry, USDT probes, packet captures, support bundles, TTL-bounded Debug Cotes
+- `ocad` + `ocad-guest`: Tier 1 `youki`/Landlock userspace rulesets (2-stage trampoline, 51-syscall seccomp & Debug PTY shipped in `v0.2.0`), Tier 2A (Firecracker Writeback + clock resync), Tier 2B (Cloud Hypervisor hotplug/VFIO/`virtio-fs` DAX), Tier 3 (Wasmtime WASI 0.3)
+- `maiand`: eBPF KRSI/LSM telemetry, USDT probes, and live eBPF packet capture ring (`InspectService`, `pstore`/hardware/`WatchEvents`, OpenMetrics/OTLP, `ustar` bundles, and Debug Cotes shipped in `v0.2.0`)
 
 ## Phase 4 — Fleet Hardening & Horizon 2 Rust Framekernel
 - AMD SEV-SNP / Intel TDX attestation integration

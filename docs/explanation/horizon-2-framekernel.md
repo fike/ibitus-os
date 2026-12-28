@@ -10,7 +10,7 @@ This guide explains **why** IbitusOS keeps an additive evolution path beyond har
 
 ## 1. Why Horizon 2 Exists: The Structural TCB Ceiling of Horizon 1
 
-In **Horizon 1** (`v0.2.0` verified), IbitusOS removes avoidable attack surface at the source: zero shells/SSH/SUID binaries, `#![forbid(unsafe_code)]` across 9 workspace crates (`#![deny(unsafe_code)]` in `ipisd`), `dm-verity` read-only EROFS root (`restart_on_corruption`) + signed `sysext` + TPM2 LUKS2 state, `lockdown=integrity`, `kernel.io_uring_disabled = 2`, cgroup v1 compiled out, `12`-cap System Cotis allowlist (`cap_last_cap <= 63`), `seccomp-BPF` (`51` syscalls blocked on `x86_64` in Tier 1 + conditional `clone(CLONE_NEW*)` & x32 ABI reject), and planned hardware KVM isolation for untrusted workloads (Phase 3).
+In **Horizon 1** (`v0.2.0` verified), IbitusOS removes avoidable attack surface at the source: zero shells/SSH/SUID binaries, `#![forbid(unsafe_code)]` across all 10 workspace crates, `dm-verity` read-only EROFS root (`restart_on_corruption`) + signed `sysext` + TPM2 LUKS2 state, `lockdown=integrity`, `kernel.io_uring_disabled = 2`, cgroup v1 disabled (`cgroup_no_v1=all`), `12`-cap System Cotis allowlist (`cap_last_cap <= 63`), `seccomp-BPF` (`51` syscalls blocked on `x86_64` in Tier 1 + conditional `clone(CLONE_NEW*)` & x32 ABI reject), and planned hardware KVM isolation for untrusted workloads (Phase 3).
 
 Yet Horizon 1 hits an irreducible structural ceiling: the kernel Trusted Computing Base (TCB) remains **millions of lines of C** (VFS, networking, scheduler, namespaces, drivers). Hardening and MicroVMs *contain* memory-safety bugs (use-after-free, out-of-bounds access, data races), but cannot eliminate them by construction.
 

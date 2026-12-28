@@ -56,7 +56,7 @@ Every first-party component uses an Old Tupi root naming its systems role. You n
 
 Follow the lifecycle of a single IbitusOS server from power-on to live debugging (notice there is no SSH step anywhere):
 
-1. **Boot (Verified From Firmware Up):** `monangar` builds an **8 GiB GPT A/B disk**. UEFI Secure Boot verifies `systemd-boot` and a signed Unified Kernel Image (Linux `6.12.121`), which mounts a read-only `zstd` EROFS root via `dm-verity` (no initramfs). Kernel hands PID 1 straight to `ipisd`, which verifies an optional Day-0 seed, unlocks TPM2-sealed LUKS2 state (or mounts `ext4`), arms `/dev/watchdog0`, and launches all 6 System Cotes in ~`5.5 s`.
+1. **Boot (Verified From Firmware Up):** `monangar` builds an **8 GiB GPT A/B disk**. UEFI Secure Boot verifies `systemd-boot` and a signed Unified Kernel Image (Linux `6.12.121`), which mounts a read-only `zstd` EROFS root via `dm-verity` (no initramfs). Kernel hands PID 1 straight to `ipisd`, which verifies an optional Day-0 seed, unlocks TPM2-sealed LUKS2 state (or mounts `ext4`), arms `/dev/watchdog`, and launches all 6 System Cotes in ~`5.5 s`.
 2. **Authenticate (Identity ≠ Permission):** Every client presents a **SPIFFE X.509 certificate** over post-quantum TLS 1.3 (`oquenad`). Knowing *who* you are grants zero access: a **Cedar default-deny policy** (plus pinned `immutable-forbid.cedar` rules) checks your role, trust domain, and action before dispatching over local `SO_PEERCRED`-checked Unix sockets.
    ```bash
    ibctl node info      # Proves PQ-mTLS + Cedar works and prints kernel, TPM & Secure Boot status

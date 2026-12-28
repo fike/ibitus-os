@@ -177,7 +177,7 @@
   <text x="560" y="272.5" text-anchor="middle" class="mono-ink">6 Namespaces: NEWPID · NEWNET · NEWCGROUP · NEWIPC · NEWUTS · NEWNS (+ optional CLONE_NEWUSER rootless) · binds: /var/lib/ibitus/{vol,img,shr}</text>
   <rect x="24" y="308" width="1072" height="204" class="band"/>
   <rect x="25" y="309" width="1070" height="202" class="band-grid"/>
-  <text x="38" y="326" class="sec">02 · IPISD (PID 1 SUPERVISOR) · SYSTEM COTIS PRIVILEGE DROP (--cotis-exec) · #![deny(unsafe_code)]</text>
+  <text x="38" y="326" class="sec">02 · IPISD (PID 1 SUPERVISOR) · SYSTEM COTIS PRIVILEGE DROP (--cotis-exec) · #![forbid(unsafe_code)]</text>
   <rect x="40" y="338" width="236" height="126" class="card"/>
   <rect x="40" y="338" width="3" height="126" class="stripe-accent"/>
   <rect x="52" y="347" width="22" height="15" class="chip-accent"/>

@@ -214,7 +214,7 @@
   <text x="592" y="276.5" class="body">GetHardwareHealth (NVMe, EDAC,</text>
   <text x="592" y="292.0" class="body">thermal, pstore crash logs)</text>
   <text x="592" y="307.5" class="body">StreamKernelLogs &amp; LsmEvents</text>
-  <text x="592" y="323.0" class="body">WatchNodeEvents structured stream</text>
+  <text x="592" y="323.0" class="body">WatchEvents structured stream</text>
   <text x="592" y="338.5" class="mono-acc">OpenMetrics / OTLP PQ-mTLS export</text>
   <text x="592" y="354.0" class="mono">4 MiB rotating audit-events.jsonl</text>
   <rect x="580" y="410" width="244" height="68" class="card-accent"/>

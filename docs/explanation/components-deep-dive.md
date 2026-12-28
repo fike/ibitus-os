@@ -14,11 +14,11 @@ IbitusOS replaces the traditional monolithic server OS stack (mutable package ma
 
 ### `ipisd` (*ypy* — "beginning, first") · PID 1 Supervisor
 
-- **Location:** `ibitus-os/crates/ipisd/` · **Safety:** `#![deny(unsafe_code)]`, synchronous `rustix` only (zero `tokio`, TLS, or Protobuf)
+- **Location:** `ibitus-os/crates/ipisd/` · **Safety:** `#![forbid(unsafe_code)]`, synchronous `rustix` only (zero `tokio`, TLS, or Protobuf)
 - **What it does:** Serves as the minimal Linux PID 1 process launched directly by the signed UKI (`init=/usr/libexec/ibitus/ipisd`) without an initramfs. Isolating network, TLS, and reconciliation loops out of PID 1 eliminates the monolithic PID 1 heap-exhaustion failure class (Talos Linux `#12822`).
 - **Exact responsibilities:**
-  1. Parses and validates `/usr/lib/ibitus/system-cotes.toml` (falling back to `/etc/ibitus/system-cotes.toml`, `schema_version = 1`) **before** mounting writable `tmpfs` over `/etc`, rejecting relative paths, `..`, duplicate names, zero cgroup caps, forbidden shells/interpreters/privilege-escalation binaries, and disallowed Linux capabilities.
-  2. Executes the declarative `BootPlan` mounts: `/proc` (`hidepid=invisible`), `/sys`, `/sys/fs/cgroup` (`nsdelegate`), `/run`, `/etc` (`tmpfs`), optional read-only `/sys/firmware/efi/efivars` (`efivarfs` for Secure Boot telemetry), verifies optional signed Day-0 Ed25519 seed, unlocks TPM 2.0-sealed **LUKS2** when `--require-luks2` is enabled, mounts `/var/lib/ibitus` (`ext4` on `--state-device`, default `/dev/vda6`, `NOSUID|NODEV`, falling back to `tmpfs` only with `--allow-ephemeral-state`), and arms `/dev/watchdog0`.
+  1. Parses and validates `/usr/lib/ibitus/system-cotes.toml` (falling back to `/etc/ibitus/system-cotes.toml`, `schema_version = 1`; `/etc` remains immutable on the read-only rootfs), rejecting relative paths, `..`, duplicate names, zero cgroup caps, forbidden shells/interpreters/privilege-escalation binaries, and disallowed Linux capabilities.
+  2. Executes the declarative `BootPlan` mounts: `/proc` (`hidepid=invisible,gid=1010`), `/sys`, `/sys/fs/cgroup` (`nsdelegate`), and `/run` (`mode=0755,size=64m`), plus optional read-only `/sys/firmware/efi/efivars` (`efivarfs` for Secure Boot telemetry), verifies optional signed Day-0 Ed25519 seed, unlocks TPM 2.0-sealed **LUKS2** when `--require-luks2` is enabled, mounts `/var/lib/ibitus` (`ext4` on `--state-device`, default `/dev/vda6`, `NOSUID|NODEV`, falling back to `tmpfs` only with `--allow-ephemeral-state`), and arms `/dev/watchdog`.
   3. Applies **7 KSPP sysctls** (`kernel.io_uring_disabled = 2`, `kernel.kptr_restrict = 2`, `kernel.dmesg_restrict = 1`, `kernel.unprivileged_bpf_disabled = 1`, `fs.protected_hardlinks = 1`, `fs.protected_symlinks = 1`, and `kernel.sysrq = 0`, skipping `kernel.sysrq` cleanly when `CONFIG_MAGIC_SYSRQ` is compiled out).
   4. Migrates PID 1 into `/sys/fs/cgroup/init.scope` (exempting Linux kernel threads reporting `Kthread: 1` in `/proc/<pid>/status`), initializes `/sys/fs/cgroup/workloads`, and delegates `+cpu +memory +io +pids`.
   5. Spawns every System Cotis inside `/sys/fs/cgroup/system/<name>` via `--cotis-exec` privilege dropping (**12-capability allowlist** including `CAP_SYS_TIME` for `ntpd-rs`, reading `/proc/sys/kernel/cap_last_cap` bounded to `63`, UID/GID/supplementary GID transition, `PR_SET_NO_NEW_PRIVS`).
@@ -57,7 +57,7 @@ Every System Cotis runs as a separate process under `/sys/fs/cgroup/system/<name
 - **UDS / TCP:** `--uds /run/ibitus/oquenad.sock` and/or `--listen <ADDR>` (e.g., `0.0.0.0:7443`)
 - **What it does:** Acts as the sole network-facing control-plane gateway. Exposes **zero plaintext endpoints** and gates every RPC in `quatiara.v0` behind mutual TLS 1.3 and Cedar authorization before dispatching locally over `ibitus-cotis-rt` UDS sockets.
 - **Exact responsibilities:**
-  - Enforces TLS 1.3 mTLS (`rustls` + `aws-lc-rs`, `WebPkiClientVerifier`), with opt-in strict hybrid post-quantum key exchange (`--require-pq` restricting to `X25519MLKEM768` / `SECP256R1MLKEM768`).
+  - Enforces TLS 1.3 mTLS (`rustls` + `aws-lc-rs`, `WebPkiClientVerifier`), with strict hybrid post-quantum key exchange enabled by default (`--require-pq true`, restricting to `X25519MLKEM768` / `SECP256R1MLKEM768`; pass `--require-pq false` to opt out).
   - Hot-reloads server leaf certificates and keys atomically on **`SIGHUP`** via `ReloadableCertResolver` (verified across `100` consecutive rotations with `0` failed handshakes).
   - Extracts exactly one `spiffe://` URI SAN (`x509-parser`), maps roles (`operator`, `auditor`, `updater`, `debugger`), evaluates `quatiara::policy::PolicyEvaluator` default-deny + compiled-in `immutable-forbid.cedar` rules, supports hot-swapped signed **`SignedPolicyBundle`** updates and **M-of-N `BreakGlassOverride`** quorum tokens (`>= 2` approvers, `1..=900 s`), and appends denials to `--audit-log` (4 MiB rotating JSONL consumed by `maiand`).
   - Serves `NodeService` directly from live host telemetry (`/proc/sys/kernel/osrelease`, `/dev/tpmrm0`, read-only EFI `SecureBoot`, `/proc/self/mountinfo` + `/sys/block/dm-*`, `/proc/1/status` `VmRSS`, live `arond` clock check, Day-0 seed status, and System Cotis PIDs under `/sys/fs/cgroup/system/<name>/cgroup.procs`), plus declarative **`NodeConfig`** (`Apply`/`DiffNodeConfig`) and Cedar-gated **`ResetNode`**.
@@ -112,7 +112,7 @@ Every System Cotis runs as a separate process under `/sys/fs/cgroup/system/<name
 - **What it does:** Owns `InspectService`, replacing SSH login troubleshooting with typed read-only API streams, structured telemetry export, and redacted offline diagnostic bundles.
 - **Exact responsibilities:**
   - Lists running processes and RSS/FD telemetry from `/proc`, reads per-cgroup v2 metrics (`memory`, `pids`, CPU), and inspects **NVMe/EDAC/thermal hardware health** plus durable **`/sys/fs/pstore`** crash-dump archival.
-  - Streams kernel ring-buffer messages non-blockingly from `/dev/kmsg`, structured Cedar/LSM JSONL denial events from `/run/ibitus/audit-events.jsonl`, and **`WatchNodeEvents`** (`SlotChange`, `SvidExpiryWarning`, clock skew alerts).
+  - Streams kernel ring-buffer messages non-blockingly from `/dev/kmsg`, structured Cedar/LSM JSONL denial events from `/run/ibitus/audit-events.jsonl`, and **`WatchEvents`** (`SlotChange`, `SvidExpiryWarning`, clock skew alerts).
   - Exports **OpenMetrics** (optional PQ-TLS 1.3 mTLS listener) and **OTLP/gRPC** snapshots.
   - Builds standard POSIX **`ustar`** `.tar` forensic support bundles purely in memory (`CHUNK_SIZE_BYTES = 32 KiB` per gRPC chunk, `MAX_ARCHIVE_BYTES = 32 MiB`, `MAX_USTAR_FILE_SIZE = 8 GiB - 1`), applying cursor-safe redaction to strip PEM private keys, JWTs, `Bearer` tokens, and `secret=` key/value pairs before streaming them to `ibctl`.
 - **Planned (Phase 3):** `raicus` KRSI/USDT eBPF event probes and live scoped `TC`/`XDP` packet capture.
@@ -139,7 +139,7 @@ Every System Cotis runs as a separate process under `/sys/fs/cgroup/system/<name
 ### `boasaba` (*boasaba* — "bridge") · External Orchestrator Adapter
 
 - **Repository:** [`fike/boasaba`](https://github.com/fike/boasaba) · **Safety:** `#![forbid(unsafe_code)]`
-- **What it does:** Translates external cluster orchestrator requests (Kubernetes CRI / Nomad) into node-sovereign `quatiara.v0.CotisService` calls while depending on **`quatiara`** (plus standard crypto/transport crates)—with **zero `ibitus-os` dependencies**. Provides fail-closed `TierMapper::map`, `DefaultCriTranslator` (`virtio_fs_dax` allowed only when `read_only = true`, never 9P; Ed25519 `trust_attestation` forwarding), and the live PQ-TLS 1.3 mTLS `BoasabaClient`.
+- **What it does:** Translates external cluster orchestrator requests (Kubernetes CRI / Nomad) into node-sovereign Protobuf `ibitus.v0.CotisService` calls (Rust `quatiara::v0`) while depending on **`quatiara`** (plus standard crypto/transport crates)—with **zero `ibitus-os` dependencies**. Provides fail-closed `TierMapper::map_verified`, `DefaultCriTranslator` (`virtio_fs_dax` fails closed unless `read_only == true` on a MicroVM tier, never 9P; Ed25519 `trust_attestation` forwarding), and the live PQ-TLS 1.3 mTLS `BoasabaClient`.
 
 ---
 
