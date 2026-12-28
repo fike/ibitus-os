@@ -6,13 +6,16 @@ Rather than layering hardening scripts onto a general-purpose POSIX Linux distri
 
 ## Precedent Matrix
 
+For the full concept-by-concept mapping (Plan 9, Aurae, Oxide `steno`, Talos, Bottlerocket, IncusOS, `systemd-boot`/`sysext`, *Bottom Turtle*, Cedar, and Asterinas), see [Architectural Lineage: Concepts Borrowed & Reshaped](./architecture-and-two-horizons.md#architectural-lineage-concepts-borrowed--reshaped).
+
 | Reference System | Key Strength Adopted | Real Limitation / Failure Explicitly Avoided |
 | :--- | :--- | :--- |
 | **Hardened Debian / Ubuntu** *(Baseline)* | Broad hardware/driver compatibility & familiar tooling | Mutable packages, interactive SSH/`sudo` attack surface, configuration drift, large `systemd` PID 1. |
 | **Aurae** | Rust control plane, `.proto` contracts, SPIFFE mTLS over UDS, *Principle of Least Awareness*, Cotes | Embedding Deno JavaScript runtime directly on the host raises attack surface; keep interpreters off host. |
 | **Plan 9** | Private per-process namespaces (`rfork`, `bind`), `factotum(4)` key separation, no distributed `root` | Synchronous lockstep `9P2000.L` (217.4 s vs 4.83 s `virtio-fs` in 1,500-file SQLite/WAL benchmarks) and untyped `/dev/ctl` files. |
 | **Talos Linux** | Deterministic UKI + A/B boot, zero-SSH API diagnostics (`talosctl`) | Kubernetes coupling; reconciliation memory/goroutine leaks inside PID 1 (`machined` `#12822`). |
-| **AWS Bottlerocket** | EROFS/`dm-verity` root integrity, TUF-signed A/B updates, `tmpfs` `/etc` | Admin container (`sheltie`) reintroducing unconstrained host root shells. |
+| **AWS Bottlerocket** | EROFS/`dm-verity` root integrity and verified A/B updates (TUF/Cosign) | Admin container (`sheltie`) reintroducing root shells, and writable `tmpfs /etc` (IbitusOS keeps `/etc` immutable on EROFS). |
+| **`systemd-boot` / `systemd-sysext`** | UEFI `+3` boot-attempt auto-rollback and read-only `/usr` overlay extension format | Monolithic `systemd` PID 1 init (replaced completely by synchronous `1.28–1.39 MiB` `ipisd`). |
 | **IncusOS** | UEFI Secure Boot, TPM 2.0 automated state encryption, VLAN/OVS/NVMe server focus | Heavy `systemd` + Debian userland coupling and single hypervisor lock-in. |
 | **Oxide Helios / Omicron** | Hardware RoT integration, structured Sagas (`steno`), typed observability & `usdt` probes | Proprietary rack hardware (`Gimlet`/`Tofino`) and `illumos` kernel coupling. |
 
