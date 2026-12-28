@@ -149,6 +149,8 @@ Strictly alphabetical glossary expanding acronyms used across IbitusOS documenta
 | **Bottom Turtle SPIFFE HA** | Planned Phase 2 dual-SPIRE architecture using TPM-pinned `a.pem`/`b.pem` roots without shared databases or VIPs. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
 | **`BreakGlassOverride`** | Emergency M-of-N (`>= 2` distinct approvers, `1..=900 s` TTL) Cedar override gated by its own Ed25519 keyring. | [Day-2 Operations](../how-to/day2-node-operations.md#dynamic-policy-bundles--m-of-n-break-glass) |
 | **Cedar Default-Deny PEP** | Formal AWS Cedar Policy Enforcement Point in `oquenad` (non-Turing-complete; `forbid` always overrides `permit`). | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
+| **Confidential Computing (SEV-SNP / TDX)** | Planned **`v1.1.0`** hardware memory-encrypted VM remote attestation quotes integrated into `arond` and `monangar`. | [Roadmap](./roadmap.md) |
+| **COSI Reconciliation** | Planned **`v1.1.0`** reactive resource graph outside PID 1 for declarative node state convergence (`oquenad`/`pisand`). | [Roadmap](./roadmap.md) |
 | **Cosign / Fulcio / Rekor** | Sigstore supply-chain stack: Fulcio issues short-lived signing certs, Rekor logs transparency SETs, and Cosign verifies them offline. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
 | **Cotis *(pl. Cotes)*** | Atomic compartment of namespaces, cgroup v2 caps, and identity (`System`, `Workload`, or TTL-bounded `Debug`). | [`#cotis`](./concepts-and-glossary.md#cotis-pl-cotes-koty--compartment) |
 | **CRC32C** | Castagnoli cyclic redundancy check (RFC 3720) framing every `tecus` WAL record and snapshot manifest to catch torn writes. | [Contracts & WAL](../reference/contracts-quatiara.md) |
@@ -156,6 +158,7 @@ Strictly alphabetical glossary expanding acronyms used across IbitusOS documenta
 | **`dm-verity`** | Kernel block-layer SHA-256 Merkle integrity check enforcing immutable read-only `/dev/dm-0` EROFS root and `sysext` mounts. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
 | **eBPF `sockmap` (`raicus`)** | Planned Phase 2–3 kernel-space intra-node TCP short-circuiting and LSM/KRSI audit hooks built with `aya`. | [Roadmap](./roadmap.md) |
 | **EDAC** | Error Detection and Correction kernel telemetry reporting corrected/uncorrected RAM ECC faults via `maiand`. | [CLI & Daemons](../reference/cli-and-daemons.md) |
+| **EK/AK + TCG Event Log** | TPM Endorsement/Attestation Key chain (`MakeCredential`/`ActivateCredential`) and SHA-256 PCR replay planned for **`v0.3.0+`**. | [Lifecycle & Trust Model](./lifecycle-trust-and-operations-model.md) |
 | **EROFS** | Enhanced Read-Only File System compressed with `zstd` and packed deterministically using fixed `SOURCE_DATE_EPOCH`. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
 | **Factotum Custody** | Plan 9 pattern keeping private keys and TPM access confined inside `arond`; workloads receive only short-lived tokens. | [`arond` deep-dive](./components-deep-dive.md#arond-arõ--watch-guard--factotum-identity--tpm-20-custody) |
 | **Framekernel (`OSTD`)** | Rust kernel design isolating `unsafe` MMU/IOMMU primitives inside a compact framework crate (Horizon 2 research). | [Horizon 2 Guide](./horizon-2-framekernel.md) |
@@ -166,10 +169,13 @@ Strictly alphabetical glossary expanding acronyms used across IbitusOS documenta
 | **JWKS** | JSON Web Key Set serving public ES256 verification keys at optional `arond` endpoint `GET /.well-known/jwks.json`. | [`arond` reference](../reference/cli-and-daemons.md) |
 | **KRSI** | Kernel Runtime Security Instrumentation — eBPF hooks attached to Linux LSM points for runtime audit/enforcement (Ph. 3). | [Threat Model](../security/threat-model.md) |
 | **KSPP** | Kernel Self Protection Project hardening configuration baseline merged into Linux `6.12.121` by `monangar`. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
+| **Landlock LSM** | Planned **`v0.3.0`** unprivileged Linux path/port access confinement paired with default-deny seccomp in Tier 1 (`ocad`). | [Roadmap](./roadmap.md) |
 | **Least Awareness** | Rule ensuring nodes never store cluster-scheduler schemas; external orchestration lives strictly in `boasaba`. | [Taxonomy & Repos](../reference/taxonomy-and-repositories.md) |
 | **LSM** | Linux Security Module framework enforcing mandatory access control (Landlock, BPF LSM, lockdown). | [Threat Model](../security/threat-model.md) |
 | **LUKS2 / `IBESC1\0`** | Linux Unified Key Setup v2 encryption for `/var/lib/ibitus` plus EC P-256 wrapped offline recovery key escrow format. | [Day-2 Operations](../how-to/day2-node-operations.md) |
+| **`memfd_secret`** | Planned **`v0.4.0`** Linux kernel-isolated RAM region for `arond` Factotum sign-only IPC keeping keys out of workload memory. | [Roadmap](./roadmap.md) |
 | **ML-KEM (`--require-pq`)** | Module-Lattice Key Encapsulation Mechanism — hybrid post-quantum TLS 1.3 key exchange (`X25519MLKEM768`, `SECP256R1MLKEM768`). | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
+| **Nested Cotes** | Planned **`v0.3.0`** hierarchical cgroup v2 delegation allowing multi-container pods and sidecars inside one parent Cotis. | [Roadmap](./roadmap.md) |
 | **`NETLINK_ROUTE`** | Linux kernel socket interface used directly by `pisand` for links, routes, CIDRs, and VLANs without shelling out to `ip`. | [`pisand` reference](../reference/cli-and-daemons.md) |
 | **`NodeConfig`** | Declarative node configuration (`schema_version = 1`, 11 allowlisted sysctls) reconciled via `ibctl diff` / `apply`. | [Day-2 Operations](../how-to/day2-node-operations.md#2-apply-declarative-nodeconfig-changes-diff--apply) |
 | **`ntpd-rs` NTS Gate** | Static `musl` Network Time Security (authenticated NTP over TLS) daemon feeding `arond`'s clock verification (`--require-nts`). | [`arond` reference](../reference/cli-and-daemons.md) |
@@ -187,6 +193,7 @@ Strictly alphabetical glossary expanding acronyms used across IbitusOS documenta
 | **`ResetNode`** | Cedar-gated factory reset wiping persistent state, TPM seal (`IBESC1\0`/SRK blobs), and optionally rebooting to maintenance. | [CLI & Daemons](../reference/cli-and-daemons.md) |
 | **`rfork` / `bind`** | Plan 9 syscalls giving each process its own private mount/namespace view; realized via Linux namespaces + `pivot_root`. | [`#plan-9-private-namespaces`](./concepts-and-glossary.md#plan-9-private-namespaces-without-9p) |
 | **SAN** | Subject Alternative Name — X.509 certificate extension carrying the peer's single required `spiffe://` URI identity. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
+| **Schematic ID (Image Factory)** | Planned **`v0.4.0`** deterministic hash identifying an immutable image recipe (kernel, `sysext` set, and platform variant). | [Roadmap](./roadmap.md) |
 | **`seccomp-BPF`** | Linux syscall filter (51 denied syscalls + x32/namespace block) compiled by `seccompiler` inside `ocad`'s Tier 1 trampoline. | [Component Architecture](./components-deep-dive.md) |
 | **`SignedPolicyBundle`** | Ed25519-signed Cedar `permit` policy update (`<= 256 KiB`, monotonic `revision`) merged live with `immutable-forbid.cedar`. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md#authoring-custom-cedar-policies--signedpolicybundles) |
 | **SLAAC** | Stateless Address Autoconfiguration (RFC 4861/4862) for IPv6 interface addressing managed directly by `pisand`. | [`pisand` reference](../reference/cli-and-daemons.md) |

@@ -40,6 +40,7 @@ Welcome to the canonical **IbitusOS** engineering documentation: an immutable, z
 ## Explanation & Security (Understanding-Oriented)
 
 - [Core Concepts & Systems Glossary](./explanation/concepts-and-glossary.md): Structured primer on Cotes, Zero-Root/Zero-Shell, Plan 9 namespaces without 9P, SPIFFE/ML-KEM/Cedar, Factotum TPM SRK sealing, `tecus` sagas, `dm-verity`, UKI, Framekernels, and quick-reference glossary.
+- [Lifecycle, Trust Chain & Operations Model](./explanation/lifecycle-trust-and-operations-model.md): Consolidated "who signs what" trust matrix, storage/ephemerality and LUKS2 DR recovery, Day-0 to decommissioning lifecycle, networking model, `sysext` extensibility, and `ibitus.v0` to `ibitus.v1` + continuous docs policy.
 - [Component Architecture: What Each Component Does](./explanation/components-deep-dive.md): Detailed responsibility map of all 10 `ibitus-os` crates, `quatiara`, `monangar`, `boasaba`, and planned `raicus`/`asoium` with runtime IPC, isolation, and A/B state diagrams.
 - [Architecture Synthesis & Horizon 1 -> Horizon 2 Evolution](./explanation/architecture-and-two-horizons.md): How IbitusOS reconciles Aurae, Plan 9 private namespaces (without 9P lockstep overhead), and Multi-Tier execution.
 - [Horizon 2: Rust Framekernel Evolution](./explanation/horizon-2-framekernel.md): Structural TCB ceiling of Linux, ground-truth `v0.2.0` crate coupling audit, incremental 4-step adoption path, and falsifiable Go/No-Go gates (**Planned Phase 4 Research**).

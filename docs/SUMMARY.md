@@ -28,6 +28,7 @@
 # Explanation & Security
 
 - [Core Concepts & Glossary](explanation/concepts-and-glossary.md)
+- [Lifecycle, Trust Chain & Operations Model](explanation/lifecycle-trust-and-operations-model.md)
 - [Component Architecture: What Each Component Does](explanation/components-deep-dive.md)
 - [Architecture & Two-Horizon Evolution](explanation/architecture-and-two-horizons.md)
 - [Horizon 2: Rust Framekernel Evolution](explanation/horizon-2-framekernel.md)
