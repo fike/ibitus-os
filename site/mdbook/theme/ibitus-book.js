@@ -2,98 +2,240 @@
 
 "use strict";
 
-(function syncLandingTheme() {
+(function initDocsThemeToggle() {
   const html = document.documentElement;
+  const themeClasses = ["light", "rust", "coal", "navy", "ayu"];
   const darkThemes = new Set(["coal", "navy", "ayu"]);
+  const media = window.matchMedia("(prefers-color-scheme: dark)");
 
-  function applyMdbookTheme(theme) {
-    for (const cls of ["light", "rust", "coal", "navy", "ayu"]) {
-      html.classList.remove(cls);
-    }
-    html.classList.add(theme);
+  function systemScheme() {
+    return media.matches ? "dark" : "light";
+  }
+
+  function resolvedScheme(override) {
+    return override === "light" || override === "dark" ? override : systemScheme();
+  }
+
+  function readStoredOverride() {
     try {
-      localStorage.setItem("mdbook-theme", theme);
+      const landingScheme = localStorage.getItem("color-scheme");
+      if (landingScheme === "light" || landingScheme === "dark") {
+        return landingScheme;
+      }
+      const storedTheme = localStorage.getItem("mdbook-theme");
+      if (storedTheme === "light" || storedTheme === "rust") {
+        return "light";
+      }
+      if (storedTheme === "coal" || storedTheme === "navy" || storedTheme === "ayu") {
+        return "dark";
+      }
+    } catch {
+      // Ignore restricted storage contexts.
+    }
+    return null;
+  }
+
+  function persistOverride(override) {
+    try {
+      if (override === "light" || override === "dark") {
+        localStorage.setItem("color-scheme", override);
+        localStorage.setItem("mdbook-theme", override === "dark" ? "coal" : "light");
+      } else {
+        localStorage.removeItem("color-scheme");
+        localStorage.removeItem("mdbook-theme");
+      }
     } catch {
       // Ignore restricted storage contexts.
     }
   }
 
-  const themeList =
+  function ensureColorSchemeMeta() {
+    let meta = document.querySelector('meta[name="color-scheme"]');
+    if (!meta && document.head) {
+      meta = document.createElement("meta");
+      meta.setAttribute("name", "color-scheme");
+      meta.setAttribute("content", "light dark");
+      document.head.append(meta);
+    }
+    return meta;
+  }
+
+  function findSheet(ids) {
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (el instanceof HTMLLinkElement) return el;
+    }
+    return null;
+  }
+
+  function applyDocsVisualState(override) {
+    const scheme = resolvedScheme(override);
+    const bookTheme = scheme === "dark" ? "coal" : "light";
+    for (const cls of themeClasses) {
+      if (cls !== bookTheme) {
+        html.classList.remove(cls);
+      }
+    }
+    if (!html.classList.contains(bookTheme)) {
+      html.classList.add(bookTheme);
+    }
+
+    const meta = ensureColorSchemeMeta();
+    if (meta) {
+      meta.setAttribute(
+        "content",
+        override === "light" || override === "dark" ? override : "light dark",
+      );
+    }
+
+    const ayuSheet = findSheet(["mdbook-ayu-highlight-css", "ayu-highlight-css"]);
+    const darkSheet = findSheet(["mdbook-tomorrow-night-css", "tomorrow-night-css"]);
+    const lightSheet = findSheet(["mdbook-highlight-css", "highlight-css"]);
+    if (ayuSheet) ayuSheet.disabled = true;
+    if (darkSheet) darkSheet.disabled = bookTheme !== "coal";
+    if (lightSheet) lightSheet.disabled = bookTheme === "coal";
+
+    if (window.ace && Array.isArray(window.editors)) {
+      const aceTheme = bookTheme === "coal" ? "ace/theme/tomorrow_night" : "ace/theme/dawn";
+      for (const editor of window.editors) {
+        if (editor && typeof editor.setTheme === "function") {
+          editor.setTheme(aceTheme);
+        }
+      }
+    }
+
+    setTimeout(() => {
+      const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+      if (themeColorMeta) {
+        themeColorMeta.setAttribute("content", getComputedStyle(html).backgroundColor);
+      }
+    }, 0);
+  }
+
+  function createSvgIcon(isSun) {
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("width", "17");
+    svg.setAttribute("height", "17");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    if (isSun) {
+      const circle = document.createElementNS(svgNS, "circle");
+      circle.setAttribute("cx", "12");
+      circle.setAttribute("cy", "12");
+      circle.setAttribute("r", "4");
+      svg.append(circle);
+      const rays = document.createElementNS(svgNS, "path");
+      rays.setAttribute(
+        "d",
+        "M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41",
+      );
+      svg.append(rays);
+    } else {
+      const moon = document.createElementNS(svgNS, "path");
+      moon.setAttribute("d", "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z");
+      svg.append(moon);
+    }
+    return svg;
+  }
+
+  function createThemeToggleButton() {
+    const btn = document.createElement("button");
+    btn.id = "ibitus-theme-toggle";
+    btn.className = "icon-button ibitus-theme-toggle";
+    btn.type = "button";
+
+    const toDark = document.createElement("span");
+    toDark.className = "icon-to-dark";
+    toDark.append(createSvgIcon(false));
+    const toDarkText = document.createElement("span");
+    toDarkText.className = "ibitus-sr-only";
+    toDarkText.textContent = "Switch to dark color scheme";
+    toDark.append(toDarkText);
+
+    const toLight = document.createElement("span");
+    toLight.className = "icon-to-light";
+    toLight.append(createSvgIcon(true));
+    const toLightText = document.createElement("span");
+    toLightText.className = "ibitus-sr-only";
+    toLightText.textContent = "Switch to light color scheme";
+    toLight.append(toLightText);
+
+    btn.append(toDark, toLight);
+    return btn;
+  }
+
+  const oldToggle =
+    document.getElementById("mdbook-theme-toggle") ||
+    document.getElementById("theme-toggle");
+  const oldList =
     document.getElementById("mdbook-theme-list") ||
     document.getElementById("theme-list");
 
-  // Migrate removed mdBook stock theme IDs (`rust`, `navy`, `ayu`) before pruning their controls
-  // so `#mdbook-theme-toggle` never queries a removed element and crashes on `.focus()`.
-  try {
-    const storedTheme = localStorage.getItem("mdbook-theme");
-    if (storedTheme === "rust" || html.classList.contains("rust")) {
-      applyMdbookTheme("light");
-      const lightBtn =
-        document.getElementById("mdbook-theme-light") ||
-        document.getElementById("light");
-      if (lightBtn instanceof HTMLElement) lightBtn.click();
-    } else if (
-      storedTheme === "navy" ||
-      storedTheme === "ayu" ||
-      html.classList.contains("navy") ||
-      html.classList.contains("ayu")
-    ) {
-      applyMdbookTheme("coal");
-      const coalBtn =
-        document.getElementById("mdbook-theme-coal") ||
-        document.getElementById("coal");
-      if (coalBtn instanceof HTMLElement) coalBtn.click();
-    }
-  } catch {
-    // Ignore restricted storage contexts.
-  }
-
-  try {
-    const landingScheme = localStorage.getItem("color-scheme");
-    if (landingScheme === "light" || landingScheme === "dark") {
-      const target = landingScheme === "dark" ? "coal" : "light";
-      const targetBtn =
-        document.getElementById(`mdbook-theme-${target}`) ||
-        document.getElementById(target);
-      if (targetBtn instanceof HTMLElement) {
-        if (!html.classList.contains(target) || localStorage.getItem("mdbook-theme") !== target) {
-          targetBtn.click();
-        }
-      } else if (!html.classList.contains(target)) {
-        applyMdbookTheme(target);
+  let button = document.getElementById("ibitus-theme-toggle");
+  if (!button) {
+    const leftButtons = document.querySelector(".left-buttons");
+    if (oldToggle || leftButtons) {
+      button = createThemeToggleButton();
+      if (oldToggle && oldToggle.parentNode) {
+        oldToggle.parentNode.insertBefore(button, oldToggle);
+      } else if (leftButtons) {
+        leftButtons.append(button);
       }
     }
-  } catch {
-    // Ignore restricted storage contexts.
   }
 
-  // Remove unused themes so ArrowUp/ArrowDown navigation in the menu skips hidden entries cleanly.
-  for (const obsolete of ["rust", "navy", "ayu"]) {
-    const btn =
-      document.getElementById(`mdbook-theme-${obsolete}`) ||
-      document.getElementById(obsolete);
-    const item = btn ? btn.closest("li") : null;
-    if (item) {
-      item.remove();
-    }
-  }
+  // Detach stock controls intact so mdBook's internal themePopup closure never throws on OS change.
+  if (oldToggle) oldToggle.remove();
+  if (oldList) oldList.remove();
 
-  if (themeList) {
-    themeList.addEventListener("click", (event) => {
-      const btn = event.target instanceof Element ? event.target.closest("button.theme") : null;
-      if (!btn || !btn.id) return;
-      const themeName = btn.id.replace(/^mdbook-theme-/, "");
-      try {
-        if (themeName === "default_theme") {
-          localStorage.removeItem("color-scheme");
-        } else {
-          localStorage.setItem("color-scheme", darkThemes.has(themeName) ? "dark" : "light");
-        }
-      } catch {
-        // Ignore restricted storage contexts.
-      }
+  let currentOverride = readStoredOverride();
+  if (currentOverride !== null) {
+    persistOverride(currentOverride);
+  }
+  applyDocsVisualState(currentOverride);
+
+  if (button) {
+    button.addEventListener("click", () => {
+      const target = resolvedScheme(currentOverride) === "dark" ? "light" : "dark";
+      currentOverride = target === systemScheme() ? null : target;
+      persistOverride(currentOverride);
+      applyDocsVisualState(currentOverride);
     });
   }
+
+  const handleMediaChange = () => {
+    // Never clear or mutate localStorage here: pinned overrides survive OS scheme switches.
+    queueMicrotask(() => applyDocsVisualState(currentOverride));
+  };
+  if (typeof media.addEventListener === "function") {
+    media.addEventListener("change", handleMediaChange);
+  } else if (typeof media.addListener === "function") {
+    media.addListener(handleMediaChange);
+  }
+
+  window.addEventListener("storage", (event) => {
+    if (event.key === "color-scheme") {
+      currentOverride =
+        event.newValue === "light" || event.newValue === "dark" ? event.newValue : null;
+      applyDocsVisualState(currentOverride);
+    } else if (event.key === "mdbook-theme") {
+      if (event.newValue === null) {
+        currentOverride = null;
+      } else if (themeClasses.includes(event.newValue)) {
+        currentOverride = darkThemes.has(event.newValue) ? "dark" : "light";
+      }
+      applyDocsVisualState(currentOverride);
+    } else if (event.key === null) {
+      currentOverride = null;
+      applyDocsVisualState(null);
+    }
+  });
 })();
 
 (function attachIbitusHomeLink() {

@@ -55,10 +55,19 @@
 }
 
 :root {
+  color-scheme: light dark;
   --ibitus-font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
   --ibitus-font-body: "Work Sans", ui-sans-serif, system-ui, sans-serif;
   --ibitus-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --mono-font: var(--ibitus-font-mono);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
 }
 
 html.light,
@@ -142,19 +151,66 @@ mark {
   padding: 0 0.15em;
 }
 
-#mdbook-theme-list li:has(#mdbook-theme-rust),
-#mdbook-theme-list li:has(#mdbook-theme-navy),
-#mdbook-theme-list li:has(#mdbook-theme-ayu),
-#theme-list li:has(#rust),
-#theme-list li:has(#navy),
-#theme-list li:has(#ayu),
-#mdbook-theme-rust,
-#mdbook-theme-navy,
-#mdbook-theme-ayu,
-#rust,
-#navy,
-#ayu {
+#mdbook-theme-toggle,
+#mdbook-theme-list,
+#theme-toggle,
+#theme-list {
+  display: none !important;
+}
+
+.ibitus-sr-only {
+  position: absolute !important;
+  inline-size: 1px !important;
+  block-size: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  overflow: hidden !important;
+  clip-path: inset(50%) !important;
+  white-space: nowrap !important;
+}
+
+html.js #mdbook-menu-bar .ibitus-theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  min-inline-size: 3.6rem;
+  min-block-size: 3.6rem;
+  padding: 0;
+  line-height: 1;
+}
+
+.ibitus-theme-toggle svg {
+  display: block;
+}
+
+html.js #mdbook-menu-bar .ibitus-theme-toggle:focus-visible {
+  outline: 2px solid var(--links);
+  outline-offset: 2px;
+}
+
+.ibitus-theme-toggle .icon-to-dark,
+.ibitus-theme-toggle .icon-to-light {
   display: none;
+  align-items: center;
+  justify-content: center;
+}
+
+.ibitus-theme-toggle .icon-to-dark {
+  display: inline-flex;
+}
+
+html.coal .ibitus-theme-toggle .icon-to-dark,
+html.navy .ibitus-theme-toggle .icon-to-dark,
+html.ayu .ibitus-theme-toggle .icon-to-dark {
+  display: none;
+}
+
+html.coal .ibitus-theme-toggle .icon-to-light,
+html.navy .ibitus-theme-toggle .icon-to-light,
+html.ayu .ibitus-theme-toggle .icon-to-light {
+  display: inline-flex;
 }
 
 #mdbook-searchbar,
@@ -257,6 +313,15 @@ pre:focus-within > .buttons {
 @media (pointer: coarse) {
   .ibitus-home-link {
     min-block-size: 4.4rem;
+  }
+
+  html.js #mdbook-menu-bar .ibitus-theme-toggle {
+    min-inline-size: 4.4rem;
+    min-block-size: 4.4rem;
+  }
+
+  html.js #mdbook-menu-bar .ibitus-theme-toggle:focus-visible {
+    outline-offset: 1px;
   }
 }
 
@@ -444,5 +509,9 @@ pre:focus-within > .buttons {
   .ibitus-zoom-btn,
   .ibitus-home-link {
     border-color: ButtonText;
+  }
+
+  html.js #mdbook-menu-bar .ibitus-theme-toggle {
+    color: ButtonText;
   }
 }
