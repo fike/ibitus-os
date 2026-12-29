@@ -894,6 +894,51 @@ pub enum InspectSubcommand {
     TelemetryConfig,
 }
 
+struct TrackingWriter<W> {
+    inner: W,
+    broken_pipe: bool,
+}
+
+impl<W> TrackingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            broken_pipe: false,
+        }
+    }
+}
+
+impl<W: Write> Write for TrackingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let res = self.inner.write(buf);
+        if matches!(&res, Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe) {
+            self.broken_pipe = true;
+        }
+        res
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let res = self.inner.flush();
+        if matches!(&res, Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe) {
+            self.broken_pipe = true;
+        }
+        res
+    }
+}
+
+fn ignore_stdout_broken_pipe(
+    res: Result<(), IbctlError>,
+    stdout_broken_pipe: bool,
+) -> Result<(), IbctlError> {
+    if stdout_broken_pipe
+        && matches!(&res, Err(IbctlError::Io(err)) if err.kind() == std::io::ErrorKind::BrokenPipe)
+    {
+        Ok(())
+    } else {
+        res
+    }
+}
+
 /// Parses OS arguments (printing `--help` / `--version` cleanly to stdout with `Ok(())`),
 /// executes the requested RPC, and streams formatted output to stdout.
 pub async fn run_from_args<I, T>(args: I) -> Result<(), IbctlError>
@@ -909,13 +954,17 @@ where
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
             ) =>
         {
-            print!("{err}");
-            return Ok(());
+            let mut stdout = TrackingWriter::new(std::io::stdout());
+            let res = write!(stdout, "{err}")
+                .and_then(|()| stdout.flush())
+                .map_err(IbctlError::from);
+            return ignore_stdout_broken_pipe(res, stdout.broken_pipe);
         }
         Err(err) => return Err(IbctlError::Clap(err)),
     };
-    let mut stdout = std::io::stdout();
-    execute_cli_to_writer(cli, &mut stdout).await
+    let mut stdout = TrackingWriter::new(std::io::stdout());
+    let res = execute_cli_to_writer(cli, &mut stdout).await;
+    ignore_stdout_broken_pipe(res, stdout.broken_pipe)
 }
 
 async fn connect_for_resolved(
@@ -1451,5 +1500,85 @@ mod tests {
             .unwrap()
             .command;
         assert!(command_supports_fanout(&watch_once));
+    }
+
+    struct FailingWriter {
+        fail_write: Option<std::io::ErrorKind>,
+        fail_flush: Option<std::io::ErrorKind>,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self.fail_write {
+                Some(kind) => Err(std::io::Error::new(kind, "write failure")),
+                None => Ok(buf.len()),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self.fail_flush {
+                Some(kind) => Err(std::io::Error::new(kind, "flush failure")),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn tracking_writer_records_only_broken_pipe_and_propagates_errors() {
+        let mut w_write_epipe = TrackingWriter::new(FailingWriter {
+            fail_write: Some(std::io::ErrorKind::BrokenPipe),
+            fail_flush: None,
+        });
+        let err = w_write_epipe.write(b"hi").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(w_write_epipe.broken_pipe);
+
+        let mut w_flush_epipe = TrackingWriter::new(FailingWriter {
+            fail_write: None,
+            fail_flush: Some(std::io::ErrorKind::BrokenPipe),
+        });
+        assert_eq!(w_flush_epipe.write(b"hi").unwrap(), 2);
+        assert!(!w_flush_epipe.broken_pipe);
+        let err = w_flush_epipe.flush().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(w_flush_epipe.broken_pipe);
+
+        let mut w_other = TrackingWriter::new(FailingWriter {
+            fail_write: Some(std::io::ErrorKind::PermissionDenied),
+            fail_flush: Some(std::io::ErrorKind::ConnectionReset),
+        });
+        assert_eq!(
+            w_other.write(b"hi").unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            w_other.flush().unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+        assert!(!w_other.broken_pipe);
+    }
+
+    #[test]
+    fn ignore_stdout_broken_pipe_suppresses_only_stdout_epipe() {
+        let stdout_epipe = Err(IbctlError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "broken pipe",
+        )));
+        assert!(ignore_stdout_broken_pipe(stdout_epipe, true).is_ok());
+
+        let non_stdout_epipe = Err(IbctlError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "backend pipe closed",
+        )));
+        assert!(matches!(
+            ignore_stdout_broken_pipe(non_stdout_epipe, false),
+            Err(IbctlError::Io(err)) if err.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+
+        let other_io = Err(IbctlError::Io(std::io::Error::other("doctor failed")));
+        assert!(matches!(
+            ignore_stdout_broken_pipe(other_io, true),
+            Err(IbctlError::Io(err)) if err.kind() == std::io::ErrorKind::Other
+        ));
     }
 }

@@ -157,6 +157,33 @@ fn ibctl_completions_binary_emits_bash_zsh_fish_cleanly() {
     }
 }
 
+#[test]
+fn ibctl_exits_cleanly_on_closed_stdout_pipe() {
+    let bin = env!("CARGO_BIN_EXE_ibctl");
+    for args in [
+        vec!["completions", "bash"],
+        vec!["completions", "zsh"],
+        vec!["completions", "fish"],
+        vec!["--help"],
+        vec!["--version"],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(bin)
+            .args(&args)
+            .stdout(Stdio::from(writer))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "args={args:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[tokio::test]
 async fn contexts_precedence_and_bounded_nodes_fanout_with_partial_failure() {
     let dir = tempdir().unwrap();
