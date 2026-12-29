@@ -325,6 +325,25 @@
     setMagnified(stage.getAttribute("data-magnified") !== "true");
   });
 
+  closeForm.addEventListener("submit", (event) => {
+    event.stopPropagation();
+  });
+
+  dialog.addEventListener("keydown", (event) => {
+    if (!dialog.open) return;
+    event.stopPropagation();
+  });
+
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (!dialog.open) return;
+      if (event.target instanceof Node && dialog.contains(event.target)) return;
+      event.stopPropagation();
+    },
+    true,
+  );
+
   dialog.addEventListener("close", () => {
     dialog.returnValue = "";
     activeImage = null;

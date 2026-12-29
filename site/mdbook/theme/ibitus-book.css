@@ -322,9 +322,11 @@ pre:focus-within > .buttons {
 }
 
 .ibitus-zoom-dialog {
-  inline-size: min(95dvw, 112rem);
-  max-inline-size: 112rem;
-  max-block-size: 92dvh;
+  box-sizing: border-box;
+  inline-size: 98dvw;
+  block-size: 96dvh;
+  max-inline-size: none;
+  max-block-size: none;
   margin: auto;
   padding: 0;
   border: 1px solid var(--ibitus-rule-strong);
@@ -340,10 +342,11 @@ pre:focus-within > .buttons {
 .ibitus-zoom-header {
   display: flex;
   flex-wrap: wrap;
+  flex-shrink: 0;
   align-items: center;
   justify-content: space-between;
   gap: 1rem 1.6rem;
-  padding: 1.2rem 1.6rem;
+  padding: 0.9rem 1.4rem;
   border-block-end: 1px solid var(--sidebar-spacer);
   background: var(--sidebar-bg);
 }
@@ -402,27 +405,37 @@ pre:focus-within > .buttons {
 }
 
 .ibitus-zoom-stage {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   overflow: auto;
   flex: 1 1 auto;
-  padding: 1.6rem;
+  min-block-size: 0;
+  padding: 1.2rem;
   background: var(--bg);
   cursor: zoom-in;
 }
 
 .ibitus-zoom-stage[data-magnified="true"] {
+  display: block;
   cursor: zoom-out;
 }
 
 .ibitus-zoom-img {
   display: block;
   inline-size: 100%;
-  block-size: auto;
+  block-size: 100%;
+  object-fit: contain;
   margin: 0 auto;
 }
 
 .ibitus-zoom-stage[data-magnified="true"] .ibitus-zoom-img {
   inline-size: 150%;
+  block-size: auto;
   max-inline-size: none;
+  max-block-size: none;
+  object-fit: initial;
 }
 
 @media (forced-colors: active) {
