@@ -1,0 +1,29 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<meta name="color-scheme" content="light dark">
+<link rel="preload" href="{{ path_to_root }}../assets/fonts/bricolage-grotesque-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="{{ path_to_root }}../assets/fonts/work-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="{{ path_to_root }}../assets/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+<script>
+try {
+  const scheme = localStorage.getItem("color-scheme");
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (scheme === "light" || scheme === "dark") {
+    if (meta) meta.setAttribute("content", scheme);
+    localStorage.setItem("mdbook-theme", scheme === "dark" ? "coal" : "light");
+  } else {
+    const saved = localStorage.getItem("mdbook-theme");
+    if (saved === "light" || saved === "rust") {
+      if (meta) meta.setAttribute("content", "light");
+      localStorage.setItem("mdbook-theme", "light");
+      localStorage.setItem("color-scheme", "light");
+    } else if (saved === "coal" || saved === "navy" || saved === "ayu") {
+      if (meta) meta.setAttribute("content", "dark");
+      localStorage.setItem("mdbook-theme", "coal");
+      localStorage.setItem("color-scheme", "dark");
+    } else {
+      if (meta) meta.setAttribute("content", "light dark");
+      localStorage.removeItem("mdbook-theme");
+    }
+  }
+} catch {}
+</script>

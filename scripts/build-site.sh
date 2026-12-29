@@ -193,6 +193,27 @@ shutil.rmtree(os.path.join(docs_out, "fonts"), ignore_errors=True)
 book_css_re = re.compile(r'theme/ibitus-book(?:-[0-9a-f]+)?\.css"')
 book_js_re = re.compile(r'theme/ibitus-book(?:-[0-9a-f]+)?\.js"')
 stock_font_link_re = re.compile(r'[ \t]*<link[^>]+href="[^"]*fonts/fonts[^"]*\.css"[^>]*>\s*\n?')
+mdbook_theme_btn_re = re.compile(r'<button(\s+id="mdbook-theme-toggle")(?=[\s>])')
+mdbook_theme_list_re = re.compile(r'<ul(\s+id="mdbook-theme-list")(?=[\s>])')
+ibitus_theme_toggle_html = (
+    '<button id="ibitus-theme-toggle" class="icon-button ibitus-theme-toggle" type="button">'
+    '<span class="icon-to-dark">'
+    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>'
+    '</svg>'
+    '<span class="ibitus-sr-only">Switch to dark color scheme</span>'
+    '</span>'
+    '<span class="icon-to-light">'
+    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<circle cx="12" cy="12" r="4"/>'
+    '<path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>'
+    '</svg>'
+    '<span class="ibitus-sr-only">Switch to light color scheme</span>'
+    '</span>'
+    '</button>\n                        '
+)
 title_re = re.compile(r"<title>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 empty_desc_re = re.compile(r'<meta\s+name="description"\s+content=""\s*/?>', re.IGNORECASE)
 charset_re = re.compile(r'(<meta\s+charset="UTF-8"\s*/?>)', re.IGNORECASE)
@@ -233,6 +254,17 @@ for walk_root, _, files in os.walk(docs_out):
         updated = book_css_re.sub(lambda m: m.group(0)[:-1] + f'?v={book_css_hash}"', updated)
         updated = book_js_re.sub(lambda m: m.group(0)[:-1] + f'?v={book_js_hash}"', updated)
         updated = stock_font_link_re.sub("", updated)
+        if 'id="ibitus-theme-toggle"' not in updated and mdbook_theme_btn_re.search(updated):
+            updated = mdbook_theme_btn_re.sub(
+                lambda m: ibitus_theme_toggle_html + f'<button hidden{m.group(1)}',
+                updated,
+                count=1,
+            )
+            updated = mdbook_theme_list_re.sub(
+                lambda m: f'<ul hidden{m.group(1)}',
+                updated,
+                count=1,
+            )
         m_title = title_re.search(updated)
         raw_title = html.unescape(m_title.group(1)).strip() if m_title else "IbitusOS Documentation"
         clean_title = re.sub(r"\s+", " ", raw_title)
@@ -259,6 +291,13 @@ for req in required_outputs:
 
 if os.path.exists(os.path.join(docs_out, "fonts")):
     raise SystemExit("ERROR: stock mdBook fonts directory should have been removed")
+
+with open(os.path.join(docs_out, "index.html"), "r", encoding="utf-8") as fh:
+    docs_index_html = fh.read()
+if 'id="ibitus-theme-toggle"' not in docs_index_html:
+    raise SystemExit("ERROR: docs/index.html missing pre-rendered #ibitus-theme-toggle")
+if '<meta name="color-scheme" content="light dark">' not in docs_index_html:
+    raise SystemExit('ERROR: docs/index.html missing <meta name="color-scheme" content="light dark">')
 
 # Verify relative links in raw docs/*.md, index.html, 404.html, and CSS font URLs resolve.
 md_link_re = re.compile(r'\[[^\]]*\]\(([^)\s]+)\)')
