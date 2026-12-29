@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-Once an IbitusOS node is booted and answering PQ-TLS 1.3 mTLS calls on `:7443`, every routine Day-2 task runs remotely via `ibctl`—never over SSH. New to IbitusOS terminology? Skim [IbitusOS in 5 Minutes](../tutorials/ibitusos-in-5-minutes.md) first.
+Once an IbitusOS node is booted and answering PQ-TLS 1.3 mTLS calls on `:7443`, every routine Day-2 task runs remotely via `ibctl`—never over SSH. New to IbitusOS terminology? Skim [IbitusOS in 5 Minutes](../tutorials/ibitusos-in-5-minutes.md) or [Lifecycle, Trust Chain & Operations Model](../explanation/lifecycle-trust-and-operations-model.md) first.
 
 ---
 
