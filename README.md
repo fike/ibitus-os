@@ -35,6 +35,8 @@
 | **Dogfood persistence & Tier 1** | Reboot safe | **`6/6` Cotes**, `dogfood-vol` + `boot_confirmed = true` | Live `ibctl node reboot`, `ibitus-cotis-probe`, redacted `ustar` support bundle |
 | **Coverage, mutants & AppSec** | `>= 80%` | **`82.71%`** (`ibitus-os`) · **`93.43%`** (`boasaba`) | `ocad/src/policy.rs`: `86/86`, `quatiara`: `161/172`, `boasaba`: `181/221`, `tecus`: `123/179`; `0` `uirapia` findings |
 
+**How to read the `~5.5 s` boot time:** Once Linux mounts the verified root filesystem, `ipisd` starts all 6 System Cotes in just **`~0.18 s`** (idle warm reboot **`~2.3 s`**). The automated test script reports **`5.475–5.723 s`** (idle rerun **`5.488–5.555 s`**) because it polls from `t = 0` over QEMU's virtual port (`hostfwd`), incurring an initial `5.0 s` TLS handshake retry wait while the guest finishes booting. Measured directly from serial logs, cold-boot readiness was **`5.59–5.80 s`** under light load, **`7.24 s`** under busy CI contention (where the polled timer stepped `+5 s` to `10.71–10.79 s`), and **`9.15 s`** during a `10.80` load burst—showing why **`< 10.0 s`** remains the right end-to-end gate. A post-release smoke run also passed **all 4 QEMU/KVM suites** (`3-fail rollback` in `21.448–28.662 s`) plus **10/10 live Day-2 checks**.
+
 See [PoC Gates & Status](./docs/reference/poc-gates-and-status.md).
 
 ---

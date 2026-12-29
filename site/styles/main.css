@@ -1467,6 +1467,111 @@ kbd,
   cursor: zoom-in;
 }
 
+/* Plain-English Telemetry Note & Progressive Disclosure */
+.telemetry-note {
+  margin-block-end: 1.5rem;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface);
+}
+
+.telemetry-note-summary {
+  margin: 0;
+  padding: 1rem 1.25rem;
+  font-size: 0.94rem;
+  line-height: 1.58;
+  color: var(--ink);
+  max-inline-size: 74ch;
+}
+
+.telemetry-disclosure {
+  border-block-start: 1px solid var(--rule);
+}
+
+.telemetry-disclosure > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-block-size: 2.75rem;
+  padding: 0.7rem 1.25rem;
+  background: var(--surface-alt);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.telemetry-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.telemetry-disclosure > summary:hover {
+  background: var(--accent-tint);
+  color: var(--accent);
+}
+
+.telemetry-disclosure > summary::before {
+  content: "";
+  inline-size: 0.65rem;
+  block-size: 0.65rem;
+  flex-shrink: 0;
+  background-color: currentColor;
+  clip-path: polygon(12% 25%, 50% 72%, 88% 25%, 100% 35%, 50% 90%, 0% 35%);
+  rotate: -90deg;
+}
+
+.telemetry-disclosure[open] > summary::before {
+  rotate: 0deg;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .telemetry-disclosure > summary::before {
+    transition: rotate 0.2s ease;
+  }
+}
+
+.telemetry-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.telemetry-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .telemetry-disclosure::details-content {
+    transition: block-size, content-visibility, display;
+    transition-duration: 0.26s;
+    transition-timing-function: ease-in-out;
+    transition-behavior: allow-discrete;
+  }
+}
+
+.telemetry-disclosure-body {
+  padding: 1.1rem 1.25rem 1.25rem;
+  border-block-start: 1px solid var(--rule);
+  background: var(--surface);
+}
+
+.telemetry-disclosure-body > p {
+  margin: 0 0 0.85rem;
+  font-size: 0.92rem;
+  color: var(--ink-muted);
+  max-inline-size: 72ch;
+}
+
+.telemetry-disclosure-body > p:last-child {
+  margin-block: 0.85rem 0;
+}
+
+.telemetry-disclosure-body .table-wrapper {
+  padding: 0;
+  max-block-size: none;
+}
+
 dialog:modal {
   overscroll-behavior: contain;
 }
@@ -1778,6 +1883,8 @@ dialog::backdrop {
 @media (forced-colors: active) {
   .tolerance-pill,
   .plate-status,
+  .telemetry-note,
+  .telemetry-disclosure,
   .chart-zoom-btn,
   .chart-zoom-dialog,
   .tablist button[aria-selected="true"]::after,
