@@ -39,6 +39,15 @@ All IbitusOS system benchmarks (`monangar/benchmarks/README.md`) enforce four ma
 3. Compare equivalent distroless roots including setup, networking, and steady/peak RSS (`EROFS` vs `SquashFS` including Merkle trees).
 4. Execute abrupt `SIGKILL` crash-consistency checks (`0` lost commits) before publishing any stateful throughput metric.
 
+### Why Phase Separation Matters: Cold-Boot Polling Case Study
+
+Real `v0.2.0` smoke runs illustrate why Rules #1 and #2 exist. The automated QEMU scripts (`run-poc1-functional.sh` and `run-dogfood-e2e.sh`) launch a VM and poll `ibctl node info` from `t = 0`. Because QEMU's virtual port forwarder (`hostfwd`) accepts TCP immediately before the guest OS finishes booting, the first `ibctl` attempt waits out its default **`5.0 s` TLS handshake timeout** before retrying.
+
+- On an **idle host** (`load ~0.23`), the VM boots and answers well inside that first window (`5.488–5.723 s` reported; warm reboot to `6/6` Cotes in **`~2.3 s`**; `ipisd` → `6/6` Cotes in **`0.18 s`**).
+- On a **busy CI host** (`load 6.0–7.4`), actual guest readiness shifted to **`7.238 s`** (`7.502 s` first API reply — still comfortably under `< 10.0 s`), yet the polled harness jumped in a discrete **+5 s step** to **`10.710–10.793 s`** and tripped the gate. Even under a **`10.80` load burst**, the VM itself completed full cold boot (OVMF Secure Boot, kernel, `dm-verity`, EROFS, `ext4` recovery, and all 6 System Cotes) in **`9.147 s`**.
+
+Separating *firmware/kernel startup*, *PID 1 service launch*, and *client retry timeout* prevents mistaking a test-harness artifact for an operating-system regression. See the full table in [PoC Gates & Measured Status](../reference/poc-gates-and-status.md#understanding-boot-time-actual-vm-startup-vs-automated-test-timer).
+
 ## Next Steps
 
 - [PoC Gates & Measured Status](../reference/poc-gates-and-status.md)

@@ -67,6 +67,8 @@ PASS [PoC-1 serial log]: clean PID 1 + efivarfs(ro) + oquenad boot with zero ker
 PASS: Full PoC-1 end-to-end functional test succeeded!
 ```
 
+> **How to read the `~5.5 s` boot timer:** Once Linux mounts the verified root filesystem, `ipisd` starts all 6 System Cotes in under **`0.2 s`** (idle warm reboot takes **`~2.3 s`**). The automated script starts polling `ibctl node info` at `t = 0` over QEMU's virtual port (`hostfwd`), which accepts TCP before the guest finishes booting—so the first attempt waits out `ibctl`'s default **`5.0 s` TLS handshake timeout** before retrying. On a busy host, actual boot crossing `5 s` (for example `7.2 s`) steps the reported timer up by `+5 s` to `~10.7 s` even though the VM itself booted in `< 10 s`. See the full breakdown in [PoC Gates & Measured Status](../reference/poc-gates-and-status.md#understanding-boot-time-actual-vm-startup-vs-automated-test-timer).
+
 ## Manual Inspection Inside Your Terminal
 
 To keep a VM running interactively after building `out/ibitus-disk.img`, start QEMU with `run-qemu-poc1.sh` in one terminal:
@@ -96,7 +98,8 @@ Then, in a second terminal, run `ibctl` with explicit mTLS flags pointing to the
 | `Code::PermissionDenied` | Missing/multi `spiffe://` SAN or unpermitted Cedar role | Use `/role/operator/<name>` in the matching `trust_domain` (see [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md)). |
 | `STA_UNSYNC` / clock gate error | VM/host RTC unsynced or `ntpd-rs` missing | Start `ntpd-rs` NTS sync, or pass `--allow-unsynced-rtc` on offline lab VMs (`--require-nts` overrides it). |
 | `Code::Unavailable` | Optional backend UDS flag unset on `oquenad` | Start `oquenad` with `--pisasud-uds` / `--arond-uds` / `--pisand-uds` / `--ocad-uds` / `--maiand-uds`. |
-| `ibctl doctor` exits `1` on dev VM | PoC-1 / `ext4` Dogfood omit NTS, LUKS2, or 6/6 Cotes | Expected on minimal lab VMs; verify individual `ibctl node health` fields instead. |
+| `AssertionError: ... boot gate failed (~10.7s >= 10.0s)` | Busy host CPU/CI contention pushed real VM boot past `5 s` (e.g., `7.2 s`), triggering a second `5.0 s` `ibctl` TLS handshake retry over `hostfwd` | Re-run on an idle host, or check `oquenad: ready` in `out/poc1-serial.log` / `out/dogfood/dogfood-serial.log` (see [boot breakdown](../reference/poc-gates-and-status.md#understanding-boot-time-actual-vm-startup-vs-automated-test-timer)). |
+| `ibctl doctor` exits `1` on dev VM | The Dogfood lab VM intentionally fails closed on `#3` (`clock_readiness`), `#4` (`aron_attestation`, since `--svid-cert` is unset), and `#5` (`state_partition`, `ext4` without LUKS2), passing **`4/7`** | Expected on minimal lab VMs; verify individual `ibctl node health` fields instead. |
 | `IBITUS_*` env vars ignored | A pinned `--context`, `--nodes`, or `active_context` wins | Unset `active_context` or pass explicit CLI flags (`--endpoint`, `--ca-cert`, etc.). |
 | `build-sysext.sh` zstd import error | Default `python3` is older than `3.14` | Run with Python `3.14` (provides stdlib `compression.zstd`). |
 
@@ -115,8 +118,8 @@ A reference run boots cleanly in `5.475 s` (`< 10 s`), holds `ipisd` at `1.39 Mi
 
 ```bash
 cd monangar
-./scripts/run-v020-substrate-e2e.sh  # ntpd-rs 1.9.0, Day-0 seed, watchdog, LUKS2 & 3-fail UEFI rollback (28.662 s)
-./scripts/run-sysext-e2e.sh          # Signed EROFS + detached dm-verity v1 sysext & CMS .ko verification
+./scripts/run-v020-substrate-e2e.sh      # ntpd-rs 1.9.0, Day-0 seed, watchdog, LUKS2 & 3-fail UEFI rollback (21.448–28.662 s)
+./scripts/run-sysext-e2e.sh --require-qemu # Signed EROFS + detached dm-verity v1 sysext & CMS .ko verification
 ```
 
 ## Next Steps

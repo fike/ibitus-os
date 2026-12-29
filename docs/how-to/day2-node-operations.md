@@ -42,17 +42,17 @@ ibctl completions zsh        # Prints shell completions (bash | zsh | fish)
 
 > **Exit codes (`crates/ibctl/src/main.rs`):** `0` = success (all targets passed), `2` = CLI argument/parse error (`clap`), `1` = all other failures (RPC, I/O, JSON, invalid argument, unhealthy `doctor`, or partial `--nodes` fan-out failure after printing every node's result).
 
-Example `ibctl doctor` output (illustrative shape — minimal PoC-1 and `ext4` Dogfood VMs intentionally fail checks #3, #5, and/or #7 because they omit `ntpd-rs`, LUKS2, or full 6-Cotis manifests):
+Example `ibctl doctor` output on the 6-Cotis Dogfood lab VM (`4/7 PASS`, exit code `1` — it intentionally fails closed on `#3` `clock_readiness`, `#4` `aron_attestation` because Dogfood omits `--svid-cert`, and `#5` `state_partition` because it uses unencrypted `ext4` rather than LUKS2):
 
 ```text
 CHECK              STATUS  DETAIL
-mtls_node_info     PASS    node_id=ibitus-node-01 trust_domain=ibitus.internal
-node_health        PASS    HEALTHY dm_verity_enforced=true watchdog_healthy=true
-clock_readiness    FAIL    synchronized=true nts_verified=false
-aron_attestation   PASS    tpm_resource_manager_ok=true svid_unexpired=true
-state_partition    FAIL    encrypted=false tpm_pcr_sealed=false
-pisasu_slot        PASS    active_slot=SLOT_A boot_confirmed=true
-system_cotes       PASS    6/6 running & HEALTHY
+mtls_node_info     PASS    node_id=ibitus-dogfood-vm trust_domain=ibitus.internal slot=A os_version=0.2.0 secure_boot=true tpm_ready=true
+node_health        PASS    overall=HEALTHY dm_verity_enforced=true watchdog_healthy=true clock_synchronized=true
+clock_readiness    FAIL    synchronized=true nts_verified=false rtc_synced=true offset_micros=0 source=ibitus-rtc-clock
+aron_attestation   FAIL    tpm_resource_manager_ok=true svid_expires_unix_ms=0 svid_unexpired=false
+state_partition    FAIL    encrypted=false tpm_pcr_sealed=false filesystem=ext4 free_bytes=3287445504
+pisasu_slot        PASS    active_slot=A boot_confirmed=true
+system_cotes       PASS    6/6 system cotes running and HEALTHY
 ```
 
 To run a command across multiple nodes in deterministic input order with bounded fan-out (`<= 64` unique nodes, concurrency `8`, excluding streaming/`--follow`/capture/bundle/`escrow --out`/debug PTY), pass `--nodes`:

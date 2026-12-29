@@ -234,7 +234,7 @@
             <div class="panel-inner">
               <div class="panel-copy">
                 <h3>Zero-shell boot over verified EROFS, dm-verity &amp; ext4 state</h3>
-                <p>Without any initramfs, shell, or SSH daemon, Linux <code>6.12.121</code> mounts <code>/dev/dm-0</code> read-only via kernel-cmdline <code>dm-mod.create</code>, mounts persistent <code>ext4</code> state on <code>/dev/vda6</code>, starts all 6 System Cotes under <code>ipisd</code>, and answers remote mTLS health probes in <code>5.475 s</code> (<code>5.723 s</code> PoC-1).</p>
+                <p>Without any initramfs, shell, or SSH daemon, Linux <code>6.12.121</code> mounts <code>/dev/dm-0</code> read-only via kernel-cmdline <code>dm-mod.create</code>, mounts persistent <code>ext4</code> state on <code>/dev/vda6</code>, starts all 6 System Cotes under <code>ipisd</code> in <code>~0.18 s</code> (idle warm reboot <code>~2.3 s</code>), and answers remote mTLS health probes in <code>5.475 s</code> (<code>5.723 s</code> PoC-1)—a cold-boot timer that includes firmware boot plus an initial 5-second retry over QEMU&rsquo;s virtual port.</p>
                 <ul class="panel-facts">
                   <li><span>Cold boot to RPC ready</span><strong>5.475 s Dogfood · 5.723 s PoC-1 (&lt; 10 s)</strong></li>
                   <li><span>PID 1 <code>ipisd</code> resident set</span><strong>1.39 MiB Dogfood · 1.28 MiB PoC-1 (&lt; 8 MiB)</strong></li>
@@ -509,6 +509,63 @@
           </figure>
         </div>
 
+        <div class="telemetry-note" aria-label="Plain-English guide to boot timing">
+          <p class="telemetry-note-summary">
+            <strong>Why the &lt; 10 s goal still holds:</strong> Once Linux mounts the verified disk, <code>ipisd</code> launches all 6 System Cotes in just <strong>0.18 s</strong> (an idle warm reboot completes in <strong>~2.3 s</strong>), while virtual firmware and kernel startup dominate cold boots. The automated test timer (~<strong>5.5 s</strong> idle) also includes an initial <strong>5-second retry wait</strong> because QEMU&rsquo;s virtual port accepts connections before the guest OS finishes starting—and keeping the ceiling at <strong>&lt; 10 s</strong> leaves honest headroom for production disk encryption, time sync, and physical server firmware.
+          </p>
+          <details class="telemetry-disclosure">
+            <summary>How boot time is measured (idle vs. busy host &amp; why &lt; 10 s holds)</summary>
+            <div class="telemetry-disclosure-body">
+              <p>The automated test starts polling immediately at launch. On a quiet machine, the VM finishes starting inside the first 5-second wait (~5.5 s reported). Under heavy background CI load, real startup crosses 5 seconds (7.2 s—still well under 10 s), so the client waits a second 5-second window and reports ~10.7 s.</p>
+              <div class="table-wrapper" role="region" aria-labelledby="boot-breakdown-caption">
+                <table class="data-table">
+                  <caption id="boot-breakdown-caption" class="table-caption">Cold-boot timing breakdown across measured host-load levels (QEMU/KVM + OVMF Secure Boot + swtpm)</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Host Load</th>
+                      <th scope="col">Kernel Init</th>
+                      <th scope="col">Actual VM Ready</th>
+                      <th scope="col">Polled Test Timer</th>
+                      <th scope="col">What Happened</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr class="row-baseline">
+                      <th scope="row">Idle (<code>~0.23</code>)</th>
+                      <td data-label="Kernel Init" class="mono">0.22–0.27 s</td>
+                      <td data-label="Actual VM Ready" class="mono">~3.5 s before 5 s timeout</td>
+                      <td data-label="Polled Test Timer" class="mono delta-good">5.488–5.723 s</td>
+                      <td data-label="What Happened">Warm reboot to 6/6 Cotes took <strong>~2.3 s</strong> (<code>1.38 MiB</code> PID 1 RSS)</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Light (<code>0.48–1.24</code>)</th>
+                      <td data-label="Kernel Init" class="mono">3.67 s</td>
+                      <td data-label="Actual VM Ready" class="mono">5.593–5.803 s</td>
+                      <td data-label="Polled Test Timer" class="mono">5.835 s <em>(no retry)</em></td>
+                      <td data-label="What Happened"><code>ipisd</code> started all 6 System Cotes in <strong>0.18 s</strong> (<code>1.40 MiB</code> RSS)</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Busy CI (<code>6.0–7.4</code>)</th>
+                      <td data-label="Kernel Init" class="mono">5.27–6.82 s</td>
+                      <td data-label="Actual VM Ready" class="mono delta-good">7.238 s (&lt;10 s)</td>
+                      <td data-label="Polled Test Timer" class="mono delta-warn">10.710–10.793 s</td>
+                      <td data-label="What Happened">Real boot passed 5 s, adding one extra 5 s client retry wait</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Heavy burst (<code>10.80</code>)</th>
+                      <td data-label="Kernel Init" class="mono">4.48 s</td>
+                      <td data-label="Actual VM Ready" class="mono delta-good">9.147 s (&lt;10 s)</td>
+                      <td data-label="Polled Test Timer" class="mono">—</td>
+                      <td data-label="What Happened"><code>dm-verity</code> + EROFS + <code>ext4</code> recovery finished in <strong>0.27 s</strong></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p><a href="./docs/reference/poc-gates-and-status.html#understanding-boot-time-actual-vm-startup-vs-automated-test-timer">Read the full boot-phase analysis and post-release v0.2.0 smoke report &rarr;</a></p>
+            </div>
+          </details>
+        </div>
+
         <div class="table-wrapper" role="region" aria-labelledby="poc-table-caption">
           <table class="data-table">
             <caption id="poc-table-caption" class="table-caption">PoC-1 through PoC-5 verification status and phase scope</caption>
@@ -525,7 +582,7 @@
                 <th scope="row">PoC-1 + Dogfood (<code>v0.2.0</code>)</th>
                 <td data-label="Components"><code>monangar</code> + <code>ipisd</code> + 6 System Cotes + <code>tecus</code> + <code>ibctl</code></td>
                 <td data-label="Gate" class="mono delta-good">PoC-1 5.723 s / 1.28 MiB · Dogfood 5.475 s / 1.39 MiB (&lt;10 s / &lt;8 MiB)</td>
-                <td data-label="Status"><span class="delta-good">Boot &amp; 3-Fail Rollback PASS (28.662 s)</span> · <span class="delta-warn">100k soak, 24 h TLS &amp; remote TUF open</span></td>
+                <td data-label="Status"><span class="delta-good">Boot, 10/10 Day-2 Live &amp; 3-Fail Rollback PASS (21.448–28.662 s)</span> · <span class="delta-warn">100k soak, 24 h TLS &amp; remote TUF open</span></td>
               </tr>
               <tr>
                 <th scope="row">PoC-2</th>
