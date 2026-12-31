@@ -517,3 +517,116 @@
     });
   }
 })();
+
+(function initDocResponsiveTables() {
+  const main = document.querySelector("#mdbook-content main, #content main");
+  if (!main) return;
+
+  for (const table of main.querySelectorAll("table")) {
+    if (!table.closest(".table-wrapper")) {
+      const wrapper = document.createElement("div");
+      wrapper.className = "table-wrapper";
+      table.before(wrapper);
+      wrapper.append(table);
+    }
+
+    const headerCells = table.querySelectorAll("thead tr:last-child th");
+    const headers = Array.from(headerCells, (th) => (th.textContent || "").trim());
+    if (headers.length === 0) continue;
+
+    table.setAttribute("data-cols", String(headers.length));
+    const hasSpans =
+      table.querySelector(
+        "tbody td[colspan], tbody td[rowspan], tbody th[colspan], tbody th[rowspan]",
+      ) !== null;
+
+    for (const row of table.querySelectorAll("tbody tr")) {
+      const cells = row.children;
+      for (let i = 0; i < cells.length; i += 1) {
+        const cell = cells[i];
+        const colSpan = Number.parseInt(cell.getAttribute("colspan") || "1", 10);
+        if (headers[i] && (!Number.isFinite(colSpan) || colSpan <= 1)) {
+          cell.setAttribute("data-label", headers[i]);
+        }
+      }
+    }
+
+    if (!hasSpans) {
+      table.setAttribute("data-responsive-cards", "true");
+    }
+  }
+
+  const wrappers = Array.from(main.querySelectorAll(".table-wrapper"));
+  if (wrappers.length === 0) return;
+
+  function labelForWrapper(wrapper) {
+    let cur = wrapper;
+    while (cur && cur !== main) {
+      let prev = cur.previousElementSibling;
+      while (prev) {
+        if (/^H[2-4]$/.test(prev.tagName)) {
+          const text = (prev.textContent || "").trim();
+          if (text) return text;
+        }
+        prev = prev.previousElementSibling;
+      }
+      cur = cur.parentElement;
+    }
+    return "Data table";
+  }
+
+  function syncWrapper(wrapper) {
+    const scrollable = wrapper.scrollWidth > wrapper.clientWidth + 1;
+    if (scrollable) {
+      wrapper.setAttribute("tabindex", "0");
+    } else {
+      wrapper.removeAttribute("tabindex");
+    }
+
+    if (scrollable && wrapper.scrollLeft > 2) {
+      wrapper.setAttribute("data-overflow-start", "true");
+    } else {
+      wrapper.removeAttribute("data-overflow-start");
+    }
+
+    if (scrollable && wrapper.scrollWidth - wrapper.clientWidth - wrapper.scrollLeft > 2) {
+      wrapper.setAttribute("data-overflow-end", "true");
+    } else {
+      wrapper.removeAttribute("data-overflow-end");
+    }
+  }
+
+  for (const wrapper of wrappers) {
+    if (!wrapper.hasAttribute("role")) {
+      wrapper.setAttribute("role", "region");
+    }
+    if (!wrapper.hasAttribute("aria-label") && !wrapper.hasAttribute("aria-labelledby")) {
+      wrapper.setAttribute("aria-label", labelForWrapper(wrapper));
+    }
+    wrapper.addEventListener("scroll", () => syncWrapper(wrapper), { passive: true });
+    syncWrapper(wrapper);
+  }
+
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.target instanceof HTMLElement) {
+          syncWrapper(entry.target);
+        }
+      }
+    });
+    for (const wrapper of wrappers) {
+      ro.observe(wrapper);
+    }
+  }
+
+  if (document.fonts && typeof document.fonts.ready?.then === "function") {
+    document.fonts.ready
+      .then(() => {
+        for (const wrapper of wrappers) {
+          syncWrapper(wrapper);
+        }
+      })
+      .catch(() => {});
+  }
+})();
