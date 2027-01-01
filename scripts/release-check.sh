@@ -8,14 +8,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TAG=""
 ALLOW_DIRTY=0
+SKIP_VERIFY=0
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [--tag vX.Y.Z] [--allow-dirty] [-h|--help]
+Usage: $(basename "$0") [--tag vX.Y.Z] [--allow-dirty] [--skip-verify] [-h|--help]
 
 Runs pre-release OpenSSF, workflow, DCO, link, coverage, and SARIF/SBOM parity checks.
   --tag vX.Y.Z   Verify SemVer format, CHANGELOG.md entry, and Cargo.toml version/MSRV parity.
   --allow-dirty  Forward --allow-dirty to ibitus-os bootstrap-github-repos.sh --dry-run checks.
+  --skip-verify  Skip Step 1 (verify.sh --strict) when invoked inside a CI DAG that already ran it.
 EOF
 }
 
@@ -31,6 +33,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --allow-dirty)
       ALLOW_DIRTY=1
+      shift
+      ;;
+    --skip-verify)
+      SKIP_VERIFY=1
       shift
       ;;
     -h|--help)
@@ -67,8 +73,56 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [${REPO_ID}] Step 1/5: Strict repository verification (verify.sh --strict)"
-"${SCRIPT_DIR}/verify.sh" --strict
+if [[ "$SKIP_VERIFY" -eq 1 ]]; then
+  echo "==> [${REPO_ID}] Step 1/5: Strict repository verification skipped (--skip-verify)"
+else
+  echo "==> [${REPO_ID}] Step 1/5: Strict repository verification (verify.sh --strict)"
+  "${SCRIPT_DIR}/verify.sh" --strict
+fi
+
+if [[ "$REPO_ID" == "ibitus-os" ]]; then
+  echo "==> [${REPO_ID}] Production build feature guardrails (forbid --all-features & test features)"
+  python3 - "$REPO_ROOT" <<'PY'
+import os, re, subprocess, sys
+
+root = sys.argv[1]
+forbidden = ("--all-features", "synthetic-telemetry", "test-mocks", "test-hooks")
+for rel in ("scripts/package-release.sh", ".github/workflows/release.yml"):
+    path = os.path.join(root, rel)
+    if not os.path.isfile(path):
+        continue
+    text = open(path, "r", encoding="utf-8").read()
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if "cargo build" in line and "--release" in line:
+            for tok in forbidden:
+                if tok in line:
+                    raise SystemExit(f"ERROR: {rel}:{lineno} enables forbidden release flag/feature '{tok}': {line.strip()}")
+    # Also scan multi-line cargo build --release blocks.
+    for m in re.finditer(r"cargo build[^\n]*--release[^\n]*(?:\\\n[^\n]*)*", text):
+        block = m.group(0)
+        for tok in forbidden:
+            if tok in block:
+                raise SystemExit(f"ERROR: {rel} enables forbidden release flag/feature '{tok}' in block: {block!r}")
+
+for label, cmd in [
+    (
+        "musl system cotes",
+        [
+            "cargo", "tree", "-e", "features,no-dev", "--locked",
+            "--target", "x86_64-unknown-linux-musl",
+            "-p", "ipisd", "-p", "oquenad", "-p", "pisasud",
+            "-p", "arond", "-p", "pisand", "-p", "ocad", "-p", "maiand",
+        ],
+    ),
+    ("ibctl", ["cargo", "tree", "-e", "features,no-dev", "--locked", "-p", "ibctl"]),
+]:
+    out = subprocess.check_output(cmd, cwd=root, text=True)
+    for feat in ("synthetic-telemetry", "test-mocks", "test-hooks"):
+        if feat in out:
+            raise SystemExit(f"ERROR: forbidden test feature '{feat}' present in {label} production feature graph")
+print("PASS: zero forbidden flags or test features in production release builds.")
+PY
+fi
 
 echo "==> [${REPO_ID}] Step 2/5: OpenSSF files, workflow pinning/injection, DCO history, links & tag parity"
 python3 - "$REPO_ROOT" "$REPO_ID" "$TAG" <<'PY'

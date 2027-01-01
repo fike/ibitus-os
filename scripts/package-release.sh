@@ -143,11 +143,18 @@ if not raw_out or not raw_out.strip():
     raise SystemExit("ERROR: --out directory must not be empty")
 if ".." in raw_out.replace("\\", "/").split("/"):
     raise SystemExit(f"ERROR: refusing --out path containing '..': {raw_out}")
-if os.path.islink(raw_out):
-    raise SystemExit(f"ERROR: refusing symlink --out target: {raw_out}")
+cleaned = raw_out.rstrip("/") or "/"
+abs_out = os.path.abspath(cleaned)
+probe = "/"
+for part in abs_out.strip("/").split("/"):
+    if not part:
+        continue
+    probe = os.path.join(probe, part)
+    if os.path.islink(probe):
+        raise SystemExit(f"ERROR: refusing symlink component '{probe}' in --out target: {raw_out}")
 
 real_repo = os.path.realpath(repo_root)
-real_out = os.path.realpath(os.path.abspath(raw_out))
+real_out = os.path.realpath(abs_out)
 home = os.path.realpath(os.path.expanduser("~"))
 tmp_roots = [os.path.realpath("/tmp")]
 if os.environ.get("TMPDIR"):
@@ -229,7 +236,7 @@ case "$REPO_ID" in
     mkdir -p "$STAGE_DIR"
     cp -R proto wit policy docs LICENSE NOTICE README.md "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-      -C "$OUT_ABS" -czf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+      -I 'gzip -n' -C "$OUT_ABS" -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
     uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json \
       --output "${OUT_ABS}/quatiara-${TAG}.cdx.json"
@@ -241,13 +248,26 @@ case "$REPO_ID" in
     mkdir -p "$STAGE_DIR"
     cp -R Cargo.toml Cargo.lock src LICENSE NOTICE README.md "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-      -C "$OUT_ABS" -czf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+      -I 'gzip -n' -C "$OUT_ABS" -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
     uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json \
       --output "${OUT_ABS}/boasaba-${TAG}.cdx.json"
     ;;
   ibitus-os)
     TARGET_ROOT="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+    # Fail-closed production feature guard: forbid dev/test features in release binaries (#158).
+    forbidden_re='synthetic-telemetry|test-mocks|test-hooks'
+    if cargo tree -e features,no-dev --locked \
+      --target x86_64-unknown-linux-musl \
+      -p ipisd -p oquenad -p pisasud -p arond -p pisand -p ocad -p maiand \
+      | grep -E "$forbidden_re"; then
+      echo "ERROR: forbidden test feature detected in musl release dependency graph" >&2
+      exit 1
+    fi
+    if cargo tree -e features,no-dev --locked -p ibctl | grep -E "$forbidden_re"; then
+      echo "ERROR: forbidden test feature detected in ibctl release dependency graph" >&2
+      exit 1
+    fi
     CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked \
       --target x86_64-unknown-linux-musl \
       -p ipisd -p oquenad -p pisasud -p arond -p pisand -p ocad -p maiand
@@ -272,7 +292,7 @@ case "$REPO_ID" in
       LICENSE NOTICE README.md \
       "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-      -C "$OUT_ABS" -czf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+      -I 'gzip -n' -C "$OUT_ABS" -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
     uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json \
       --output "${OUT_ABS}/ibitus-os-${TAG}.cdx.json"
@@ -284,7 +304,7 @@ case "$REPO_ID" in
     mkdir -p "$STAGE_DIR"
     cp -R kernel image scripts toolchain benchmarks docs LICENSE NOTICE README.md "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-      -C "$OUT_ABS" -czf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+      -I 'gzip -n' -C "$OUT_ABS" -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
     uirapia sbom . --format cyclonedx \
       --output "${OUT_ABS}/monangar-${TAG}.cdx.json"

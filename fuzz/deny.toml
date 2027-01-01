@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: Apache-2.0
+# cargo-deny configuration for ibitus-os fuzzing harness (`fuzz/Cargo.toml`)
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    # Transitive-only via `quatiara` `policy` feature (`cedar-policy-core 4.16.0`);
+    # no upstream non-chrono upgrade exists yet. Review deadline: 2027-03-31.
+    "RUSTSEC-2026-0543",
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "OpenSSL",
+    "Unlicense",
+]
+exceptions = [
+    # Fuzzing-only harness dependency (`fuzz/Cargo.toml`); never compiled into release crates.
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/fike/quatiara"]

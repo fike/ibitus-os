@@ -925,4 +925,37 @@ mod tests {
         st.policy_trust_anchors = PolicyTrustAnchors::default();
         assert_eq!(st.sync_policy_revision_floor().unwrap(), 7);
     }
+
+    #[test]
+    fn allow_host_reboot_defaults_false_and_rejects_dev_escape_hatches() {
+        let base = [
+            "oquenad",
+            "--ca-cert",
+            "/tmp/ca.pem",
+            "--server-cert",
+            "/tmp/srv.pem",
+            "--server-key",
+            "/tmp/srv.key",
+        ];
+        let default_args = OquenadArgs::try_parse_from(base).unwrap();
+        assert!(!default_args.allow_host_reboot);
+
+        let mut opt_in = base.to_vec();
+        opt_in.push("--allow-host-reboot");
+        let enabled_args = OquenadArgs::try_parse_from(opt_in).unwrap();
+        assert!(enabled_args.allow_host_reboot);
+
+        for forbidden_dev_flag in [
+            "--allow-ephemeral-state",
+            "--allow-unsynced-rtc",
+            "--allow-software-key-custody",
+        ] {
+            let mut bad = base.to_vec();
+            bad.push(forbidden_dev_flag);
+            assert!(
+                OquenadArgs::try_parse_from(bad).is_err(),
+                "oquenad must never accept dev escape hatch {forbidden_dev_flag}"
+            );
+        }
+    }
 }

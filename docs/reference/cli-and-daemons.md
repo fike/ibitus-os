@@ -277,6 +277,11 @@ Serves `/proc`, cgroup v2 stats, non-blocking `/dev/kmsg`, Cedar/LSM JSONL event
 
 > **Subtle `maiand` behaviors:** `x-ibitus-allow-unsanitized` (for `--no-sanitize` support bundles) requires kernel `SO_PEERCRED` matching `--gateway-peer-uid` (never merely `--allowed-peer-uid`). OpenMetrics `/metrics` requires **both** `InspectRead` and `HardwareRead` and hot-reloads `<state_dir>/oquenad/policy-bundle.json`.
 
+### Production Opt-In vs. Forbidden Dev/Lab Escape Hatches
+
+- **Explicit production opt-in:** `oquenad --allow-host-reboot` (default `false`) enables controlled host reboot/poweroff requests via `/run/ibitus/power.request` and remains strictly gated by Cedar `NodeAdmin`. Operators may intentionally enable it in production nodes that support remote OTA reboots or cryptographic reset.
+- **Forbidden in production (lab/VM harnesses only):** `ipisd --allow-ephemeral-state`, `arond --allow-unsynced-rtc`, and `arond --allow-software-key-custody` weaken immutability, time-trust, or TPM 2.0 custody guarantees. None of these flags are accepted by `oquenad`, and none may be enabled in production manifests.
+
 ---
 
 ## 5. Shared Internal Libraries (`ibitus-cotis-rt` & `tecus`)

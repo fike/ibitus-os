@@ -127,6 +127,7 @@ if [[ -f Cargo.toml ]]; then
     cargo clippy --manifest-path fuzz/Cargo.toml --bins -- -D warnings
   fi
   cargo test --workspace --locked
+  cargo check --locked -p oquenad --tests
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
   if cargo deny --version >/dev/null 2>&1; then
     cargo deny check

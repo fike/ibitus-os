@@ -863,4 +863,170 @@ mod tests {
             .into_inner();
         let _ = tokio_stream::StreamExt::next(&mut ev_stream).await;
     }
+
+    #[tokio::test]
+    async fn generate_support_bundle_redacts_planted_secrets_unless_trusted_gateway_authorized() {
+        let dir = tempdir().unwrap();
+        let proc_root = dir.path().join("proc");
+        let state_dir = dir.path().join("state");
+        let pstore_archive = state_dir.join("maiand/crashes");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::create_dir_all(&pstore_archive).unwrap();
+
+        let pem_body = [
+            "MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8w",
+            "ggE7AgEAAkEAsupersecretpembody",
+        ]
+        .concat();
+        let bearer_secret = ["tok-super-secret", "bearer-9876543210"].join("-");
+        let jwt_secret = [
+            "eyJhbGciOiJFZERTQSJ9",
+            "eyJzdWIiOiJzZWNyZXQtdXNlci10ZXN0In0",
+            "dGhpc2lzYXJlYWxzaWd0ZXN0MTIzNDU",
+        ]
+        .join(".");
+        let password_secret = ["hunter2", "planted", "password"].join("-");
+        let api_key_secret = ["sk", "planted", "api", "key", "abcdef"].join("-");
+
+        let audit_path = dir.path().join("audit-events.jsonl");
+        let audit_line = serde_json::json!({
+            "timestamp_unix_ms": 1_700_000_000_000u64,
+            "cotis_id": "app-1",
+            "hook": "cedar",
+            "action": "test",
+            "allowed": false,
+            "detail": format!(
+                "Authorization: Bearer {bearer_secret} password={password_secret} api_key={api_key_secret}"
+            )
+        });
+        std::fs::write(&audit_path, format!("{audit_line}\n")).unwrap();
+
+        let pem_begin = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let pem_end = ["-----END ", "PRIVATE KEY-----"].concat();
+        let kmsg_path = dir.path().join("kmsg");
+        std::fs::write(
+            &kmsg_path,
+            format!(
+                "6,1,1000,-;jwt={jwt_secret}\n6,2,2000,-;{pem_begin}\n6,3,3000,-;{pem_body}\n6,4,4000,-;{pem_end}\n"
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            pstore_archive.join("crash-0.log"),
+            format!("dmesg password={password_secret}\nAuthorization: Bearer {bearer_secret}\n"),
+        )
+        .unwrap();
+
+        let cfg = Arc::new(MaiandConfig {
+            proc_root,
+            cgroup_root: dir.path().join("cg"),
+            sys_root: dir.path().join("sys"),
+            pstore_dir: dir.path().join("pstore-src"),
+            state_dir,
+            clear_pstore_after_archive: false,
+            kmsg_path,
+            audit_log_path: audit_path,
+            slots_path: dir.path().join("slots.json"),
+            svid_status_path: dir.path().join("svid.json"),
+            ntpd_status_path: dir.path().join("ntpd.json"),
+            trusted_gateway_uids: vec![1001],
+            trusted_gateway_cgroups: vec!["/system/oquenad".to_owned()],
+            ..MaiandConfig::default()
+        });
+        let svc = MaiandServiceImpl::new(cfg);
+
+        async fn collect_tar(
+            svc: &MaiandServiceImpl,
+            sanitize_secrets: bool,
+            allow_header: bool,
+            creds: Option<PeerCredentials>,
+        ) -> String {
+            let mut req = Request::new(GenerateSupportBundleRequest {
+                cotis_id: String::new(),
+                sanitize_secrets,
+            });
+            if allow_header {
+                req.metadata_mut()
+                    .insert("x-ibitus-allow-unsanitized", "true".parse().unwrap());
+            }
+            if let Some(c) = creds {
+                req.extensions_mut().insert(c);
+            }
+            let mut stream = svc.generate_support_bundle(req).await.unwrap().into_inner();
+            let mut raw = Vec::new();
+            while let Some(chunk) = tokio_stream::StreamExt::next(&mut stream).await {
+                raw.extend_from_slice(&chunk.unwrap().data);
+            }
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+
+        let planted = [
+            pem_body.as_str(),
+            bearer_secret.as_str(),
+            jwt_secret.as_str(),
+            password_secret.as_str(),
+            api_key_secret.as_str(),
+        ];
+
+        // 1. Default sanitized request strips all planted secrets.
+        let tar_default = collect_tar(&svc, true, false, None).await;
+        assert!(tar_default.contains("ibitus-bundle/processes.json"));
+        for secret in planted {
+            assert!(
+                !tar_default.contains(secret),
+                "default support bundle leaked secret: {secret}"
+            );
+        }
+
+        // 2. Untrusted/missing peer passing x-ibitus-allow-unsanitized fails closed.
+        let tar_no_creds = collect_tar(&svc, false, true, None).await;
+        for secret in planted {
+            assert!(
+                !tar_no_creds.contains(secret),
+                "unauthenticated unsanitized request leaked secret: {secret}"
+            );
+        }
+        let wrong_peer = PeerCredentials {
+            pid: Some(42),
+            uid: 1002,
+            gid: 1002,
+            cgroup_path: Some("/system/oquenad".to_owned()),
+        };
+        let tar_wrong_uid = collect_tar(&svc, false, true, Some(wrong_peer)).await;
+        for secret in planted {
+            assert!(
+                !tar_wrong_uid.contains(secret),
+                "wrong-UID unsanitized request leaked secret: {secret}"
+            );
+        }
+        let wrong_cgroup = PeerCredentials {
+            pid: Some(43),
+            uid: 1001,
+            gid: 1001,
+            cgroup_path: Some("/workloads/evil".to_owned()),
+        };
+        let tar_wrong_cg = collect_tar(&svc, false, true, Some(wrong_cgroup)).await;
+        for secret in planted {
+            assert!(
+                !tar_wrong_cg.contains(secret),
+                "wrong-cgroup unsanitized request leaked secret: {secret}"
+            );
+        }
+
+        // 3. Authorized gateway peer with explicit header receives unsanitized diagnostic payload.
+        let trusted_peer = PeerCredentials {
+            pid: Some(99),
+            uid: 1001,
+            gid: 1001,
+            cgroup_path: Some("/system/oquenad".to_owned()),
+        };
+        let tar_unsanitized = collect_tar(&svc, false, true, Some(trusted_peer)).await;
+        for secret in planted {
+            assert!(
+                tar_unsanitized.contains(secret),
+                "authorized unsanitized bundle missing expected raw content: {secret}"
+            );
+        }
+    }
 }

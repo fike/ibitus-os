@@ -94,15 +94,25 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
     }),
     step("test-e2e", {
-      depends_on: ["test-unit"],
+      depends_on: ["check"],
       command: ["cargo", "test", "--workspace", "--tests", "--locked"],
       inputs: ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs", "crates/**/tests/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
+    step("test-crate-isolation", {
+      depends_on: ["check"],
+      commands: [
+        ["cargo", "test", "--locked", "-p", "oquenad", "--lib"],
+        ["cargo", "check", "--locked", "-p", "oquenad", "--tests"],
+      ],
+      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs", "crates/**/tests/**/*.rs"],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+    }),
     step("test-coverage", {
-      depends_on: ["test-e2e"],
+      depends_on: ["test-unit", "test-e2e"],
       command: ["cargo", "llvm-cov", "--workspace", "--summary-only", "--fail-under-lines", "80"],
       inputs: ["Cargo.toml", "Cargo.lock", "crates/**/*.rs", "crates/**/tests/**/*.rs"],
       env_allowlist: ["CARGO_TARGET_DIR"],
@@ -115,7 +125,7 @@ export default definePipeline({
     }),
     step("deny-check-fuzz", {
       command: ["cargo", "deny", "--offline", "--manifest-path", "fuzz/Cargo.toml", "check"],
-      inputs: ["fuzz/Cargo.toml", "fuzz/Cargo.lock", "deny.toml"],
+      inputs: ["fuzz/Cargo.toml", "fuzz/Cargo.lock", "fuzz/deny.toml", "deny.toml"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
     step("sast-uirapia", {
@@ -222,7 +232,7 @@ export default definePipeline({
         "ossf-scorecard-pr",
       ],
       cache_policy: "disabled",
-      command: ["./scripts/release-check.sh"],
+      command: ["./scripts/release-check.sh", "--skip-verify"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -316,7 +326,7 @@ export default definePipeline({
     }),
     step("test-mutation-ipisd", {
       stage: "scheduled",
-      depends_on: ["test-unit", "test-mutation-tecus"],
+      depends_on: ["test-unit"],
       cache_policy: "disabled",
       command: [
         "cargo",

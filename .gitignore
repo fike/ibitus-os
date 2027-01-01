@@ -25,4 +25,5 @@ mutants.out.old/
 /fuzz/artifacts/
 /.sumex-data*/
 /.site-dist/
+/dist/
 /presentations/
