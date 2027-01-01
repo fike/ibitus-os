@@ -321,3 +321,209 @@ pub fn send_tpm2_startup_clear(transport: &mut dyn TpmWireTransport) -> Result<(
     }
     Err(TpmWireError::ResponseCode(rc))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    struct FlakyReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+        injected_intr: bool,
+        injected_wouldblock: bool,
+    }
+
+    impl Read for FlakyReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.injected_intr {
+                self.injected_intr = true;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "intr"));
+            }
+            if !self.injected_wouldblock && self.pos >= 4 {
+                self.injected_wouldblock = true;
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "retry"));
+            }
+            let end = self.pos.saturating_add(self.step).min(self.data.len());
+            let take = (end - self.pos).min(buf.len());
+            if let (Some(dst), Some(src)) = (
+                buf.get_mut(..take),
+                self.data.get(self.pos..self.pos + take),
+            ) {
+                dst.copy_from_slice(src);
+            }
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    fn make_resp(tag: u16, rc: u32, payload: &[u8]) -> Vec<u8> {
+        let total = u32::try_from(10 + payload.len()).unwrap();
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&tag.to_be_bytes());
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(&rc.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn file_transport_and_wait_fd_ready_enforce_device_and_timeout_guards() {
+        let dir = tempdir().unwrap();
+        let reg = dir.path().join("not-a-chardev");
+        std::fs::write(&reg, b"x").unwrap();
+        assert!(FileTpmTransport::open(&reg).is_err());
+
+        let lnk = dir.path().join("sym-tpm");
+        symlink(&reg, &lnk).unwrap();
+        assert!(FileTpmTransport::open(&lnk).is_err());
+        assert!(FileTpmTransport::open(&dir.path().join("missing")).is_err());
+
+        // Pipe readiness succeeds immediately when written and times out cleanly when empty.
+        let (r, mut w) = io::pipe().unwrap();
+        let r_file = File::from(std::os::fd::OwnedFd::from(r));
+        w.write_all(b"ok").unwrap();
+        wait_fd_ready(
+            &r_file,
+            PollFlags::IN,
+            Instant::now() + Duration::from_secs(1),
+            Path::new("/dev/tpmrm0"),
+        )
+        .unwrap();
+        let mut tmp = [0u8; 2];
+        let mut reader = r_file.try_clone().unwrap();
+        reader.read_exact(&mut tmp).unwrap();
+        assert!(
+            wait_fd_ready(
+                &r_file,
+                PollFlags::IN,
+                Instant::now() + Duration::from_millis(10),
+                Path::new("/dev/tpmrm0"),
+            )
+            .is_err()
+        );
+        assert!(
+            wait_fd_ready(
+                &r_file,
+                PollFlags::IN,
+                Instant::now(),
+                Path::new("/dev/tpmrm0"),
+            )
+            .is_err()
+        );
+        drop(w);
+    }
+
+    #[test]
+    fn read_exact_tpm_response_reassembles_and_rejects_bad_frames() {
+        let frame = make_resp(TPM_ST_NO_SESSIONS, 0, &[1u8; 80]);
+        let mut reader = FlakyReader {
+            data: &frame,
+            pos: 0,
+            step: 3,
+            injected_intr: false,
+            injected_wouldblock: false,
+        };
+        let mut waits = 0usize;
+        let got = read_exact_tpm_response(
+            &mut reader,
+            || {
+                waits += 1;
+                Ok(())
+            },
+            Path::new("/dev/tpmrm0"),
+        )
+        .unwrap();
+        assert_eq!(got.as_slice(), frame.as_slice());
+        assert!(waits >= 2);
+
+        // Premature EOF, too small, and oversized responseSize.
+        assert!(
+            read_exact_tpm_response(&mut Cursor::new(&frame[..5]), || Ok(()), Path::new("t"))
+                .is_err()
+        );
+        let too_small = [0x80u8, 0x01, 0, 0, 0, 9, 0, 0, 0, 0];
+        assert!(
+            read_exact_tpm_response(&mut Cursor::new(too_small), || Ok(()), Path::new("t"))
+                .is_err()
+        );
+        let too_big = [0x80u8, 0x01, 0, 0, 0x20, 0x00, 0, 0, 0, 0];
+        assert!(
+            read_exact_tpm_response(&mut Cursor::new(too_big), || Ok(()), Path::new("t")).is_err()
+        );
+    }
+
+    #[test]
+    fn unix_socket_transport_and_startup_clear_work_over_loopback_mssim() {
+        let dir = tempdir().unwrap();
+        let sock = dir.path().join("mock-swtpm.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            for idx in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut hdr = [0u8; 9];
+                stream.read_exact(&mut hdr).unwrap();
+                assert_eq!(
+                    u32::from_be_bytes(hdr[0..4].try_into().unwrap()),
+                    SWTPM_CMD_SEND_COMMAND
+                );
+                let cmd_len = u32::from_be_bytes(hdr[5..9].try_into().unwrap()) as usize;
+                let mut cmd = vec![0u8; cmd_len];
+                stream.read_exact(&mut cmd).unwrap();
+                let resp = match idx {
+                    0 => make_resp(TPM_ST_NO_SESSIONS, 0, &[]),
+                    1 => make_resp(TPM_ST_NO_SESSIONS, TPM_RC_INITIALIZE, &[]),
+                    2 => make_resp(TPM_ST_NO_SESSIONS, 0x0000_0101, &[]),
+                    _ => {
+                        stream.write_all(&4u32.to_be_bytes()).unwrap();
+                        continue;
+                    }
+                };
+                stream
+                    .write_all(&(u32::try_from(resp.len()).unwrap()).to_be_bytes())
+                    .unwrap();
+                stream.write_all(&resp).unwrap();
+                stream.write_all(&0u32.to_be_bytes()).unwrap();
+            }
+        });
+
+        let mut t0 = UnixSocketTpmTransport::connect(&sock).unwrap();
+        send_tpm2_startup_clear(&mut t0).unwrap();
+        drop(t0);
+
+        let mut t1 = UnixSocketTpmTransport::connect(&sock).unwrap();
+        send_tpm2_startup_clear(&mut t1).unwrap();
+        drop(t1);
+
+        let mut t2 = UnixSocketTpmTransport::connect(&sock).unwrap();
+        assert_eq!(
+            send_tpm2_startup_clear(&mut t2).unwrap_err(),
+            TpmWireError::ResponseCode(0x0000_0101)
+        );
+        flush_best_effort(&mut t2, 0x8000_0001);
+        drop(t2);
+
+        let mut t3 = UnixSocketTpmTransport::connect(&sock).unwrap();
+        assert!(t3.transact(&[0x80, 0x01, 0, 0, 0, 10, 0, 0, 0, 0]).is_err());
+        drop(t3);
+        srv.join().unwrap();
+
+        // Direct short/bad-tag startup responses.
+        struct FixedTransport(Vec<u8>);
+        impl TpmWireTransport for FixedTransport {
+            fn transact(&mut self, _cmd: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmWireError> {
+                Ok(Zeroizing::new(self.0.clone()))
+            }
+        }
+        assert!(send_tpm2_startup_clear(&mut FixedTransport(vec![0x80, 0x01])).is_err());
+        assert!(send_tpm2_startup_clear(&mut FixedTransport(make_resp(0x8002, 0, &[]))).is_err());
+        assert!(UnixSocketTpmTransport::connect(&dir.path().join("missing.sock")).is_err());
+    }
+}
