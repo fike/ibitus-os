@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_lc_rs::digest;
 use clap::Parser;
 use ibitus_cotis_rt::{bind_secure_uds, parse_socket_mode, shutdown_signal};
 use tecus::{JsonlSagaStore, SagaRunner};
@@ -157,10 +158,23 @@ struct FileFingerprint {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TlsWatchSnapshot {
+pub(crate) struct TlsWatchSnapshot {
     ca: FileFingerprint,
     cert: FileFingerprint,
     key: FileFingerprint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TlsContentHashes {
+    pub(crate) ca: [u8; 32],
+    pub(crate) cert: [u8; 32],
+    pub(crate) key: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoadedTlsState {
+    pub(crate) snapshot: TlsWatchSnapshot,
+    pub(crate) hashes: TlsContentHashes,
 }
 
 fn open_regular_tls_file(
@@ -200,24 +214,56 @@ fn open_regular_tls_file(
     Ok((file, meta))
 }
 
+fn fingerprint_from_metadata(meta: &fs::Metadata) -> FileFingerprint {
+    FileFingerprint {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+        mode: meta.mode() & 0o7777,
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let d = digest::digest(&digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+struct BoundedTlsRead {
+    bytes: Zeroizing<Vec<u8>>,
+    fingerprint: FileFingerprint,
+    sha256: [u8; 32],
+}
+
 fn read_bounded_tls_file(
     path: &Path,
     max_bytes: usize,
     enforce_private_mode: bool,
-) -> Result<Zeroizing<Vec<u8>>, String> {
-    let (file, _meta) = open_regular_tls_file(path, max_bytes, enforce_private_mode)?;
+) -> Result<BoundedTlsRead, String> {
+    let (file, meta) = open_regular_tls_file(path, max_bytes, enforce_private_mode)?;
+    let fingerprint = fingerprint_from_metadata(&meta);
     let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let mut buf = Zeroizing::new(Vec::new());
+    let mut bytes = Zeroizing::new(Vec::new());
     file.take(max_u64.saturating_add(1))
-        .read_to_end(buf.as_mut())
+        .read_to_end(bytes.as_mut())
         .map_err(|e| format!("read {}: {e}", path.display()))?;
-    if buf.len() > max_bytes {
+    if bytes.len() > max_bytes {
         return Err(format!(
             "TLS file '{}' exceeded maximum {max_bytes} bytes while reading",
             path.display()
         ));
     }
-    Ok(buf)
+    let sha256 = sha256_bytes(bytes.as_slice());
+    Ok(BoundedTlsRead {
+        bytes,
+        fingerprint,
+        sha256,
+    })
 }
 
 fn read_file_fingerprint(
@@ -227,16 +273,7 @@ fn read_file_fingerprint(
 ) -> Result<FileFingerprint, String> {
     // Metadata-only check via O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC: never reads private key bytes during polling.
     let (_file, meta) = open_regular_tls_file(path, max_bytes, enforce_private_mode)?;
-    Ok(FileFingerprint {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        len: meta.len(),
-        mtime_sec: meta.mtime(),
-        mtime_nsec: meta.mtime_nsec(),
-        ctime_sec: meta.ctime(),
-        ctime_nsec: meta.ctime_nsec(),
-        mode: meta.mode() & 0o7777,
-    })
+    Ok(fingerprint_from_metadata(&meta))
 }
 
 async fn snapshot_tls_files(
@@ -259,46 +296,75 @@ async fn read_tls_materials(
     ca_path: PathBuf,
     cert_path: PathBuf,
     key_path: PathBuf,
-) -> Result<(Vec<u8>, Vec<u8>, Zeroizing<Vec<u8>>), String> {
+) -> Result<(Vec<u8>, Vec<u8>, Zeroizing<Vec<u8>>, LoadedTlsState), String> {
     tokio::task::spawn_blocking(move || {
-        let ca_pem = read_bounded_tls_file(&ca_path, MAX_TLS_CERT_BYTES, false)
+        let ca = read_bounded_tls_file(&ca_path, MAX_TLS_CERT_BYTES, false)
             .map_err(|e| format!("read ca_cert: {e}"))?;
-        let cert_pem = read_bounded_tls_file(&cert_path, MAX_TLS_CERT_BYTES, false)
+        let cert = read_bounded_tls_file(&cert_path, MAX_TLS_CERT_BYTES, false)
             .map_err(|e| format!("read server_cert: {e}"))?;
-        let key_pem = read_bounded_tls_file(&key_path, MAX_TLS_KEY_BYTES, true)
+        let key = read_bounded_tls_file(&key_path, MAX_TLS_KEY_BYTES, true)
             .map_err(|e| format!("read server_key: {e}"))?;
-        Ok((ca_pem.to_vec(), cert_pem.to_vec(), key_pem))
+        let loaded = LoadedTlsState {
+            snapshot: TlsWatchSnapshot {
+                ca: ca.fingerprint,
+                cert: cert.fingerprint,
+                key: key.fingerprint,
+            },
+            hashes: TlsContentHashes {
+                ca: ca.sha256,
+                cert: cert.sha256,
+                key: key.sha256,
+            },
+        };
+        Ok((ca.bytes.to_vec(), cert.bytes.to_vec(), key.bytes, loaded))
     })
     .await
     .map_err(|e| format!("TLS file read task failed: {e}"))?
 }
 
-pub(crate) async fn reload_tls_from_paths(
+pub(crate) async fn reload_tls_from_paths_if_changed(
     ca_path: &Path,
     cert_path: &Path,
     key_path: &Path,
+    active_hashes: Option<&TlsContentHashes>,
     handles: &ReloadableTlsHandles,
-) -> Result<(), String> {
-    let (ca_pem, cert_pem, key_pem) = read_tls_materials(
+) -> Result<(LoadedTlsState, bool), String> {
+    let (ca_pem, cert_pem, key_pem, loaded) = read_tls_materials(
         ca_path.to_path_buf(),
         cert_path.to_path_buf(),
         key_path.to_path_buf(),
     )
     .await?;
 
+    if active_hashes == Some(&loaded.hashes) {
+        return Ok((loaded, false));
+    }
     handles
         .reload_atomic(&ca_pem, &cert_pem, &key_pem)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok((loaded, true))
+}
+
+#[cfg(test)]
+pub(crate) async fn reload_tls_from_paths(
+    ca_path: &Path,
+    cert_path: &Path,
+    key_path: &Path,
+    handles: &ReloadableTlsHandles,
+) -> Result<(), String> {
+    reload_tls_from_paths_if_changed(ca_path, cert_path, key_path, None, handles)
+        .await
+        .map(|_| ())
 }
 
 async fn start_listeners(
     args: &OquenadArgs,
-) -> Result<(Vec<OquenadHandle>, ReloadableTlsHandles), String> {
+) -> Result<(Vec<OquenadHandle>, ReloadableTlsHandles, LoadedTlsState), String> {
     if args.uds.is_none() && args.listen.is_none() {
         return Err("at least one of --uds or --listen must be provided".to_owned());
     }
 
-    let (ca_pem, cert_pem, key_pem) = read_tls_materials(
+    let (ca_pem, cert_pem, key_pem, initial_tls_state) = read_tls_materials(
         args.ca_cert.clone(),
         args.server_cert.clone(),
         args.server_key.clone(),
@@ -356,8 +422,9 @@ async fn start_listeners(
     if let Err(err) = state.sync_policy_revision_floor() {
         tracing::warn!(error = %err, "failed loading persisted policy revision floor on startup");
     }
-    match state.recover_incomplete_sagas() {
-        Ok(report) => {
+    let state_rec = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || state_rec.recover_incomplete_sagas()).await {
+        Ok(Ok(report)) => {
             if !report.recovered.is_empty() || !report.failed.is_empty() {
                 tracing::info!(
                     recovered = report.recovered.len(),
@@ -366,8 +433,11 @@ async fn start_listeners(
                 );
             }
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             tracing::warn!(error = %err, "oquenad startup tecus saga recovery failed");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "oquenad startup tecus saga recovery task panicked");
         }
     }
     match state.reload_persisted_policy_bundle() {
@@ -405,7 +475,7 @@ async fn start_listeners(
         handles.push(serve_tcp(listener, tls_config, state).map_err(|e| e.to_string())?);
     }
 
-    Ok((handles, tls_handles))
+    Ok((handles, tls_handles, initial_tls_state))
 }
 
 /// Validates and starts `oquenad` listeners until `SIGTERM` or `SIGINT`, hot-reloading TLS
@@ -431,16 +501,8 @@ pub(crate) async fn run_cli_with_shutdown_and_interval<F>(
 where
     F: std::future::Future<Output = ()>,
 {
-    let (handles, tls_handles) = start_listeners(&args).await?;
-
-    let initial_snapshot = snapshot_tls_files(
-        args.ca_cert.clone(),
-        args.server_cert.clone(),
-        args.server_key.clone(),
-    )
-    .await
-    .ok();
-    let watch_state = Arc::new(Mutex::new(initial_snapshot));
+    let (handles, tls_handles, initial_tls_state) = start_listeners(&args).await?;
+    let watch_state = Arc::new(Mutex::new(Some(initial_tls_state)));
 
     let ca_path = args.ca_cert.clone();
     let cert_path = args.server_cert.clone();
@@ -453,12 +515,17 @@ where
         };
         while sig.recv().await.is_some() {
             let mut guard = sighup_state.lock().await;
-            match reload_tls_from_paths(&ca_path, &cert_path, &key_path, &sighup_handles).await {
-                Ok(()) => {
-                    *guard =
-                        snapshot_tls_files(ca_path.clone(), cert_path.clone(), key_path.clone())
-                            .await
-                            .ok();
+            match reload_tls_from_paths_if_changed(
+                &ca_path,
+                &cert_path,
+                &key_path,
+                None,
+                &sighup_handles,
+            )
+            .await
+            {
+                Ok((loaded, _)) => {
+                    *guard = Some(loaded);
                     tracing::info!("reloaded oquenad TLS certificate and CA bundle on SIGHUP");
                 }
                 Err(err) => {
@@ -483,20 +550,31 @@ where
                 {
                     Ok(snap) => snap,
                     Err(err) => {
-                        tracing::warn!(error = %err, "TLS file-watcher stat/hash failed");
+                        tracing::warn!(error = %err, "TLS file-watcher stat failed");
                         continue;
                     }
                 };
             let mut guard = watch_state.lock().await;
-            if guard.as_ref() == Some(&current) {
+            if guard.as_ref().map(|s| &s.snapshot) == Some(&current) {
                 continue;
             }
-            match reload_tls_from_paths(&watch_ca, &watch_cert, &watch_key, &tls_handles).await {
-                Ok(()) => {
-                    *guard = Some(current);
-                    tracing::info!(
-                        "hot-reloaded oquenad TLS certificate and CA bundle after file change"
-                    );
+            let active_hashes = guard.as_ref().map(|s| &s.hashes);
+            match reload_tls_from_paths_if_changed(
+                &watch_ca,
+                &watch_cert,
+                &watch_key,
+                active_hashes,
+                &tls_handles,
+            )
+            .await
+            {
+                Ok((loaded, reloaded)) => {
+                    *guard = Some(loaded);
+                    if reloaded {
+                        tracing::info!(
+                            "hot-reloaded oquenad TLS certificate and CA bundle after file change"
+                        );
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -745,7 +823,7 @@ mod tests {
         ])
         .unwrap();
 
-        let (handles, tls_handles) = start_listeners(&args).await.unwrap();
+        let (handles, tls_handles, _) = start_listeners(&args).await.unwrap();
         assert_eq!(handles.len(), 2);
 
         let cli1_der = CertificateDer::from(cli1.der().to_vec());
@@ -902,6 +980,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_read_tls_hash_skips_unchanged_content_and_reloads_on_change() {
+        let dir = tempdir().unwrap();
+        let (ca1, cert1, key1, _) = write_test_pki(dir.path(), "hash1");
+        let (ca2, cert2, key2, _) = write_test_pki(dir.path(), "hash2");
+        fs::set_permissions(&key1, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&key2, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let read1 = read_bounded_tls_file(&cert1, MAX_TLS_CERT_BYTES, false).unwrap();
+        assert_eq!(read1.sha256, sha256_bytes(read1.bytes.as_slice()));
+
+        let ca_bytes = fs::read(&ca1).unwrap();
+        let cert_bytes = fs::read(&cert1).unwrap();
+        let key_bytes = Zeroizing::new(fs::read(&key1).unwrap());
+        let (_cfg, handles) =
+            build_mtls_server_config_reloadable(&ca_bytes, &cert_bytes, &key_bytes, true).unwrap();
+
+        let (loaded1, reloaded1) =
+            reload_tls_from_paths_if_changed(&ca1, &cert1, &key1, None, &handles)
+                .await
+                .unwrap();
+        assert!(reloaded1);
+
+        let (loaded_same, reloaded_same) =
+            reload_tls_from_paths_if_changed(&ca1, &cert1, &key1, Some(&loaded1.hashes), &handles)
+                .await
+                .unwrap();
+        assert!(!reloaded_same);
+        assert_eq!(loaded_same.hashes, loaded1.hashes);
+
+        let (loaded2, reloaded2) =
+            reload_tls_from_paths_if_changed(&ca2, &cert2, &key2, Some(&loaded1.hashes), &handles)
+                .await
+                .unwrap();
+        assert!(reloaded2);
+        assert_ne!(loaded2.hashes, loaded1.hashes);
+    }
+
+    #[tokio::test]
     async fn loads_separate_break_glass_trust_anchors_and_preserves_revision_floor_on_startup() {
         let dir = tempdir().unwrap();
         let (ca, cert, key, _) = write_test_pki(dir.path(), "bgcli");
@@ -972,7 +1088,7 @@ mod tests {
 
         // Remove corrupt bundle and verify startup succeeds while preserving revision floor 7.
         fs::remove_file(state_dir.join("oquenad/policy-bundle.json")).unwrap();
-        let (handles, _tls) = start_listeners(&args).await.unwrap();
+        let (handles, _tls, _) = start_listeners(&args).await.unwrap();
         for handle in handles {
             handle.shutdown().await.unwrap();
         }

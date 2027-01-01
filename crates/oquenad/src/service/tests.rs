@@ -744,3 +744,23 @@ fn probe_system_cotes_reads_ocad_from_workloads_leaf_fallback() {
     assert_eq!(ocad.pid, 4242);
     assert_eq!(ocad.memory_current_bytes, 123_456);
 }
+
+#[test]
+fn write_power_request_atomic_creates_0600_file_and_refuses_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let req_path = dir.path().join("power/power.request");
+    write_power_request_atomic(&req_path, "reboot").unwrap();
+    assert_eq!(fs::read_to_string(&req_path).unwrap(), "reboot\n");
+    assert_eq!(
+        fs::metadata(&req_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let sym_path = dir.path().join("power/sym.request");
+    let victim = dir.path().join("victim");
+    fs::write(&victim, "keep").unwrap();
+    symlink(&victim, &sym_path).unwrap();
+    assert!(write_power_request_atomic(&sym_path, "poweroff").is_err());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+}

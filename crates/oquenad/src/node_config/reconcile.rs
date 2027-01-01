@@ -313,6 +313,14 @@ pub(super) fn compute_sysctl_drifts(
     Ok((drifts, to_apply))
 }
 
+pub(super) fn live_interface_lookup_name(name: &str, vlan_id: u32) -> String {
+    if vlan_id != 0 {
+        format!("{name}.{vlan_id}")
+    } else {
+        name.to_owned()
+    }
+}
+
 pub(super) fn compute_interface_drifts(
     desired: &[NodeConfigInterface],
     live: &[NetworkInterface],
@@ -321,12 +329,18 @@ pub(super) fn compute_interface_drifts(
 ) {
     let live_map: HashMap<&str, &NetworkInterface> =
         live.iter().map(|i| (i.name.as_str(), i)).collect();
-    let prev_map: HashMap<&str, &PersistedInterface> = previous
-        .map(|p| p.interfaces.iter().map(|i| (i.name.as_str(), i)).collect())
+    let prev_map: HashMap<(&str, u32), &PersistedInterface> = previous
+        .map(|p| {
+            p.interfaces
+                .iter()
+                .map(|i| ((i.name.as_str(), i.vlan_id), i))
+                .collect()
+        })
         .unwrap_or_default();
 
     for iface in desired {
-        let Some(cur) = live_map.get(iface.name.as_str()) else {
+        let lookup_name = live_interface_lookup_name(&iface.name, iface.vlan_id);
+        let Some(cur) = live_map.get(lookup_name.as_str()) else {
             drifts.push(ConfigDriftItem {
                 field_path: format!("interfaces.{}", iface.name),
                 current_value: "<missing>".to_owned(),
@@ -337,7 +351,7 @@ pub(super) fn compute_interface_drifts(
         };
         if iface.mtu != 0 && cur.mtu != iface.mtu {
             drifts.push(ConfigDriftItem {
-                field_path: format!("interfaces.{}.mtu", iface.name),
+                field_path: format!("interfaces.{lookup_name}.mtu"),
                 current_value: cur.mtu.to_string(),
                 desired_value: iface.mtu.to_string(),
                 action: "update".to_owned(),
@@ -348,26 +362,28 @@ pub(super) fn compute_interface_drifts(
             let des_set: BTreeSet<&str> = iface.cidr_addrs.iter().map(String::as_str).collect();
             if cur_set != des_set {
                 drifts.push(ConfigDriftItem {
-                    field_path: format!("interfaces.{}.cidr_addrs", iface.name),
+                    field_path: format!("interfaces.{lookup_name}.cidr_addrs"),
                     current_value: cur.cidr_addrs.join(","),
                     desired_value: iface.cidr_addrs.join(","),
                     action: "update".to_owned(),
                 });
             }
         }
-        let prev = prev_map.get(iface.name.as_str());
+        let prev = prev_map.get(&(iface.name.as_str(), iface.vlan_id));
         let prev_dhcp = prev.is_some_and(|p| p.dhcp_v4);
         let prev_slaac = prev.is_some_and(|p| p.slaac_v6);
         let prev_dns: Vec<&str> = prev
             .map(|p| p.dns_servers.iter().map(String::as_str).collect())
             .unwrap_or_default();
         let des_dns: Vec<&str> = iface.dns_servers.iter().map(String::as_str).collect();
-        if (iface.dhcp_v4 && !prev_dhcp)
-            || (iface.slaac_v6 && !prev_slaac)
-            || (!des_dns.is_empty() && prev_dns != des_dns)
-        {
+        let dynamic_changed = if prev.is_some() {
+            prev_dhcp != iface.dhcp_v4 || prev_slaac != iface.slaac_v6 || prev_dns != des_dns
+        } else {
+            iface.dhcp_v4 || iface.slaac_v6 || !des_dns.is_empty()
+        };
+        if dynamic_changed {
             drifts.push(ConfigDriftItem {
-                field_path: format!("interfaces.{}.dynamic", iface.name),
+                field_path: format!("interfaces.{lookup_name}.dynamic"),
                 current_value: format!(
                     "dhcp_v4={prev_dhcp},slaac_v6={prev_slaac},dns={}",
                     prev_dns.join(",")
@@ -500,7 +516,7 @@ pub(super) struct BackendBridge {
 }
 
 impl BackendBridge {
-    fn spawn(endpoints: BackendEndpoints, pool: Arc<BackendPool>) -> Self {
+    pub(super) fn spawn(endpoints: BackendEndpoints, pool: Arc<BackendPool>) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(
             BackendRpcOp,
             tokio::sync::oneshot::Sender<Result<(), String>>,
@@ -683,10 +699,16 @@ pub(crate) async fn apply_node_config(
         .into_iter()
         .map(|i| (i.name.clone(), i))
         .collect();
+    let prev_ifaces = snapshot
+        .previous_persisted
+        .as_ref()
+        .map(|p| p.interfaces.clone())
+        .unwrap_or_default();
     let iface_step = ReconcileInterfacesStep {
         bridge: Arc::clone(&bridge),
         desired: desired.interfaces.clone(),
         live_map: live_iface_map,
+        prev_persisted: prev_ifaces,
     };
 
     let prev_wg = snapshot
