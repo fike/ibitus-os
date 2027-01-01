@@ -4706,7 +4706,9 @@ mod tests {
             pcrs: pcrs.clone(),
             next_handle: 0x8000_0000,
         };
-        let nonce = [0x33u8; 32];
+        let nonce: [u8; 32] = aws_lc_rs::rand::generate(&SystemRandom::new())
+            .unwrap()
+            .expose();
         assert!(matches!(
             dev.generate_quote_with_transport(&mut drifter, &nonce, DEFAULT_ATTESTATION_PCR_MASK),
             Err(TpmError::MalformedResponse(_))
