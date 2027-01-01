@@ -815,6 +815,7 @@ mod tests {
         assert!(resolve_contexts_path_from_env(None, None).is_err());
 
         assert!(validate_context_name("prod-eu-01.edge_1").is_ok());
+        assert!(validate_context_name(&"x".repeat(64)).is_ok());
         assert!(validate_context_name("").is_err());
         assert!(validate_context_name(".").is_err());
         assert!(validate_context_name("..").is_err());
@@ -1054,6 +1055,53 @@ mod tests {
         fs::write(&huge, vec![b'#'; MAX_CONTEXTS_FILE_BYTES + 1]).unwrap();
         fs::set_permissions(&huge, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_contexts_file(&huge).is_err());
+
+        // Invalid endpoint, trust_domain, and blank server_name fail validate_node_context on read.
+        let bad_ctx_file = dir.path().join("bad-ctx.toml");
+        for bad_toml in [
+            "[contexts.a]\nendpoint = \"http://bad\"\n",
+            "[contexts.a]\nendpoint = \"https://127.0.0.1:7443\"\ntrust_domain = \"bad domain\"\n",
+            "[contexts.a]\nendpoint = \"https://127.0.0.1:7443\"\nserver_name = \"   \"\n",
+        ] {
+            fs::write(&bad_ctx_file, bad_toml).unwrap();
+            fs::set_permissions(&bad_ctx_file, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                read_contexts_file(&bad_ctx_file).is_err(),
+                "toml={bad_toml}"
+            );
+        }
+
+        // Serialized TOML > MAX_CONTEXTS_FILE_BYTES rejected; exact MAX_CONTEXTS_FILE_BYTES accepted.
+        let mut oversized = ContextsFile::default();
+        for idx in 0..800 {
+            oversized.contexts.insert(
+                format!("node-{idx:04}"),
+                NodeContext {
+                    endpoint: format!("https://node-{idx:04}.example.internal:7443"),
+                    server_name: Some(format!("sni-{idx:04}.example.internal")),
+                    ..NodeContext::default()
+                },
+            );
+        }
+        assert!(write_contexts_file_atomic(&dir.path().join("over.toml"), &oversized).is_err());
+        let mut exact_cfg = ContextsFile::default();
+        exact_cfg.contexts.insert(
+            "n".to_owned(),
+            NodeContext {
+                endpoint: "unix:///run/ibitus/o.sock".to_owned(),
+                server_name: Some(String::new()),
+                ..NodeContext::default()
+            },
+        );
+        let base_len = toml::to_string_pretty(&exact_cfg).unwrap().len();
+        if let Some(n) = exact_cfg.contexts.get_mut("n") {
+            n.server_name = Some("a".repeat(MAX_CONTEXTS_FILE_BYTES - base_len));
+        }
+        assert_eq!(
+            toml::to_string_pretty(&exact_cfg).unwrap().len(),
+            MAX_CONTEXTS_FILE_BYTES
+        );
+        assert!(write_contexts_file_atomic(&dir.path().join("exact.toml"), &exact_cfg).is_ok());
     }
 
     #[test]
@@ -1071,6 +1119,17 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         assert!(parse_nodes_list(&too_many).is_err());
+
+        // Exact raw entry limit (MAX_FANOUT_NODES * 4) passes; +1 fails closed.
+        let exact_raw = vec!["n1"; MAX_FANOUT_NODES * 4].join(",");
+        assert_eq!(parse_nodes_list(&exact_raw).unwrap(), vec!["n1".to_owned()]);
+        let over_raw = vec!["n1"; MAX_FANOUT_NODES * 4 + 1].join(",");
+        assert!(
+            parse_nodes_list(&over_raw)
+                .unwrap_err()
+                .to_string()
+                .contains("raw entry limit")
+        );
 
         let pinned = NodeContext {
             endpoint: "https://pinned.internal:7443".to_owned(),

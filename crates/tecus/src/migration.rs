@@ -645,9 +645,12 @@ mod tests {
     fn validates_completeness_and_rejects_gaps_duplicates_and_bad_bounds() {
         let valid = MigrationRegistry::new("sample", 2).register(Box::new(V1ToV2Sample));
         assert!(valid.validate_completeness().is_ok());
+        assert_eq!(valid.store_name(), "sample");
+        assert_eq!(valid.current_version(), 2);
 
         let wal = wal_metadata_registry();
         assert!(wal.validate_completeness().is_ok());
+        assert_eq!(wal.store_name(), "tecus_wal");
         assert_eq!(wal.current_version(), SCHEMA_VERSION);
 
         let zero_ver = MigrationRegistry::new("bad", 0);
@@ -666,13 +669,70 @@ mod tests {
             .try_register(Box::new(V1ToV2Sample));
         assert!(dup.is_err());
 
+        let mut doc_zero = json!({ "schema_version": 0, "name": "x" });
+        assert!(
+            valid
+                .migrate_to(&mut doc_zero, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("outside supported range")
+        );
         let mut doc = json!({ "schema_version": 9, "name": "x" });
-        assert!(valid.migrate_to(&mut doc, 2).is_err());
+        assert!(
+            valid
+                .migrate_to(&mut doc, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("outside supported range")
+        );
         let mut doc_v1 = json!({ "schema_version": 1, "name": "x" });
-        assert!(valid.migrate_to(&mut doc_v1, 0).is_err());
-        assert!(valid.migrate_to(&mut doc_v1, 3).is_err());
+        assert!(
+            valid
+                .migrate_to(&mut doc_v1, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("outside supported range")
+        );
+        assert!(
+            valid
+                .migrate_to(&mut doc_v1, 3)
+                .unwrap_err()
+                .to_string()
+                .contains("outside supported range")
+        );
+        let mut doc_no_ver_noop = json!({ "name": "x" });
+        let noop = valid.migrate_to(&mut doc_no_ver_noop, 1).unwrap();
+        assert_eq!(noop.steps_applied.len(), 0);
+        assert_eq!(doc_no_ver_noop["schema_version"], 1);
         let mut bad_root = json!(["not", "an", "object"]);
         assert!(valid.migrate_to(&mut bad_root, 1).is_err());
+    }
+
+    struct LossyV1ToV2;
+
+    impl SchemaMigrationStep for LossyV1ToV2 {
+        fn source_version(&self) -> u32 {
+            1
+        }
+        fn target_version(&self) -> u32 {
+            2
+        }
+        fn description(&self) -> &'static str {
+            "drops tag on downgrade without stashing"
+        }
+        fn upgrade(&self, doc: &mut Value) -> Result<(), String> {
+            doc.as_object_mut()
+                .ok_or_else(|| "expected object".to_owned())?
+                .entry("tag".to_owned())
+                .or_insert_with(|| Value::String("default".to_owned()));
+            Ok(())
+        }
+        fn downgrade(&self, doc: &mut Value) -> Result<(), String> {
+            doc.as_object_mut()
+                .ok_or_else(|| "expected object".to_owned())?
+                .remove("tag");
+            Ok(())
+        }
     }
 
     #[test]
@@ -684,6 +744,13 @@ mod tests {
         // Roundtrip helper checks both v1->v2->v1 and v2->v1->v2.
         reg.verify_bidirectional_roundtrip(&json!({ "name": "node-a" }), &v2_full)
             .unwrap();
+        // Lossy step that drops a field without stashing must fail verify_bidirectional_roundtrip.
+        let lossy = MigrationRegistry::new("lossy", 2).register(Box::new(LossyV1ToV2));
+        assert!(
+            lossy
+                .verify_bidirectional_roundtrip(&json!({ "name": "node-a" }), &v2_full)
+                .is_err()
+        );
 
         let mut doc = v1_no_ver;
         let up = reg.migrate_to(&mut doc, 2).unwrap();
@@ -719,6 +786,14 @@ mod tests {
         let manifest =
             StateSnapshotManifest::new_sealed("snap-01", 1, 2, 1_700_000_000_000, vec![entry])
                 .unwrap();
+        assert_ne!(manifest.manifest_crc32c, 0);
+        assert_ne!(manifest.manifest_crc32c, 1);
+        let mut zeroed = manifest.clone();
+        zeroed.manifest_crc32c = 0;
+        assert_eq!(
+            manifest.manifest_crc32c,
+            crc32c(&serde_json::to_vec(&zeroed).unwrap())
+        );
 
         save_snapshot_atomic(&snap_path, &manifest).unwrap();
         let mode = fs::metadata(&snap_path).unwrap().permissions().mode() & 0o777;

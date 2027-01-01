@@ -570,10 +570,48 @@ mod tests {
         let opened = unwrap_recovery_key_from_escrow(&wrapped.wrapped_bytes, &priv_pem).unwrap();
         assert_eq!(opened.as_slice(), material.as_slice());
 
-        // Oversized envelope rejected fail-closed.
-        assert!(
+        // Oversized and boundary envelopes/materials fail closed appropriately.
+        let over_err =
             unwrap_recovery_key_from_escrow(&vec![0u8; MAX_ESCROW_ENVELOPE_BYTES + 1], &priv_pem)
+                .unwrap_err()
+                .to_string();
+        assert!(over_err.contains("byte limit"), "err={over_err}");
+        let exact_len_err =
+            unwrap_recovery_key_from_escrow(&vec![0u8; MAX_ESCROW_ENVELOPE_BYTES], &priv_pem)
+                .unwrap_err()
+                .to_string();
+        assert!(exact_len_err.contains("magic"), "err={exact_len_err}");
+
+        let trunc_err =
+            unwrap_recovery_key_from_escrow(&[0u8; ESCROW_HEADER_LEN + AES_GCM_TAG_LEN], &priv_pem)
+                .unwrap_err()
+                .to_string();
+        assert!(trunc_err.contains("truncated"), "err={trunc_err}");
+        let min_non_trunc_err = unwrap_recovery_key_from_escrow(
+            &[0u8; ESCROW_HEADER_LEN + AES_GCM_TAG_LEN + 1],
+            &priv_pem,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            min_non_trunc_err.contains("magic"),
+            "err={min_non_trunc_err}"
+        );
+        let one_byte = wrap_recovery_key_for_escrow(&[0x5Au8], &pub_pem).unwrap();
+        assert_eq!(
+            unwrap_recovery_key_from_escrow(&one_byte.wrapped_bytes, &priv_pem)
+                .unwrap()
+                .as_slice(),
+            &[0x5Au8]
+        );
+        assert!(wrap_recovery_key_for_escrow(&[], &pub_pem).is_err());
+        assert!(
+            wrap_recovery_key_for_escrow(&vec![0x11u8; MAX_ESCROW_ENVELOPE_BYTES + 1], &pub_pem)
                 .is_err()
+        );
+        assert!(
+            wrap_recovery_key_for_escrow(&vec![0x11u8; MAX_ESCROW_ENVELOPE_BYTES], &pub_pem)
+                .is_ok()
         );
         assert!(unwrap_recovery_key_from_escrow(&wrapped.wrapped_bytes, &other_priv_pem).is_err());
 
@@ -585,9 +623,27 @@ mod tests {
 
         assert!(parse_p256_spki_pem(b"").is_err());
         assert!(parse_p256_spki_pem(&vec![b'a'; MAX_WRAPPING_PEM_BYTES + 1]).is_err());
+        let mut padded_pub_pem = pub_pem.clone();
+        padded_pub_pem.resize(MAX_WRAPPING_PEM_BYTES, b'\n');
+        assert!(parse_p256_spki_pem(&padded_pub_pem).is_ok());
         assert!(parse_p256_spki_pem(&priv_pem).is_err());
+        let begin_pub = concat!("-----BEGIN ", "PUBLIC KEY-----");
+        let end_pub = concat!("-----END ", "PUBLIC KEY-----");
+        assert!(parse_p256_spki_pem(format!("{begin_pub}\nAAAA\n").as_bytes()).is_err());
+        assert!(parse_p256_spki_pem(format!("{begin_pub}\n{end_pub}\n").as_bytes()).is_err());
+        assert!(parse_p256_spki_pem(b"not a pem").is_err());
+        assert!(
+            parse_p256_spki_pem(
+                format!(
+                    "{}{begin_pub}\nAAAA\n{end_pub}\n",
+                    String::from_utf8_lossy(&pub_pem)
+                )
+                .as_bytes()
+            )
+            .is_err()
+        );
         let bad_spki = format!(
-            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            "{begin_pub}\n{}\n{end_pub}\n",
             STANDARD.encode([0x30u8; 91])
         );
         assert!(parse_p256_spki_pem(bad_spki.as_bytes()).is_err());
@@ -682,6 +738,50 @@ exit 0\n",
                 .enroll_recovery_key(&recovery_key, 1)
                 .is_err()
         );
+
+        // Directory target, truncated target, and non-LUKS magic fail closed.
+        let non_file_dir = dir.path().join("not-luks-dir");
+        std::fs::create_dir(&non_file_dir).unwrap();
+        assert!(
+            LinuxLuksKeyslotEnroller::new(non_file_dir, keyfile.clone())
+                .enroll_recovery_key(&recovery_key, 1)
+                .is_err()
+        );
+        let short_luks = dir.path().join("short.luks");
+        std::fs::write(&short_luks, b"LU").unwrap();
+        assert!(
+            LinuxLuksKeyslotEnroller::new(short_luks, keyfile.clone())
+                .enroll_recovery_key(&recovery_key, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("too small")
+        );
+        let bad_magic_luks = dir.path().join("badmagic.luks");
+        std::fs::write(&bad_magic_luks, b"NOTLUK0000").unwrap();
+        assert!(
+            LinuxLuksKeyslotEnroller::new(bad_magic_luks, keyfile.clone())
+                .enroll_recovery_key(&recovery_key, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("magic header")
+        );
+
+        // Non-zero exit captures bounded stderr (<= 16 KiB).
+        let loud_fail = dir.path().join("loud-cryptsetup.sh");
+        std::fs::write(
+            &loud_fail,
+            "#!/bin/sh\nhead -c 20000 /dev/zero | tr '\\0' 'E' >&2\nexit 7\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&loud_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let loud_err = LinuxLuksKeyslotEnroller::new(luks_img.clone(), keyfile.clone())
+            .with_cryptsetup_bin(loud_fail)
+            .enroll_recovery_key(&recovery_key, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(loud_err.contains("exited"), "err={loud_err}");
+        assert!(loud_err.len() > 8_000, "err_len={}", loud_err.len());
+        assert!(loud_err.len() <= 16 * 1024 + 128);
 
         // Timeout terminates hung child cleanly.
         let sleeper = dir.path().join("sleep-cryptsetup.sh");

@@ -1152,4 +1152,221 @@ mod tests {
         assert!(store.compact(1).unwrap() > 0);
         assert!(store.last_compaction_error().is_none());
     }
+
+    struct MinimalCompactStore;
+    impl SagaStore for MinimalCompactStore {
+        fn append(&self, _event: SagaEvent) -> Result<(), SagaError> {
+            Ok(())
+        }
+        fn load_events(&self) -> Result<Vec<SagaEvent>, SagaError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct FailingReader(ErrorKind);
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(self.0, "injected read error"))
+        }
+    }
+
+    #[test]
+    fn closes_wal_compaction_bounds_in_flight_comp_and_fs_guard_mutants() {
+        assert_eq!(MAX_WAL_FILE_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MAX_WAL_LINE_BYTES, 1024 * 1024);
+        assert_eq!(MAX_WAL_EVENTS, 200_000);
+        assert_eq!(MinimalCompactStore.compact(1).unwrap(), 0);
+
+        // In-flight compensations remove only the matching step name.
+        let id = SagaId::from_string("S-COMP");
+        let comp_events = vec![
+            SagaEvent::new(
+                id.clone(),
+                1,
+                SagaEventKind::CompensateStarted {
+                    step: "c1".to_owned(),
+                },
+            ),
+            SagaEvent::new(
+                id.clone(),
+                2,
+                SagaEventKind::CompensateStarted {
+                    step: "c2".to_owned(),
+                },
+            ),
+            SagaEvent::new(
+                id.clone(),
+                3,
+                SagaEventKind::CompensateSucceeded {
+                    step: "c2".to_owned(),
+                },
+            ),
+            SagaEvent::new(
+                id.clone(),
+                4,
+                SagaEventKind::CompensateStarted {
+                    step: "c3".to_owned(),
+                },
+            ),
+            SagaEvent::new(
+                id.clone(),
+                5,
+                SagaEventKind::CompensateFailed {
+                    step: "c3".to_owned(),
+                    error: "err".to_owned(),
+                },
+            ),
+        ];
+        let rec = reconstruct_records(&comp_events).remove(&id).unwrap();
+        assert_eq!(rec.in_flight_compensations, vec!["c1".to_owned()]);
+        assert_eq!(rec.compensated_steps, vec!["c2".to_owned()]);
+
+        // InMemorySagaStore::compact drops older terminal sagas and strips StepStarted/CompensateStarted.
+        let mem = InMemorySagaStore::new();
+        for n in 0..3u64 {
+            let sid = SagaId::from_string(format!("T-{n}"));
+            mem.append(SagaEvent::new(
+                sid.clone(),
+                1,
+                SagaEventKind::Started {
+                    saga_name: "j".to_owned(),
+                },
+            ))
+            .unwrap();
+            mem.append(SagaEvent::new(
+                sid.clone(),
+                2,
+                SagaEventKind::StepStarted {
+                    step: "s".to_owned(),
+                    context: None,
+                },
+            ))
+            .unwrap();
+            mem.append(SagaEvent::new(
+                sid,
+                3,
+                SagaEventKind::Finished {
+                    final_state: SagaState::Completed,
+                },
+            ))
+            .unwrap();
+        }
+        let dropped = mem.compact(1).unwrap();
+        assert_eq!(dropped, 7);
+        let kept = mem.load_events().unwrap();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|e| {
+            !matches!(
+                e.event,
+                SagaEventKind::StepStarted { .. } | SagaEventKind::CompensateStarted { .. }
+            )
+        }));
+
+        // create_missing_dirs_0700 & sync_parent_dir edge cases.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(create_missing_dirs_0700(Path::new("")).is_ok());
+        assert!(create_missing_dirs_0700(dir.path()).is_ok());
+        let reg_file = dir.path().join("not-a-dir");
+        std::fs::write(&reg_file, b"x").unwrap();
+        assert!(create_missing_dirs_0700(&reg_file.join("child")).is_err());
+        assert!(sync_parent_dir(&dir.path().join("missing-dir/wal.jsonl")).is_err());
+        assert!(sync_parent_dir(&reg_file.join("wal.jsonl")).is_err());
+        let sym_dir = dir.path().join("sym-dir");
+        std::os::unix::fs::symlink(dir.path(), &sym_dir).unwrap();
+        assert!(sync_parent_dir(&sym_dir.join("wal.jsonl")).is_err());
+        assert!(sync_parent_dir(Path::new("relative-in-cwd.jsonl")).is_ok());
+
+        // Exact auto-compact boundary (events == threshold) does NOT trigger compaction.
+        let bwal = dir.path().join("boundary.jsonl");
+        let bstore = JsonlSagaStore::open(&bwal)
+            .unwrap()
+            .with_compaction_policy(4, 1);
+        assert_eq!(bstore.compaction_failure_count(), 0);
+        bstore.set_fail_compaction(true);
+        for n in 0..2u64 {
+            let sid = SagaId::from_string(format!("B-{n}"));
+            bstore
+                .append(SagaEvent::new(
+                    sid.clone(),
+                    1,
+                    SagaEventKind::Started {
+                        saga_name: "b".to_owned(),
+                    },
+                ))
+                .unwrap();
+            bstore
+                .append(SagaEvent::new(
+                    sid,
+                    2,
+                    SagaEventKind::Finished {
+                        final_state: SagaState::Completed,
+                    },
+                ))
+                .unwrap();
+        }
+        assert_eq!(bstore.compaction_failure_count(), 0);
+
+        // Exact max_line_bytes and max_file_bytes boundaries succeed.
+        let ev = SagaEvent::new(
+            SagaId::from_string("S-EXACT"),
+            1,
+            SagaEventKind::Started {
+                saga_name: "e".to_owned(),
+            },
+        );
+        let line = encode_frame(&ev).unwrap();
+        let (parsed, torn) = scan_wal_reader(
+            BufReader::new(line.as_bytes()),
+            line.len() as u64,
+            line.len(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(torn.is_none());
+
+        // Non-InvalidData IO errors propagate as SagaError::Io.
+        assert!(matches!(
+            scan_wal_reader(
+                BufReader::new(FailingReader(ErrorKind::BrokenPipe)),
+                1024,
+                512,
+                10
+            ),
+            Err(SagaError::Io(_))
+        ));
+
+        // Oversized WAL file (> MAX_WAL_FILE_BYTES) is rejected by scan_wal_file before reading.
+        let huge_wal = dir.path().join("huge.jsonl");
+        let huge_f = fs::File::create(&huge_wal).unwrap();
+        huge_f.set_len(MAX_WAL_FILE_BYTES + 1).unwrap();
+        drop(huge_f);
+        assert!(matches!(
+            scan_wal_file(&huge_wal),
+            Err(SagaError::WalCorruption { line: 0, .. })
+        ));
+        let exact_f = fs::File::create(&huge_wal).unwrap();
+        exact_f.set_len(MAX_WAL_FILE_BYTES).unwrap();
+        drop(exact_f);
+        assert!(matches!(
+            scan_wal_file(&huge_wal),
+            Err(SagaError::WalCorruption { line: 1, .. })
+        ));
+        let _ = fs::remove_file(&huge_wal);
+
+        // Corrupt frame payload WITH newline returns WalCorruption; WITHOUT newline heals torn tail.
+        let bad_payload_frame = format!(
+            "{{\"schema_version\":1,\"crc32c\":{},\"payload\":\"not-json\"}}\n",
+            crc32c(b"not-json")
+        );
+        assert!(matches!(
+            scan_wal_reader(BufReader::new(bad_payload_frame.as_bytes()), 1024, 512, 10),
+            Err(SagaError::WalCorruption { line: 1, .. })
+        ));
+        let bad_payload_torn = bad_payload_frame.trim_end_matches('\n');
+        let (p2, t2) =
+            scan_wal_reader(BufReader::new(bad_payload_torn.as_bytes()), 1024, 512, 10).unwrap();
+        assert!(p2.is_empty());
+        assert_eq!(t2, Some(0));
+    }
 }

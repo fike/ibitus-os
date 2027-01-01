@@ -92,6 +92,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "arond"
+version = "0.2.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "clap",
+ "ibitus-cotis-rt",
+ "ibitus-tpm2-wire",
+ "libc",
+ "quatiara",
+ "rcgen",
+ "rtime-clock",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -671,7 +699,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -977,9 +1005,16 @@ dependencies = [
 name = "ibitus-os-fuzz"
 version = "0.0.0"
 dependencies = [
+ "arond",
+ "ibitus-cotis-rt",
  "ipisd",
  "libfuzzer-sys",
+ "maiand",
+ "ocad",
  "oquenad",
+ "pisand",
+ "pisasud",
+ "quatiara",
  "serde_json",
  "tecus",
 ]
@@ -1336,6 +1371,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "maiand"
+version = "0.2.0"
+dependencies = [
+ "aws-lc-rs",
+ "clap",
+ "ibitus-cotis-rt",
+ "prost",
+ "quatiara",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1508,6 +1567,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocad"
+version = "0.2.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "clap",
+ "ibitus-cotis-rt",
+ "landlock",
+ "libc",
+ "quatiara",
+ "rustix",
+ "seccompiler",
+ "serde",
+ "serde_json",
+ "tecus",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "ulid",
+]
+
+[[package]]
 name = "oid-registry"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1647,6 +1731,55 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "pisand"
+version = "0.2.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "clap",
+ "ibitus-cotis-rt",
+ "nix",
+ "quatiara",
+ "rustix",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "ulid",
+ "zeroize",
+]
+
+[[package]]
+name = "pisasud"
+version = "0.2.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "clap",
+ "ibitus-cotis-rt",
+ "ibitus-tpm2-wire",
+ "quatiara",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tecus",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "ulid",
+ "x509-parser",
+ "zeroize",
+]
 
 [[package]]
 name = "pkg-config"
@@ -1810,12 +1943,21 @@ version = "0.2.0"
 source = "git+https://github.com/fike/quatiara?rev=5e08fd65821efe349d8498174789d756a7ee9314#5e08fd65821efe349d8498174789d756a7ee9314"
 dependencies = [
  "cedar-policy",
+ "hyper-util",
+ "libc",
  "prost",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tower",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -1937,6 +2079,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtime-clock"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccf89a7916db307f1d381e464015d130854f58f55e64db7fb5aacc05653492b0"
+dependencies = [
+ "libc",
+ "nix",
+ "rtime-core",
+ "thiserror",
+]
+
+[[package]]
+name = "rtime-core"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735b5e4573e681bf76c032b9cddc158ee530f77166ef45b74250e1176bcbcff0"
+dependencies = [
+ "serde",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "rustc-literal-escaper"
 version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1961,7 +2126,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2326,7 +2491,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2871,7 +3036,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

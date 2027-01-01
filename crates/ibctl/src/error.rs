@@ -257,8 +257,8 @@ where
 mod tests {
     use super::*;
 
-    #[test]
-    fn maps_exit_codes_hints_and_json_errors() {
+    #[tokio::test]
+    async fn maps_exit_codes_hints_and_json_errors() {
         assert_eq!(IbctlError::InvalidArgument("bad".to_owned()).exit_code(), 2);
         assert_eq!(
             IbctlError::Client(ClientError::Transport(TransportError::InvalidEndpoint(
@@ -319,5 +319,126 @@ mod tests {
         assert!(args_request_json_output(["ibctl", "--output", "json"]));
         assert!(!args_request_json_output(["ibctl", "--output", "table"]));
         assert!(!args_request_json_output(["ibctl", "--", "-o", "json"]));
+
+        // Exhaustive error_code_str and remediation_hint coverage across RPC & transport variants.
+        for (code, expected_str, has_hint) in [
+            (tonic::Code::Unauthenticated, "unauthenticated", true),
+            (tonic::Code::PermissionDenied, "permission_denied", true),
+            (tonic::Code::Unavailable, "unavailable", true),
+            (tonic::Code::DeadlineExceeded, "deadline_exceeded", true),
+            (tonic::Code::InvalidArgument, "invalid_argument", true),
+            (tonic::Code::NotFound, "not_found", true),
+            (tonic::Code::AlreadyExists, "already_exists", true),
+            (tonic::Code::FailedPrecondition, "failed_precondition", true),
+            (tonic::Code::ResourceExhausted, "resource_exhausted", true),
+            (tonic::Code::Unimplemented, "unimplemented", true),
+            (tonic::Code::Internal, "rpc_error", false),
+        ] {
+            let err = IbctlError::Client(ClientError::Rpc(tonic::Status::new(code, "m")));
+            assert_eq!(err.error_code_str(), expected_str);
+            assert_eq!(err.remediation_hint().is_some(), has_hint);
+        }
+        assert_eq!(
+            IbctlError::Clap(clap::Error::new(clap::error::ErrorKind::InvalidValue))
+                .error_code_str(),
+            "usage_error"
+        );
+        assert_eq!(
+            IbctlError::InvalidArgument("x".to_owned()).error_code_str(),
+            "invalid_argument"
+        );
+        let transport_err = tonic::transport::Endpoint::from_static("http://127.0.0.1:1")
+            .connect_timeout(std::time::Duration::from_millis(200))
+            .connect()
+            .await
+            .unwrap_err();
+        for (te, expected_str, expected_exit) in [
+            (
+                TransportError::InvalidEndpoint("e".to_owned()),
+                "invalid_argument",
+                2,
+            ),
+            (TransportError::Tls("t".to_owned()), "tls_error", 3),
+            (
+                TransportError::Spiffe(quatiara::spiffe::SpiffeError::InvalidTrustDomain(
+                    "s".to_owned(),
+                )),
+                "tls_error",
+                3,
+            ),
+            (TransportError::Pem("p".to_owned()), "pem_error", 1),
+            (
+                TransportError::Transport(transport_err),
+                "transport_error",
+                4,
+            ),
+        ] {
+            let err = IbctlError::Client(ClientError::Transport(te));
+            assert_eq!(err.error_code_str(), expected_str);
+            assert_eq!(err.exit_code(), expected_exit);
+            assert!(err.remediation_hint().is_some());
+        }
+        assert_eq!(
+            IbctlError::Client(ClientError::BundleIntegrity("b".to_owned())).error_code_str(),
+            "bundle_integrity"
+        );
+        assert_eq!(
+            IbctlError::Client(ClientError::StreamLimitExceeded("l".to_owned())).error_code_str(),
+            "stream_limit_exceeded"
+        );
+        assert_eq!(
+            IbctlError::DoctorUnhealthy {
+                passed: 1,
+                total: 7
+            }
+            .error_code_str(),
+            "doctor_unhealthy"
+        );
+        assert!(
+            IbctlError::DoctorUnhealthy {
+                passed: 1,
+                total: 7
+            }
+            .remediation_hint()
+            .is_some()
+        );
+        assert_eq!(
+            IbctlError::FanoutFailed {
+                failed: 1,
+                total: 2
+            }
+            .error_code_str(),
+            "fanout_failed"
+        );
+        assert!(
+            IbctlError::FanoutFailed {
+                failed: 1,
+                total: 2
+            }
+            .remediation_hint()
+            .is_some()
+        );
+        assert_eq!(
+            IbctlError::DebugSessionExited(7).error_code_str(),
+            "debug_session_exited"
+        );
+        assert_eq!(
+            IbctlError::DebugSessionTimedOut(5).error_code_str(),
+            "debug_session_timed_out"
+        );
+        assert_eq!(
+            IbctlError::Aborted("a".to_owned()).error_code_str(),
+            "aborted"
+        );
+        assert_eq!(
+            IbctlError::Io(std::io::Error::other("io")).error_code_str(),
+            "io_error"
+        );
+        assert_eq!(
+            IbctlError::TaskJoin("j".to_owned()).error_code_str(),
+            "runtime_error"
+        );
+        let no_hint = IbctlError::Aborted("cancelled".to_owned()).format_error_output(false);
+        assert_eq!(no_hint, "ibctl error: cancelled");
     }
 }

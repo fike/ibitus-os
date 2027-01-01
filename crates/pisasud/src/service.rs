@@ -1413,3 +1413,7 @@ fn map_state_err(err: StateError) -> Status {
         StateError::Io(_) => Status::internal(err.to_string()),
     }
 }
+
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod service_extra_tests;

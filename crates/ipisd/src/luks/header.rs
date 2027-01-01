@@ -277,3 +277,111 @@ pub(super) fn read_nul_ascii(bytes: &[u8], start: usize, end: usize) -> Result<S
         .map(str::to_owned)
         .map_err(|_| LuksError::InvalidHeader("non-UTF8 LUKS2 header field".to_owned()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::tempdir;
+
+    fn seal_luks2_checksum(buf: &mut [u8]) {
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        ctx.update(&buf[..448]);
+        ctx.update(&[0u8; 64]);
+        ctx.update(&buf[512..]);
+        buf[448..480].copy_from_slice(ctx.finish().as_ref());
+    }
+
+    fn build_valid_header(json: &str) -> Vec<u8> {
+        let hdr_size = MIN_LUKS2_HEADER_BYTES;
+        let mut buf = vec![0u8; hdr_size];
+        buf[0..6].copy_from_slice(LUKS2_MAGIC);
+        buf[6..8].copy_from_slice(&2u16.to_be_bytes());
+        buf[8..16].copy_from_slice(&(hdr_size as u64).to_be_bytes());
+        buf[24..34].copy_from_slice(b"ibitus-vol");
+        buf[72..78].copy_from_slice(b"sha256");
+        buf[168..204].copy_from_slice(b"11111111-2222-3333-4444-555555555555");
+        buf[LUKS2_BINARY_HEADER_LEN..LUKS2_BINARY_HEADER_LEN + json.len()]
+            .copy_from_slice(json.as_bytes());
+        seal_luks2_checksum(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn parses_valid_header_and_rejects_every_corruption_mode() {
+        let json = format!(
+            r#"{{"segments":{{"0":{{"encryption":"{EXPECTED_LUKS2_CIPHER}"}}}},"keyslots":{{"2":{{}},"0":{{}}}},"tokens":{{"0":{{"type":"ibitus-tpm2","pcr_indices":[11,7,7,99]}}}}}}"#
+        );
+        let valid = build_valid_header(&json);
+        let info = parse_luks2_header(&valid).unwrap();
+        assert_eq!(info.label, "ibitus-vol");
+        assert_eq!(info.uuid, "11111111-2222-3333-4444-555555555555");
+        assert_eq!(info.active_keyslots, vec![0, 2]);
+        assert_eq!(info.tpm2_pcrs, vec![7, 11]);
+
+        assert!(parse_luks2_header(&[0u8; 100]).is_err());
+        let mut bad = valid.clone();
+        bad[0] = b'X';
+        assert!(parse_luks2_header(&bad).is_err());
+        let mut bad = valid.clone();
+        bad[7] = 1; // version != 2
+        assert!(parse_luks2_header(&bad).is_err());
+        let mut bad = valid.clone();
+        bad[8..16].copy_from_slice(&12_000u64.to_be_bytes()); // invalid hdr_size
+        assert!(parse_luks2_header(&bad).is_err());
+        let mut bad = valid.clone();
+        bad[8..16].copy_from_slice(&32_768u64.to_be_bytes()); // buffer shorter than hdr_size
+        assert!(parse_luks2_header(&bad).is_err());
+        let mut bad = valid.clone();
+        bad[72..78].copy_from_slice(b"sha512");
+        assert!(parse_luks2_header(&bad).is_err());
+        let mut bad = valid.clone();
+        bad[448] ^= 0xFF; // checksum mismatch
+        assert!(parse_luks2_header(&bad).is_err());
+        let mut bad = valid.clone();
+        bad[168..204].fill(0);
+        seal_luks2_checksum(&mut bad);
+        assert!(parse_luks2_header(&bad).is_err());
+
+        assert!(parse_luks2_header(&build_valid_header("{not-json")).is_err());
+        assert!(
+            parse_luks2_header(&build_valid_header(
+                r#"{"segments":{"0":{"encryption":"aes-cbc-essiv"}}}"#
+            ))
+            .is_err()
+        );
+        assert!(read_nul_ascii(&[0xFF, 0xFE], 0, 2).is_err());
+        assert!(read_nul_ascii(&[0x41], 0, 4).is_err());
+        assert_eq!(read_u32_be(&[1, 2, 3, 4], 0), Some(0x0102_0304));
+        assert_eq!(read_u32_be(&[1, 2], 0), None);
+
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("state.luks");
+        fs::write(&img, &valid).unwrap();
+        assert!(is_luks2_device(&img).unwrap());
+        assert_eq!(
+            read_luks2_header_from_path(&img).unwrap().label,
+            "ibitus-vol"
+        );
+
+        let short = dir.path().join("short.img");
+        fs::write(&short, b"LUKS").unwrap();
+        assert!(!is_luks2_device(&short).unwrap());
+        assert!(read_luks2_header_from_path(&short).is_err());
+
+        let mut bad_sz = vec![0u8; LUKS2_BINARY_HEADER_LEN];
+        bad_sz[0..6].copy_from_slice(LUKS2_MAGIC);
+        bad_sz[6..8].copy_from_slice(&2u16.to_be_bytes());
+        bad_sz[8..16].copy_from_slice(&3000u64.to_be_bytes());
+        let bad_sz_path = dir.path().join("bad-sz.img");
+        fs::write(&bad_sz_path, &bad_sz).unwrap();
+        assert!(read_luks2_header_from_path(&bad_sz_path).is_err());
+
+        assert!(is_luks2_device(dir.path()).is_err());
+        assert!(read_luks2_header_from_path(dir.path()).is_err());
+        let sym = dir.path().join("sym.luks");
+        symlink(&img, &sym).unwrap();
+        assert!(is_luks2_device(&sym).is_err());
+        assert!(read_luks2_header_from_path(&sym).is_err());
+    }
+}

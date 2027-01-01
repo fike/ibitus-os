@@ -225,6 +225,55 @@ mod tests {
         let scoped_args =
             OcadArgs::try_parse_from(["ocad", "--trust-attestation-scope", "node-1"]).unwrap();
         assert!(build_trust_attestation_policy(&scoped_args).is_err());
+        let default_args = OcadArgs::try_parse_from(["ocad"]).unwrap();
+        assert!(matches!(
+            build_trust_attestation_policy(&default_args).unwrap(),
+            TrustAttestationPolicy::AllowUnattestedLocal
+        ));
+
+        // Valid anchors file + scope builds RequireVerified policy cleanly.
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+        use base64::Engine as _;
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let anchors_path = dir.path().join("anchors.json");
+        std::fs::write(
+            &anchors_path,
+            serde_json::json!({
+                "k1": base64::engine::general_purpose::STANDARD.encode(kp.public_key().as_ref())
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let verified_args = OcadArgs::try_parse_from([
+            "ocad",
+            "--trust-attestation-anchors",
+            &anchors_path.display().to_string(),
+            "--trust-attestation-scope",
+            "ibitus.default",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_trust_attestation_policy(&verified_args).unwrap(),
+            TrustAttestationPolicy::RequireVerified(_)
+        ));
+        let bad_scope_args = OcadArgs::try_parse_from([
+            "ocad",
+            "--trust-attestation-anchors",
+            &anchors_path.display().to_string(),
+            "--trust-attestation-scope",
+            "   ",
+        ])
+        .unwrap();
+        assert!(build_trust_attestation_policy(&bad_scope_args).is_err());
+        let missing_anchors_args = OcadArgs::try_parse_from([
+            "ocad",
+            "--trust-attestation-anchors",
+            &dir.path().join("absent.json").display().to_string(),
+        ])
+        .unwrap();
+        assert!(build_trust_attestation_policy(&missing_anchors_args).is_err());
 
         let sock = dir.path().join("sec/ocad.sock");
         let listener = bind_secure_uds(&sock, 0o600, 0o700).unwrap();

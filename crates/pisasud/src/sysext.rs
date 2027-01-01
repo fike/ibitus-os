@@ -1623,3 +1623,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "sysext_tests.rs"]
+mod sysext_extra_tests;

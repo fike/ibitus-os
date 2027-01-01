@@ -1451,3 +1451,7 @@ expires_unix_ms = 90
         assert!(read_bounded_signature_file(&sig_big).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "node_tests.rs"]
+mod node_extra_tests;

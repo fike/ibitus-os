@@ -857,3 +857,238 @@ fn canonicalizes_jcs_decodes_der_utf8_and_validates_simple_patterns() {
         assert!(!matches_simple_pattern(bad, "ab"), "should reject {bad}");
     }
 }
+
+#[test]
+fn covers_cosign_policy_rekor_and_spki_pem_rejection_branches() {
+    use super::cosign::{decode_public_key_spki_der, validate_rekor_bundle, verify_spki_signature};
+
+    let begin_pub = concat!("-----BEGIN ", "PUBLIC KEY-----");
+    let end_pub = concat!("-----END ", "PUBLIC KEY-----");
+
+    // decode_public_key_spki_der strict rejections.
+    assert!(decode_public_key_spki_der(&[0xFF, 0xFE]).is_err());
+    assert!(decode_public_key_spki_der(b"garbage").is_err());
+    assert!(decode_public_key_spki_der(format!("{begin_pub}\nAAAA\n").as_bytes()).is_err());
+    assert!(decode_public_key_spki_der(format!("{begin_pub}\n{end_pub}\n").as_bytes()).is_err());
+    assert!(
+        decode_public_key_spki_der(format!("{begin_pub}\n!!!\n{end_pub}\n").as_bytes()).is_err()
+    );
+    assert!(verify_spki_signature(&[0x30; 10], b"p", b"s").is_err());
+
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let pub_pem = kp.public_key_pem().into_bytes();
+    let spki = decode_public_key_spki_der(&pub_pem).unwrap();
+    let log_id = sha256_hex_lower(&spki);
+    let want_digest = format!("sha256:{}", "a".repeat(64));
+    let good_payload = serde_json::json!({
+        "critical": {
+            "type": "cosign container image signature",
+            "image": { "docker-manifest-digest": want_digest }
+        }
+    })
+    .to_string()
+    .into_bytes();
+    let trust = CosignTrustConfig {
+        fulcio_ca_pem: Vec::new(),
+        rekor_pubkeys_pem: vec![pub_pem.clone()],
+        min_policy: None,
+    };
+    let policy_keyed = CosignVerificationPolicy {
+        required: true,
+        trusted_public_key_pem: pub_pem.clone(),
+        require_rekor_tlog: false,
+        ..Default::default()
+    };
+
+    // Payload JSON, type, digest, signature base64, and missing cert_pem errors.
+    let bad_bundle = |payload: Vec<u8>, sig: &str, cert: Option<String>| CosignSignatureBundle {
+        payload_json: payload,
+        signature_b64: sig.to_owned(),
+        cert_pem: cert,
+        rekor_bundle_json: None,
+    };
+    assert!(
+        verify_cosign_policy(
+            &want_digest,
+            &bad_bundle(b"{bad".to_vec(), "AA==", None),
+            &policy_keyed,
+            &trust
+        )
+        .is_err()
+    );
+    let wrong_type = serde_json::json!({"critical": {"type": "other"}})
+        .to_string()
+        .into_bytes();
+    assert!(
+        verify_cosign_policy(
+            &want_digest,
+            &bad_bundle(wrong_type, "AA==", None),
+            &policy_keyed,
+            &trust
+        )
+        .is_err()
+    );
+    let wrong_dig = serde_json::json!({
+        "critical": {
+            "type": "cosign container image signature",
+            "image": { "docker-manifest-digest": format!("sha256:{}", "b".repeat(64)) }
+        }
+    })
+    .to_string()
+    .into_bytes();
+    assert!(
+        verify_cosign_policy(
+            &want_digest,
+            &bad_bundle(wrong_dig, "AA==", None),
+            &policy_keyed,
+            &trust
+        )
+        .is_err()
+    );
+    assert!(
+        verify_cosign_policy(
+            &want_digest,
+            &bad_bundle(good_payload.clone(), "!!!", None),
+            &policy_keyed,
+            &trust
+        )
+        .is_err()
+    );
+    assert!(
+        verify_cosign_policy(
+            &want_digest,
+            &bad_bundle(good_payload.clone(), &STANDARD.encode([0x30u8; 8]), None),
+            &policy_keyed,
+            &trust
+        )
+        .is_err()
+    );
+    let policy_keyless = CosignVerificationPolicy {
+        required: true,
+        require_rekor_tlog: false,
+        ..Default::default()
+    };
+    assert!(
+        verify_cosign_policy(
+            &want_digest,
+            &bad_bundle(good_payload.clone(), &STANDARD.encode([0x30u8; 8]), None),
+            &policy_keyless,
+            &trust
+        )
+        .is_err()
+    );
+    assert!(
+        verify_cosign_policy(
+            &want_digest,
+            &bad_bundle(
+                good_payload.clone(),
+                &STANDARD.encode([0x30u8; 8]),
+                Some("not-a-cert".to_owned())
+            ),
+            &policy_keyless,
+            &trust
+        )
+        .is_err()
+    );
+
+    // Rekor bundle structural error branches.
+    assert!(validate_rekor_bundle(None, &[], b"p", b"s", &spki, None).is_err());
+    assert!(
+        validate_rekor_bundle(None, &trust.rekor_pubkeys_pem, b"p", b"s", &spki, None).is_err()
+    );
+    let big_rekor = "x".repeat(MAX_REKOR_BUNDLE_BYTES + 1);
+    assert!(
+        validate_rekor_bundle(
+            Some(&big_rekor),
+            &trust.rekor_pubkeys_pem,
+            b"p",
+            b"s",
+            &spki,
+            None
+        )
+        .is_err()
+    );
+    for raw in [
+        "{bad".to_owned(),
+        serde_json::json!({}).to_string(),
+        serde_json::json!({"SignedEntryTimestamp": "!!!"}).to_string(),
+        serde_json::json!({"SignedEntryTimestamp": "AA=="}).to_string(),
+        serde_json::json!({"SignedEntryTimestamp": "AA==", "Payload": {}}).to_string(),
+        serde_json::json!({"SignedEntryTimestamp": "AA==", "Payload": {"logID": "short"}}).to_string(),
+        serde_json::json!({"SignedEntryTimestamp": "AA==", "Payload": {"logID": log_id, "integratedTime": 0}}).to_string(),
+        serde_json::json!({"SignedEntryTimestamp": "AA==", "Payload": {"logID": log_id, "integratedTime": 1, "logIndex": -1}}).to_string(),
+        serde_json::json!({"SignedEntryTimestamp": "AA==", "Payload": {"logID": log_id, "integratedTime": 1, "logIndex": 0}}).to_string(),
+        serde_json::json!({"SignedEntryTimestamp": "AA==", "Payload": {"logID": "0".repeat(64), "integratedTime": 1, "logIndex": 0, "body": "AA=="}}).to_string(),
+        serde_json::json!({"SignedEntryTimestamp": "AA==", "Payload": {"logID": log_id, "integratedTime": 1, "logIndex": 0, "body": "AA=="}}).to_string(),
+    ] {
+        assert!(
+            validate_rekor_bundle(Some(&raw), &trust.rekor_pubkeys_pem, b"p", b"s", &spki, None)
+                .is_err(),
+            "raw={raw}"
+        );
+    }
+
+    // Valid Rekor SET signature wrapping invalid/mismatched body entries.
+    let rekor_sig_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let rekor_pkcs8 = rekor_sig_kp.serialize_der();
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let signer = aws_lc_rs::signature::EcdsaKeyPair::from_pkcs8(
+        &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+        &rekor_pkcs8,
+    )
+    .unwrap();
+    let r_pub_pem = rekor_sig_kp.public_key_pem().into_bytes();
+    let r_spki = decode_public_key_spki_der(&r_pub_pem).unwrap();
+    let r_log_id = sha256_hex_lower(&r_spki);
+    let r_keys = vec![r_pub_pem];
+    for bad_body in [
+        "!!!".to_owned(),
+        STANDARD.encode(b"{bad"),
+        STANDARD.encode(serde_json::json!({"kind": "intoto"}).to_string()),
+        STANDARD.encode(
+            serde_json::json!({
+                "kind": "hashedrekord",
+                "spec": {"data": {"hash": {"algorithm": "sha256", "value": "0".repeat(64)}}}
+            })
+            .to_string(),
+        ),
+        STANDARD.encode(
+            serde_json::json!({
+                "kind": "hashedrekord",
+                "spec": {
+                    "data": {"hash": {"algorithm": "sha256", "value": sha256_hex_lower(b"p")}},
+                    "signature": {"content": STANDARD.encode(b"wrong")}
+                }
+            })
+            .to_string(),
+        ),
+        STANDARD.encode(
+            serde_json::json!({
+                "kind": "hashedrekord",
+                "spec": {
+                    "data": {"hash": {"algorithm": "sha256", "value": sha256_hex_lower(b"p")}},
+                    "signature": {
+                        "content": STANDARD.encode(b"s"),
+                        "publicKey": {"content": STANDARD.encode(&pub_pem)}
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    ] {
+        let p_obj = serde_json::json!({
+            "logID": r_log_id,
+            "integratedTime": 1_700_000_000i64,
+            "logIndex": 1,
+            "body": bad_body,
+        });
+        let canon = canonicalize_jcs(&p_obj).unwrap();
+        let set = signer.sign(&rng, canon.as_bytes()).unwrap();
+        let bundle = serde_json::json!({
+            "SignedEntryTimestamp": STANDARD.encode(set.as_ref()),
+            "Payload": p_obj,
+        })
+        .to_string();
+        assert!(validate_rekor_bundle(Some(&bundle), &r_keys, b"p", b"s", &r_spki, None).is_err());
+    }
+}
