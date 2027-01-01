@@ -866,6 +866,8 @@ impl OcadRuntime {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect::<BTreeMap<_, _>>(),
+            landlock_tcp_bind_ports: Vec::new(),
+            landlock_tcp_connect_ports: Vec::new(),
             command: spec.command.clone(),
         };
         let cfg_bytes = match serde_json::to_vec(&cfg) {

@@ -1579,6 +1579,7 @@ dependencies = [
  "clap",
  "hyper-util",
  "ibitus-cotis-rt",
+ "landlock",
  "libc",
  "quatiara",
  "rustix",

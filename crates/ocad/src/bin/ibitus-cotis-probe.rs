@@ -35,6 +35,17 @@ fn main() {
     let cap_eff = status_field(&status, "CapEff:");
     #[allow(deprecated)]
     let unshare_blocked = matches!(unshare(UnshareFlags::NEWUTS), Err(Errno::PERM));
+    let landlock_ro_denied = matches!(
+        fs::write("/etc/.ibitus-landlock-probe", b"x"),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::ReadOnlyFilesystem
+                    | io::ErrorKind::NotFound
+            )
+    );
+    let seccomp_default_deny = matches!(rustix::system::sethostname(b"escape"), Err(Errno::PERM));
     let sentinel = env::var("IBITUS_SENTINEL").unwrap_or_else(|_| "unset".to_owned());
 
     if ignore_sigterm {
@@ -51,7 +62,7 @@ fn main() {
                 std::process::exit(1);
             };
             println!(
-                "ibitus-cotis-probe: pid={pid} no_new_privs={no_new_privs} seccomp={seccomp} seccomp_filters={seccomp_filters} cap_eff={cap_eff} unshare_blocked={unshare_blocked} env_sentinel={sentinel} ignore_sigterm=true ready"
+                "ibitus-cotis-probe: pid={pid} no_new_privs={no_new_privs} seccomp={seccomp} seccomp_filters={seccomp_filters} cap_eff={cap_eff} unshare_blocked={unshare_blocked} landlock_ro_denied={landlock_ro_denied} seccomp_default_deny={seccomp_default_deny} env_sentinel={sentinel} ignore_sigterm=true ready"
             );
             let _ = io::stdout().flush();
             loop {
@@ -65,7 +76,7 @@ fn main() {
     }
 
     println!(
-        "ibitus-cotis-probe: pid={pid} uid={uid} gid={gid} no_new_privs={no_new_privs} seccomp={seccomp} seccomp_filters={seccomp_filters} cap_eff={cap_eff} unshare_blocked={unshare_blocked} env_sentinel={sentinel} ready"
+        "ibitus-cotis-probe: pid={pid} uid={uid} gid={gid} no_new_privs={no_new_privs} seccomp={seccomp} seccomp_filters={seccomp_filters} cap_eff={cap_eff} unshare_blocked={unshare_blocked} landlock_ro_denied={landlock_ro_denied} seccomp_default_deny={seccomp_default_deny} env_sentinel={sentinel} ready"
     );
     let _ = io::stdout().flush();
 

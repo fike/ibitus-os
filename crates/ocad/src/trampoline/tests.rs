@@ -22,6 +22,8 @@ fn valid_config() -> TrampolineConfig {
             read_only: true,
         }],
         env: BTreeMap::from([("IBITUS_APP".to_owned(), "ok".to_owned())]),
+        landlock_tcp_bind_ports: Vec::new(),
+        landlock_tcp_connect_ports: Vec::new(),
         command: vec!["/usr/libexec/ibitus/ibitus-cotis-probe".to_owned()],
     }
 }
@@ -268,6 +270,73 @@ fn validates_trampoline_json_seccomp_vm_and_mountinfo_submounts() {
             allow_ret
         );
     }
+
+    // Tier 1 is now default-deny: unknown syscalls, landlock_*, and blocked∩allowed are rejected.
+    let allowed_set: BTreeSet<i64> = allowed_tier1_syscalls().into_iter().collect();
+    let blocked_set: BTreeSet<i64> = blocked_tier1_syscalls().into_iter().collect();
+    assert!(
+        allowed_set.is_disjoint(&blocked_set),
+        "allowed_tier1_syscalls must be disjoint from blocked_tier1_syscalls"
+    );
+    assert_eq!(eval_seccomp_bpf(&bpf, 999, arch, [0; 6]), eperm_ret);
+    for nr in blocked_tier1_syscalls() {
+        assert_eq!(
+            eval_seccomp_bpf(&bpf, u32::try_from(nr).unwrap(), arch, [0; 6]),
+            eperm_ret,
+            "tier1 default-deny filter must reject blocked syscall {nr}"
+        );
+    }
+    for nr in [
+        libc::SYS_openat,
+        libc::SYS_execve,
+        libc::SYS_epoll_pwait,
+        libc::SYS_futex,
+    ] {
+        assert_eq!(
+            eval_seccomp_bpf(&bpf, u32::try_from(nr).unwrap(), arch, [0; 6]),
+            allow_ret
+        );
+    }
+
+    // Verify Landlock policy derivation and fail-closed negotiation matrix.
+    let mut isolated_cfg = valid_config();
+    isolated_cfg.bind_mounts.push(TrampolineBindMount {
+        source: PathBuf::from("/var/lib/ibitus/volumes/v2"),
+        destination: PathBuf::from("/var/data"),
+        read_only: false,
+    });
+    isolated_cfg.landlock_tcp_bind_ports = vec![8080];
+    isolated_cfg.landlock_tcp_connect_ports = vec![443];
+    let iso_ll = derive_tier1_landlock_policy(&isolated_cfg);
+    assert!(iso_ll.require_enforcement);
+    assert!(iso_ll.ro_paths.contains(&PathBuf::from("/data")));
+    assert!(iso_ll.rw_paths.contains(&PathBuf::from("/var/data")));
+    assert_eq!(iso_ll.allowed_tcp_bind_ports, vec![8080]);
+    assert_eq!(iso_ll.allowed_tcp_connect_ports, vec![443]);
+
+    let mut host_cfg = valid_config();
+    host_cfg.isolate_namespaces = false;
+    let host_ll = derive_tier1_landlock_policy(&host_cfg);
+    assert!(!host_ll.require_enforcement);
+    assert!(host_ll.ro_paths.contains(&PathBuf::from("/sys")));
+
+    assert_eq!(
+        evaluate_landlock_negotiation(LandlockEnforcementStatus::FullyEnforced, true).unwrap(),
+        LandlockEnforcementStatus::FullyEnforced
+    );
+    assert_eq!(
+        evaluate_landlock_negotiation(LandlockEnforcementStatus::PartiallyEnforced, true).unwrap(),
+        LandlockEnforcementStatus::PartiallyEnforced
+    );
+    assert!(
+        evaluate_landlock_negotiation(LandlockEnforcementStatus::NotEnforced, true)
+            .unwrap_err()
+            .contains("fail-closed")
+    );
+    assert_eq!(
+        evaluate_landlock_negotiation(LandlockEnforcementStatus::NotEnforced, false).unwrap(),
+        LandlockEnforcementStatus::NotEnforced
+    );
 
     // Socket domain restrictions on both Tier 1 and Debug allowlist BPF filters.
     let dbg_bpf = build_debug_seccomp_filter().unwrap();

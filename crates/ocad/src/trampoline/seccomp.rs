@@ -289,68 +289,75 @@ pub(super) fn build_x32_reject_prefix(eperm: u32) -> [sock_filter; 3] {
     ]
 }
 
-/// Compiles the Tier 1 `seccomp-BPF` filter rejecting x32 ABI syscalls, `clone3`, `clone`
-/// namespace creation flags (`CLONE_NEW*`), and high-risk syscalls with `EPERM`.
+/// Returns the minimal default-deny syscall allowlist permitted inside Tier 1 workloads.
+///
+/// Remains strictly disjoint from [`blocked_tier1_syscalls`] and omits `landlock_*` so
+/// workloads cannot modify their parent Landlock ruleset after Stage 2 locks it in.
+#[must_use]
+pub fn allowed_tier1_syscalls() -> Vec<i64> {
+    let mut syscalls = allowed_debug_syscalls();
+    syscalls.extend_from_slice(&[
+        libc::SYS_preadv2,
+        libc::SYS_pwritev2,
+        libc::SYS_truncate,
+        libc::SYS_linkat,
+        libc::SYS_symlinkat,
+        libc::SYS_utimensat,
+        libc::SYS_tee,
+        libc::SYS_syncfs,
+        libc::SYS_sync_file_range,
+        libc::SYS_fadvise64,
+        libc::SYS_readahead,
+        libc::SYS_getxattr,
+        libc::SYS_lgetxattr,
+        libc::SYS_fgetxattr,
+        libc::SYS_listxattr,
+        libc::SYS_llistxattr,
+        libc::SYS_flistxattr,
+        libc::SYS_mlock2,
+        libc::SYS_msync,
+        libc::SYS_setpgid,
+        libc::SYS_getpriority,
+        libc::SYS_setpriority,
+        libc::SYS_sched_setaffinity,
+        libc::SYS_sched_get_priority_max,
+        libc::SYS_sched_get_priority_min,
+        libc::SYS_futex_waitv,
+        libc::SYS_rt_sigqueueinfo,
+        libc::SYS_rt_tgsigqueueinfo,
+        libc::SYS_capget,
+        libc::SYS_getitimer,
+        libc::SYS_setitimer,
+        libc::SYS_timer_create,
+        libc::SYS_timer_settime,
+        libc::SYS_timer_gettime,
+        libc::SYS_timer_getoverrun,
+        libc::SYS_timer_delete,
+        libc::SYS_times,
+        libc::SYS_inotify_init1,
+        libc::SYS_inotify_add_watch,
+        libc::SYS_inotify_rm_watch,
+        libc::SYS_sendmmsg,
+        libc::SYS_recvmmsg,
+    ]);
+    #[cfg(target_arch = "x86_64")]
+    syscalls.extend_from_slice(&[
+        libc::SYS_inotify_init,
+        libc::SYS_link,
+        libc::SYS_symlink,
+        libc::SYS_utime,
+        libc::SYS_utimes,
+        libc::SYS_futimesat,
+        libc::SYS_creat,
+    ]);
+    syscalls
+}
+
+/// Compiles the Tier 1 default-deny allowlist `seccomp-BPF` filter rejecting x32 ABI, compat,
+/// unknown syscalls, `clone` namespace creation flags (`CLONE_NEW*`), and disallowed socket
+/// domains with `EPERM`.
 pub fn build_tier1_seccomp_filter() -> Result<BpfProgram, String> {
-    let arch = TargetArch::try_from(std::env::consts::ARCH)
-        .map_err(|e| format!("unsupported seccomp arch '{}': {e}", std::env::consts::ARCH))?;
-    let eperm = u32::try_from(libc::EPERM).unwrap_or(1);
-    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
-    for nr in blocked_tier1_syscalls() {
-        rules.insert(nr, Vec::new());
-    }
-
-    let mut clone_rules = Vec::with_capacity(8);
-    for flag in blocked_clone_namespace_flags() {
-        let cond = SeccompCondition::new(
-            0,
-            SeccompCmpArgLen::Qword,
-            SeccompCmpOp::MaskedEq(flag),
-            flag,
-        )
-        .map_err(|e| format!("build clone seccomp condition: {e}"))?;
-        let rule =
-            SeccompRule::new(vec![cond]).map_err(|e| format!("build clone seccomp rule: {e}"))?;
-        clone_rules.push(rule);
-    }
-    rules.insert(libc::SYS_clone, clone_rules);
-
-    // Restrict socket() to AF_UNIX/AF_INET/AF_INET6 and socketpair() to AF_UNIX.
-    let sock_conds = [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6]
-        .into_iter()
-        .map(|dom| {
-            SeccompCondition::new(
-                0,
-                SeccompCmpArgLen::Dword,
-                SeccompCmpOp::Ne,
-                u64::from(dom.cast_unsigned()),
-            )
-            .map_err(|e| format!("build socket seccomp condition: {e}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    rules.insert(
-        libc::SYS_socket,
-        vec![SeccompRule::new(sock_conds).map_err(|e| format!("build socket seccomp rule: {e}"))?],
-    );
-    let sp_cond = SeccompCondition::new(
-        0,
-        SeccompCmpArgLen::Dword,
-        SeccompCmpOp::Ne,
-        u64::from(libc::AF_UNIX.cast_unsigned()),
-    )
-    .map_err(|e| format!("build socketpair seccomp condition: {e}"))?;
-    rules.insert(
-        libc::SYS_socketpair,
-        vec![SeccompRule::new(vec![sp_cond]).map_err(|e| format!("build socketpair rule: {e}"))?],
-    );
-
-    compile_with_x32_prefix(
-        rules,
-        SeccompAction::Allow,
-        SeccompAction::Errno(eperm),
-        arch,
-        eperm,
-    )
+    build_allowlist_seccomp_filter(allowed_tier1_syscalls(), "tier1")
 }
 
 /// Compiles a default-deny minimal-allowlist `seccomp-BPF` filter for Debug Cotis binaries:
@@ -358,11 +365,15 @@ pub fn build_tier1_seccomp_filter() -> Result<BpfProgram, String> {
 /// `CLONE_NEW*` flags, `socket()` only for `AF_UNIX`/`AF_INET`/`AF_INET6`, and `socketpair()`
 /// only for `AF_UNIX`.
 pub fn build_debug_seccomp_filter() -> Result<BpfProgram, String> {
+    build_allowlist_seccomp_filter(allowed_debug_syscalls(), "debug")
+}
+
+fn build_allowlist_seccomp_filter(allowed: Vec<i64>, label: &str) -> Result<BpfProgram, String> {
     let arch = TargetArch::try_from(std::env::consts::ARCH)
         .map_err(|e| format!("unsupported seccomp arch '{}': {e}", std::env::consts::ARCH))?;
     let eperm = u32::try_from(libc::EPERM).unwrap_or(1);
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
-    for nr in allowed_debug_syscalls() {
+    for nr in allowed {
         rules.insert(nr, Vec::new());
     }
 
@@ -375,12 +386,12 @@ pub fn build_debug_seccomp_filter() -> Result<BpfProgram, String> {
         SeccompCmpOp::MaskedEq(all_ns_mask),
         0,
     )
-    .map_err(|e| format!("build debug clone seccomp condition: {e}"))?;
+    .map_err(|e| format!("build {label} clone seccomp condition: {e}"))?;
     rules.insert(
         libc::SYS_clone,
         vec![
             SeccompRule::new(vec![clone_cond])
-                .map_err(|e| format!("build debug clone rule: {e}"))?,
+                .map_err(|e| format!("build {label} clone rule: {e}"))?,
         ],
     );
 
@@ -393,8 +404,8 @@ pub fn build_debug_seccomp_filter() -> Result<BpfProgram, String> {
                 SeccompCmpOp::Eq,
                 u64::from(dom.cast_unsigned()),
             )
-            .map_err(|e| format!("build debug socket condition: {e}"))?;
-            SeccompRule::new(vec![cond]).map_err(|e| format!("build debug socket rule: {e}"))
+            .map_err(|e| format!("build {label} socket condition: {e}"))?;
+            SeccompRule::new(vec![cond]).map_err(|e| format!("build {label} socket rule: {e}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
     rules.insert(libc::SYS_socket, sock_rules);
@@ -405,12 +416,12 @@ pub fn build_debug_seccomp_filter() -> Result<BpfProgram, String> {
         SeccompCmpOp::Eq,
         u64::from(libc::AF_UNIX.cast_unsigned()),
     )
-    .map_err(|e| format!("build debug socketpair condition: {e}"))?;
+    .map_err(|e| format!("build {label} socketpair condition: {e}"))?;
     rules.insert(
         libc::SYS_socketpair,
         vec![
             SeccompRule::new(vec![sp_cond])
-                .map_err(|e| format!("build debug socketpair rule: {e}"))?,
+                .map_err(|e| format!("build {label} socketpair rule: {e}"))?,
         ],
     );
 

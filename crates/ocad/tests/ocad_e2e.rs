@@ -1270,10 +1270,16 @@ async fn tier1_allocate_start_stop_start_lifecycle_and_debug_roots_sweep() {
         let log_file = workload_log_path(dir.path(), "restart-01");
         let wait_ready = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            if fs::read_to_string(&log_file)
-                .unwrap_or_default()
-                .contains("ready")
-            {
+            let content = fs::read_to_string(&log_file).unwrap_or_default();
+            if content.contains("ready") {
+                assert!(
+                    content.contains("no_new_privs=1")
+                        && content.contains("seccomp=2")
+                        && content.contains("unshare_blocked=true")
+                        && content.contains("landlock_ro_denied=true")
+                        && content.contains("seccomp_default_deny=true"),
+                    "cycle {cycle} probe missing confinement invariants: {content}"
+                );
                 break;
             }
             assert!(
@@ -1306,4 +1312,77 @@ async fn tier1_allocate_start_stop_start_lifecycle_and_debug_roots_sweep() {
             .removed
     );
     handle.shutdown().await.unwrap();
+}
+
+#[test]
+fn tier1_trampoline_denies_writes_outside_rw_paths_via_landlock_and_default_deny_seccomp() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let ocad_bin = PathBuf::from(env!("CARGO_BIN_EXE_ocad"));
+    let touch_bin = ["/usr/bin/touch", "/bin/touch"]
+        .into_iter()
+        .find(|p| PathBuf::from(p).exists());
+    let Some(touch) = touch_bin else {
+        return;
+    };
+
+    let bin_dir = tempdir().unwrap();
+    let touch_copy = bin_dir.path().join("touch");
+    fs::copy(fs::canonicalize(touch).unwrap(), &touch_copy).unwrap();
+    fs::set_permissions(&touch_copy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Place target directory under /var/tmp so Landlock's /tmp RW rule does not cover it.
+    let ro_parent = if PathBuf::from("/var/tmp").is_dir() {
+        tempfile::tempdir_in("/var/tmp").unwrap()
+    } else {
+        tempdir().unwrap()
+    };
+    let denied = ro_parent.path().join("escape-file");
+
+    let cfg = ocad::trampoline::TrampolineConfig {
+        cgroup_dir: None,
+        rootfs_dir: None,
+        isolate_namespaces: false,
+        use_user_namespace: false,
+        uid: 65534,
+        gid: 65534,
+        bind_mounts: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        landlock_tcp_bind_ports: Vec::new(),
+        landlock_tcp_connect_ports: Vec::new(),
+        command: vec![
+            touch_copy.display().to_string(),
+            denied.display().to_string(),
+        ],
+    };
+    let cfg_json = serde_json::to_vec(&cfg).unwrap();
+
+    let mut cmd = Command::new(&ocad_bin);
+    cmd.args(["--cotis-trampoline", "--config-stdin"])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(coverage)]
+    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile_file);
+    }
+
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&cfg_json).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "expected Landlock denial writing '{}', stdout={} stderr={}",
+        denied.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !denied.exists(),
+        "Landlock must block creating '{}'",
+        denied.display()
+    );
 }
