@@ -44,7 +44,7 @@ done
 cd "$REPO_ROOT"
 
 REPO_ID="$(python3 - "$REPO_ROOT" <<'PY'
-import json, os, sys
+import json, os, re, subprocess, sys
 root = sys.argv[1]
 harness = os.path.join(root, ".agents", "harness.json")
 if os.path.isfile(harness):
@@ -53,6 +53,18 @@ if os.path.isfile(harness):
     if data.get("repo"):
         print(data["repo"])
         raise SystemExit(0)
+try:
+    url = subprocess.check_output(
+        ["git", "-C", root, "remote", "get-url", "origin"],
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).strip()
+    m = re.search(r"[:/]([^/]+?)(?:\.git)?$", url)
+    if m:
+        print(m.group(1))
+        raise SystemExit(0)
+except Exception:
+    pass
 print(os.path.basename(root))
 PY
 )"
@@ -72,6 +84,7 @@ for cur_root, dirs, files in os.walk(root):
         rel = os.path.relpath(fp, root).replace("\\", "/")
         is_target = (
             fn.endswith(".rs")
+            or fn.endswith((".proto", ".cedar", ".cedarschema", ".wit"))
             or fn == "Cargo.toml"
             or rel == ".sumex/pipeline.ts"
             or (fn.endswith(".sh") and rel.startswith(("scripts/", "image/", "toolchain/")))
@@ -107,12 +120,20 @@ done
 if [[ "${#sh_files[@]}" -gt 0 ]]; then
   bash -n "${sh_files[@]}"
   if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck "${sh_files[@]}"
+    shellcheck -x -P SCRIPTDIR "${sh_files[@]}"
   elif [[ "$STRICT" -eq 1 ]]; then
     echo "ERROR: shellcheck not found on PATH (--strict)" >&2
     exit 1
   else
     echo "[info] shellcheck not found; skipped"
+  fi
+fi
+
+if [[ -d .github/workflows ]]; then
+  if command -v actionlint >/dev/null 2>&1; then
+    actionlint
+  else
+    echo "[info] actionlint not found; skipped workflow lint"
   fi
 fi
 
@@ -122,13 +143,45 @@ echo "==> [${REPO_ID}] Step 3/5: Multi-agent harness parity"
 echo "==> [${REPO_ID}] Step 4/5: Repository-specific build, lint, and test gates"
 if [[ -f Cargo.toml ]]; then
   cargo fmt --all -- --check
-  cargo clippy --workspace --all-targets -- -D warnings
+  if [[ "$REPO_ID" == "quatiara" ]]; then
+    cargo check --no-default-features --locked
+    cargo check --no-default-features --features policy --locked
+    cargo check --no-default-features --features grpc-transport --locked
+    cargo check --no-default-features --features client-transport --locked
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
+  else
+    cargo clippy --workspace --all-targets -- -D warnings
+  fi
   if [[ -f fuzz/Cargo.toml ]]; then
     cargo clippy --manifest-path fuzz/Cargo.toml --bins -- -D warnings
   fi
-  cargo test --workspace --locked
-  cargo check --locked -p oquenad --tests
-  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+  if [[ "$REPO_ID" == "quatiara" ]]; then
+    ./scripts/check-proto-compat.sh v0.2.0 --allow-missing-baseline
+    if command -v cargo-semver-checks >/dev/null 2>&1; then
+      cargo semver-checks check-release --baseline-rev v0.2.0
+    else
+      echo "[info] cargo-semver-checks not installed; skipped"
+    fi
+    cargo test --no-default-features --locked
+    if [[ "${IBITUS_NO_NEXTEST:-0}" -eq 0 ]] && command -v cargo-nextest >/dev/null 2>&1; then
+      cargo nextest run --workspace --all-features --locked
+      cargo test --doc --workspace --all-features --locked
+    else
+      cargo test --workspace --all-features --locked
+    fi
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
+  else
+    if [[ "${IBITUS_NO_NEXTEST:-0}" -eq 0 ]] && command -v cargo-nextest >/dev/null 2>&1; then
+      cargo nextest run --workspace --locked
+      cargo test --doc --workspace --locked
+    else
+      cargo test --workspace --locked
+    fi
+    if [[ "$REPO_ID" == "ibitus-os" ]]; then
+      cargo check --locked -p oquenad --tests
+    fi
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+  fi
   if cargo deny --version >/dev/null 2>&1; then
     cargo deny check
     if [[ -f fuzz/Cargo.toml ]]; then
@@ -144,15 +197,30 @@ fi
 
 if [[ "$REPO_ID" == "monangar" ]]; then
   ./image/verify-manifest.sh
+  ./scripts/test-rootfs-audit.sh
+  ./scripts/test-common-and-repro.sh
+  ./scripts/test-storage-utils.sh
+  ./scripts/build-storage-utils.sh --dry-run
   ./scripts/build-erofs-verity.sh --dry-run
+  ./scripts/build-sysext.sh --dry-run
   ./scripts/build-kernel.sh --dry-run
+  ./scripts/build-ntpd-rs.sh --dry-run
   ./scripts/build-uki-disk.sh --dry-run
+  ./scripts/build-installer-media.sh --dry-run
   ./scripts/run-qemu-poc1.sh --dry-run
-  ./scripts/run-poc1-functional.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-poc1-functional.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-dogfood-e2e.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-luks2-e2e.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-maintenance-e2e.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-installer-e2e.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-v020-substrate-e2e.sh --dry-run
+  ./scripts/run-sysext-e2e.sh --dry-run
+  ./scripts/run-kernel-caps-e2e.sh --dry-run
 fi
 
 if [[ "$REPO_ID" == "ibitus-os" ]]; then
   ./scripts/bootstrap-github-repos.sh --help >/dev/null
+  ./scripts/cut-release.sh --help >/dev/null
   if command -v mdbook >/dev/null 2>&1; then
     ./scripts/build-site.sh
     ./scripts/publish-gh-pages.sh --dry-run

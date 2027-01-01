@@ -6,7 +6,31 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-REPO_ID="ibitus-os"
+REPO_ID="$(python3 - "$ROOT_DIR" <<'PY'
+import json, os, re, subprocess, sys
+root = sys.argv[1]
+harness = os.path.join(root, ".agents", "harness.json")
+if os.path.isfile(harness):
+    with open(harness, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if data.get("repo"):
+        print(data["repo"])
+        raise SystemExit(0)
+try:
+    url = subprocess.check_output(
+        ["git", "-C", root, "remote", "get-url", "origin"],
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).strip()
+    m = re.search(r"[:/]([^/]+?)(?:\.git)?$", url)
+    if m:
+        print(m.group(1))
+        raise SystemExit(0)
+except Exception:
+    pass
+print(os.path.basename(root))
+PY
+)"
 TAG="${SUMEX_RELEASE_TAG:-${RELEASE_TAG:-}}"
 OUT_DIR=""
 VERIFY_ONLY=0
@@ -282,6 +306,7 @@ case "$REPO_ID" in
     cp \
       "${MUSL_BIN}/ipisd" \
       "${MUSL_BIN}/ibitus-cryptsetup" \
+      "${MUSL_BIN}/ibitus-install" \
       "${MUSL_BIN}/oquenad" \
       "${MUSL_BIN}/pisasud" \
       "${MUSL_BIN}/arond" \
