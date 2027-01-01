@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dirfs;
+pub mod http1;
 
 use std::fs::{self, OpenOptions, Permissions};
 use std::future::Future;

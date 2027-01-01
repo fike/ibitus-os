@@ -4,83 +4,43 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write as _};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 #[cfg(any(test, feature = "test-mocks"))]
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use aws_lc_rs::agreement;
-use aws_lc_rs::cipher::{
-    AES_128, DecryptingKey, DecryptionContext, EncryptingKey, EncryptionContext, UnboundCipherKey,
-};
 use aws_lc_rs::digest;
-use aws_lc_rs::hmac;
-use aws_lc_rs::iv::{FixedLength, IV_LEN_128_BIT};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 #[cfg(any(test, feature = "test-mocks"))]
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
+use ibitus_tpm2_wire::{
+    self as tpm2, FileTpmTransport as WireFileTpmTransport, MAX_PCR_INDEX, TPM_ALG_AES,
+    TPM_ALG_ECC, TPM_ALG_ECDSA, TPM_ALG_NULL, TPM_ALG_SHA256, TPM_CAP_TPM_PROPERTIES,
+    TPM_CC_CREATE, TPM_CC_QUOTE, TPM_ECC_NIST_P256, TPM_OBJ_ATTR_FIXED_PARENT,
+    TPM_OBJ_ATTR_FIXED_TPM, TPM_OBJ_ATTR_RESTRICTED, TPM_OBJ_ATTR_SENSITIVE_DATA_ORIGIN,
+    TPM_OBJ_ATTR_SIGN_ENCRYPT, TPM_OBJ_ATTR_USER_WITH_AUTH, TPM_PT_MANUFACTURER, TPM_RH_PW,
+    TPM_SE_HMAC, TPM_SE_POLICY, TPM_SE_TRIAL, TPM_ST_NO_SESSIONS, TPM_ST_SESSIONS,
+    TPMA_SESSION_CONTINUE, TPMA_SESSION_ENCRYPT, TpmWireError, build_create_sealed_encrypted_cmd,
+    build_start_auth_session_salted_cmd, build_unseal_encrypted_cmd, compute_session_hmac,
+    compute_unseal_cp_hash, derive_ecc_session_salt, kdfa_sha256, parse_create_encrypted_response,
+    parse_create_primary_ecc_and_name, parse_create_primary_ecc_point, parse_load_item_name,
+    parse_start_auth_session_salted_response, parse_unseal_encrypted_response, push_auth_session,
+};
 use quatiara::validation::{validate_attestation_nonce, validate_pcr_mask};
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, open};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-const TPM_ST_NO_SESSIONS: u16 = 0x8001;
-const TPM_ST_SESSIONS: u16 = 0x8002;
-const TPM_CC_CREATE_PRIMARY: u32 = 0x0000_0131;
-const TPM_CC_CREATE: u32 = 0x0000_0153;
-const TPM_CC_LOAD: u32 = 0x0000_0157;
-const TPM_CC_QUOTE: u32 = 0x0000_0158;
-const TPM_CC_UNSEAL: u32 = 0x0000_015E;
-const TPM_CC_FLUSH_CONTEXT: u32 = 0x0000_0165;
-const TPM_CC_START_AUTH_SESSION: u32 = 0x0000_0176;
-const TPM_CC_GET_CAPABILITY: u32 = 0x0000_017A;
-const TPM_CC_GET_RANDOM: u32 = 0x0000_017B;
-const TPM_CC_PCR_READ: u32 = 0x0000_017E;
-const TPM_CC_POLICY_PCR: u32 = 0x0000_017F;
-const TPM_CC_POLICY_GET_DIGEST: u32 = 0x0000_0189;
-const TPM_CAP_TPM_PROPERTIES: u32 = 0x0000_0006;
-const TPM_PT_MANUFACTURER: u32 = 0x0000_0105;
-const TPM_RH_OWNER: u32 = 0x4000_0001;
-const TPM_RH_NULL: u32 = 0x4000_0007;
-const TPM_RH_PW: u32 = 0x4000_0009;
-const TPM_SE_HMAC: u8 = 0x00;
-const TPM_SE_POLICY: u8 = 0x01;
-const TPM_SE_TRIAL: u8 = 0x03;
-const TPMA_SESSION_CONTINUE: u8 = 0x01;
-const TPMA_SESSION_DECRYPT: u8 = 0x20;
-const TPMA_SESSION_ENCRYPT: u8 = 0x40;
 const MAX_AK_BLOB_BYTES: usize = 16 * 1024;
-const TPM_IO_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_TPM_RESPONSE_BYTES: usize = 4_096;
-const TPM_ALG_AES: u16 = 0x0006;
-const TPM_ALG_KEYEDHASH: u16 = 0x0008;
-const TPM_ALG_SHA256: u16 = 0x000B;
-const TPM_ALG_NULL: u16 = 0x0010;
-const TPM_ALG_ECDSA: u16 = 0x0018;
-const TPM_ALG_ECC: u16 = 0x0023;
-const TPM_ALG_CFB: u16 = 0x0043;
-const TPM_ECC_NIST_P256: u16 = 0x0003;
 const TPM_GENERATED_VALUE: u32 = 0xFF54_4347;
 const TPM_ST_ATTEST_QUOTE: u16 = 0x8018;
-const TPM_OBJ_ATTR_FIXED_TPM: u32 = 0x0000_0002;
-const TPM_OBJ_ATTR_FIXED_PARENT: u32 = 0x0000_0010;
-const TPM_OBJ_ATTR_SENSITIVE_DATA_ORIGIN: u32 = 0x0000_0020;
-const TPM_OBJ_ATTR_USER_WITH_AUTH: u32 = 0x0000_0040;
-const TPM_OBJ_ATTR_ADMIN_WITH_POLICY: u32 = 0x0000_0080;
-const TPM_OBJ_ATTR_RESTRICTED: u32 = 0x0001_0000;
-const TPM_OBJ_ATTR_SIGN_ENCRYPT: u32 = 0x0004_0000;
-const SEALED_BLOB_MAGIC: &[u8; 8] = b"IBTPMv1\0";
-const SEALED_BLOB_V2_MAGIC: &[u8; 8] = b"IBTPMv2\0";
 const AK_BLOB_MAGIC: &[u8; 8] = b"IBTAK01\0";
 #[cfg(any(test, feature = "test-mocks"))]
 const MOCK_SEALED_MAGIC: &[u8; 8] = b"MOCKTPM1";
-const MAX_SEALED_SECRET_LEN: usize = 128;
-const MAX_PCR_INDEX: u8 = 23;
+const MAX_SEALED_SECRET_LEN: usize = tpm2::MAX_SEAL_SECRET_BYTES;
 const MAX_PCR_READ_CHUNK: usize = 8;
 
 /// RFC 5480 ASN.1 DER prefix for an uncompressed NIST P-256 `SubjectPublicKeyInfo`.
@@ -90,11 +50,23 @@ const P256_SPKI_PREFIX: [u8; 26] = [
 ];
 
 /// Default SHA-256 PCR indices bound into sealed Factotum blobs (Secure Boot, UKI, kernel cmdline).
-pub const DEFAULT_SEAL_PCRS: &[u8] = &[7, 11, 12];
+pub const DEFAULT_SEAL_PCRS: &[u8] = tpm2::DEFAULT_SEAL_PCRS;
 /// Default attestation PCR selection bitmask covering PCRs 7, 11, and 12.
 pub const DEFAULT_ATTESTATION_PCR_MASK: u32 = (1 << 7) | (1 << 11) | (1 << 12);
 /// Signature algorithm identifier emitted for TPM 2.0 attestation quotes.
 pub const ATTESTATION_SIG_ALG: &str = "ecdsa-p256-sha256";
+
+fn map_wire_err(err: TpmWireError) -> TpmError {
+    match err {
+        TpmWireError::Io(msg) => TpmError::Io(msg),
+        TpmWireError::ResponseCode(rc) | TpmWireError::PolicyFailed(rc) => {
+            TpmError::ResponseCode(rc)
+        }
+        TpmWireError::MalformedResponse(msg) | TpmWireError::InvalidInput(msg) => {
+            TpmError::MalformedResponse(msg)
+        }
+    }
+}
 
 /// Errors returned while talking to a TPM 2.0 device node or decoding CRB responses.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -219,98 +191,18 @@ trait TpmTransport {
 }
 
 struct FileTransport {
-    file: File,
-    path: PathBuf,
+    inner: WireFileTpmTransport,
 }
 
 impl FileTransport {
     fn open(path: &Path) -> Result<Self, TpmError> {
-        let fd = open(
-            path,
-            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| {
-            TpmError::Io(format!(
-                "open {}: {}",
-                path.display(),
-                io::Error::from_raw_os_error(e.raw_os_error())
-            ))
-        })?;
-        let st = fstat(&fd).map_err(|e| {
-            TpmError::Io(format!(
-                "fstat {}: {}",
-                path.display(),
-                io::Error::from_raw_os_error(e.raw_os_error())
-            ))
-        })?;
-        if FileType::from_raw_mode(st.st_mode) != FileType::CharacterDevice {
-            return Err(TpmError::Io(format!(
-                "TPM device {} is not a character device",
-                path.display()
-            )));
-        }
         Ok(Self {
-            file: File::from(fd),
-            path: path.to_path_buf(),
+            inner: WireFileTpmTransport::open(path).map_err(map_wire_err)?,
         })
     }
 }
 
-fn wait_fd_ready(
-    file: &File,
-    flags: PollFlags,
-    deadline: Instant,
-    path: &Path,
-) -> Result<(), TpmError> {
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(TpmError::Io(format!(
-                "TPM device {} poll timed out",
-                path.display()
-            )));
-        }
-        let ts = Timespec {
-            tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(5),
-            tv_nsec: i64::from(remaining.subsec_nanos()),
-        };
-        let mut pfd = [PollFd::new(file, flags)];
-        match poll(&mut pfd, Some(&ts)) {
-            Ok(0) => {
-                return Err(TpmError::Io(format!(
-                    "TPM device {} poll timed out",
-                    path.display()
-                )));
-            }
-            Ok(_) => {
-                let rev = pfd
-                    .first()
-                    .map(PollFd::revents)
-                    .unwrap_or_else(PollFlags::empty);
-                if rev.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) {
-                    return Err(TpmError::Io(format!(
-                        "TPM device {} poll error ({rev:?})",
-                        path.display()
-                    )));
-                }
-                if !rev.intersects(flags) {
-                    continue;
-                }
-                return Ok(());
-            }
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(e) => {
-                return Err(TpmError::Io(format!(
-                    "poll {}: {}",
-                    path.display(),
-                    io::Error::from_raw_os_error(e.raw_os_error())
-                )));
-            }
-        }
-    }
-}
-
+#[cfg(test)]
 fn read_exact_tpm_response<R: Read, F>(
     reader: &mut R,
     mut wait_readable: F,
@@ -319,110 +211,17 @@ fn read_exact_tpm_response<R: Read, F>(
 where
     F: FnMut() -> Result<(), TpmError>,
 {
-    let mut buf = Zeroizing::new(Vec::with_capacity(64));
-    let mut scratch = Zeroizing::new([0u8; 512]);
-    let mut expected_len: Option<usize> = None;
-
-    // On Linux `/dev/tpmrm0` opened with `O_NONBLOCK`, `tpm_common_read()` returns `0`
-    // (not `-EAGAIN`) while `tpm_dev_async_work` is still running; always wait for `POLLIN`
-    // before the initial read.
-    wait_readable()?;
-
-    loop {
-        let remaining = match expected_len {
-            Some(total) => {
-                if buf.len() >= total {
-                    break;
-                }
-                total - buf.len()
-            }
-            None => 10usize.saturating_sub(buf.len()),
-        };
-        let max_chunk = remaining.min(scratch.len());
-        let dst = scratch
-            .get_mut(..max_chunk)
-            .ok_or_else(|| TpmError::MalformedResponse("TPM read slice overflow".to_owned()))?;
-        let n = match reader.read(dst) {
-            Ok(0) => {
-                return Err(TpmError::MalformedResponse(format!(
-                    "premature EOF reading TPM response from {} ({} bytes received)",
-                    path.display(),
-                    buf.len()
-                )));
-            }
-            Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                wait_readable()?;
-                continue;
-            }
-            Err(err) => {
-                return Err(TpmError::Io(format!("read {}: {err}", path.display())));
-            }
-        };
-        if let Some(chunk) = scratch.get(..n) {
-            buf.extend_from_slice(chunk);
-        }
-        if expected_len.is_none() && buf.len() >= 10 {
-            let total = usize::try_from(read_u32_be(&buf, 2, "responseSize")?)
-                .map_err(|_| TpmError::MalformedResponse("responseSize overflow".to_owned()))?;
-            if !(10..=MAX_TPM_RESPONSE_BYTES).contains(&total) {
-                return Err(TpmError::MalformedResponse(format!(
-                    "declared TPM responseSize {total} outside 10..={MAX_TPM_RESPONSE_BYTES}"
-                )));
-            }
-            expected_len = Some(total);
-            if total > buf.capacity() {
-                let extra = total - buf.len();
-                buf.reserve(extra);
-            }
-            if buf.len() == total {
-                break;
-            }
-        }
-    }
-    Ok(buf)
+    tpm2::read_exact_tpm_response(
+        reader,
+        || wait_readable().map_err(|e| TpmWireError::Io(e.to_string())),
+        path,
+    )
+    .map_err(map_wire_err)
 }
 
 impl TpmTransport for FileTransport {
     fn transact(&mut self, cmd: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmError> {
-        let deadline = Instant::now() + TPM_IO_TIMEOUT;
-        let mut written = 0usize;
-        while written < cmd.len() {
-            let slice = cmd
-                .get(written..)
-                .ok_or_else(|| TpmError::MalformedResponse("TPM write slice error".to_owned()))?;
-            match self.file.write(slice) {
-                Ok(0) => {
-                    return Err(TpmError::Io(format!(
-                        "write {}: short write (0 bytes)",
-                        self.path.display()
-                    )));
-                }
-                Ok(n) => written = written.saturating_add(n),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    wait_fd_ready(&self.file, PollFlags::OUT, deadline, &self.path)?;
-                }
-                Err(err) => {
-                    return Err(TpmError::Io(format!(
-                        "write {}: {err}",
-                        self.path.display()
-                    )));
-                }
-            }
-        }
-        let mut reader = self
-            .file
-            .try_clone()
-            .map_err(|e| TpmError::Io(format!("clone {}: {e}", self.path.display())))?;
-        let poll_file = &self.file;
-        let path = &self.path;
-        read_exact_tpm_response(
-            &mut reader,
-            || wait_fd_ready(poll_file, PollFlags::IN, deadline, path),
-            path,
-        )
+        tpm2::TpmWireTransport::transact(&mut self.inner, cmd).map_err(map_wire_err)
     }
 }
 
@@ -591,9 +390,11 @@ impl LinuxTpmrmDevice {
 
         let srk_resp = transport.transact(&build_create_primary_srk_cmd())?;
         let srk_handle = parse_create_primary_response(&srk_resp)?;
-        let (srk_pub_x, srk_pub_y, srk_name) = parse_create_primary_ecc_and_name(&srk_resp)?;
+        let (srk_pub_x, srk_pub_y, srk_name) =
+            parse_create_primary_ecc_and_name(&srk_resp).map_err(map_wire_err)?;
         let create_res = (|| {
-            let (eph_x, eph_y, salt) = derive_ecc_session_salt(&rng, &srk_pub_x, &srk_pub_y)?;
+            let (eph_x, eph_y, salt) =
+                derive_ecc_session_salt(&rng, &srk_pub_x, &srk_pub_y).map_err(map_wire_err)?;
             let caller_entropy = aws_lc_rs::rand::generate::<[u8; 16]>(&rng)
                 .map_err(|e| TpmError::MalformedResponse(format!("session entropy RNG: {e}")))?
                 .expose();
@@ -606,27 +407,30 @@ impl LinuxTpmrmDevice {
             );
             let start_resp = transport.transact(&start_cmd)?;
             let (session_handle, start_nonce_tpm) =
-                parse_start_auth_session_salted_response(&start_resp)?;
+                parse_start_auth_session_salted_response(&start_resp).map_err(map_wire_err)?;
             let session_key =
-                kdfa_sha256(salt.as_slice(), b"ATH\0", &start_nonce_tpm, &caller_entropy)?;
+                kdfa_sha256(salt.as_slice(), b"ATH\0", &start_nonce_tpm, &caller_entropy)
+                    .map_err(map_wire_err)?;
 
             let sess_res = (|| {
                 let create_nonce_caller = aws_lc_rs::rand::generate::<[u8; 16]>(&rng)
                     .map_err(|e| TpmError::MalformedResponse(format!("create nonce RNG: {e}")))?
                     .expose();
-                let cmd = build_create_sealed_encrypted_cmd(
+                let cmd = build_create_sealed_encrypted_cmd(&tpm2::EncryptedCreateParams {
                     srk_handle,
-                    &srk_name,
+                    srk_name: &srk_name,
                     session_handle,
-                    &session_key,
-                    &create_nonce_caller,
-                    &start_nonce_tpm,
+                    session_key: &session_key,
+                    nonce_caller: &create_nonce_caller,
+                    nonce_tpm: &start_nonce_tpm,
                     plaintext,
-                    &auth_policy,
-                )?;
+                    auth_policy: &auth_policy,
+                })
+                .map_err(map_wire_err)?;
                 let resp = transport.transact(&cmd)?;
                 let (priv_blob, pub_blob) =
-                    parse_create_encrypted_response(&resp, &session_key, &create_nonce_caller)?;
+                    parse_create_encrypted_response(&resp, &session_key, &create_nonce_caller)
+                        .map_err(map_wire_err)?;
                 if pcrs.is_empty() {
                     encode_sealed_blob(&pub_blob, &priv_blob)
                 } else {
@@ -661,14 +465,16 @@ impl LinuxTpmrmDevice {
         let rng = SystemRandom::new();
         let srk_resp = transport.transact(&build_create_primary_srk_cmd())?;
         let srk_handle = parse_create_primary_response(&srk_resp)?;
-        let (srk_pub_x, srk_pub_y) = parse_create_primary_ecc_point(&srk_resp)?;
+        let (srk_pub_x, srk_pub_y) =
+            parse_create_primary_ecc_point(&srk_resp).map_err(map_wire_err)?;
         let unseal_res = (|| {
             let load_cmd = build_load_cmd(srk_handle, &priv_blob, &pub_blob)?;
             let load_resp = transport.transact(&load_cmd)?;
             let item_handle = parse_load_response(&load_resp)?;
-            let item_name = parse_load_item_name(&load_resp)?;
+            let item_name = parse_load_item_name(&load_resp).map_err(map_wire_err)?;
             let inner = (|| {
-                let (eph_x, eph_y, salt) = derive_ecc_session_salt(&rng, &srk_pub_x, &srk_pub_y)?;
+                let (eph_x, eph_y, salt) =
+                    derive_ecc_session_salt(&rng, &srk_pub_x, &srk_pub_y).map_err(map_wire_err)?;
                 let caller_entropy = aws_lc_rs::rand::generate::<[u8; 16]>(&rng)
                     .map_err(|e| TpmError::MalformedResponse(format!("session entropy RNG: {e}")))?
                     .expose();
@@ -686,9 +492,10 @@ impl LinuxTpmrmDevice {
                 );
                 let start_resp = transport.transact(&start_cmd)?;
                 let (session_handle, start_nonce_tpm) =
-                    parse_start_auth_session_salted_response(&start_resp)?;
+                    parse_start_auth_session_salted_response(&start_resp).map_err(map_wire_err)?;
                 let session_key =
-                    kdfa_sha256(salt.as_slice(), b"ATH\0", &start_nonce_tpm, &caller_entropy)?;
+                    kdfa_sha256(salt.as_slice(), b"ATH\0", &start_nonce_tpm, &caller_entropy)
+                        .map_err(map_wire_err)?;
 
                 let sess_res = (|| {
                     if !blob_pcrs.is_empty() {
@@ -700,14 +507,15 @@ impl LinuxTpmrmDevice {
                         .map_err(|e| TpmError::MalformedResponse(format!("unseal nonce RNG: {e}")))?
                         .expose();
                     let session_attrs = TPMA_SESSION_CONTINUE | TPMA_SESSION_ENCRYPT;
-                    let cp_hash = compute_unseal_cp_hash(&item_name)?;
+                    let cp_hash = compute_unseal_cp_hash(&item_name).map_err(map_wire_err)?;
                     let cmd_hmac = compute_session_hmac(
                         session_key.as_slice(),
                         &cp_hash,
                         &unseal_nonce_caller,
                         &start_nonce_tpm,
                         session_attrs,
-                    )?;
+                    )
+                    .map_err(map_wire_err)?;
                     let unseal_cmd = build_unseal_encrypted_cmd(
                         item_handle,
                         session_handle,
@@ -721,6 +529,7 @@ impl LinuxTpmrmDevice {
                         &session_key,
                         &unseal_nonce_caller,
                     )
+                    .map_err(map_wire_err)
                 })();
                 flush_best_effort(transport, session_handle);
                 sess_res
@@ -1044,258 +853,76 @@ fn read_slice<'a>(
     len: usize,
     label: &str,
 ) -> Result<&'a [u8], TpmError> {
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| TpmError::MalformedResponse(format!("{label} offset overflow")))?;
-    buf.get(start..end)
-        .ok_or_else(|| TpmError::MalformedResponse(format!("{label} truncated")))
+    tpm2::read_slice(buf, start, len, label).map_err(map_wire_err)
 }
 
 fn read_u16_be(buf: &[u8], offset: usize, label: &str) -> Result<u16, TpmError> {
-    let bytes = read_slice(buf, offset, 2, label)?;
-    let arr: [u8; 2] = bytes
-        .try_into()
-        .map_err(|_| TpmError::MalformedResponse(format!("{label} truncated")))?;
-    Ok(u16::from_be_bytes(arr))
+    tpm2::read_u16_be(buf, offset, label).map_err(map_wire_err)
 }
 
 fn read_u32_be(buf: &[u8], offset: usize, label: &str) -> Result<u32, TpmError> {
-    let bytes = read_slice(buf, offset, 4, label)?;
-    let arr: [u8; 4] = bytes
-        .try_into()
-        .map_err(|_| TpmError::MalformedResponse(format!("{label} truncated")))?;
-    Ok(u32::from_be_bytes(arr))
+    tpm2::read_u32_be(buf, offset, label).map_err(map_wire_err)
 }
 
 fn write_cmd_len(cmd: &mut [u8]) -> Result<(), TpmError> {
-    let len = u32::try_from(cmd.len())
-        .map_err(|_| TpmError::MalformedResponse("TPM command length overflow".to_owned()))?;
-    let slot = cmd
-        .get_mut(2..6)
-        .ok_or_else(|| TpmError::MalformedResponse("TPM command shorter than header".to_owned()))?;
-    slot.copy_from_slice(&len.to_be_bytes());
-    Ok(())
+    tpm2::write_cmd_len(cmd).map_err(map_wire_err)
 }
 
 fn canonical_pcr_indices(pcr_indices: &[u8]) -> Result<Vec<u8>, TpmError> {
-    let mut out = Vec::with_capacity(pcr_indices.len());
-    for &idx in pcr_indices {
-        if idx > MAX_PCR_INDEX {
-            return Err(TpmError::MalformedResponse(format!(
-                "PCR index {idx} exceeds SHA-256 bank limit 0..={MAX_PCR_INDEX}"
-            )));
-        }
-        out.push(idx);
-    }
-    out.sort_unstable();
-    out.dedup();
-    Ok(out)
+    tpm2::canonical_pcr_indices(pcr_indices).map_err(map_wire_err)
 }
 
 /// Encodes a 24-bit SHA-256 PCR selection bitmap (`sizeofSelect = 3`).
 pub fn encode_pcr_selection(pcr_indices: &[u8]) -> Result<[u8; 3], TpmError> {
-    let mut bitmap = [0u8; 3];
-    for idx in canonical_pcr_indices(pcr_indices)? {
-        let byte_idx = usize::from(idx / 8);
-        let bit_shift = idx % 8;
-        let slot = bitmap
-            .get_mut(byte_idx)
-            .ok_or_else(|| TpmError::MalformedResponse("PCR bitmap index overflow".to_owned()))?;
-        *slot |= 1u8 << bit_shift;
-    }
-    Ok(bitmap)
+    tpm2::encode_pcr_selection(pcr_indices).map_err(map_wire_err)
 }
 
 fn push_pcr_selection_list(buf: &mut Vec<u8>, pcr_indices: &[u8]) -> Result<(), TpmError> {
-    let bitmap = encode_pcr_selection(pcr_indices)?;
-    buf.extend_from_slice(&1u32.to_be_bytes()); // count = 1 bank
-    buf.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-    buf.push(3); // sizeofSelect
-    buf.extend_from_slice(&bitmap);
-    Ok(())
+    tpm2::push_pcr_selection_list(buf, pcr_indices).map_err(map_wire_err)
 }
 
 /// Validates and parses the 10-byte TPM 2.0 CRB response header, decoding errors before payload bounds.
 pub fn parse_tpm_header(resp: &[u8], expected_tag: u16) -> Result<usize, TpmError> {
-    if resp.len() < 10 {
-        return Err(TpmError::MalformedResponse(
-            "response shorter than 10-byte header".to_owned(),
-        ));
-    }
-    let tag = read_u16_be(resp, 0, "header tag")?;
-    if tag != expected_tag && tag != TPM_ST_NO_SESSIONS {
-        return Err(TpmError::MalformedResponse(format!(
-            "unexpected TPM response tag 0x{tag:04x}"
-        )));
-    }
-    let resp_size = usize::try_from(read_u32_be(resp, 2, "responseSize")?)
-        .map_err(|_| TpmError::MalformedResponse("responseSize overflow".to_owned()))?;
-    if resp_size < 10 || resp_size != resp.len() {
-        return Err(TpmError::MalformedResponse(format!(
-            "responseSize={resp_size} does not match frame length {}",
-            resp.len()
-        )));
-    }
-    let rc = read_u32_be(resp, 6, "responseCode")?;
-    if rc != 0 {
-        return Err(TpmError::ResponseCode(rc));
-    }
-    if tag != expected_tag {
-        return Err(TpmError::MalformedResponse(format!(
-            "expected TPM tag 0x{expected_tag:04x}, got 0x{tag:04x}"
-        )));
-    }
-    Ok(resp_size)
+    tpm2::parse_tpm_header(resp, expected_tag).map_err(map_wire_err)
 }
 
 /// Encodes a `TPM2_GetCapability` CRB command querying `TPM_PT_MANUFACTURER`.
 #[must_use]
 pub fn build_get_capability_cmd() -> [u8; 22] {
-    let mut cmd = [0u8; 22];
-    if let Some(s) = cmd.get_mut(0..2) {
-        s.copy_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(2..6) {
-        s.copy_from_slice(&22u32.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(6..10) {
-        s.copy_from_slice(&TPM_CC_GET_CAPABILITY.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(10..14) {
-        s.copy_from_slice(&TPM_CAP_TPM_PROPERTIES.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(14..18) {
-        s.copy_from_slice(&TPM_PT_MANUFACTURER.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(18..22) {
-        s.copy_from_slice(&1u32.to_be_bytes());
-    }
-    cmd
+    tpm2::build_get_capability_cmd()
 }
 
 /// Encodes a `TPM2_GetRandom` CRB command requesting `num_bytes`.
 #[must_use]
 pub fn build_get_random_cmd(num_bytes: u16) -> [u8; 12] {
-    let mut cmd = [0u8; 12];
-    if let Some(s) = cmd.get_mut(0..2) {
-        s.copy_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(2..6) {
-        s.copy_from_slice(&12u32.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(6..10) {
-        s.copy_from_slice(&TPM_CC_GET_RANDOM.to_be_bytes());
-    }
-    if let Some(s) = cmd.get_mut(10..12) {
-        s.copy_from_slice(&num_bytes.to_be_bytes());
-    }
-    cmd
+    tpm2::build_get_random_cmd(num_bytes)
 }
 
 /// Encodes a `TPM2_FlushContext` command to release a transient handle.
 #[must_use]
 pub fn build_flush_context_cmd(handle: u32) -> [u8; 14] {
-    let tag = TPM_ST_NO_SESSIONS.to_be_bytes();
-    let len = 14u32.to_be_bytes();
-    let cc = TPM_CC_FLUSH_CONTEXT.to_be_bytes();
-    let h = handle.to_be_bytes();
-    [
-        tag[0], tag[1], len[0], len[1], len[2], len[3], cc[0], cc[1], cc[2], cc[3], h[0], h[1],
-        h[2], h[3],
-    ]
+    tpm2::build_flush_context_cmd(handle)
 }
 
 /// Encodes a `TPM2_PCR_Read` command targeting the given SHA-256 PCR indices.
 pub fn build_pcr_read_cmd(pcr_indices: &[u8]) -> Result<Vec<u8>, TpmError> {
-    let mut cmd = Vec::with_capacity(20);
-    cmd.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-    cmd.extend_from_slice(&0u32.to_be_bytes());
-    cmd.extend_from_slice(&TPM_CC_PCR_READ.to_be_bytes());
-    push_pcr_selection_list(&mut cmd, pcr_indices)?;
-    write_cmd_len(&mut cmd)?;
-    Ok(cmd)
+    tpm2::build_pcr_read_cmd(pcr_indices).map_err(map_wire_err)
 }
 
 /// Parses a `TPM2_PCR_Read` response and returns the SHA-256 digest over concatenated PCR values.
 pub fn parse_pcr_read_digest(resp: &[u8], expected_count: usize) -> Result<[u8; 32], TpmError> {
-    parse_tpm_header(resp, TPM_ST_NO_SESSIONS)?;
-    // Skip 10-byte header + 4-byte pcrUpdateCounter.
-    let mut pos = 14usize;
-    let sel_count = usize::try_from(read_u32_be(resp, pos, "pcrSelectionOut.count")?)
-        .map_err(|_| TpmError::MalformedResponse("pcrSelectionOut.count overflow".to_owned()))?;
-    pos = pos
-        .checked_add(4)
-        .ok_or_else(|| TpmError::MalformedResponse("pcrSelectionOut offset overflow".to_owned()))?;
-    for _ in 0..sel_count {
-        let sizeof_select = usize::from(
-            *read_slice(
-                resp,
-                pos.checked_add(2).ok_or_else(|| {
-                    TpmError::MalformedResponse("selection offset overflow".to_owned())
-                })?,
-                1,
-                "sizeofSelect",
-            )?
-            .first()
-            .ok_or_else(|| TpmError::MalformedResponse("sizeofSelect missing".to_owned()))?,
-        );
-        pos = pos
-            .checked_add(3)
-            .and_then(|v| v.checked_add(sizeof_select))
-            .ok_or_else(|| TpmError::MalformedResponse("selection entry overflow".to_owned()))?;
-    }
-    let digest_count = usize::try_from(read_u32_be(resp, pos, "pcrValues.count")?)
-        .map_err(|_| TpmError::MalformedResponse("pcrValues.count overflow".to_owned()))?;
-    if digest_count != expected_count {
-        return Err(TpmError::MalformedResponse(format!(
-            "PCR read returned {digest_count} digests, expected {expected_count}"
-        )));
-    }
-    pos = pos
-        .checked_add(4)
-        .ok_or_else(|| TpmError::MalformedResponse("pcrValues offset overflow".to_owned()))?;
-    let mut ctx = digest::Context::new(&digest::SHA256);
-    for _ in 0..digest_count {
-        let d_len = usize::from(read_u16_be(resp, pos, "pcrDigest.size")?);
-        pos = pos
-            .checked_add(2)
-            .ok_or_else(|| TpmError::MalformedResponse("pcrDigest size overflow".to_owned()))?;
-        let d_bytes = read_slice(resp, pos, d_len, "pcrDigest.buffer")?;
-        ctx.update(d_bytes);
-        pos = pos
-            .checked_add(d_len)
-            .ok_or_else(|| TpmError::MalformedResponse("pcrDigest advance overflow".to_owned()))?;
-    }
-    let out: [u8; 32] =
-        ctx.finish().as_ref().try_into().map_err(|_| {
-            TpmError::MalformedResponse("unexpected SHA-256 digest length".to_owned())
-        })?;
-    Ok(out)
+    tpm2::parse_pcr_read_digest(resp, expected_count).map_err(map_wire_err)
 }
 
 /// Encodes a `TPM2_StartAuthSession` command (`TPM_SE_TRIAL` or `TPM_SE_POLICY`, unsalted/unbound).
 #[must_use]
 pub fn build_start_auth_session_cmd(session_type: u8, nonce_caller: &[u8; 16]) -> Vec<u8> {
-    let mut cmd = Vec::with_capacity(43);
-    cmd.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-    cmd.extend_from_slice(&0u32.to_be_bytes());
-    cmd.extend_from_slice(&TPM_CC_START_AUTH_SESSION.to_be_bytes());
-    cmd.extend_from_slice(&TPM_RH_NULL.to_be_bytes()); // tpmKey
-    cmd.extend_from_slice(&TPM_RH_NULL.to_be_bytes()); // bind
-    cmd.extend_from_slice(&16u16.to_be_bytes()); // nonceCaller.size
-    cmd.extend_from_slice(nonce_caller);
-    cmd.extend_from_slice(&0u16.to_be_bytes()); // encryptedSalt.size
-    cmd.push(session_type);
-    cmd.extend_from_slice(&TPM_ALG_NULL.to_be_bytes()); // symmetric
-    cmd.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes()); // authHash
-    let _ = write_cmd_len(&mut cmd);
-    cmd
+    tpm2::build_start_auth_session_cmd(session_type, nonce_caller)
 }
 
 /// Parses the session handle returned by `TPM2_StartAuthSession`.
 pub fn parse_start_auth_session_response(resp: &[u8]) -> Result<u32, TpmError> {
-    parse_tpm_header(resp, TPM_ST_NO_SESSIONS)?;
-    read_u32_be(resp, 10, "sessionHandle")
+    tpm2::parse_start_auth_session_response(resp).map_err(map_wire_err)
 }
 
 /// Encodes a `TPM2_PolicyPCR` command binding `session_handle` to `pcr_indices` (and optional digest).
@@ -1304,110 +931,24 @@ pub fn build_policy_pcr_cmd(
     pcr_digest: Option<&[u8]>,
     pcr_indices: &[u8],
 ) -> Result<Vec<u8>, TpmError> {
-    let digest_bytes = pcr_digest.unwrap_or(&[]);
-    let digest_len = u16::try_from(digest_bytes.len())
-        .map_err(|_| TpmError::MalformedResponse("pcrDigest exceeds u16".to_owned()))?;
-    let mut cmd = Vec::with_capacity(28usize.saturating_add(digest_bytes.len()));
-    cmd.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-    cmd.extend_from_slice(&0u32.to_be_bytes());
-    cmd.extend_from_slice(&TPM_CC_POLICY_PCR.to_be_bytes());
-    cmd.extend_from_slice(&session_handle.to_be_bytes());
-    cmd.extend_from_slice(&digest_len.to_be_bytes());
-    cmd.extend_from_slice(digest_bytes);
-    push_pcr_selection_list(&mut cmd, pcr_indices)?;
-    write_cmd_len(&mut cmd)?;
-    Ok(cmd)
+    tpm2::build_policy_pcr_cmd(session_handle, pcr_digest, pcr_indices).map_err(map_wire_err)
 }
 
 /// Encodes a `TPM2_PolicyGetDigest` command for `session_handle`.
 #[must_use]
 pub fn build_policy_get_digest_cmd(session_handle: u32) -> [u8; 14] {
-    let tag = TPM_ST_NO_SESSIONS.to_be_bytes();
-    let len = 14u32.to_be_bytes();
-    let cc = TPM_CC_POLICY_GET_DIGEST.to_be_bytes();
-    let h = session_handle.to_be_bytes();
-    [
-        tag[0], tag[1], len[0], len[1], len[2], len[3], cc[0], cc[1], cc[2], cc[3], h[0], h[1],
-        h[2], h[3],
-    ]
+    tpm2::build_policy_get_digest_cmd(session_handle)
 }
 
 /// Parses the `policyDigest` bytes from a `TPM2_PolicyGetDigest` response.
 pub fn parse_policy_get_digest_response(resp: &[u8]) -> Result<Vec<u8>, TpmError> {
-    parse_tpm_header(resp, TPM_ST_NO_SESSIONS)?;
-    let len = usize::from(read_u16_be(resp, 10, "policyDigest.size")?);
-    let bytes = read_slice(resp, 12, len, "policyDigest.buffer")?;
-    Ok(bytes.to_vec())
-}
-
-fn push_auth_session(buf: &mut Vec<u8>, session_handle: u32) {
-    buf.extend_from_slice(&9u32.to_be_bytes()); // authorizationSize
-    buf.extend_from_slice(&session_handle.to_be_bytes()); // sessionHandle
-    buf.extend_from_slice(&0u16.to_be_bytes()); // nonce.size
-    // Keep session open across commands only for flush cleanup; TPM2_FlushContext releases explicitly.
-    buf.push(0); // sessionAttributes
-    buf.extend_from_slice(&0u16.to_be_bytes()); // hmac.size
+    tpm2::parse_policy_get_digest_response(resp).map_err(map_wire_err)
 }
 
 /// Encodes a `TPM2_CreatePrimary` command creating a primary ECC NIST P-256 Storage Root Key.
 #[must_use]
 pub fn build_create_primary_srk_cmd() -> Vec<u8> {
-    let mut cmd = Vec::with_capacity(64);
-    cmd.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
-    cmd.extend_from_slice(&0u32.to_be_bytes());
-    cmd.extend_from_slice(&TPM_CC_CREATE_PRIMARY.to_be_bytes());
-    cmd.extend_from_slice(&TPM_RH_OWNER.to_be_bytes());
-    push_auth_session(&mut cmd, TPM_RH_PW);
-
-    // inSensitive: TPM2B_SENSITIVE_CREATE (empty userAuth + empty data)
-    cmd.extend_from_slice(&4u16.to_be_bytes());
-    cmd.extend_from_slice(&0u16.to_be_bytes());
-    cmd.extend_from_slice(&0u16.to_be_bytes());
-
-    // inPublic: ECC P-256 SRK template
-    let mut public = Vec::with_capacity(30);
-    public.extend_from_slice(&TPM_ALG_ECC.to_be_bytes());
-    public.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-    // fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | restricted | decrypt
-    public.extend_from_slice(&0x0003_0072u32.to_be_bytes());
-    public.extend_from_slice(&0u16.to_be_bytes()); // authPolicy
-    public.extend_from_slice(&TPM_ALG_AES.to_be_bytes());
-    public.extend_from_slice(&128u16.to_be_bytes());
-    public.extend_from_slice(&TPM_ALG_CFB.to_be_bytes());
-    public.extend_from_slice(&TPM_ALG_NULL.to_be_bytes()); // ECC scheme
-    public.extend_from_slice(&TPM_ECC_NIST_P256.to_be_bytes());
-    public.extend_from_slice(&TPM_ALG_NULL.to_be_bytes()); // kdf
-    public.extend_from_slice(&0u16.to_be_bytes()); // unique.x
-    public.extend_from_slice(&0u16.to_be_bytes()); // unique.y
-
-    let pub_len = u16::try_from(public.len()).unwrap_or(0);
-    cmd.extend_from_slice(&pub_len.to_be_bytes());
-    cmd.extend_from_slice(&public);
-    cmd.extend_from_slice(&0u16.to_be_bytes()); // outsideInfo
-    cmd.extend_from_slice(&0u32.to_be_bytes()); // creationPCR.count
-
-    let _ = write_cmd_len(&mut cmd);
-    cmd
-}
-
-fn build_sealed_public_area(auth_policy: &[u8]) -> Result<Vec<u8>, TpmError> {
-    let policy_len = u16::try_from(auth_policy.len())
-        .map_err(|_| TpmError::MalformedResponse("authPolicy exceeds u16".to_owned()))?;
-    // inPublic: TPM_ALG_KEYEDHASH sealed data object
-    let obj_attrs = if auth_policy.is_empty() {
-        TPM_OBJ_ATTR_FIXED_TPM | TPM_OBJ_ATTR_FIXED_PARENT | TPM_OBJ_ATTR_USER_WITH_AUTH
-    } else {
-        TPM_OBJ_ATTR_FIXED_TPM | TPM_OBJ_ATTR_FIXED_PARENT | TPM_OBJ_ATTR_ADMIN_WITH_POLICY
-    };
-    let mut public = Vec::with_capacity(14usize.saturating_add(auth_policy.len()));
-    public.extend_from_slice(&TPM_ALG_KEYEDHASH.to_be_bytes());
-    public.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-    public.extend_from_slice(&obj_attrs.to_be_bytes());
-    public.extend_from_slice(&policy_len.to_be_bytes());
-    public.extend_from_slice(auth_policy);
-    public.extend_from_slice(&TPM_ALG_NULL.to_be_bytes()); // scheme
-    public.extend_from_slice(&0u16.to_be_bytes()); // unique
-    Ok(public)
+    tpm2::build_create_primary_srk_cmd()
 }
 
 /// Encodes a `TPM2_Create` command wrapping `plaintext` inside a sealed `TPM_ALG_KEYEDHASH` object.
@@ -1419,197 +960,7 @@ pub fn build_create_sealed_cmd(
     plaintext: &[u8],
     auth_policy: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, TpmError> {
-    let data_len = u16::try_from(plaintext.len())
-        .map_err(|_| TpmError::MalformedResponse("plaintext exceeds u16".to_owned()))?;
-    let sens_inner_len = data_len
-        .checked_add(4)
-        .ok_or_else(|| TpmError::MalformedResponse("sensitive length overflow".to_owned()))?;
-
-    let cap = 64usize
-        .saturating_add(plaintext.len())
-        .saturating_add(auth_policy.len());
-    let mut cmd = Zeroizing::new(Vec::with_capacity(cap));
-    cmd.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
-    cmd.extend_from_slice(&0u32.to_be_bytes());
-    cmd.extend_from_slice(&TPM_CC_CREATE.to_be_bytes());
-    cmd.extend_from_slice(&srk_handle.to_be_bytes());
-    push_auth_session(&mut cmd, TPM_RH_PW);
-
-    cmd.extend_from_slice(&sens_inner_len.to_be_bytes());
-    cmd.extend_from_slice(&0u16.to_be_bytes()); // userAuth.size
-    cmd.extend_from_slice(&data_len.to_be_bytes()); // data.size
-    cmd.extend_from_slice(plaintext);
-
-    let public = build_sealed_public_area(auth_policy)?;
-    let pub_len = u16::try_from(public.len())
-        .map_err(|_| TpmError::MalformedResponse("public size overflow".to_owned()))?;
-    cmd.extend_from_slice(&pub_len.to_be_bytes());
-    cmd.extend_from_slice(&public);
-    cmd.extend_from_slice(&0u16.to_be_bytes()); // outsideInfo
-    cmd.extend_from_slice(&0u32.to_be_bytes()); // creationPCR.count
-
-    write_cmd_len(cmd.as_mut_slice())?;
-    Ok(cmd)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_create_sealed_encrypted_cmd(
-    srk_handle: u32,
-    srk_name: &[u8],
-    session_handle: u32,
-    session_key: &[u8; 32],
-    nonce_caller: &[u8; 16],
-    nonce_tpm: &[u8],
-    plaintext: &[u8],
-    auth_policy: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, TpmError> {
-    let data_len = u16::try_from(plaintext.len())
-        .map_err(|_| TpmError::MalformedResponse("plaintext exceeds u16".to_owned()))?;
-    let sens_inner_len = data_len
-        .checked_add(4)
-        .ok_or_else(|| TpmError::MalformedResponse("sensitive length overflow".to_owned()))?;
-
-    let mut in_sensitive_body = Zeroizing::new(Vec::with_capacity(usize::from(sens_inner_len)));
-    in_sensitive_body.extend_from_slice(&0u16.to_be_bytes()); // userAuth.size
-    in_sensitive_body.extend_from_slice(&data_len.to_be_bytes()); // data.size
-    in_sensitive_body.extend_from_slice(plaintext);
-
-    // TPM 2.0 Part 1 §19.6.8 / §21.1: command parameter decryption uses nonceNewer = nonceCaller.
-    let key_iv = kdfa_sha256(session_key, b"CFB\0", nonce_caller, nonce_tpm)?;
-    let aes_key = read_slice(key_iv.as_slice(), 0, 16, "create CFB AES key")?;
-    let iv_bytes: [u8; IV_LEN_128_BIT] = read_slice(key_iv.as_slice(), 16, 16, "create CFB IV")?
-        .try_into()
-        .map_err(|_| TpmError::MalformedResponse("create CFB IV slice".to_owned()))?;
-    let unbound = UnboundCipherKey::new(&AES_128, aes_key)
-        .map_err(|_| TpmError::MalformedResponse("AES-128 key init failed".to_owned()))?;
-    let enc = EncryptingKey::cfb128(unbound)
-        .map_err(|_| TpmError::MalformedResponse("AES-128-CFB encrypt init failed".to_owned()))?;
-    enc.less_safe_encrypt(
-        in_sensitive_body.as_mut_slice(),
-        EncryptionContext::Iv128(FixedLength::from(&iv_bytes)),
-    )
-    .map_err(|_| TpmError::MalformedResponse("AES-128-CFB encrypt failed".to_owned()))?;
-
-    let public = build_sealed_public_area(auth_policy)?;
-    let pub_len = u16::try_from(public.len())
-        .map_err(|_| TpmError::MalformedResponse("public size overflow".to_owned()))?;
-
-    let mut params = Vec::with_capacity(
-        2usize
-            .saturating_add(in_sensitive_body.len())
-            .saturating_add(2)
-            .saturating_add(public.len())
-            .saturating_add(6),
-    );
-    // TPM2B_SENSITIVE_CREATE.size stays cleartext; payload bytes are CFB-encrypted.
-    params.extend_from_slice(&sens_inner_len.to_be_bytes());
-    params.extend_from_slice(in_sensitive_body.as_slice());
-    params.extend_from_slice(&pub_len.to_be_bytes());
-    params.extend_from_slice(&public);
-    params.extend_from_slice(&0u16.to_be_bytes()); // outsideInfo
-    params.extend_from_slice(&0u32.to_be_bytes()); // creationPCR.count
-
-    // TPM 2.0 Part 1 §21.2: cpHash is computed over the encrypted command parameters.
-    let mut cp_ctx = digest::Context::new(&digest::SHA256);
-    cp_ctx.update(&TPM_CC_CREATE.to_be_bytes());
-    cp_ctx.update(srk_name);
-    cp_ctx.update(&params);
-    let cp_hash: [u8; 32] = cp_ctx
-        .finish()
-        .as_ref()
-        .try_into()
-        .map_err(|_| TpmError::MalformedResponse("create cpHash length".to_owned()))?;
-
-    let session_attrs = TPMA_SESSION_CONTINUE | TPMA_SESSION_DECRYPT;
-    let cmd_hmac = compute_session_hmac(
-        session_key,
-        &cp_hash,
-        nonce_caller,
-        nonce_tpm,
-        session_attrs,
-    )?;
-
-    let auth_len = 4u32 + 2 + 16 + 1 + 2 + 32;
-    let mut cmd = Zeroizing::new(Vec::with_capacity(
-        18usize
-            .saturating_add(auth_len as usize)
-            .saturating_add(params.len()),
-    ));
-    cmd.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
-    cmd.extend_from_slice(&0u32.to_be_bytes());
-    cmd.extend_from_slice(&TPM_CC_CREATE.to_be_bytes());
-    cmd.extend_from_slice(&srk_handle.to_be_bytes());
-    cmd.extend_from_slice(&auth_len.to_be_bytes());
-    cmd.extend_from_slice(&session_handle.to_be_bytes());
-    cmd.extend_from_slice(&16u16.to_be_bytes());
-    cmd.extend_from_slice(nonce_caller);
-    cmd.push(session_attrs);
-    cmd.extend_from_slice(&32u16.to_be_bytes());
-    cmd.extend_from_slice(&cmd_hmac);
-    cmd.extend_from_slice(&params);
-
-    write_cmd_len(cmd.as_mut_slice())?;
-    Ok(cmd)
-}
-
-fn parse_create_encrypted_response(
-    resp: &[u8],
-    session_key: &[u8; 32],
-    create_nonce_caller: &[u8; 16],
-) -> Result<(Vec<u8>, Vec<u8>), TpmError> {
-    parse_tpm_header(resp, TPM_ST_SESSIONS)?;
-    let param_size = usize::try_from(read_u32_be(resp, 10, "Create parameterSize")?)
-        .map_err(|_| TpmError::MalformedResponse("parameterSize overflow".to_owned()))?;
-    if param_size < 4 {
-        return Err(TpmError::MalformedResponse(
-            "Create parameter slice truncated".to_owned(),
-        ));
-    }
-    let params = read_slice(resp, 14, param_size, "Create parameter slice")?;
-    let param_end = 14usize
-        .checked_add(param_size)
-        .ok_or_else(|| TpmError::MalformedResponse("Create params end overflow".to_owned()))?;
-    let auth_resp = resp
-        .get(param_end..)
-        .ok_or_else(|| TpmError::MalformedResponse("Create auth area missing".to_owned()))?;
-
-    let mut aoff = 0usize;
-    let resp_nonce_tpm = read_tpm2b(auth_resp, &mut aoff, "Create resp nonceTPM")?;
-    let resp_attrs = *auth_resp.get(aoff).ok_or_else(|| {
-        TpmError::MalformedResponse("missing Create sessionAttributes".to_owned())
-    })?;
-    aoff = aoff.saturating_add(1);
-    let resp_hmac = read_tpm2b(auth_resp, &mut aoff, "Create resp HMAC")?;
-    if resp_hmac.len() != 32 || aoff != auth_resp.len() {
-        return Err(TpmError::MalformedResponse(
-            "invalid Create response auth area".to_owned(),
-        ));
-    }
-
-    let mut rp_ctx = digest::Context::new(&digest::SHA256);
-    rp_ctx.update(&0u32.to_be_bytes());
-    rp_ctx.update(&TPM_CC_CREATE.to_be_bytes());
-    rp_ctx.update(params);
-    let rp_hash = rp_ctx.finish();
-
-    let mut mac_msg = Vec::with_capacity(32 + resp_nonce_tpm.len() + create_nonce_caller.len() + 1);
-    mac_msg.extend_from_slice(rp_hash.as_ref());
-    mac_msg.extend_from_slice(resp_nonce_tpm);
-    mac_msg.extend_from_slice(create_nonce_caller);
-    mac_msg.push(resp_attrs);
-    hmac::verify(
-        &hmac::Key::new(hmac::HMAC_SHA256, session_key),
-        &mac_msg,
-        resp_hmac,
-    )
-    .map_err(|_| {
-        TpmError::MalformedResponse("TPM2_Create response HMAC verification failed".to_owned())
-    })?;
-
-    let mut poff = 0usize;
-    let priv_blob = read_tpm2b(params, &mut poff, "Create outPrivate")?.to_vec();
-    let pub_blob = read_tpm2b(params, &mut poff, "Create outPublic")?.to_vec();
-    Ok((priv_blob, pub_blob))
+    tpm2::build_create_sealed_cmd(srk_handle, plaintext, auth_policy).map_err(map_wire_err)
 }
 
 /// Encodes a `TPM2_Load` command under `srk_handle`.
@@ -1618,462 +969,39 @@ pub fn build_load_cmd(
     priv_blob: &[u8],
     pub_blob: &[u8],
 ) -> Result<Vec<u8>, TpmError> {
-    let priv_len = u16::try_from(priv_blob.len())
-        .map_err(|_| TpmError::MalformedResponse("private blob overflow".to_owned()))?;
-    let pub_len = u16::try_from(pub_blob.len())
-        .map_err(|_| TpmError::MalformedResponse("public blob overflow".to_owned()))?;
-
-    let cap = 32usize
-        .saturating_add(priv_blob.len())
-        .saturating_add(pub_blob.len());
-    let mut cmd = Vec::with_capacity(cap);
-    cmd.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
-    cmd.extend_from_slice(&0u32.to_be_bytes());
-    cmd.extend_from_slice(&TPM_CC_LOAD.to_be_bytes());
-    cmd.extend_from_slice(&srk_handle.to_be_bytes());
-    push_auth_session(&mut cmd, TPM_RH_PW);
-    cmd.extend_from_slice(&priv_len.to_be_bytes());
-    cmd.extend_from_slice(priv_blob);
-    cmd.extend_from_slice(&pub_len.to_be_bytes());
-    cmd.extend_from_slice(pub_blob);
-    write_cmd_len(&mut cmd)?;
-    Ok(cmd)
+    tpm2::build_load_cmd(srk_handle, priv_blob, pub_blob).map_err(map_wire_err)
 }
 
 /// Encodes a `TPM2_Unseal` command authorized by `auth_session_handle` (policy session or `TPM_RH_PW`).
 #[must_use]
 pub fn build_unseal_cmd(item_handle: u32, auth_session_handle: u32) -> Vec<u8> {
-    let mut cmd = Vec::with_capacity(28);
-    cmd.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
-    cmd.extend_from_slice(&0u32.to_be_bytes());
-    cmd.extend_from_slice(&TPM_CC_UNSEAL.to_be_bytes());
-    cmd.extend_from_slice(&item_handle.to_be_bytes());
-    push_auth_session(&mut cmd, auth_session_handle);
-    let _ = write_cmd_len(&mut cmd);
-    cmd
+    tpm2::build_unseal_cmd(item_handle, auth_session_handle)
 }
 
 /// Parses the transient handle returned by `TPM2_CreatePrimary`.
 pub fn parse_create_primary_response(resp: &[u8]) -> Result<u32, TpmError> {
-    parse_tpm_header(resp, TPM_ST_SESSIONS)?;
-    read_u32_be(resp, 10, "CreatePrimary handle")
+    tpm2::parse_create_primary_response(resp).map_err(map_wire_err)
 }
 
 /// Parses `(outPrivate, outPublic)` from a `TPM2_Create` response.
 pub fn parse_create_response(resp: &[u8]) -> Result<(Vec<u8>, Vec<u8>), TpmError> {
-    parse_tpm_header(resp, TPM_ST_SESSIONS)?;
-    let param_size = usize::try_from(read_u32_be(resp, 10, "Create parameterSize")?)
-        .map_err(|_| TpmError::MalformedResponse("parameterSize overflow".to_owned()))?;
-    if param_size < 4 {
-        return Err(TpmError::MalformedResponse(
-            "Create parameter slice truncated".to_owned(),
-        ));
-    }
-    let params = read_slice(resp, 14, param_size, "Create parameter slice")?;
-    let priv_len = usize::from(read_u16_be(params, 0, "Create outPrivate size")?);
-    let priv_blob = read_slice(params, 2, priv_len, "Create outPrivate")?.to_vec();
-    let pub_offset = 2usize.checked_add(priv_len).ok_or_else(|| {
-        TpmError::MalformedResponse("Create outPublic offset overflow".to_owned())
-    })?;
-    let pub_len = usize::from(read_u16_be(params, pub_offset, "Create outPublic size")?);
-    let pub_data_offset = pub_offset
-        .checked_add(2)
-        .ok_or_else(|| TpmError::MalformedResponse("Create outPublic data overflow".to_owned()))?;
-    let pub_blob = read_slice(params, pub_data_offset, pub_len, "Create outPublic")?.to_vec();
-    Ok((priv_blob, pub_blob))
+    tpm2::parse_create_response(resp).map_err(map_wire_err)
 }
 
 /// Parses the loaded object handle from a `TPM2_Load` response.
 pub fn parse_load_response(resp: &[u8]) -> Result<u32, TpmError> {
-    parse_tpm_header(resp, TPM_ST_SESSIONS)?;
-    read_u32_be(resp, 10, "Load handle")
+    tpm2::parse_load_response(resp).map_err(map_wire_err)
 }
 
-fn read_tpm2b<'a>(buf: &'a [u8], offset: &mut usize, label: &str) -> Result<&'a [u8], TpmError> {
-    let len = usize::from(read_u16_be(buf, *offset, label)?);
-    let start = offset
-        .checked_add(2)
-        .ok_or_else(|| TpmError::MalformedResponse(format!("{label} offset overflow")))?;
-    let slice = read_slice(buf, start, len, label)?;
-    *offset = start
-        .checked_add(len)
-        .ok_or_else(|| TpmError::MalformedResponse(format!("{label} end overflow")))?;
-    Ok(slice)
-}
-
-fn copy_ecc_coord_32(coord: &[u8]) -> Result<[u8; 32], TpmError> {
-    if coord.is_empty() || coord.len() > 32 {
-        return Err(TpmError::MalformedResponse(format!(
-            "invalid ECC coordinate length {}",
-            coord.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(32);
-    out.resize(32 - coord.len(), 0);
-    out.extend_from_slice(coord);
-    out.try_into()
-        .map_err(|_| TpmError::MalformedResponse("ECC coordinate conversion failed".to_owned()))
-}
-
-type SrkEccPointAndName = ([u8; 32], [u8; 32], Vec<u8>);
 type AkKeyBlobs = (Vec<u8>, Vec<u8>);
-
-fn parse_create_primary_ecc_and_name(resp: &[u8]) -> Result<SrkEccPointAndName, TpmError> {
-    let param_size = usize::try_from(read_u32_be(resp, 14, "CreatePrimary parameterSize")?)
-        .map_err(|_| TpmError::MalformedResponse("parameterSize overflow".to_owned()))?;
-    let params = read_slice(resp, 18, param_size, "CreatePrimary params")?;
-    let mut off = 0usize;
-    let public = read_tpm2b(params, &mut off, "SRK outPublic")?;
-    let mut p = 0usize;
-    let obj_type = read_u16_be(public, p, "SRK public.type")?;
-    p += 2;
-    if obj_type != TPM_ALG_ECC {
-        return Err(TpmError::MalformedResponse(format!(
-            "expected ECC SRK (0x{TPM_ALG_ECC:04x}), got 0x{obj_type:04x}"
-        )));
-    }
-    let name_alg = read_u16_be(public, p, "SRK nameAlg")?;
-    p += 2;
-    if name_alg != TPM_ALG_SHA256 {
-        return Err(TpmError::MalformedResponse(format!(
-            "expected SHA-256 SRK nameAlg, got 0x{name_alg:04x}"
-        )));
-    }
-    let _attrs = read_u32_be(public, p, "SRK attrs")?;
-    p += 4;
-    let _auth_policy = read_tpm2b(public, &mut p, "SRK authPolicy")?;
-    let sym_alg = read_u16_be(public, p, "SRK sym_alg")?;
-    p += 2;
-    if sym_alg != TPM_ALG_NULL {
-        p = p.saturating_add(4);
-    }
-    let ecc_scheme = read_u16_be(public, p, "SRK ecc_scheme")?;
-    p += 2;
-    if ecc_scheme != TPM_ALG_NULL {
-        p = p.saturating_add(2);
-    }
-    let curve_id = read_u16_be(public, p, "SRK curveID")?;
-    p += 2;
-    if curve_id != TPM_ECC_NIST_P256 {
-        return Err(TpmError::MalformedResponse(format!(
-            "expected NIST P-256 SRK curve, got 0x{curve_id:04x}"
-        )));
-    }
-    let kdf_scheme = read_u16_be(public, p, "SRK kdf")?;
-    p += 2;
-    if kdf_scheme != TPM_ALG_NULL {
-        p = p.saturating_add(2);
-    }
-    let x = copy_ecc_coord_32(read_tpm2b(public, &mut p, "SRK unique.x")?)?;
-    let y = copy_ecc_coord_32(read_tpm2b(public, &mut p, "SRK unique.y")?)?;
-    let mut name = Vec::with_capacity(34);
-    name.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-    name.extend_from_slice(digest::digest(&digest::SHA256, public).as_ref());
-    Ok((x, y, name))
-}
-
-fn parse_create_primary_ecc_point(resp: &[u8]) -> Result<([u8; 32], [u8; 32]), TpmError> {
-    let (x, y, _) = parse_create_primary_ecc_and_name(resp)?;
-    Ok((x, y))
-}
-
-fn parse_load_item_name(resp: &[u8]) -> Result<Vec<u8>, TpmError> {
-    let param_size = usize::try_from(read_u32_be(resp, 14, "Load parameterSize")?)
-        .map_err(|_| TpmError::MalformedResponse("Load parameterSize overflow".to_owned()))?;
-    let params = read_slice(resp, 18, param_size, "Load params")?;
-    let mut off = 0usize;
-    let name = read_tpm2b(params, &mut off, "Load TPM2B_NAME")?;
-    if name.is_empty() || off != params.len() {
-        return Err(TpmError::MalformedResponse(
-            "invalid Load TPM2B_NAME length".to_owned(),
-        ));
-    }
-    Ok(name.to_vec())
-}
-
-type EccSessionSalt = ([u8; 32], [u8; 32], Zeroizing<[u8; 32]>);
-
-fn derive_ecc_session_salt(
-    rng: &SystemRandom,
-    srk_pub_x: &[u8; 32],
-    srk_pub_y: &[u8; 32],
-) -> Result<EccSessionSalt, TpmError> {
-    let eph_priv = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, rng)
-        .map_err(|_| TpmError::MalformedResponse("ECDH P-256 keygen failed".to_owned()))?;
-    let eph_pub = eph_priv
-        .compute_public_key()
-        .map_err(|_| TpmError::MalformedResponse("ECDH P-256 pubkey failed".to_owned()))?;
-    let eph_bytes = eph_pub.as_ref();
-    if eph_bytes.len() != 65 || eph_bytes.first().copied() != Some(0x04) {
-        return Err(TpmError::MalformedResponse(
-            "unexpected ephemeral P-256 public key encoding".to_owned(),
-        ));
-    }
-    let eph_x: [u8; 32] = read_slice(eph_bytes, 1, 32, "eph_x")?
-        .try_into()
-        .map_err(|_| TpmError::MalformedResponse("eph_x slice".to_owned()))?;
-    let eph_y: [u8; 32] = read_slice(eph_bytes, 33, 32, "eph_y")?
-        .try_into()
-        .map_err(|_| TpmError::MalformedResponse("eph_y slice".to_owned()))?;
-
-    let mut peer_point = Vec::with_capacity(65);
-    peer_point.push(0x04);
-    peer_point.extend_from_slice(srk_pub_x);
-    peer_point.extend_from_slice(srk_pub_y);
-    let peer_pub = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, peer_point);
-
-    let salt = agreement::agree_ephemeral(
-        eph_priv,
-        &peer_pub,
-        TpmError::MalformedResponse("ECDH agreement with SRK failed".to_owned()),
-        |z_x| {
-            let mut ctx = digest::Context::new(&digest::SHA256);
-            ctx.update(&1u32.to_be_bytes());
-            ctx.update(z_x);
-            ctx.update(b"SECRET\0");
-            ctx.update(&eph_x);
-            ctx.update(srk_pub_x);
-            let d = ctx.finish();
-            let arr: [u8; 32] = d
-                .as_ref()
-                .try_into()
-                .map_err(|_| TpmError::MalformedResponse("KDFe digest length".to_owned()))?;
-            Ok(Zeroizing::new(arr))
-        },
-    )?;
-    Ok((eph_x, eph_y, salt))
-}
-
-fn kdfa_sha256(
-    key: &[u8],
-    label_with_nul: &[u8],
-    context_u: &[u8],
-    context_v: &[u8],
-) -> Result<Zeroizing<[u8; 32]>, TpmError> {
-    let mac_key = hmac::Key::new(hmac::HMAC_SHA256, key);
-    let mut ctx = hmac::Context::with_key(&mac_key);
-    ctx.update(&1u32.to_be_bytes());
-    ctx.update(label_with_nul);
-    ctx.update(context_u);
-    ctx.update(context_v);
-    ctx.update(&256u32.to_be_bytes());
-    let tag = ctx.sign();
-    let arr: [u8; 32] = tag
-        .as_ref()
-        .try_into()
-        .map_err(|_| TpmError::MalformedResponse("KDFa digest length".to_owned()))?;
-    Ok(Zeroizing::new(arr))
-}
-
-fn compute_unseal_cp_hash(item_name: &[u8]) -> Result<[u8; 32], TpmError> {
-    let mut ctx = digest::Context::new(&digest::SHA256);
-    ctx.update(&TPM_CC_UNSEAL.to_be_bytes());
-    ctx.update(item_name);
-    ctx.finish()
-        .as_ref()
-        .try_into()
-        .map_err(|_| TpmError::MalformedResponse("cpHash digest length".to_owned()))
-}
-
-fn compute_session_hmac(
-    session_key: &[u8],
-    p_hash: &[u8; 32],
-    nonce_newer: &[u8],
-    nonce_older: &[u8],
-    session_attrs: u8,
-) -> Result<[u8; 32], TpmError> {
-    let mac_key = hmac::Key::new(hmac::HMAC_SHA256, session_key);
-    let mut ctx = hmac::Context::with_key(&mac_key);
-    ctx.update(p_hash);
-    ctx.update(nonce_newer);
-    ctx.update(nonce_older);
-    ctx.update(&[session_attrs]);
-    ctx.sign()
-        .as_ref()
-        .try_into()
-        .map_err(|_| TpmError::MalformedResponse("session HMAC length".to_owned()))
-}
-
-fn build_start_auth_session_salted_cmd(
-    tpm_key: u32,
-    session_type: u8,
-    caller_entropy: &[u8; 16],
-    eph_x: &[u8; 32],
-    eph_y: &[u8; 32],
-) -> Vec<u8> {
-    let mut cmd = Vec::with_capacity(120);
-    cmd.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-    cmd.extend_from_slice(&0u32.to_be_bytes());
-    cmd.extend_from_slice(&TPM_CC_START_AUTH_SESSION.to_be_bytes());
-    cmd.extend_from_slice(&tpm_key.to_be_bytes());
-    cmd.extend_from_slice(&TPM_RH_NULL.to_be_bytes());
-    cmd.extend_from_slice(&16u16.to_be_bytes());
-    cmd.extend_from_slice(caller_entropy);
-    cmd.extend_from_slice(&68u16.to_be_bytes());
-    cmd.extend_from_slice(&32u16.to_be_bytes());
-    cmd.extend_from_slice(eph_x);
-    cmd.extend_from_slice(&32u16.to_be_bytes());
-    cmd.extend_from_slice(eph_y);
-    cmd.push(session_type);
-    cmd.extend_from_slice(&TPM_ALG_AES.to_be_bytes());
-    cmd.extend_from_slice(&128u16.to_be_bytes());
-    cmd.extend_from_slice(&TPM_ALG_CFB.to_be_bytes());
-    cmd.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-    let _ = write_cmd_len(&mut cmd);
-    cmd
-}
-
-fn parse_start_auth_session_salted_response(resp: &[u8]) -> Result<(u32, Vec<u8>), TpmError> {
-    parse_tpm_header(resp, TPM_ST_NO_SESSIONS)?;
-    let handle = read_u32_be(resp, 10, "sessionHandle")?;
-    let mut off = 14usize;
-    let nonce = read_tpm2b(resp, &mut off, "StartAuthSession nonceTPM")?;
-    if nonce.len() < 16 || off != resp.len() {
-        return Err(TpmError::MalformedResponse(
-            "invalid StartAuthSession nonceTPM".to_owned(),
-        ));
-    }
-    Ok((handle, nonce.to_vec()))
-}
-
-fn build_unseal_encrypted_cmd(
-    item_handle: u32,
-    auth_session_handle: u32,
-    nonce_caller: &[u8; 16],
-    session_attrs: u8,
-    cmd_hmac: &[u8; 32],
-) -> Vec<u8> {
-    let auth_len = 4u32 + 2 + 16 + 1 + 2 + 32;
-    let mut cmd = Vec::with_capacity(18 + auth_len as usize);
-    cmd.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
-    cmd.extend_from_slice(&0u32.to_be_bytes());
-    cmd.extend_from_slice(&TPM_CC_UNSEAL.to_be_bytes());
-    cmd.extend_from_slice(&item_handle.to_be_bytes());
-    cmd.extend_from_slice(&auth_len.to_be_bytes());
-    cmd.extend_from_slice(&auth_session_handle.to_be_bytes());
-    cmd.extend_from_slice(&16u16.to_be_bytes());
-    cmd.extend_from_slice(nonce_caller);
-    cmd.push(session_attrs);
-    cmd.extend_from_slice(&32u16.to_be_bytes());
-    cmd.extend_from_slice(cmd_hmac);
-    let _ = write_cmd_len(&mut cmd);
-    cmd
-}
-
-fn parse_unseal_encrypted_response(
-    resp: &[u8],
-    session_key: &[u8; 32],
-    unseal_nonce_caller: &[u8; 16],
-) -> Result<Zeroizing<Vec<u8>>, TpmError> {
-    parse_tpm_header(resp, TPM_ST_SESSIONS)?;
-    let param_size = usize::try_from(read_u32_be(resp, 10, "Unseal parameterSize")?)
-        .map_err(|_| TpmError::MalformedResponse("parameterSize overflow".to_owned()))?;
-    if param_size < 2 {
-        return Err(TpmError::MalformedResponse(
-            "Unseal parameter slice truncated".to_owned(),
-        ));
-    }
-    let enc_params = read_slice(resp, 14, param_size, "Unseal encrypted params")?;
-    let param_end = 14usize
-        .checked_add(param_size)
-        .ok_or_else(|| TpmError::MalformedResponse("Unseal params end overflow".to_owned()))?;
-    let auth_resp = resp
-        .get(param_end..)
-        .ok_or_else(|| TpmError::MalformedResponse("Unseal auth area missing".to_owned()))?;
-
-    let mut aoff = 0usize;
-    let resp_nonce_tpm = read_tpm2b(auth_resp, &mut aoff, "Unseal resp nonceTPM")?;
-    let resp_attrs = *auth_resp
-        .get(aoff)
-        .ok_or_else(|| TpmError::MalformedResponse("missing resp sessionAttributes".to_owned()))?;
-    aoff = aoff.saturating_add(1);
-    let resp_hmac = read_tpm2b(auth_resp, &mut aoff, "Unseal resp HMAC")?;
-    if resp_hmac.len() != 32 || aoff != auth_resp.len() {
-        return Err(TpmError::MalformedResponse(
-            "invalid Unseal response auth area".to_owned(),
-        ));
-    }
-    let out_len = usize::from(read_u16_be(enc_params, 0, "Unseal outData size")?);
-    if 2usize.saturating_add(out_len) != enc_params.len() {
-        return Err(TpmError::MalformedResponse(
-            "Unseal outData length mismatch".to_owned(),
-        ));
-    }
-    let ciphertext = read_slice(enc_params, 2, out_len, "Unseal ciphertext")?;
-
-    // TPM 2.0 Part 1 §21.2 (encrypt-then-MAC): rpHash covers the encrypted response parameters.
-    let mut rp_ctx = digest::Context::new(&digest::SHA256);
-    rp_ctx.update(&0u32.to_be_bytes());
-    rp_ctx.update(&TPM_CC_UNSEAL.to_be_bytes());
-    rp_ctx.update(enc_params);
-    let rp_hash = rp_ctx.finish();
-
-    let mut mac_msg = Vec::with_capacity(32 + resp_nonce_tpm.len() + unseal_nonce_caller.len() + 1);
-    mac_msg.extend_from_slice(rp_hash.as_ref());
-    mac_msg.extend_from_slice(resp_nonce_tpm);
-    mac_msg.extend_from_slice(unseal_nonce_caller);
-    mac_msg.push(resp_attrs);
-    hmac::verify(
-        &hmac::Key::new(hmac::HMAC_SHA256, session_key),
-        &mac_msg,
-        resp_hmac,
-    )
-    .map_err(|_| {
-        TpmError::MalformedResponse("TPM2_Unseal response HMAC verification failed".to_owned())
-    })?;
-
-    let mut plaintext = Zeroizing::new(ciphertext.to_vec());
-    if !plaintext.is_empty() {
-        let key_iv = kdfa_sha256(session_key, b"CFB\0", resp_nonce_tpm, unseal_nonce_caller)?;
-        let iv_bytes: [u8; IV_LEN_128_BIT] = read_slice(key_iv.as_slice(), 16, 16, "CFB IV")?
-            .try_into()
-            .map_err(|_| TpmError::MalformedResponse("CFB IV slice".to_owned()))?;
-        let unbound = UnboundCipherKey::new(&AES_128, read_slice(key_iv.as_slice(), 0, 16, "AES")?)
-            .map_err(|_| TpmError::MalformedResponse("AES-128 key init failed".to_owned()))?;
-        let dec = DecryptingKey::cfb128(unbound)
-            .map_err(|_| TpmError::MalformedResponse("AES-128-CFB init failed".to_owned()))?;
-        dec.decrypt(
-            plaintext.as_mut_slice(),
-            DecryptionContext::Iv128(FixedLength::from(&iv_bytes)),
-        )
-        .map_err(|_| TpmError::MalformedResponse("AES-128-CFB decrypt failed".to_owned()))?;
-    }
-    Ok(plaintext)
-}
 
 /// Parses the unsealed sensitive bytes from a `TPM2_Unseal` response into zeroizing storage.
 pub fn parse_unseal_response(resp: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmError> {
-    parse_tpm_header(resp, TPM_ST_SESSIONS)?;
-    let param_size = usize::try_from(read_u32_be(resp, 10, "Unseal parameterSize")?)
-        .map_err(|_| TpmError::MalformedResponse("parameterSize overflow".to_owned()))?;
-    if param_size < 2 {
-        return Err(TpmError::MalformedResponse(
-            "Unseal parameter slice truncated".to_owned(),
-        ));
-    }
-    let params = read_slice(resp, 14, param_size, "Unseal parameter slice")?;
-    let data_len = usize::from(read_u16_be(params, 0, "Unseal outData size")?);
-    let data = read_slice(params, 2, data_len, "Unseal outData")?;
-    Ok(Zeroizing::new(data.to_vec()))
+    tpm2::parse_unseal_response(resp).map_err(map_wire_err)
 }
 
 fn encode_sealed_blob(pub_blob: &[u8], priv_blob: &[u8]) -> Result<Vec<u8>, TpmError> {
-    let pub_len = u16::try_from(pub_blob.len())
-        .map_err(|_| TpmError::MalformedResponse("public blob overflow".to_owned()))?;
-    let priv_len = u16::try_from(priv_blob.len())
-        .map_err(|_| TpmError::MalformedResponse("private blob overflow".to_owned()))?;
-    let cap = SEALED_BLOB_MAGIC
-        .len()
-        .saturating_add(4)
-        .saturating_add(pub_blob.len())
-        .saturating_add(priv_blob.len());
-    let mut out = Vec::with_capacity(cap);
-    out.extend_from_slice(SEALED_BLOB_MAGIC);
-    out.extend_from_slice(&pub_len.to_be_bytes());
-    out.extend_from_slice(pub_blob);
-    out.extend_from_slice(&priv_len.to_be_bytes());
-    out.extend_from_slice(priv_blob);
-    Ok(out)
+    tpm2::encode_sealed_blob(pub_blob, priv_blob).map_err(map_wire_err)
 }
 
 /// Encodes a version 2 PCR-bound sealed TPM blob (`IBTPMv2\0`).
@@ -2082,84 +1010,13 @@ pub fn encode_sealed_blob_v2(
     pub_blob: &[u8],
     priv_blob: &[u8],
 ) -> Result<Vec<u8>, TpmError> {
-    let pcrs = canonical_pcr_indices(pcr_indices)?;
-    let pcr_count = u8::try_from(pcrs.len())
-        .map_err(|_| TpmError::MalformedResponse("PCR index count overflow".to_owned()))?;
-    let pub_len = u16::try_from(pub_blob.len())
-        .map_err(|_| TpmError::MalformedResponse("public blob overflow".to_owned()))?;
-    let priv_len = u16::try_from(priv_blob.len())
-        .map_err(|_| TpmError::MalformedResponse("private blob overflow".to_owned()))?;
-    let cap = SEALED_BLOB_V2_MAGIC
-        .len()
-        .saturating_add(1)
-        .saturating_add(pcrs.len())
-        .saturating_add(4)
-        .saturating_add(pub_blob.len())
-        .saturating_add(priv_blob.len());
-    let mut out = Vec::with_capacity(cap);
-    out.extend_from_slice(SEALED_BLOB_V2_MAGIC);
-    out.push(pcr_count);
-    out.extend_from_slice(&pcrs);
-    out.extend_from_slice(&pub_len.to_be_bytes());
-    out.extend_from_slice(pub_blob);
-    out.extend_from_slice(&priv_len.to_be_bytes());
-    out.extend_from_slice(priv_blob);
-    Ok(out)
+    tpm2::encode_sealed_blob_v2(pcr_indices, pub_blob, priv_blob).map_err(map_wire_err)
 }
 
 type DecodedSealedBlob = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 fn decode_sealed_blob(blob: &[u8]) -> Result<DecodedSealedBlob, TpmError> {
-    let magic = read_slice(blob, 0, 8, "sealed TPM blob magic")?;
-    let (pcrs, mut pos) = if magic == SEALED_BLOB_MAGIC {
-        (Vec::new(), 8usize)
-    } else if magic == SEALED_BLOB_V2_MAGIC {
-        let count = usize::from(
-            *read_slice(blob, 8, 1, "sealed PCR count")?
-                .first()
-                .ok_or_else(|| {
-                    TpmError::MalformedResponse("sealed PCR count missing".to_owned())
-                })?,
-        );
-        let raw_pcrs = read_slice(blob, 9, count, "sealed PCR list")?;
-        let pcrs = canonical_pcr_indices(raw_pcrs)?;
-        if pcrs.len() != count || pcrs.is_empty() {
-            return Err(TpmError::MalformedResponse(
-                "sealed TPM v2 blob has empty or duplicate PCR list".to_owned(),
-            ));
-        }
-        let next = 9usize
-            .checked_add(count)
-            .ok_or_else(|| TpmError::MalformedResponse("sealed offset overflow".to_owned()))?;
-        (pcrs, next)
-    } else {
-        return Err(TpmError::MalformedResponse(
-            "invalid sealed TPM blob magic".to_owned(),
-        ));
-    };
-
-    let pub_len = usize::from(read_u16_be(blob, pos, "sealed TPM public length")?);
-    pos = pos
-        .checked_add(2)
-        .ok_or_else(|| TpmError::MalformedResponse("sealed public offset overflow".to_owned()))?;
-    let pub_blob = read_slice(blob, pos, pub_len, "sealed TPM public blob")?.to_vec();
-    pos = pos
-        .checked_add(pub_len)
-        .ok_or_else(|| TpmError::MalformedResponse("sealed private offset overflow".to_owned()))?;
-    let priv_len = usize::from(read_u16_be(blob, pos, "sealed TPM private length")?);
-    pos = pos
-        .checked_add(2)
-        .ok_or_else(|| TpmError::MalformedResponse("sealed private data overflow".to_owned()))?;
-    let end = pos
-        .checked_add(priv_len)
-        .ok_or_else(|| TpmError::MalformedResponse("sealed blob end overflow".to_owned()))?;
-    if blob.len() != end {
-        return Err(TpmError::MalformedResponse(
-            "sealed TPM private blob length mismatch".to_owned(),
-        ));
-    }
-    let priv_blob = read_slice(blob, pos, priv_len, "sealed TPM private blob")?.to_vec();
-    Ok((pcrs, pub_blob, priv_blob))
+    tpm2::decode_sealed_blob_any(blob).map_err(map_wire_err)
 }
 
 /// Parses a `TPM2_GetCapability(TPM_PT_MANUFACTURER)` response and returns the 4-char vendor tag.
@@ -3190,6 +2047,18 @@ pub fn verify_attestation_quote_with_pins(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::io;
+    use std::time::Duration;
+
+    use aws_lc_rs::agreement;
+    use aws_lc_rs::cipher::{AES_128, DecryptingKey, DecryptionContext, UnboundCipherKey};
+    use aws_lc_rs::iv::{FixedLength, IV_LEN_128_BIT};
+    use ibitus_tpm2_wire::{
+        SEALED_BLOB_MAGIC, SEALED_BLOB_V2_MAGIC, TPM_ALG_CFB, TPM_CC_CREATE_PRIMARY,
+        TPM_CC_FLUSH_CONTEXT, TPM_CC_GET_CAPABILITY, TPM_CC_GET_RANDOM, TPM_CC_LOAD,
+        TPM_CC_PCR_READ, TPM_CC_POLICY_GET_DIGEST, TPM_CC_POLICY_PCR, TPM_CC_START_AUTH_SESSION,
+        TPM_CC_UNSEAL, TPM_RH_NULL, TPMA_SESSION_DECRYPT, read_tpm2b,
+    };
 
     use super::*;
 

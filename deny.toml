@@ -9,11 +9,7 @@ version = 2
 yanked = "deny"
 unmaintained = "all"
 unsound = "all"
-ignore = [
-    # Transitive-only via `quatiara` `policy` feature (`cedar-policy-core 4.16.0`);
-    # no upstream non-chrono upgrade exists yet. Review deadline: 2027-03-31.
-    "RUSTSEC-2026-0543",
-]
+ignore = []
 
 [licenses]
 version = 2
@@ -22,15 +18,11 @@ allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "MIT",
-    "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "Zlib",
     "CC0-1.0",
-    "CDLA-Permissive-2.0",
-    "OpenSSL",
     "Unlicense",
 ]
 
@@ -39,6 +31,9 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
+deny = [
+    { name = "ring", reason = "Use aws-lc-rs as the single cryptographic provider" },
+]
 
 [sources]
 unknown-registry = "deny"

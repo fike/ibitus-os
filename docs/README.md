@@ -12,7 +12,7 @@ Welcome to the canonical **IbitusOS** engineering documentation: an immutable, z
 - **Connecting Kubernetes/Nomad or auditing security:** Go to [Boasaba](./how-to/external-orchestrators-boasaba.md), [Security Assurance Case](./security/assurance-case.md), or [Threat Model](./security/threat-model.md).
 
 > **Implementation honesty (`v0.2.0`):**
-> - **Shipped & verified:** `quatiara` contracts, all 10 `ibitus-os` crates (`ipisd`, `ibitus-cotis-rt`, `tecus`, `oquenad`, `pisasud`, `arond`, `pisand`, `ocad` + `ibitus-cotis-probe`, `maiand`, `ibctl`), `monangar` (8 GiB GPT A/B, 3-fail rollback, `ntpd-rs 1.9.0`, Day-0 seed, LUKS2 TPM2 unseal, signed `sysext`), and live `boasaba::BoasabaClient` mTLS bridging.
+> - **Shipped & verified:** `quatiara` contracts, all 11 `ibitus-os` crates (`ipisd`, `ibitus-cotis-rt`, `ibitus-tpm2-wire`, `tecus`, `oquenad`, `pisasud`, `arond`, `pisand`, `ocad` + `ibitus-cotis-probe`, `maiand`, `ibctl`), `monangar` (8 GiB GPT A/B, 3-fail rollback, `ntpd-rs 1.9.0`, Day-0 seed, LUKS2 TPM2 unseal, signed `sysext`), and live `boasaba::BoasabaClient` mTLS bridging.
 > - **Planned (Phases 2–4):** Hardware hypervisors (`Firecracker`, `Cloud Hypervisor`), `Wasmtime` WASI 0.3, `raicus` eBPF programs, `asoium` L4 proxy, dual-SPIRE HA server clusters, full remote TUF orchestration, and Horizon 2 Asterinas/OSTD research.
 
 ## Tutorials (Learning-Oriented)
@@ -41,7 +41,7 @@ Welcome to the canonical **IbitusOS** engineering documentation: an immutable, z
 
 - [Core Concepts & Systems Glossary](./explanation/concepts-and-glossary.md): Structured primer on Cotes, Zero-Root/Zero-Shell, Plan 9 namespaces without 9P, SPIFFE/ML-KEM/Cedar, Factotum TPM SRK sealing, `tecus` sagas, `dm-verity`, UKI, Framekernels, and quick-reference glossary.
 - [Lifecycle, Trust Chain & Operations Model](./explanation/lifecycle-trust-and-operations-model.md): Consolidated "who signs what" trust matrix, storage/ephemerality and LUKS2 DR recovery, Day-0 to decommissioning lifecycle, networking model, `sysext` extensibility, and `ibitus.v0` to `ibitus.v1` + continuous docs policy.
-- [Component Architecture: What Each Component Does](./explanation/components-deep-dive.md): Detailed responsibility map of all 10 `ibitus-os` crates, `quatiara`, `monangar`, `boasaba`, and planned `raicus`/`asoium` with runtime IPC, isolation, and A/B state diagrams.
+- [Component Architecture: What Each Component Does](./explanation/components-deep-dive.md): Detailed responsibility map of all 11 `ibitus-os` crates, `quatiara`, `monangar`, `boasaba`, and planned `raicus`/`asoium` with runtime IPC, isolation, and A/B state diagrams.
 - [Architecture Synthesis & Horizon 1 -> Horizon 2 Evolution](./explanation/architecture-and-two-horizons.md): How IbitusOS reconciles Aurae, Plan 9 private namespaces (without 9P lockstep overhead), and Multi-Tier execution.
 - [Horizon 2: Rust Framekernel Evolution](./explanation/horizon-2-framekernel.md): Structural TCB ceiling of Linux, ground-truth `v0.2.0` crate coupling audit, incremental 4-step adoption path, and falsifiable Go/No-Go gates (**Planned Phase 4 Research**).
 - [Empirical Precedents, Failure Modes & Benchmark Protocol](./explanation/benchmarks-and-precedents.md): Architectural lessons drawn from Aurae, Plan 9, Talos Linux (`#12822`), Bottlerocket, IncusOS, Oxide Helios/Omicron, and Layerbase microVM studies.

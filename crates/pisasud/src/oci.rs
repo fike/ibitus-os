@@ -2,7 +2,6 @@
 //! Pure-Rust OCI Distribution Spec v2 puller, bounded TLS 1.3 HTTP/1.1 client, and
 //! Cosign/Sigstore signature verifier (`#15`, `#85`).
 
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::net::{IpAddr, Ipv6Addr};
@@ -15,12 +14,14 @@ use aws_lc_rs::digest;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use ibitus_cotis_rt::http1::{Http1ChunkSink, Http1Error, exchange_http1_to_sink};
 use quatiara::v0::CosignVerificationPolicy;
 use rustix::fs::{Mode, OFlags, fchmod, fsync, open};
 use rustls::ClientConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use ulid::Ulid;
@@ -31,8 +32,6 @@ use x509_parser::parse_x509_certificate;
 use crate::ota::{sha256_hex_lower, strip_sha256_prefix};
 use crate::state::{StateError, validate_prefixed_digest};
 
-const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
-const MAX_CHUNK_LINE_BYTES: usize = 1_024;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MANIFEST_LAYERS: usize = 64;
@@ -406,7 +405,7 @@ impl OciHttpClient {
         target: &HttpGetTarget<'_>,
         tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> Result<u64, StateError> {
-        let mut sink = ChunkSink::<std::io::Sink>::Channel(tx);
+        let mut sink = Http1ChunkSink::<std::io::Sink>::Channel(tx);
         self.get_parts_to_sink(target, &mut sink).await
     }
 
@@ -416,14 +415,14 @@ impl OciHttpClient {
         target: &HttpGetTarget<'_>,
         writer: &mut W,
     ) -> Result<u64, StateError> {
-        let mut sink = ChunkSink::Writer(writer);
+        let mut sink = Http1ChunkSink::Writer(writer);
         self.get_parts_to_sink(target, &mut sink).await
     }
 
     async fn get_parts_to_sink<W: Write>(
         &self,
         target: &HttpGetTarget<'_>,
-        sink: &mut ChunkSink<'_, W>,
+        sink: &mut Http1ChunkSink<'_, W>,
     ) -> Result<u64, StateError> {
         validate_request_components(
             target.host,
@@ -463,26 +462,32 @@ impl OciHttpClient {
                     .await
                     .map_err(|_| StateError::Io(format!("TLS handshake timeout to {addr}")))?
                     .map_err(|e| StateError::Io(format!("TLS handshake {addr}: {e}")))?;
-            exchange_http1_to_sink(
+            let (_, written) = exchange_http1_to_sink(
                 &mut tls_stream,
                 req.as_bytes(),
+                Some(200),
                 target.max_bytes,
                 self.idle_timeout,
                 self.total_timeout,
                 sink,
             )
             .await
+            .map_err(map_http1_error)?;
+            Ok(written)
         } else {
             let mut plain = stream;
-            exchange_http1_to_sink(
+            let (_, written) = exchange_http1_to_sink(
                 &mut plain,
                 req.as_bytes(),
+                Some(200),
                 target.max_bytes,
                 self.idle_timeout,
                 self.total_timeout,
                 sink,
             )
             .await
+            .map_err(map_http1_error)?;
+            Ok(written)
         }
     }
 }
@@ -1886,438 +1891,21 @@ fn now_unix_secs() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
-fn is_http_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-struct ParsedHttpResponse {
-    status_code: u16,
-    content_length: Option<u64>,
-    chunked: bool,
-}
-
-enum ChunkSink<'a, W> {
-    Writer(&'a mut W),
-    Channel(&'a tokio::sync::mpsc::Sender<Vec<u8>>),
-}
-
-impl<W: Write> ChunkSink<'_, W> {
-    async fn push(&mut self, bytes: &[u8]) -> Result<(), StateError> {
-        if bytes.is_empty() {
-            return Ok(());
+fn map_http1_error(err: Http1Error) -> StateError {
+    match err {
+        Http1Error::LimitExceeded(msg) => StateError::PreconditionFailed(msg),
+        Http1Error::UnexpectedStatus(code) => {
+            StateError::PreconditionFailed(format!("HTTP registry returned status {code}"))
         }
-        match self {
-            Self::Writer(w) => w
-                .write_all(bytes)
-                .map_err(|e| StateError::Io(e.to_string())),
-            Self::Channel(tx) => tx
-                .send(bytes.to_vec())
-                .await
-                .map_err(|_| StateError::Io("streaming file writer terminated early".to_owned())),
-        }
-    }
-
-    fn flush(&mut self) -> Result<(), StateError> {
-        match self {
-            Self::Writer(w) => w.flush().map_err(|e| StateError::Io(e.to_string())),
-            Self::Channel(_) => Ok(()),
+        Http1Error::Io(msg) | Http1Error::Timeout(msg) | Http1Error::Protocol(msg) => {
+            StateError::Io(msg)
         }
     }
 }
 
-async fn exchange_http1_to_sink<S, W>(
-    stream: &mut S,
-    req: &[u8],
-    max_bytes: u64,
-    idle_timeout: Duration,
-    total_timeout: Duration,
-    sink: &mut ChunkSink<'_, W>,
-) -> Result<u64, StateError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-    W: Write,
-{
-    tokio::time::timeout(total_timeout, async {
-        tokio::time::timeout(idle_timeout, stream.write_all(req))
-            .await
-            .map_err(|_| StateError::Io("HTTP request write idle timeout".to_owned()))?
-            .map_err(|e| StateError::Io(e.to_string()))?;
-        tokio::time::timeout(idle_timeout, stream.flush())
-            .await
-            .map_err(|_| StateError::Io("HTTP request flush idle timeout".to_owned()))?
-            .map_err(|e| StateError::Io(e.to_string()))?;
-
-        let mut buf = Vec::with_capacity(4_096);
-        let mut scratch = [0u8; 8_192];
-        let header_end = loop {
-            let n = tokio::time::timeout(idle_timeout, stream.read(&mut scratch))
-                .await
-                .map_err(|_| StateError::Io("HTTP header read idle timeout".to_owned()))?
-                .map_err(|e| StateError::Io(e.to_string()))?;
-            if n == 0 {
-                return Err(StateError::Io(
-                    "unexpected EOF before HTTP headers".to_owned(),
-                ));
-            }
-            if let Some(s) = scratch.get(..n) {
-                buf.extend_from_slice(s);
-            }
-            if let Some(pos) = find_header_end(&buf) {
-                break pos;
-            }
-            if buf.len() > MAX_HTTP_HEADER_BYTES {
-                return Err(StateError::PreconditionFailed(
-                    "HTTP response headers exceeded 16 KiB".to_owned(),
-                ));
-            }
-        };
-
-        let header_bytes = buf
-            .get(..header_end)
-            .ok_or_else(|| StateError::Io("HTTP header slice error".to_owned()))?;
-        let header_str = std::str::from_utf8(header_bytes)
-            .map_err(|_| StateError::Io("non-UTF8 HTTP response headers".to_owned()))?;
-        let parsed = parse_http_headers(header_str)?;
-        if parsed.status_code != 200 {
-            return Err(StateError::PreconditionFailed(format!(
-                "HTTP registry returned status {}",
-                parsed.status_code
-            )));
-        }
-
-        let initial = buf.split_off(header_end.saturating_add(4));
-        if parsed.chunked {
-            stream_chunked_body(stream, initial, max_bytes, idle_timeout, sink).await
-        } else if let Some(expected_len) = parsed.content_length {
-            if expected_len > max_bytes {
-                return Err(StateError::PreconditionFailed(
-                    "HTTP Content-Length exceeded max_bytes".to_owned(),
-                ));
-            }
-            if u64::try_from(initial.len()).unwrap_or(u64::MAX) > expected_len {
-                return Err(StateError::PreconditionFailed(
-                    "HTTP response contained unexpected trailing bytes past Content-Length"
-                        .to_owned(),
-                ));
-            }
-            let mut written = u64::try_from(initial.len()).unwrap_or(0);
-            sink.push(&initial).await?;
-            while written < expected_len {
-                let remain = expected_len.saturating_sub(written);
-                let cap = usize::try_from(remain.min(8_192)).unwrap_or(8_192);
-                let slice = scratch
-                    .get_mut(..cap)
-                    .ok_or_else(|| StateError::Io("scratch buffer bounds error".to_owned()))?;
-                let n = tokio::time::timeout(idle_timeout, stream.read(slice))
-                    .await
-                    .map_err(|_| StateError::Io("HTTP body read idle timeout".to_owned()))?
-                    .map_err(|e| StateError::Io(e.to_string()))?;
-                if n == 0 {
-                    return Err(StateError::Io(
-                        "unexpected EOF before Content-Length satisfied".to_owned(),
-                    ));
-                }
-                let chunk = slice
-                    .get(..n)
-                    .ok_or_else(|| StateError::Io("read slice bounds error".to_owned()))?;
-                sink.push(chunk).await?;
-                written = written.saturating_add(u64::try_from(n).unwrap_or(0));
-            }
-            sink.flush()?;
-            Ok(written)
-        } else {
-            let mut written = u64::try_from(initial.len()).unwrap_or(u64::MAX);
-            if written > max_bytes {
-                return Err(StateError::PreconditionFailed(
-                    "HTTP response body exceeded max_bytes".to_owned(),
-                ));
-            }
-            sink.push(&initial).await?;
-            loop {
-                let n = tokio::time::timeout(idle_timeout, stream.read(&mut scratch))
-                    .await
-                    .map_err(|_| StateError::Io("HTTP body read idle timeout".to_owned()))?
-                    .map_err(|e| StateError::Io(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                let next_total = written.saturating_add(u64::try_from(n).unwrap_or(0));
-                if next_total > max_bytes {
-                    return Err(StateError::PreconditionFailed(
-                        "HTTP response body exceeded max_bytes".to_owned(),
-                    ));
-                }
-                let chunk = scratch
-                    .get(..n)
-                    .ok_or_else(|| StateError::Io("read slice bounds error".to_owned()))?;
-                sink.push(chunk).await?;
-                written = next_total;
-            }
-            sink.flush()?;
-            Ok(written)
-        }
-    })
-    .await
-    .map_err(|_| StateError::Io("HTTP transfer exceeded total timeout".to_owned()))?
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn parse_http_headers(raw: &str) -> Result<ParsedHttpResponse, StateError> {
-    if raw.is_empty() {
-        return Err(StateError::Io("missing HTTP status line".to_owned()));
-    }
-    let bytes = raw.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        if bytes[pos] == b'\n' {
-            return Err(StateError::Io(
-                "HTTP response headers contain bare LF".to_owned(),
-            ));
-        }
-        if bytes[pos] == b'\r' {
-            if bytes.get(pos + 1) != Some(&b'\n') {
-                return Err(StateError::Io(
-                    "HTTP response headers contain bare CR".to_owned(),
-                ));
-            }
-            pos = pos.saturating_add(2);
-            continue;
-        }
-        pos = pos.saturating_add(1);
-    }
-
-    let mut lines = raw.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| StateError::Io("missing HTTP status line".to_owned()))?;
-    let rest = status_line
-        .strip_prefix("HTTP/1.1 ")
-        .or_else(|| status_line.strip_prefix("HTTP/1.0 "))
-        .ok_or_else(|| StateError::Io(format!("malformed HTTP status line '{status_line}'")))?;
-    let code_str = rest
-        .get(..3)
-        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or_else(|| StateError::Io(format!("malformed HTTP status code '{status_line}'")))?;
-    if !matches!(rest.as_bytes().get(3), None | Some(b' ')) {
-        return Err(StateError::Io(format!(
-            "malformed HTTP status line '{status_line}'"
-        )));
-    }
-    let status_code = code_str
-        .parse::<u16>()
-        .ok()
-        .filter(|&c| (100..=599).contains(&c))
-        .ok_or_else(|| StateError::Io(format!("invalid HTTP status code '{code_str}'")))?;
-
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    let mut content_length: Option<u64> = None;
-    let mut chunked = false;
-    for line in lines {
-        if line.starts_with(' ') || line.starts_with('\t') {
-            return Err(StateError::Io("HTTP header obs-fold rejected".to_owned()));
-        }
-        let Some((name, val)) = line.split_once(':') else {
-            return Err(StateError::Io(format!("malformed HTTP header '{line}'")));
-        };
-        if name.is_empty() || !name.bytes().all(is_http_tchar) {
-            return Err(StateError::Io(format!("invalid HTTP header name '{name}'")));
-        }
-        let key = name.to_ascii_lowercase();
-        let trimmed_val = val.trim();
-        if key == "content-length" {
-            if trimmed_val.is_empty() || !trimmed_val.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(StateError::Io(format!(
-                    "invalid Content-Length '{trimmed_val}'"
-                )));
-            }
-            let cl = trimmed_val.parse::<u64>().map_err(|_| {
-                StateError::Io(format!("overflowing Content-Length '{trimmed_val}'"))
-            })?;
-            if let Some(prev) = content_length
-                && prev != cl
-            {
-                return Err(StateError::Io(
-                    "conflicting duplicate Content-Length headers".to_owned(),
-                ));
-            }
-            content_length = Some(cl);
-        } else if key == "transfer-encoding" {
-            if !trimmed_val.eq_ignore_ascii_case("chunked") {
-                return Err(StateError::Io(format!(
-                    "unsupported Transfer-Encoding '{trimmed_val}'"
-                )));
-            }
-            chunked = true;
-        }
-        headers.insert(key, trimmed_val.to_owned());
-    }
-    if chunked && content_length.is_some() {
-        return Err(StateError::Io(
-            "HTTP response must not combine Transfer-Encoding and Content-Length".to_owned(),
-        ));
-    }
-    Ok(ParsedHttpResponse {
-        status_code,
-        content_length,
-        chunked,
-    })
-}
-
-async fn read_more<S: AsyncRead + Unpin>(
-    stream: &mut S,
-    buf: &mut Vec<u8>,
-    idle_timeout: Duration,
-) -> Result<usize, StateError> {
-    let mut scratch = [0u8; 8_192];
-    let n = tokio::time::timeout(idle_timeout, stream.read(&mut scratch))
-        .await
-        .map_err(|_| StateError::Io("HTTP chunk read idle timeout".to_owned()))?
-        .map_err(|e| StateError::Io(e.to_string()))?;
-    if n > 0
-        && let Some(s) = scratch.get(..n)
-    {
-        buf.extend_from_slice(s);
-    }
-    Ok(n)
-}
-
-async fn read_crlf_line<S: AsyncRead + Unpin>(
-    stream: &mut S,
-    buf: &mut Vec<u8>,
-    max_len: usize,
-    idle_timeout: Duration,
-) -> Result<String, StateError> {
-    loop {
-        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
-            if pos > max_len {
-                return Err(StateError::Io("HTTP line exceeded bound".to_owned()));
-            }
-            let raw_line: Vec<u8> = buf.drain(..pos).collect();
-            buf.drain(..2);
-            if raw_line.iter().any(|&b| b == b'\r' || b == b'\n') {
-                return Err(StateError::Io(
-                    "bare CR/LF rejected in chunked body".to_owned(),
-                ));
-            }
-            return String::from_utf8(raw_line)
-                .map_err(|_| StateError::Io("invalid UTF-8 in chunked framing".to_owned()));
-        }
-        if buf.len() > max_len {
-            return Err(StateError::Io("HTTP line exceeded bound".to_owned()));
-        }
-        if read_more(stream, buf, idle_timeout).await? == 0 {
-            return Err(StateError::Io(
-                "unexpected EOF reading chunked line".to_owned(),
-            ));
-        }
-    }
-}
-
-async fn stream_chunked_body<S, W>(
-    stream: &mut S,
-    mut buf: Vec<u8>,
-    max_bytes: u64,
-    idle_timeout: Duration,
-    sink: &mut ChunkSink<'_, W>,
-) -> Result<u64, StateError>
-where
-    S: AsyncRead + Unpin,
-    W: Write,
-{
-    let mut written = 0u64;
-    let mut trailer_bytes = 0usize;
-    loop {
-        let size_line =
-            read_crlf_line(stream, &mut buf, MAX_CHUNK_LINE_BYTES, idle_timeout).await?;
-        let hex = match size_line.split_once(';') {
-            Some((h, ext)) => {
-                if ext.bytes().any(|b| b < 0x20 || b == 0x7F) {
-                    return Err(StateError::Io("invalid chunk extension bytes".to_owned()));
-                }
-                h
-            }
-            None => size_line.as_str(),
-        };
-        if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(StateError::Io(format!("invalid chunk size '{hex}'")));
-        }
-        let size = u64::from_str_radix(hex, 16)
-            .map_err(|_| StateError::Io(format!("invalid chunk size '{hex}'")))?;
-        if size == 0 {
-            loop {
-                let trailer =
-                    read_crlf_line(stream, &mut buf, MAX_HTTP_HEADER_BYTES, idle_timeout).await?;
-                if trailer.is_empty() {
-                    if !buf.is_empty() {
-                        return Err(StateError::PreconditionFailed(
-                            "unexpected trailing bytes after chunked terminator".to_owned(),
-                        ));
-                    }
-                    sink.flush()?;
-                    return Ok(written);
-                }
-                trailer_bytes = trailer_bytes.saturating_add(trailer.len().saturating_add(2));
-                if trailer_bytes > MAX_HTTP_HEADER_BYTES {
-                    return Err(StateError::PreconditionFailed(
-                        "HTTP chunked trailers exceeded 16 KiB".to_owned(),
-                    ));
-                }
-            }
-        }
-        if written.saturating_add(size) > max_bytes {
-            return Err(StateError::PreconditionFailed(
-                "chunked body exceeded max_bytes".to_owned(),
-            ));
-        }
-
-        let mut remaining = size;
-        while remaining > 0 {
-            if buf.is_empty() && read_more(stream, &mut buf, idle_timeout).await? == 0 {
-                return Err(StateError::Io("truncated chunk payload".to_owned()));
-            }
-            let take = usize::try_from(remaining.min(u64::try_from(buf.len()).unwrap_or(u64::MAX)))
-                .unwrap_or(buf.len());
-            let chunk: Vec<u8> = buf.drain(..take).collect();
-            sink.push(&chunk).await?;
-            let delta = u64::try_from(chunk.len()).unwrap_or(0);
-            written = written.saturating_add(delta);
-            remaining = remaining.saturating_sub(delta);
-        }
-
-        while buf.len() < 2 {
-            if read_more(stream, &mut buf, idle_timeout).await? == 0 {
-                return Err(StateError::Io(
-                    "missing CRLF after chunk payload".to_owned(),
-                ));
-            }
-        }
-        if buf.get(..2) != Some(b"\r\n".as_slice()) {
-            return Err(StateError::Io(
-                "missing CRLF after chunk payload".to_owned(),
-            ));
-        }
-        buf.drain(..2);
-    }
+#[cfg(test)]
+fn parse_http_headers(raw: &str) -> Result<ibitus_cotis_rt::http1::ParsedHttp1Head, StateError> {
+    ibitus_cotis_rt::http1::parse_http1_head(raw).map_err(map_http1_error)
 }
 
 #[cfg(test)]
@@ -2326,20 +1914,8 @@ fn decode_chunked_body(raw: &[u8], max_bytes: u64) -> Result<Vec<u8>, StateError
         .enable_time()
         .build()
         .map_err(|e| StateError::Io(e.to_string()))?;
-    rt.block_on(async {
-        let mut cursor = std::io::Cursor::new(raw);
-        let mut out = Vec::new();
-        let mut sink = ChunkSink::Writer(&mut out);
-        stream_chunked_body(
-            &mut cursor,
-            Vec::new(),
-            max_bytes,
-            DEFAULT_HTTP_IDLE_TIMEOUT,
-            &mut sink,
-        )
-        .await?;
-        Ok(out)
-    })
+    rt.block_on(ibitus_cotis_rt::http1::decode_chunked_body(raw, max_bytes))
+        .map_err(map_http1_error)
 }
 
 #[cfg(test)]

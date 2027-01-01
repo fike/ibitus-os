@@ -4,7 +4,7 @@
 
 **IbitusOS** resolves a long-standing systems design tension: **Plan 9** pioneered clean per-process private namespaces and `factotum(4)` credential custody, yet suffered severe metadata/latency penalties from synchronous 9P lockstep transport and lacked statically typed RPC contracts. Conversely, **Aurae** brought Rust safety, SPIFFE/mTLS down to UDS, and Protobuf control contracts, yet left multi-tier microVM/WASI isolation and kernel-free evolution unresolved.
 
-For a component-by-component breakdown of all 10 `ibitus-os` crates and companion repositories, read [Component Architecture: What Each Component Does](./components-deep-dive.md); for definitions and mental models, see [Core Concepts & Systems Glossary](./concepts-and-glossary.md).
+For a component-by-component breakdown of all 11 `ibitus-os` crates and companion repositories, read [Component Architecture: What Each Component Does](./components-deep-dive.md); for definitions and mental models, see [Core Concepts & Systems Glossary](./concepts-and-glossary.md).
 
 ![IbitusOS Compartmentalized Control Plane and Two-Horizon Substrate](../assets/architecture-control-plane.svg)
 

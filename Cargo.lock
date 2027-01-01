@@ -94,6 +94,7 @@ dependencies = [
  "clap",
  "hyper-util",
  "ibitus-cotis-rt",
+ "ibitus-tpm2-wire",
  "libc",
  "quatiara",
  "rcgen",
@@ -1009,6 +1010,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ibitus-tpm2-wire"
+version = "0.2.0"
+dependencies = [
+ "aws-lc-rs",
+ "rustix",
+ "tempfile",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1043,6 +1055,7 @@ version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
+ "ibitus-tpm2-wire",
  "rustix",
  "serde",
  "serde_json",

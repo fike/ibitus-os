@@ -13,7 +13,7 @@ description = "Shared System Cotis runtime: 0600/0660 UDS binding, SO_PEERCRED U
 libc = { workspace = true }
 rustix = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }

@@ -5,7 +5,7 @@
 IbitusOS replaces the traditional monolithic server OS stack (mutable package manager, `systemd`-sized PID 1, SSH daemon, interactive shells, global `root`) with small, single-purpose Rust components backed by strict contracts in [`quatiara`](../reference/contracts-quatiara.md). Every daemon runs inside its own cgroup v2 leaf, communicates over typed gRPC/Protobuf, and drops privileges before serving requests.
 
 > **Implementation honesty (`v0.2.0`):**
-> - **Shipped & verified:** All **10 `ibitus-os` crates** (`ipisd`, `ibitus-cotis-rt`, `tecus`, `oquenad`, `arond`, `pisasud`, `pisand`, `ocad` + `ibitus-cotis-probe`, `maiand`, `ibctl`), `quatiara`, `monangar` (LUKS2 TPM2 unseal, streaming OTA, signed `sysext`, 3-fail UEFI rollback), and `boasaba` (`TierMapper`, `DefaultCriTranslator`, mTLS `BoasabaClient`).
+> - **Shipped & verified:** All **11 `ibitus-os` crates** (`ipisd`, `ibitus-cotis-rt`, `ibitus-tpm2-wire`, `tecus`, `oquenad`, `arond`, `pisasud`, `pisand`, `ocad` + `ibitus-cotis-probe`, `maiand`, `ibctl`), `quatiara`, `monangar` (LUKS2 TPM2 unseal, streaming OTA, signed `sysext`, 3-fail UEFI rollback), and `boasaba` (`TierMapper`, `DefaultCriTranslator`, mTLS `BoasabaClient`).
 > - **Planned (Phases 2–4):** Dual-SPIRE HA, `raicus` eBPF, `asoium` L4 proxy, Tier 2 Firecracker/Cloud Hypervisor VMMs, `ocad-guest`, Tier 3 Wasmtime WASI 0.3, remote TUF metadata repo orchestration, and Horizon 2 Asterinas/OSTD.
 
 ![System Cotes Runtime Topology, Cgroup v2 Hierarchy and SO_PEERCRED UDS Mesh](../assets/system-cotes-ipc-and-cgroup-tree.svg)
@@ -36,6 +36,12 @@ IbitusOS replaces the traditional monolithic server OS stack (mutable package ma
   - **Kernel `SO_PEERCRED` enforcement (`PeerAuthPolicy`, `AuthenticatedUnixIncoming`):** Captures peer effective UID, GID, PID, and `/proc/<pid>/cgroup` path on every accepted UDS connection, denying unauthorized callers *before* HTTP/2 or gRPC framing runs.
   - **Graceful server lifecycle (`CotisServerHandle`, `shutdown_signal`):** Coordinates `SIGTERM` (from `ipisd`) and `SIGINT` shutdown while propagating task panics (`JoinError`) and transport errors cleanly.
   - **Bounded rotating JSONL logging (`append_bounded_jsonl`):** Appends single-line records under exclusive `flock(2)`, strips embedded CR/LF characters, refuses symlinks and non-regular files, and rotates to `<path>.1` before exceeding `DEFAULT_AUDIT_LOG_MAX_BYTES = 4 MiB`.
+  - **Strict HTTP/1.1 framing (`http1`):** Shared RFC 9112 bounded header/chunked-body parser and streaming/buffered exchange helpers reused by `arond` and `pisasud`.
+
+### `ibitus-tpm2-wire` · Shared Synchronous TPM 2.0 Wire Codec
+
+- **Location:** `ibitus-os/crates/ibitus-tpm2-wire/` · **Safety:** `#![forbid(unsafe_code)]`, zero `tokio` / TLS / Protobuf
+- **What it does:** Consolidates synchronous TPM 2.0 wire framing, salted ECDH session cryptography (`KDFA-SHA256`, AES-128-CFB parameter encryption, HMAC verification), `IBTPMv1`/`IBTPMv2` sealed blob codecs, and `/dev/tpmrm0` / `swtpm` MSSIM transports shared between `ipisd` (PID 1) and `arond`.
 
 ### `tecus` (*teko* — "rule, conduct") · Transactional Saga Engine
 
