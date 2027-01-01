@@ -91,8 +91,8 @@ export default definePipeline({
     }),
     step("test-unit", {
       depends_on: ["check"],
-      command: ["./scripts/run-tests.sh", "--lib"],
-      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs", "docs/**/*.md", "scripts/run-tests.sh"],
+      command: ["cargo", "test", "--workspace", "--lib", "--locked"],
+      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs", "docs/**/*.md"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       flakiness: { retry_on_fail: true, max_retries: 1 },
       distiller: "cargo",
@@ -100,16 +100,14 @@ export default definePipeline({
     }),
     step("test-e2e", {
       depends_on: ["check"],
-      command: ["./scripts/run-tests.sh", "--tests"],
+      command: ["cargo", "test", "--workspace", "--tests", "--locked"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
         "crates/**/Cargo.toml",
         "crates/**/*.rs",
         "crates/**/tests/**/*.rs",
-        "fuzz/corpus/**/*",
         "docs/**/*.md",
-        "scripts/run-tests.sh",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
@@ -128,18 +126,16 @@ export default definePipeline({
     step("test-coverage", {
       depends_on: ["test-unit", "test-e2e"],
       command: ["cargo", "llvm-cov", "--workspace", "--summary-only", "--fail-under-lines", "80"],
-      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/*.rs", "crates/**/tests/**/*.rs", "fuzz/corpus/**/*", "docs/**/*.md"],
+      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/*.rs", "crates/**/tests/**/*.rs", "docs/**/*.md"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("deny-check", {
-      depends_on: ["check"],
       command: ["cargo", "deny", "--offline", "check"],
       inputs: ["Cargo.toml", "Cargo.lock", "deny.toml"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
     step("deny-check-fuzz", {
-      depends_on: ["fuzz-clippy"],
       command: ["cargo", "deny", "--offline", "--manifest-path", "fuzz/Cargo.toml", "check"],
       inputs: ["fuzz/Cargo.toml", "fuzz/Cargo.lock", "fuzz/deny.toml", "deny.toml"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
