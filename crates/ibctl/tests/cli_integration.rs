@@ -85,8 +85,30 @@ fn ibctl_binary_exits_zero_on_help_and_version_and_fails_cleanly_on_bad_flags() 
         ])
         .output()
         .unwrap();
-    assert_eq!(ansi_err.status.code(), Some(1));
+    assert_eq!(ansi_err.status.code(), Some(2));
     assert!(!ansi_err.stderr.contains(&0x1b));
+
+    let json_err = Command::new(bin)
+        .args([
+            "-o",
+            "json",
+            "--endpoint",
+            "http://bad:80",
+            "--ca-cert",
+            "/nonexistent-ca.pem",
+            "--client-cert",
+            "/nonexistent-cert.pem",
+            "--client-key",
+            "/nonexistent-key.pem",
+            "node",
+            "info",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(json_err.status.code(), Some(2));
+    let parsed_err: serde_json::Value = serde_json::from_slice(&json_err.stderr).unwrap();
+    assert_eq!(parsed_err["exit_code"], 2);
+    assert_eq!(parsed_err["code"], "invalid_argument");
 }
 
 #[tokio::test]
@@ -978,6 +1000,37 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     assert_eq!(mesh["wireguard_active"], true);
     assert_eq!(mesh["active_peers"], 1);
 
+    // Missing --yes fails closed; --dry-run previews without removing peer.
+    assert!(
+        run(&[
+            "pisan",
+            "wireguard-remove",
+            "--iface",
+            "wg0",
+            "--pubkey",
+            &wg_key,
+        ])
+        .await
+        .is_err()
+    );
+    let wg_rm_dry: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "pisan",
+            "wireguard-remove",
+            "--iface",
+            "wg0",
+            "--pubkey",
+            &wg_key,
+            "--dry-run",
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wg_rm_dry["dry_run"], true);
+
     let wg_rm: serde_json::Value = serde_json::from_str(
         &run(&[
             "--output",
@@ -988,6 +1041,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             "wg0",
             "--pubkey",
             &wg_key,
+            "--yes",
         ])
         .await
         .unwrap(),
@@ -1011,6 +1065,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             "wg0",
             "--pubkey",
             &wg_key,
+            "--yes",
         ])
         .await
         .unwrap(),
@@ -1026,6 +1081,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             "eth0",
             "--pubkey",
             &wg_key,
+            "--yes",
         ])
         .await
         .is_err()

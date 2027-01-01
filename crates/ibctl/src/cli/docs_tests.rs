@@ -227,6 +227,11 @@ fn docs_toml_and_json_examples_parse_and_validate() {
             if block.contains("[contexts.") {
                 let p = tmp.path().join(format!("contexts-{contexts_checked}.toml"));
                 fs::write(&p, &block).expect("write temp contexts.toml");
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o600))
+                        .expect("chmod 0600 temp contexts.toml");
+                }
                 let cfg = crate::contexts::read_contexts_file(&p)
                     .unwrap_or_else(|e| {
                         panic!("invalid contexts.toml in docs/{rel}:{line_no}: {e}");
@@ -349,8 +354,8 @@ fn day2_doctor_example_matches_real_columns() {
     let cols: Vec<&str> = header_line.split_whitespace().collect();
     assert_eq!(
         cols,
-        vec!["CHECK", "NAME", "STATUS", "DETAIL"],
-        "doctor sample output must match render_table 4-column header"
+        vec!["CHECK", "NAME", "STATUS", "DETAIL", "HINT"],
+        "doctor sample output must match render_table 5-column header"
     );
 
     let expected_checks: BTreeSet<&str> = [

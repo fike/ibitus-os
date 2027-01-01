@@ -40,19 +40,19 @@ ibctl doctor                 # 7 strict prod gates run in parallel via tokio::jo
 ibctl completions zsh        # Prints shell completions (bash | zsh | fish)
 ```
 
-> **Exit codes (`crates/ibctl/src/main.rs`):** `0` = success (all targets passed), `2` = CLI argument/parse error (`clap`), `1` = all other failures (RPC, I/O, JSON, invalid argument, unhealthy `doctor`, or partial `--nodes` fan-out failure after printing every node's result).
+> **Exit codes (`crates/ibctl/src/error.rs`):** `0` = success (all targets passed), `1` = runtime/I/O/JSON error, `2` = CLI usage, invalid argument, or bad endpoint, `3` = auth/TLS/SPIFFE/Cedar denial, `4` = daemon unreachable or deadline exceeded, `5` = `ibctl doctor` unhealthy or failed local preflight, `6` = partial `--nodes` fan-out failure after printing every node's result.
 
-Example `ibctl doctor` output on the 6-Cotis Dogfood lab VM (`4/7 PASS`, exit code `1` — it intentionally fails closed on `#3` `clock_readiness`, `#4` `aron_attestation` because Dogfood omits `--svid-cert`, and `#5` `state_partition` because it uses unencrypted `ext4` rather than LUKS2):
+Example `ibctl doctor` output on the 6-Cotis Dogfood lab VM (`4/7 PASS`, exit code `5` under default `--profile prod`; pass `--profile dogfood` to waive `#3`, `#4`, and `#5` on lab VMs):
 
 ```text
-CHECK  NAME              STATUS  DETAIL
-1      mtls_node_info    PASS    node_id=ibitus-dogfood-vm trust_domain=ibitus.internal slot=A os_version=0.2.0 secure_boot=true tpm_ready=true
-2      node_health       PASS    overall=HEALTHY dm_verity_enforced=true watchdog_healthy=true clock_synchronized=true
-3      clock_readiness   FAIL    synchronized=true nts_verified=false rtc_synced=true offset_micros=0 source=ibitus-rtc-clock
-4      aron_attestation  FAIL    tpm_resource_manager_ok=true svid_expires_unix_ms=0 svid_unexpired=false
-5      state_partition   FAIL    encrypted=false tpm_pcr_sealed=false filesystem=ext4 free_bytes=3287445504
-6      pisasu_slot       PASS    active_slot=A boot_confirmed=true
-7      system_cotes      PASS    6/6 system cotes running and HEALTHY
+CHECK  NAME              STATUS  DETAIL                                                                                 HINT
+1      mtls_node_info    PASS    node_id=ibitus-dogfood-vm trust_domain=ibitus.internal slot=A os_version=0.2.0 secure_boot=true tpm_ready=true  -
+2      node_health       PASS    overall=HEALTHY dm_verity_enforced=true watchdog_healthy=true clock_synchronized=true  -
+3      clock_readiness   FAIL    synchronized=true nts_verified=false rtc_synced=true offset_micros=0 source=ibitus-rtc-clock  confirm ntpd-rs is synced via NTS or use --profile dogfood on lab VMs
+4      aron_attestation  FAIL    tpm_resource_manager_ok=true svid_expires_unix_ms=0 svid_unexpired=false               check /dev/tpmrm0 availability and arond X.509-SVID rotation status
+5      state_partition   FAIL    encrypted=false tpm_pcr_sealed=false filesystem=ext4 free_bytes=3287445504             provision LUKS2 state partition sealed to TPM2 PCRs 7, 11, 12
+6      pisasu_slot       PASS    active_slot=A boot_confirmed=true                                                      -
+7      system_cotes      PASS    6/6 system cotes running and HEALTHY                                                   -
 ```
 
 To run a command across multiple nodes in deterministic input order with bounded fan-out (`<= 64` unique nodes, concurrency `8`, excluding streaming/`--follow`/capture/bundle/`escrow --out`/debug PTY), pass `--nodes`:

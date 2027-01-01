@@ -7,22 +7,21 @@ use std::process::ExitCode;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match ibctl::cli::run_from_args(std::env::args_os()).await {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let json_mode = ibctl::error::args_request_json_output(&raw_args);
+    match ibctl::cli::run_from_args(raw_args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(ibctl::IbctlError::Clap(err)) => {
-            let _ = err.print();
+            if json_mode {
+                eprintln!("{}", ibctl::IbctlError::Clap(err).format_error_output(true));
+            } else {
+                let _ = err.print();
+            }
             ExitCode::from(2)
         }
-        Err(ibctl::IbctlError::DebugSessionExited(code)) => {
-            eprintln!("ibctl error: debug session exited with code {code}");
-            ExitCode::from(u8::try_from(code).ok().filter(|&c| c != 0).unwrap_or(1))
-        }
         Err(err) => {
-            eprintln!(
-                "ibctl error: {}",
-                ibctl::format::sanitize_cell(&err.to_string())
-            );
-            ExitCode::FAILURE
+            eprintln!("{}", err.format_error_output(json_mode));
+            ExitCode::from(err.exit_code())
         }
     }
 }

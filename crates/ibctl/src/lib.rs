@@ -2,6 +2,7 @@
 //! Remote TLS 1.3 mTLS operator CLI (`ibctl`) replacing SSH and interactive host shells.
 
 #![forbid(unsafe_code)]
+#![warn(clippy::large_enum_variant, clippy::large_futures)]
 
 pub mod attest;
 pub mod cli;
@@ -11,6 +12,7 @@ pub mod contexts;
 pub mod doctor;
 pub mod error;
 pub mod format;
+pub(crate) mod fsutil;
 
 pub use cli::{IbctlCli, OutputFormat, execute_cli, execute_cli_to_writer, run_from_args};
 pub use client::{

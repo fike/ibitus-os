@@ -2,8 +2,6 @@
 //! Node, Pisasu A/B update, and Aron identity/clock command handlers (`ibctl`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use aws_lc_rs::rand::SystemRandom;
@@ -14,19 +12,20 @@ use quatiara::v0::{
     BreakGlassApproval, ConfigDriftItem, NodeConfig, NodeConfigInterface, NodeConfigVolume,
     NodeConfigWireGuardPeer, SignedPolicyBundle, SpiffeId, SysctlEntry,
 };
-use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, Serialize};
 
 use super::{AronSubcommand, NodeSubcommand, PisasuSubcommand};
 use crate::attest::{
-    classify_tcg_event_log, encode_hex, parse_expected_pcr_arg, parse_hex_bytes, parse_pcr_mask,
-    verify_quote_response,
+    classify_tcg_event_log, encode_hex, parse_expected_ak_arg, parse_expected_pcr_arg,
+    parse_hex_bytes, parse_pcr_mask, verify_quote_response_with_ak,
 };
 use crate::client::IbitusClient;
 use crate::error::IbctlError;
 use crate::format::{
-    OutputFormat, format_health_state, format_output, format_slot_id, render_table,
+    RenderOptions, format_bytes_human, format_duration_human, format_health_state, format_output,
+    format_output_with_wide, format_slot_id, format_unix_ms_rfc3339, render_table_with_options,
 };
+use crate::fsutil;
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
@@ -224,59 +223,7 @@ fn convert_policy_bundle_input(
 }
 
 fn read_manifest_text(path: &Path) -> Result<String, IbctlError> {
-    if path.as_os_str().is_empty() || path.file_name().is_none() {
-        return Err(IbctlError::InvalidArgument(
-            "manifest --file path must name a regular file".to_owned(),
-        ));
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        match fs::symlink_metadata(parent) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(IbctlError::InvalidArgument(format!(
-                        "refusing symlink or non-directory parent '{}'",
-                        parent.display()
-                    )));
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(IbctlError::Io(err)),
-        }
-    }
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        IbctlError::InvalidArgument(format!("stat manifest '{}': {e}", path.display()))
-    })?;
-    if !meta.file_type().is_file() {
-        return Err(IbctlError::InvalidArgument(format!(
-            "refusing symlink or non-regular manifest file '{}'",
-            path.display()
-        )));
-    }
-    let limit_u64 = u64::try_from(MAX_MANIFEST_BYTES).unwrap_or(u64::MAX);
-    if meta.len() > limit_u64 {
-        return Err(IbctlError::InvalidArgument(format!(
-            "manifest '{}' exceeds {MAX_MANIFEST_BYTES} byte limit",
-            path.display()
-        )));
-    }
-    let fd = open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| IbctlError::InvalidArgument(format!("open manifest '{}': {e}", path.display())))?;
-    let file = File::from(fd);
-    let mut buf = Vec::new();
-    file.take(limit_u64.saturating_add(1))
-        .read_to_end(&mut buf)?;
-    if buf.len() > MAX_MANIFEST_BYTES {
-        return Err(IbctlError::InvalidArgument(format!(
-            "manifest '{}' exceeds {MAX_MANIFEST_BYTES} byte limit",
-            path.display()
-        )));
-    }
+    let buf = fsutil::read_regular_file_bounded(path, MAX_MANIFEST_BYTES, "manifest")?;
     String::from_utf8(buf).map_err(|e| {
         IbctlError::InvalidArgument(format!(
             "manifest '{}' is not valid UTF-8: {e}",
@@ -403,7 +350,7 @@ fn to_drift_views(drifts: Vec<ConfigDriftItem>) -> Vec<DriftItemView> {
         .collect()
 }
 
-fn render_drift_table(drifts: &[DriftItemView]) -> String {
+fn render_drift_table(drifts: &[DriftItemView], opts: RenderOptions) -> String {
     let rows: Vec<Vec<String>> = drifts
         .iter()
         .map(|d| {
@@ -415,12 +362,12 @@ fn render_drift_table(drifts: &[DriftItemView]) -> String {
             ]
         })
         .collect();
-    render_table(&["FIELD_PATH", "ACTION", "CURRENT", "DESIRED"], &rows)
+    render_table_with_options(&["FIELD_PATH", "ACTION", "CURRENT", "DESIRED"], &rows, opts)
 }
 
 pub(super) async fn exec_diff(
     client: &IbitusClient,
-    out: OutputFormat,
+    opts: RenderOptions,
     file: &Path,
 ) -> Result<String, IbctlError> {
     let desired = load_node_config_manifest(file)?;
@@ -430,21 +377,22 @@ pub(super) async fn exec_diff(
         "in_sync": r.in_sync,
         "drifts": drifts,
     });
-    format_output(out, &view, || {
+    format_output(opts.format, &view, || {
         if drifts.is_empty() {
-            render_table(
+            render_table_with_options(
                 &["IN_SYNC", "DRIFTS"],
                 &[vec![r.in_sync.to_string(), "0".to_owned()]],
+                opts,
             )
         } else {
-            render_drift_table(&drifts)
+            render_drift_table(&drifts, opts)
         }
     })
 }
 
 pub(super) async fn exec_apply(
     client: &IbitusClient,
-    out: OutputFormat,
+    opts: RenderOptions,
     file: &Path,
     show_diff: bool,
     dry_run: bool,
@@ -486,8 +434,8 @@ pub(super) async fn exec_apply(
             "drifts": drifts,
         })
     };
-    format_output(out, &view, || {
-        let summary = render_table(
+    format_output(opts.format, &view, || {
+        let summary = render_table_with_options(
             &["APPLIED", "DRY_RUN", "SAGA_ID", "DRIFT_COUNT"],
             &[vec![
                 r.applied.to_string(),
@@ -499,18 +447,20 @@ pub(super) async fn exec_apply(
                 },
                 drifts.len().to_string(),
             ]],
+            opts,
         );
         if let Some((in_sync, ref pre_views)) = pre_diff {
             let pre_body = if pre_views.is_empty() {
-                render_table(
+                render_table_with_options(
                     &["IN_SYNC", "DRIFTS"],
                     &[vec![in_sync.to_string(), "0".to_owned()]],
+                    opts,
                 )
             } else {
-                render_drift_table(pre_views)
+                render_drift_table(pre_views, opts)
             };
             let post_section = if !drifts.is_empty() && &drifts != pre_views {
-                format!("\n{}", render_drift_table(&drifts))
+                format!("\n{}", render_drift_table(&drifts, opts))
             } else {
                 String::new()
             };
@@ -518,7 +468,7 @@ pub(super) async fn exec_apply(
         } else if drifts.is_empty() {
             summary
         } else {
-            format!("{summary}\n{}", render_drift_table(&drifts))
+            format!("{summary}\n{}", render_drift_table(&drifts, opts))
         }
     })
 }
@@ -576,6 +526,7 @@ struct SlotStatusView {
 
 #[derive(Serialize)]
 struct AronStatusView {
+    trust_domain: String,
     node_spiffe_path: String,
     tpm_resource_manager_ok: bool,
     spire_servers: usize,
@@ -584,7 +535,7 @@ struct AronStatusView {
 
 pub(super) async fn exec_node(
     client: &IbitusClient,
-    out: OutputFormat,
+    opts: RenderOptions,
     cmd: NodeSubcommand,
 ) -> Result<String, IbctlError> {
     match cmd {
@@ -601,12 +552,14 @@ pub(super) async fn exec_node(
                 secure_boot_enabled: r.secure_boot_enabled,
                 tpm_ready: r.tpm_ready,
             };
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &[
                         "NODE_ID",
                         "TRUST_DOMAIN",
                         "ARCH",
+                        "KERNEL",
+                        "UPTIME",
                         "SLOT",
                         "OS_VERSION",
                         "SECURE_BOOT",
@@ -616,11 +569,14 @@ pub(super) async fn exec_node(
                         view.node_id.clone(),
                         view.trust_domain.clone(),
                         view.architecture.clone(),
+                        view.kernel_release.clone(),
+                        format_duration_human(view.uptime_seconds),
                         view.active_slot.to_owned(),
                         view.os_version.clone(),
                         view.secure_boot_enabled.to_string(),
                         view.tpm_ready.to_string(),
                     ]],
+                    opts,
                 )
             })
         }
@@ -636,14 +592,14 @@ pub(super) async fn exec_node(
                 watchdog_healthy: r.watchdog_healthy,
                 watchdog_last_pet_unix_ms: r.watchdog_last_pet_unix_ms,
             };
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &[
                         "STATE",
                         "CLOCK_SYNC",
                         "DM_VERITY",
                         "WATCHDOG",
-                        "IPISD_RSS_BYTES",
+                        "IPISD_RSS",
                         "MESSAGE",
                     ],
                     &[vec![
@@ -651,9 +607,10 @@ pub(super) async fn exec_node(
                         view.clock_synchronized.to_string(),
                         view.dm_verity_enforced.to_string(),
                         view.watchdog_healthy.to_string(),
-                        view.ipisd_rss_bytes.to_string(),
+                        format_bytes_human(view.ipisd_rss_bytes),
                         view.message.clone(),
                     ]],
+                    opts,
                 )
             })
         }
@@ -674,8 +631,8 @@ pub(super) async fn exec_node(
                 "verified_unix_ms": r.verified_unix_ms,
                 "detail": r.detail,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &[
                         "PRESENT",
                         "VERIFIED",
@@ -692,6 +649,7 @@ pub(super) async fn exec_node(
                         r.trust_domain,
                         r.detail,
                     ]],
+                    opts,
                 )
             })
         }
@@ -711,7 +669,7 @@ pub(super) async fn exec_node(
                         .map_or("UNSPECIFIED", |h| format_health_state(h.state)),
                 })
                 .collect();
-            format_output(out, &views, || {
+            format_output(opts.format, &views, || {
                 let rows: Vec<Vec<String>> = views
                     .iter()
                     .map(|c| {
@@ -720,21 +678,15 @@ pub(super) async fn exec_node(
                             c.running.to_string(),
                             c.pid.to_string(),
                             c.restart_count.to_string(),
-                            c.memory_current_bytes.to_string(),
+                            format_bytes_human(c.memory_current_bytes),
                             c.health.to_owned(),
                         ]
                     })
                     .collect();
-                render_table(
-                    &[
-                        "NAME",
-                        "RUNNING",
-                        "PID",
-                        "RESTARTS",
-                        "MEMORY_BYTES",
-                        "HEALTH",
-                    ],
+                render_table_with_options(
+                    &["NAME", "RUNNING", "PID", "RESTARTS", "MEMORY", "HEALTH"],
                     &rows,
+                    opts,
                 )
             })
         }
@@ -742,16 +694,18 @@ pub(super) async fn exec_node(
             reason,
             force,
             yes: _,
+            dry_run: _,
         } => {
             let r = client.reboot(reason, force).await?;
             let view = serde_json::json!({
                 "accepted": r.accepted,
                 "saga_id": r.saga_id,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["ACCEPTED", "SAGA_ID"],
                     &[vec![r.accepted.to_string(), r.saga_id]],
+                    opts,
                 )
             })
         }
@@ -759,16 +713,18 @@ pub(super) async fn exec_node(
             reason,
             force,
             yes: _,
+            dry_run: _,
         } => {
             let r = client.shutdown(reason, force).await?;
             let view = serde_json::json!({
                 "accepted": r.accepted,
                 "saga_id": r.saga_id,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["ACCEPTED", "SAGA_ID"],
                     &[vec![r.accepted.to_string(), r.saga_id]],
+                    opts,
                 )
             })
         }
@@ -778,10 +734,12 @@ pub(super) async fn exec_node(
                     "--confirm-token must not be empty (expected RESET:<node_id>)".to_owned(),
                 ));
             }
+            let wipe_state = args.effective_wipe_state();
+            let clear_tpm_seal = args.effective_clear_tpm_seal();
             let r = client
                 .reset_node(quatiara::v0::ResetNodeRequest {
-                    wipe_state_partition: args.wipe_state,
-                    clear_tpm_seal: args.clear_tpm_seal,
+                    wipe_state_partition: wipe_state,
+                    clear_tpm_seal,
                     reboot_to_maintenance: args.reboot_to_maintenance,
                     confirmation_token: args.confirm_token,
                     reason: args.reason,
@@ -790,18 +748,19 @@ pub(super) async fn exec_node(
             let view = serde_json::json!({
                 "accepted": r.accepted,
                 "saga_id": r.saga_id,
-                "wipe_state": args.wipe_state,
-                "clear_tpm_seal": args.clear_tpm_seal,
+                "wipe_state": wipe_state,
+                "clear_tpm_seal": clear_tpm_seal,
                 "reboot_to_maintenance": args.reboot_to_maintenance,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["ACCEPTED", "SAGA_ID", "MAINTENANCE"],
                     &[vec![
                         r.accepted.to_string(),
                         r.saga_id,
                         args.reboot_to_maintenance.to_string(),
                     ]],
+                    opts,
                 )
             })
         }
@@ -814,8 +773,8 @@ pub(super) async fn exec_node(
                 "active_revision": r.active_revision,
                 "saga_id": r.saga_id,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["INSTALLED", "DRY_RUN", "ACTIVE_REVISION", "SAGA_ID"],
                     &[vec![
                         r.installed.to_string(),
@@ -827,6 +786,7 @@ pub(super) async fn exec_node(
                             r.saga_id
                         },
                     ]],
+                    opts,
                 )
             })
         }
@@ -835,7 +795,7 @@ pub(super) async fn exec_node(
 
 pub(super) async fn exec_pisasu(
     client: &IbitusClient,
-    out: OutputFormat,
+    opts: RenderOptions,
     cmd: PisasuSubcommand,
 ) -> Result<String, IbctlError> {
     match cmd {
@@ -857,7 +817,7 @@ pub(super) async fn exec_pisasu(
                     })
                     .collect(),
             };
-            format_output(out, &view, || {
+            format_output(opts.format, &view, || {
                 let rows: Vec<Vec<String>> = view
                     .slots
                     .iter()
@@ -877,7 +837,7 @@ pub(super) async fn exec_pisasu(
                         ]
                     })
                     .collect();
-                render_table(
+                render_table_with_options(
                     &[
                         "SLOT",
                         "ACTIVE",
@@ -888,6 +848,7 @@ pub(super) async fn exec_pisasu(
                         "VERITY_HASH",
                     ],
                     &rows,
+                    opts,
                 )
             })
         }
@@ -899,10 +860,11 @@ pub(super) async fn exec_pisasu(
                 "saga_id": r.saga_id,
                 "confirmed": r.confirmed,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["CONFIRMED_SLOT", "CONFIRMED", "SAGA_ID"],
                     &[vec![slot.to_owned(), r.confirmed.to_string(), r.saga_id]],
+                    opts,
                 )
             })
         }
@@ -918,14 +880,20 @@ pub(super) async fn exec_pisasu(
                 "target_slot": slot,
                 "staged": r.staged,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["TARGET_SLOT", "STAGED", "SAGA_ID"],
                     &[vec![slot.to_owned(), r.staged.to_string(), r.saga_id]],
+                    opts,
                 )
             })
         }
-        PisasuSubcommand::Commit { saga_id, reboot } => {
+        PisasuSubcommand::Commit {
+            saga_id,
+            reboot,
+            yes: _,
+            dry_run: _,
+        } => {
             let r = client.commit_update(saga_id, reboot).await?;
             let slot = format_slot_id(r.next_boot_slot);
             let view = serde_json::json!({
@@ -933,14 +901,19 @@ pub(super) async fn exec_pisasu(
                 "next_boot_slot": slot,
                 "committed": r.committed,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["NEXT_BOOT_SLOT", "COMMITTED", "SAGA_ID"],
                     &[vec![slot.to_owned(), r.committed.to_string(), r.saga_id]],
+                    opts,
                 )
             })
         }
-        PisasuSubcommand::Rollback { reason, yes: _ } => {
+        PisasuSubcommand::Rollback {
+            reason,
+            yes: _,
+            dry_run: _,
+        } => {
             let r = client.rollback_update(reason).await?;
             let slot = format_slot_id(r.restored_slot);
             let view = serde_json::json!({
@@ -948,10 +921,11 @@ pub(super) async fn exec_pisasu(
                 "restored_slot": slot,
                 "rolled_back": r.rolled_back,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["RESTORED_SLOT", "ROLLED_BACK", "SAGA_ID"],
                     &[vec![slot.to_owned(), r.rolled_back.to_string(), r.saga_id]],
+                    opts,
                 )
             })
         }
@@ -963,8 +937,8 @@ pub(super) async fn exec_pisasu(
                 "completed_steps": r.completed_steps,
                 "last_error": r.last_error,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["SAGA_ID", "STATE", "STEPS", "LAST_ERROR"],
                     &[vec![
                         r.saga_id,
@@ -972,6 +946,7 @@ pub(super) async fn exec_pisasu(
                         r.completed_steps.len().to_string(),
                         r.last_error,
                     ]],
+                    opts,
                 )
             })
         }
@@ -992,25 +967,58 @@ pub(super) async fn exec_pisasu(
                         })
                     })
                     .collect();
-                format_output(out, &items, || {
-                    let rows: Vec<Vec<String>> = r
-                        .sysexts
-                        .iter()
-                        .map(|e| {
-                            vec![
-                                e.name.clone(),
-                                e.version.clone(),
-                                e.verified.to_string(),
-                                e.mounted.to_string(),
-                                e.mount_path.clone(),
-                            ]
-                        })
-                        .collect();
-                    render_table(
-                        &["NAME", "VERSION", "VERIFIED", "MOUNTED", "MOUNT_PATH"],
-                        &rows,
-                    )
-                })
+                format_output_with_wide(
+                    opts,
+                    &items,
+                    || {
+                        let rows: Vec<Vec<String>> = r
+                            .sysexts
+                            .iter()
+                            .map(|e| {
+                                vec![
+                                    e.name.clone(),
+                                    e.version.clone(),
+                                    e.verified.to_string(),
+                                    e.mounted.to_string(),
+                                    e.mount_path.clone(),
+                                ]
+                            })
+                            .collect();
+                        render_table_with_options(
+                            &["NAME", "VERSION", "VERIFIED", "MOUNTED", "MOUNT_PATH"],
+                            &rows,
+                            opts,
+                        )
+                    },
+                    || {
+                        let rows: Vec<Vec<String>> = r
+                            .sysexts
+                            .iter()
+                            .map(|e| {
+                                vec![
+                                    e.name.clone(),
+                                    e.version.clone(),
+                                    e.verified.to_string(),
+                                    e.mounted.to_string(),
+                                    e.mount_path.clone(),
+                                    e.verity_root_hash.clone(),
+                                ]
+                            })
+                            .collect();
+                        render_table_with_options(
+                            &[
+                                "NAME",
+                                "VERSION",
+                                "VERIFIED",
+                                "MOUNTED",
+                                "MOUNT_PATH",
+                                "VERITY_HASH",
+                            ],
+                            &rows,
+                            opts,
+                        )
+                    },
+                )
             }
             super::SysextSubcommand::Mount {
                 name,
@@ -1035,8 +1043,8 @@ pub(super) async fn exec_pisasu(
                     "mount_path": ext.mount_path,
                     "saga_id": r.saga_id,
                 });
-                format_output(out, &view, || {
-                    render_table(
+                format_output(opts.format, &view, || {
+                    render_table_with_options(
                         &["NAME", "VERIFIED", "MOUNTED", "SAGA_ID"],
                         &[vec![
                             ext.name,
@@ -1044,6 +1052,7 @@ pub(super) async fn exec_pisasu(
                             ext.mounted.to_string(),
                             r.saga_id,
                         ]],
+                        opts,
                     )
                 })
             }
@@ -1054,10 +1063,11 @@ pub(super) async fn exec_pisasu(
                     "unmounted": r.unmounted,
                     "saga_id": r.saga_id,
                 });
-                format_output(out, &view, || {
-                    render_table(
+                format_output(opts.format, &view, || {
+                    render_table_with_options(
                         &["NAME", "UNMOUNTED", "SAGA_ID"],
                         &[vec![name, r.unmounted.to_string(), r.saga_id]],
+                        opts,
                     )
                 })
             }
@@ -1068,42 +1078,9 @@ pub(super) async fn exec_pisasu(
 const MAX_SYSEXT_SIGNATURE_BYTES: usize = 4 * 1024;
 
 fn read_bounded_signature_file(path: &Path) -> Result<Vec<u8>, IbctlError> {
-    use rustix::fs::{Mode, OFlags, open};
-    use std::io::Read as _;
-
-    let fd = open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .map_err(|e| {
-        IbctlError::InvalidArgument(format!("open sysext signature '{}': {e}", path.display()))
-    })?;
-    let mut file = fs::File::from(fd);
-    let meta = file.metadata().map_err(|e| {
-        IbctlError::InvalidArgument(format!("stat sysext signature '{}': {e}", path.display()))
-    })?;
-    if !meta.file_type().is_file() {
-        return Err(IbctlError::InvalidArgument(format!(
-            "sysext signature '{}' must be a regular file",
-            path.display()
-        )));
-    }
-    let max_u64 = u64::try_from(MAX_SYSEXT_SIGNATURE_BYTES).unwrap_or(4096);
-    if meta.len() > max_u64 {
-        return Err(IbctlError::InvalidArgument(format!(
-            "sysext signature '{}' exceeds maximum {MAX_SYSEXT_SIGNATURE_BYTES} bytes",
-            path.display()
-        )));
-    }
-    let mut buf = Vec::new();
-    file.by_ref()
-        .take(max_u64.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| {
-            IbctlError::InvalidArgument(format!("read sysext signature '{}': {e}", path.display()))
-        })?;
-    if buf.is_empty() || buf.len() > MAX_SYSEXT_SIGNATURE_BYTES {
+    let buf =
+        fsutil::read_regular_file_bounded(path, MAX_SYSEXT_SIGNATURE_BYTES, "sysext signature")?;
+    if buf.is_empty() {
         return Err(IbctlError::InvalidArgument(format!(
             "sysext signature '{}' must be 1..={MAX_SYSEXT_SIGNATURE_BYTES} bytes",
             path.display()
@@ -1114,32 +1091,44 @@ fn read_bounded_signature_file(path: &Path) -> Result<Vec<u8>, IbctlError> {
 
 pub(super) async fn exec_aron(
     client: &IbitusClient,
-    out: OutputFormat,
+    opts: RenderOptions,
     cmd: AronSubcommand,
 ) -> Result<String, IbctlError> {
     match cmd {
         AronSubcommand::Status => {
             let r = client.aron_status().await?;
+            let (trust_domain, node_spiffe_path) = match r.node_spiffe_id {
+                Some(s) => (s.trust_domain, s.path),
+                None => (String::new(), String::new()),
+            };
             let view = AronStatusView {
-                node_spiffe_path: r.node_spiffe_id.map_or_else(String::new, |s| s.path),
+                trust_domain,
+                node_spiffe_path,
                 tpm_resource_manager_ok: r.tpm_resource_manager_ok,
                 spire_servers: r.spire_servers.len(),
                 svid_expires_unix_ms: r.svid_expires_unix_ms,
             };
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &[
+                        "TRUST_DOMAIN",
                         "NODE_SPIFFE",
                         "TPM_RM_OK",
                         "SPIRE_SERVERS",
-                        "SVID_EXPIRES_MS",
+                        "SVID_EXPIRES",
                     ],
                     &[vec![
+                        if view.trust_domain.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            view.trust_domain.clone()
+                        },
                         view.node_spiffe_path.clone(),
                         view.tpm_resource_manager_ok.to_string(),
                         view.spire_servers.to_string(),
-                        view.svid_expires_unix_ms.to_string(),
+                        format_unix_ms_rfc3339(view.svid_expires_unix_ms),
                     ]],
+                    opts,
                 )
             })
         }
@@ -1160,15 +1149,16 @@ pub(super) async fn exec_aron(
                 "sequence_number": r.sequence_number,
                 "x509_authorities_b64": b64_authorities,
             });
-            format_output(out, &view, || {
-                render_table(
-                    &["TRUST_DOMAIN", "AUTHORITIES", "SEQUENCE", "AUTHORITY_BYTES"],
+            format_output(opts.format, &view, || {
+                render_table_with_options(
+                    &["TRUST_DOMAIN", "AUTHORITIES", "SEQUENCE", "AUTHORITY_SIZE"],
                     &[vec![
                         r.trust_domain,
                         b64_authorities.len().to_string(),
                         r.sequence_number.to_string(),
-                        total_bytes.to_string(),
+                        format_bytes_human(u64::try_from(total_bytes).unwrap_or(u64::MAX)),
                     ]],
+                    opts,
                 )
             })
         }
@@ -1181,8 +1171,8 @@ pub(super) async fn exec_aron(
                 "source_daemon": r.source_daemon,
                 "nts_verified": r.nts_verified,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &[
                         "SYNCHRONIZED",
                         "RTC_SYNCED",
@@ -1197,24 +1187,34 @@ pub(super) async fn exec_aron(
                         r.estimated_offset_micros.to_string(),
                         r.source_daemon,
                     ]],
+                    opts,
                 )
             })
         }
         AronSubcommand::MintJwt {
             audiences,
             subject_cotis_id,
+            raw,
         } => {
             let r = client.mint_jwt(audiences, subject_cotis_id).await?;
+            if raw {
+                return Ok(r.token);
+            }
             let spiffe_path = r.spiffe_id.map_or_else(String::new, |s| s.path);
             let view = serde_json::json!({
                 "token": r.token,
                 "spiffe_path": spiffe_path,
                 "expires_unix_ms": r.expires_unix_ms,
             });
-            format_output(out, &view, || {
-                render_table(
-                    &["SPIFFE_PATH", "EXPIRES_MS", "TOKEN"],
-                    &[vec![spiffe_path, r.expires_unix_ms.to_string(), r.token]],
+            format_output(opts.format, &view, || {
+                render_table_with_options(
+                    &["SPIFFE_PATH", "EXPIRES", "TOKEN"],
+                    &[vec![
+                        spiffe_path,
+                        format_unix_ms_rfc3339(r.expires_unix_ms),
+                        r.token,
+                    ]],
+                    opts,
                 )
             })
         }
@@ -1223,6 +1223,7 @@ pub(super) async fn exec_aron(
             pcr_mask,
             no_verify,
             expected_pcr,
+            expected_ak,
         } => {
             let nonce_bytes = match nonce {
                 Some(hex) => {
@@ -1235,6 +1236,11 @@ pub(super) async fn exec_aron(
                     })?,
             };
             let mask = parse_pcr_mask(pcr_mask.as_deref())
+                .map_err(|e| IbctlError::InvalidArgument(e.to_string()))?;
+            let pinned_ak = expected_ak
+                .as_deref()
+                .map(parse_expected_ak_arg)
+                .transpose()
                 .map_err(|e| IbctlError::InvalidArgument(e.to_string()))?;
             let mut pinned = BTreeMap::new();
             for spec in &expected_pcr {
@@ -1252,11 +1258,12 @@ pub(super) async fn exec_aron(
                     String::new(),
                 )
             } else {
-                let summary = verify_quote_response(
+                let summary = verify_quote_response_with_ak(
                     &r,
                     &nonce_bytes,
                     mask,
                     (!pinned.is_empty()).then_some(&pinned),
+                    pinned_ak.as_deref(),
                 )
                 .map_err(|e| {
                     IbctlError::InvalidArgument(format!("quote verification failed: {e}"))
@@ -1279,24 +1286,34 @@ pub(super) async fn exec_aron(
                 "tcg_event_log_format": event_log_format,
                 "quoted_unix_ms": r.quoted_unix_ms,
             });
-            format_output(out, &view, || {
-                render_table(
+            let digest_cell = if pcr_digest_hex.is_empty() {
+                "-".to_owned()
+            } else {
+                pcr_digest_hex
+            };
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &[
                         "VERIFIED",
                         "AK_KEY_ID",
                         "PCR_MASK",
+                        "PCR_DIGEST",
                         "PCR_COUNT",
-                        "LOG_BYTES",
-                        "QUOTED_MS",
+                        "LOG_SIZE",
+                        "QUOTED",
                     ],
                     &[vec![
                         verified.to_string(),
                         r.ak_key_id,
                         format!("0x{:06x}", r.pcr_mask),
+                        digest_cell,
                         r.pcr_values.len().to_string(),
-                        r.tcg_event_log.len().to_string(),
-                        r.quoted_unix_ms.to_string(),
+                        format_bytes_human(
+                            u64::try_from(r.tcg_event_log.len()).unwrap_or(u64::MAX),
+                        ),
+                        format_unix_ms_rfc3339(r.quoted_unix_ms),
                     ]],
+                    opts,
                 )
             })
         }
@@ -1305,6 +1322,7 @@ pub(super) async fn exec_aron(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::symlink;
 
     use tempfile::tempdir;

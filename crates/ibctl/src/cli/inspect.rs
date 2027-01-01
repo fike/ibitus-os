@@ -1,24 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Zero-SSH observability, live streaming, packet capture, and 0600 bundle download (`ibctl`).
 
-use std::fs::{self, File, Permissions};
-use std::io::{ErrorKind, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::OwnedFd;
+use std::path::Path;
 
-use aws_lc_rs::rand::{SystemRandom, generate};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use quatiara::v0::{
     ExportMetricsSnapshotResponse, GetHardwareHealthResponse, GetTelemetryExportConfigResponse,
     LogEntry, NodeEvent, NodeEventKind, PacketFrame, TelemetryFormat,
 };
-use rustix::fs::{Mode, OFlags, open};
+use rustix::fs::{AtFlags, fsync, renameat, unlinkat};
 
 use super::InspectSubcommand;
 use crate::client::{ClientError, IbitusClient};
 use crate::error::IbctlError;
-use crate::format::{OutputFormat, format_output, render_table, sanitize_cell};
+use crate::format::{
+    OutputFormat, RenderOptions, format_bytes_human, format_output, format_unix_ms_rfc3339,
+    render_table_with_options, sanitize_cell,
+};
+use crate::fsutil;
 
 const MAX_WATCH_COLLECT_EVENTS: usize = 4_096;
 const MAX_CAPTURE_TABLE_PREVIEW_BYTES: usize = 32;
@@ -28,11 +32,13 @@ const PCAP_MAGIC_LE: u32 = 0xa1b2_c3d4;
 
 pub(super) async fn exec_inspect_to_writer(
     client: &IbitusClient,
-    out: OutputFormat,
+    opts: RenderOptions,
     cmd: InspectSubcommand,
     writer: &mut (dyn Write + Send),
     stream_timeout_secs: u64,
+    stdout_is_tty: bool,
 ) -> Result<(), IbctlError> {
+    let out = opts.format;
     match cmd {
         InspectSubcommand::Processes { cotis_id } => {
             let r = client.list_processes(cotis_id).await?;
@@ -60,12 +66,16 @@ pub(super) async fn exec_inspect_to_writer(
                             p.ppid.to_string(),
                             p.cotis_id.clone(),
                             p.comm.clone(),
-                            p.rss_bytes.to_string(),
+                            format_bytes_human(p.rss_bytes),
                             p.open_fds.to_string(),
                         ]
                     })
                     .collect();
-                render_table(&["PID", "PPID", "COTIS", "COMM", "RSS_BYTES", "FDS"], &rows)
+                render_table_with_options(
+                    &["PID", "PPID", "COTIS", "COMM", "RSS", "FDS"],
+                    &rows,
+                    opts,
+                )
             })?;
             writeln!(writer, "{rendered}")?;
         }
@@ -80,7 +90,7 @@ pub(super) async fn exec_inspect_to_writer(
                 "oom_kills": r.oom_kills,
             });
             let rendered = format_output(out, &view, || {
-                render_table(
+                render_table_with_options(
                     &[
                         "COTIS_ID",
                         "MEM_CURRENT",
@@ -91,12 +101,13 @@ pub(super) async fn exec_inspect_to_writer(
                     ],
                     &[vec![
                         r.cotis_id,
-                        r.memory_current_bytes.to_string(),
-                        r.memory_max_bytes.to_string(),
+                        format_bytes_human(r.memory_current_bytes),
+                        format_bytes_human(r.memory_max_bytes),
                         r.cpu_usage_micros.to_string(),
                         r.pids_current.to_string(),
                         r.oom_kills.to_string(),
                     ]],
+                    opts,
                 )
             })?;
             writeln!(writer, "{rendered}")?;
@@ -122,13 +133,13 @@ pub(super) async fn exec_inspect_to_writer(
                     .iter()
                     .map(|l| {
                         vec![
-                            l.timestamp_unix_ms.to_string(),
+                            format_unix_ms_rfc3339(l.timestamp_unix_ms),
                             l.severity.clone(),
                             l.message.clone(),
                         ]
                     })
                     .collect();
-                render_table(&["TIME_MS", "SEVERITY", "MESSAGE"], &rows)
+                render_table_with_options(&["TIME", "SEVERITY", "MESSAGE"], &rows, opts)
             })?;
             writeln!(writer, "{rendered}")?;
         }
@@ -204,7 +215,11 @@ pub(super) async fn exec_inspect_to_writer(
                         ]
                     })
                     .collect();
-                render_table(&["COTIS", "HOOK", "ACTION", "ALLOWED", "DETAIL"], &rows)
+                render_table_with_options(
+                    &["COTIS", "HOOK", "ACTION", "ALLOWED", "DETAIL"],
+                    &rows,
+                    opts,
+                )
             })?;
             writeln!(writer, "{rendered}")?;
         }
@@ -283,13 +298,14 @@ pub(super) async fn exec_inspect_to_writer(
                 "output_path": path.display().to_string(),
             });
             let rendered = format_output(out, &view, || {
-                render_table(
-                    &["BUNDLE_ID", "BYTES", "OUTPUT"],
+                render_table_with_options(
+                    &["BUNDLE_ID", "SIZE", "OUTPUT"],
                     &[vec![
                         bundle_id.clone(),
-                        data.len().to_string(),
+                        format_bytes_human(u64::try_from(data.len()).unwrap_or(u64::MAX)),
                         path.display().to_string(),
                     ]],
+                    opts,
                 )
             })?;
             writeln!(writer, "{rendered}")?;
@@ -371,7 +387,7 @@ pub(super) async fn exec_inspect_to_writer(
         }
         InspectSubcommand::Metrics { format, raw } => {
             let r = client.export_metrics_snapshot(format.into()).await?;
-            write_metrics_snapshot(out, raw, &r, writer)?;
+            write_metrics_snapshot_with_tty(opts, raw, stdout_is_tty, &r, writer)?;
         }
         InspectSubcommand::TelemetryConfig => {
             let r = client.telemetry_export_config().await?;
@@ -507,15 +523,15 @@ pub(crate) fn format_hardware_health(
             .map(|p| {
                 vec![
                     p.entry_name.clone(),
-                    p.collected_unix_ms.to_string(),
-                    p.size_bytes.to_string(),
+                    format_unix_ms_rfc3339(p.collected_unix_ms),
+                    format_bytes_human(p.size_bytes),
                     p.sha256_digest.clone(),
                 ]
             })
             .collect();
 
         [
-            render_table(
+            render_table_with_options(
                 &[
                     "NVME_DEVICE",
                     "USED_PCT",
@@ -525,15 +541,22 @@ pub(crate) fn format_hardware_health(
                     "CRITICAL",
                 ],
                 &nvme_rows,
+                RenderOptions::from(out),
             ),
-            render_table(
+            render_table_with_options(
                 &["EDAC_CONTROLLER", "CORRECTED_ERR", "UNCORRECTED_ERR"],
                 &edac_rows,
+                RenderOptions::from(out),
             ),
-            render_table(&["THERMAL_ZONE", "TEMP_MC", "CRIT_TRIP_MC"], &thermal_rows),
-            render_table(
-                &["PSTORE_ENTRY", "COLLECTED_MS", "SIZE_BYTES", "SHA256"],
+            render_table_with_options(
+                &["THERMAL_ZONE", "TEMP_MC", "CRIT_TRIP_MC"],
+                &thermal_rows,
+                RenderOptions::from(out),
+            ),
+            render_table_with_options(
+                &["PSTORE_ENTRY", "COLLECTED", "SIZE", "SHA256"],
                 &pstore_rows,
+                RenderOptions::from(out),
             ),
         ]
         .join("\n\n")
@@ -572,9 +595,10 @@ pub(crate) fn format_watch_events(
                 ]
             })
             .collect();
-        render_table(
+        render_table_with_options(
             &["SEQ", "TIME_MS", "KIND", "SEVERITY", "COTIS", "SUMMARY"],
             &rows,
+            RenderOptions::from(out),
         )
     })
 }
@@ -597,7 +621,7 @@ pub(crate) fn write_watch_event_frame(
             }))?;
             writeln!(writer, "{line}")?;
         }
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Wide => {
             writeln!(
                 writer,
                 "{}  {}  {:<20}  {:<8}  {}  {}",
@@ -613,17 +637,34 @@ pub(crate) fn write_watch_event_frame(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn write_metrics_snapshot(
     out: OutputFormat,
     raw: bool,
     r: &ExportMetricsSnapshotResponse,
     writer: &mut (dyn Write + Send),
 ) -> Result<(), IbctlError> {
+    write_metrics_snapshot_with_tty(RenderOptions::from(out), raw, false, r, writer)
+}
+
+pub(crate) fn write_metrics_snapshot_with_tty(
+    opts: RenderOptions,
+    raw: bool,
+    stdout_is_tty: bool,
+    r: &ExportMetricsSnapshotResponse,
+    writer: &mut (dyn Write + Send),
+) -> Result<(), IbctlError> {
+    let fmt_enum = TelemetryFormat::try_from(r.format).unwrap_or(TelemetryFormat::Unspecified);
     if raw {
+        if matches!(fmt_enum, TelemetryFormat::OtlpGrpc) && stdout_is_tty {
+            return Err(IbctlError::InvalidArgument(
+                "refusing to write raw binary OTLP protobuf bytes to an interactive TTY; redirect stdout or omit --raw"
+                    .to_owned(),
+            ));
+        }
         writer.write_all(&r.payload)?;
         return Ok(());
     }
-    let fmt_enum = TelemetryFormat::try_from(r.format).unwrap_or(TelemetryFormat::Unspecified);
     let payload_text = if matches!(fmt_enum, TelemetryFormat::Openmetrics) {
         std::str::from_utf8(&r.payload).ok().map(str::to_owned)
     } else {
@@ -637,15 +678,16 @@ pub(crate) fn write_metrics_snapshot(
         "payload_b64": STANDARD.encode(&r.payload),
         "payload_text": payload_text,
     });
-    let rendered = format_output(out, &view, || {
-        let header_tbl = render_table(
-            &["FORMAT", "CONTENT_TYPE", "BYTES", "SAMPLED_MS"],
+    let rendered = format_output(opts.format, &view, || {
+        let header_tbl = render_table_with_options(
+            &["FORMAT", "CONTENT_TYPE", "SIZE", "SAMPLED"],
             &[vec![
                 format_telemetry_format(r.format).to_owned(),
                 r.content_type.clone(),
-                r.payload.len().to_string(),
-                r.sampled_unix_ms.to_string(),
+                format_bytes_human(u64::try_from(r.payload.len()).unwrap_or(u64::MAX)),
+                format_unix_ms_rfc3339(r.sampled_unix_ms),
             ]],
+            opts,
         );
         if let Some(text) = &payload_text {
             let safe_lines: Vec<String> = text.lines().map(sanitize_cell).collect();
@@ -689,9 +731,10 @@ pub(crate) fn format_telemetry_export_config(
                 ]
             })
             .collect();
-        render_table(
+        render_table_with_options(
             &["FORMAT", "ENABLED", "INTERVAL_S", "PQ_MTLS", "ENDPOINT"],
             &rows,
+            RenderOptions::from(out),
         )
     })
 }
@@ -711,7 +754,7 @@ fn write_kmsg_stream_frame(
             }))?;
             writeln!(writer, "{line}")?;
         }
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Wide => {
             writeln!(
                 writer,
                 "{:<8}  {}  {}",
@@ -725,74 +768,44 @@ fn write_kmsg_stream_frame(
 }
 
 struct PcapWriter {
-    dest: PathBuf,
-    tmp: PathBuf,
-    parent: PathBuf,
+    dest: std::path::PathBuf,
+    dirfd: OwnedFd,
+    target_name: OsString,
+    tmp_name: OsString,
     file: Option<File>,
     committed: bool,
 }
 
 impl PcapWriter {
     fn create(dest: &Path, snaplen: u32) -> Result<Self, IbctlError> {
-        validate_bundle_output_path(dest)?;
-        let parent = match dest.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        if !parent.exists() {
-            fs::create_dir_all(&parent)?;
+        let (dirfd, target_name) = fsutil::open_or_create_parent_dirfd_0700(dest, false)?;
+        fsutil::ensure_dir_target_regular_or_absent(&dirfd, &target_name, dest)?;
+        let (mut file, tmp_name) = fsutil::create_temp_file_0600_at(&dirfd, ".ibctl-pcap", dest)?;
+        let init_res = (|| -> Result<(), IbctlError> {
+            let mut hdr = [0u8; 24];
+            hdr[0..4].copy_from_slice(&PCAP_MAGIC_LE.to_le_bytes());
+            hdr[4..6].copy_from_slice(&2u16.to_le_bytes());
+            hdr[6..8].copy_from_slice(&4u16.to_le_bytes());
+            hdr[8..12].copy_from_slice(&0i32.to_le_bytes());
+            hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+            hdr[16..20].copy_from_slice(&snaplen.max(1).to_le_bytes());
+            hdr[20..24].copy_from_slice(&PCAP_LINKTYPE_ETHERNET.to_le_bytes());
+            file.write_all(&hdr)?;
+            Ok(())
+        })();
+        if let Err(err) = init_res {
+            drop(file);
+            let _ = unlinkat(&dirfd, &tmp_name, AtFlags::empty());
+            return Err(err);
         }
-        let rng = SystemRandom::new();
-        for _attempt in 0..16u32 {
-            let rand_bytes = generate::<[u8; 12]>(&rng).map_err(|_| {
-                IbctlError::InvalidArgument("CSPRNG failure generating pcap temp name".to_owned())
-            })?;
-            let mut suffix = String::with_capacity(24);
-            for b in rand_bytes.expose() {
-                suffix.push_str(&format!("{b:02x}"));
-            }
-            let tmp = parent.join(format!(".ibctl-pcap-{suffix}.tmp"));
-            match open(
-                &tmp,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o600),
-            ) {
-                Ok(fd) => {
-                    let mut file = File::from(fd);
-                    let init_res = (|| -> Result<(), IbctlError> {
-                        file.set_permissions(Permissions::from_mode(0o600))?;
-                        let mut hdr = [0u8; 24];
-                        hdr[0..4].copy_from_slice(&PCAP_MAGIC_LE.to_le_bytes());
-                        hdr[4..6].copy_from_slice(&2u16.to_le_bytes());
-                        hdr[6..8].copy_from_slice(&4u16.to_le_bytes());
-                        hdr[8..12].copy_from_slice(&0i32.to_le_bytes());
-                        hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
-                        hdr[16..20].copy_from_slice(&snaplen.max(1).to_le_bytes());
-                        hdr[20..24].copy_from_slice(&PCAP_LINKTYPE_ETHERNET.to_le_bytes());
-                        file.write_all(&hdr)?;
-                        Ok(())
-                    })();
-                    if let Err(err) = init_res {
-                        drop(file);
-                        let _ = fs::remove_file(&tmp);
-                        return Err(err);
-                    }
-                    return Ok(Self {
-                        dest: dest.to_path_buf(),
-                        tmp,
-                        parent,
-                        file: Some(file),
-                        committed: false,
-                    });
-                }
-                Err(rustix::io::Errno::EXIST) => continue,
-                Err(err) => return Err(IbctlError::Io(std::io::Error::from(err))),
-            }
-        }
-        Err(IbctlError::InvalidArgument(format!(
-            "exhausted temporary filenames writing pcap '{}'",
-            dest.display()
-        )))
+        Ok(Self {
+            dest: dest.to_path_buf(),
+            dirfd,
+            target_name,
+            tmp_name,
+            file: Some(file),
+            committed: false,
+        })
     }
 
     fn write_packet(&mut self, pkt: &PacketFrame) -> Result<(), IbctlError> {
@@ -820,12 +833,11 @@ impl PcapWriter {
         if let Some(file) = self.file.take() {
             file.sync_all()?;
         }
-        validate_bundle_output_path(&self.dest)?;
-        fs::rename(&self.tmp, &self.dest)?;
+        fsutil::ensure_dir_target_regular_or_absent(&self.dirfd, &self.target_name, &self.dest)?;
+        renameat(&self.dirfd, &self.tmp_name, &self.dirfd, &self.target_name)
+            .map_err(|e| IbctlError::Io(std::io::Error::from(e)))?;
         self.committed = true;
-        if let Ok(dir) = File::open(&self.parent) {
-            let _ = dir.sync_all();
-        }
+        fsync(&self.dirfd).map_err(|e| IbctlError::Io(std::io::Error::from(e)))?;
         Ok(())
     }
 }
@@ -834,7 +846,7 @@ impl Drop for PcapWriter {
     fn drop(&mut self) {
         self.file.take();
         if !self.committed {
-            let _ = fs::remove_file(&self.tmp);
+            let _ = unlinkat(&self.dirfd, &self.tmp_name, AtFlags::empty());
         }
     }
 }
@@ -876,7 +888,7 @@ fn write_capture_stream_frame(
             }))?;
             writeln!(writer, "{line}")?;
         }
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Wide => {
             let (hex_preview, ascii_preview) = format_capture_preview(&pkt.payload);
             writeln!(
                 writer,
@@ -903,7 +915,7 @@ pub(crate) fn validate_bundle_output_path(path: &Path) -> Result<(), IbctlError>
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        match fs::symlink_metadata(parent) {
+        match std::fs::symlink_metadata(parent) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                     return Err(IbctlError::InvalidArgument(format!(
@@ -912,11 +924,11 @@ pub(crate) fn validate_bundle_output_path(path: &Path) -> Result<(), IbctlError>
                     )));
                 }
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(IbctlError::Io(err)),
         }
     }
-    match fs::symlink_metadata(path) {
+    match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if !meta.file_type().is_file() {
                 return Err(IbctlError::InvalidArgument(format!(
@@ -925,68 +937,17 @@ pub(crate) fn validate_bundle_output_path(path: &Path) -> Result<(), IbctlError>
                 )));
             }
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(IbctlError::Io(err)),
     }
     Ok(())
 }
 
-/// Refuses symlinks/non-regular targets, writes bundle atomically to a randomly named `0600` temp
-/// file (`O_CREAT|O_EXCL|O_NOFOLLOW`), fsyncs file and parent dir, and renames into `path`.
+/// Refuses symlinks/non-regular targets, writes bundle atomically via parent `dirfd` to a
+/// randomly named `0600` temp file (`O_CREAT|O_EXCL|O_NOFOLLOW`), fsyncs file and parent dir,
+/// and renames into `path`.
 pub(crate) fn write_secure_bundle_file(path: &Path, data: &[u8]) -> Result<(), IbctlError> {
-    validate_bundle_output_path(path)?;
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    if !parent.exists() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let rng = SystemRandom::new();
-    for _attempt in 0..16u32 {
-        let rand_bytes = generate::<[u8; 12]>(&rng).map_err(|_| {
-            IbctlError::InvalidArgument("CSPRNG failure generating temp name".to_owned())
-        })?;
-        let mut suffix = String::with_capacity(24);
-        for b in rand_bytes.expose() {
-            suffix.push_str(&format!("{b:02x}"));
-        }
-        let tmp = parent.join(format!(".ibctl-bundle-{suffix}.tmp"));
-        match open(
-            &tmp,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        ) {
-            Ok(fd) => {
-                let mut file = File::from(fd);
-                let res = (|| -> Result<(), IbctlError> {
-                    file.set_permissions(Permissions::from_mode(0o600))?;
-                    file.write_all(data)?;
-                    file.sync_all()?;
-                    drop(file);
-                    validate_bundle_output_path(path)?;
-                    fs::rename(&tmp, path)?;
-                    if let Ok(dir) = File::open(parent) {
-                        let _ = dir.sync_all();
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = res {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                return Ok(());
-            }
-            Err(rustix::io::Errno::EXIST) => continue,
-            Err(err) => return Err(IbctlError::Io(std::io::Error::from(err))),
-        }
-    }
-
-    Err(IbctlError::InvalidArgument(format!(
-        "exhausted temporary filenames writing bundle '{}'",
-        path.display()
-    )))
+    fsutil::write_atomic_dirfd_0600(path, ".ibctl-bundle", data, false)
 }
 
 #[cfg(test)]
@@ -1001,16 +962,14 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::cli::{IbctlCli, InspectArgs, NodeEventKindArg, TelemetryFormatArg, TopCommand};
+    use crate::cli::{IbctlCli, NodeEventKindArg, TelemetryFormatArg, TopCommand};
 
     #[test]
     fn parses_new_inspect_subcommands_and_enums() {
         let hw = IbctlCli::try_parse_from(["ibctl", "inspect", "hardware"]).unwrap();
         assert!(matches!(
             hw.command,
-            TopCommand::Inspect(InspectArgs {
-                command: InspectSubcommand::Hardware
-            })
+            TopCommand::Inspect(ref i) if matches!(i.command, InspectSubcommand::Hardware)
         ));
 
         let watch = IbctlCli::try_parse_from([
@@ -1029,26 +988,26 @@ mod tests {
         ])
         .unwrap();
         match watch.command {
-            TopCommand::Inspect(InspectArgs {
-                command:
-                    InspectSubcommand::Watch {
-                        kinds,
-                        cotis_id,
-                        follow,
-                        tail,
-                    },
-            }) => {
-                assert_eq!(
+            TopCommand::Inspect(i) => match i.command {
+                InspectSubcommand::Watch {
                     kinds,
-                    vec![
-                        NodeEventKindArg::CedarDenial,
-                        NodeEventKindArg::HardwareAlert
-                    ]
-                );
-                assert_eq!(cotis_id, "c1");
-                assert!(follow);
-                assert_eq!(tail, 10);
-            }
+                    cotis_id,
+                    follow,
+                    tail,
+                } => {
+                    assert_eq!(
+                        kinds,
+                        vec![
+                            NodeEventKindArg::CedarDenial,
+                            NodeEventKindArg::HardwareAlert
+                        ]
+                    );
+                    assert_eq!(cotis_id, "c1");
+                    assert!(follow);
+                    assert_eq!(tail, 10);
+                }
+                other => panic!("unexpected inspect command: {other:?}"),
+            },
             other => panic!("unexpected parsed command: {other:?}"),
         }
 
@@ -1063,20 +1022,19 @@ mod tests {
         .unwrap();
         assert!(matches!(
             metrics.command,
-            TopCommand::Inspect(InspectArgs {
-                command: InspectSubcommand::Metrics {
+            TopCommand::Inspect(ref i) if matches!(
+                i.command,
+                InspectSubcommand::Metrics {
                     format: TelemetryFormatArg::OtlpGrpc,
                     raw: true,
                 }
-            })
+            )
         ));
 
         let tc = IbctlCli::try_parse_from(["ibctl", "inspect", "telemetry-config"]).unwrap();
         assert!(matches!(
             tc.command,
-            TopCommand::Inspect(InspectArgs {
-                command: InspectSubcommand::TelemetryConfig
-            })
+            TopCommand::Inspect(ref i) if matches!(i.command, InspectSubcommand::TelemetryConfig)
         ));
 
         assert_eq!(
@@ -1350,9 +1308,11 @@ mod tests {
 
         let out = dir.path().join("nested/bundle.tar");
         write_secure_bundle_file(&out, b"ustar-data").unwrap();
-        assert_eq!(fs::read(&out).unwrap(), b"ustar-data");
+        assert_eq!(std::fs::read(&out).unwrap(), b"ustar-data");
         assert_eq!(
-            fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&out).unwrap().permissions()
+            ) & 0o777,
             0o600
         );
     }
@@ -1410,12 +1370,13 @@ mod tests {
         .unwrap();
         assert!(matches!(
             parsed.command,
-            TopCommand::Inspect(InspectArgs {
-                command: InspectSubcommand::Capture {
+            TopCommand::Inspect(ref i) if matches!(
+                i.command,
+                InspectSubcommand::Capture {
                     pcap_out: Some(ref p),
                     ..
-                },
-            }) if p == Path::new("/tmp/cap.pcap")
+                } if p == Path::new("/tmp/cap.pcap")
+            )
         ));
 
         let dir = tempdir().unwrap();
@@ -1428,10 +1389,12 @@ mod tests {
         writer.write_packet(&pkt).unwrap();
         writer.commit().unwrap();
         assert_eq!(
-            fs::metadata(&pcap_path).unwrap().permissions().mode() & 0o777,
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&pcap_path).unwrap().permissions()
+            ) & 0o777,
             0o600
         );
-        let raw = fs::read(&pcap_path).unwrap();
+        let raw = std::fs::read(&pcap_path).unwrap();
         assert_eq!(raw.len(), 24 + 16 + payload.len());
         assert_eq!(
             u32::from_le_bytes(raw[0..4].try_into().unwrap()),
@@ -1461,9 +1424,26 @@ mod tests {
         let abort_tmp = {
             let mut w = PcapWriter::create(&abort_path, 128).unwrap();
             w.write_packet(&empty_pkt).unwrap();
-            w.tmp.clone()
+            abort_path.parent().unwrap().join(&w.tmp_name)
         };
         assert!(!abort_path.exists());
         assert!(!abort_tmp.exists());
+
+        // Refuses raw binary OTLP protobuf output on an interactive TTY.
+        assert!(
+            write_metrics_snapshot_with_tty(
+                RenderOptions::from(OutputFormat::Table),
+                true,
+                true,
+                &ExportMetricsSnapshotResponse {
+                    format: TelemetryFormat::OtlpGrpc as i32,
+                    content_type: "application/x-protobuf".to_owned(),
+                    payload: vec![0x0a, 0x02],
+                    sampled_unix_ms: 1,
+                },
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
     }
 }

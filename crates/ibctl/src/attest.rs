@@ -197,13 +197,28 @@ fn read_u32_be(buf: &[u8], off: usize) -> Result<u32, AttestVerifyError> {
     Ok(u32::from_be_bytes(arr))
 }
 
-/// Offline verifier checking AK fingerprint, ECDSA P-256 signature, `TPMS_ATTEST` magic/type,
-/// replay nonce, PCR mask, SHA-256 `pcrDigest`, optional pinned PCRs, and TCG log header.
-pub fn verify_quote_response(
+/// Parses `--expected-ak <64-HEX>` into a canonical lowercase 64-char SHA-256 hex fingerprint.
+pub fn parse_expected_ak_arg(raw: &str) -> Result<String, AttestVerifyError> {
+    let bytes = parse_hex_bytes(raw)?;
+    if bytes.len() != 32 {
+        return Err(AttestVerifyError::InvalidInput(format!(
+            "expected AK fingerprint must be 32 bytes (64 hex chars), got {}",
+            bytes.len()
+        )));
+    }
+    Ok(encode_hex(&bytes))
+}
+
+/// Offline verifier checking AK fingerprint (plus optional pinned `--expected-ak`), ECDSA P-256
+/// signature, `TPMS_ATTEST` magic/type, `qualifiedSigner` bounds, replay nonce, `clockInfo.safe`,
+/// PCR mask (both `resp.pcr_mask` and `TPMS_QUOTE_INFO`), SHA-256 `pcrDigest`, zero trailing bytes,
+/// optional pinned PCRs, and TCG log header.
+pub fn verify_quote_response_with_ak(
     resp: &GetAttestationQuoteResponse,
     expected_nonce: &[u8],
     expected_pcr_mask: u32,
     expected_pcrs: Option<&BTreeMap<u32, Vec<u8>>>,
+    expected_ak_key_id: Option<&str>,
 ) -> Result<VerifiedQuoteSummary, AttestVerifyError> {
     validate_attestation_nonce(expected_nonce)
         .map_err(|e| AttestVerifyError::InvalidInput(e.to_string()))?;
@@ -229,6 +244,19 @@ pub fn verify_quote_response(
             resp.ak_key_id
         )));
     }
+    if let Some(pin) = expected_ak_key_id
+        && !computed_ak_id.eq_ignore_ascii_case(pin)
+    {
+        return Err(AttestVerifyError::InvalidAttestationKey(format!(
+            "AK key ID {computed_ak_id} does not match pinned --expected-ak {pin}"
+        )));
+    }
+    if resp.pcr_mask != expected_pcr_mask {
+        return Err(AttestVerifyError::PcrMaskMismatch {
+            expected: expected_pcr_mask,
+            actual: resp.pcr_mask,
+        });
+    }
     let sec1 = resp
         .ak_public_der
         .get(P256_SPKI_PREFIX.len()..)
@@ -253,10 +281,23 @@ pub fn verify_quote_response(
 
     let mut pos = 6usize;
     let qs_len = usize::from(read_u16_be(attest, pos)?);
-    pos = pos
+    if !(4..=68).contains(&qs_len) {
+        return Err(AttestVerifyError::MalformedAttest(format!(
+            "qualifiedSigner length {qs_len} outside 4..=68"
+        )));
+    }
+    let qs_start = pos
         .checked_add(2)
-        .and_then(|v| v.checked_add(qs_len))
         .ok_or_else(|| AttestVerifyError::MalformedAttest("qualifiedSigner overflow".to_owned()))?;
+    let qs_end = qs_start
+        .checked_add(qs_len)
+        .ok_or_else(|| AttestVerifyError::MalformedAttest("qualifiedSigner overflow".to_owned()))?;
+    if attest.get(qs_start..qs_end).is_none() {
+        return Err(AttestVerifyError::MalformedAttest(
+            "qualifiedSigner truncated".to_owned(),
+        ));
+    }
+    pos = qs_end;
 
     let extra_len = usize::from(read_u16_be(attest, pos)?);
     pos = pos.checked_add(2).ok_or_else(|| {
@@ -270,6 +311,19 @@ pub fn verify_quote_response(
         .ok_or_else(|| AttestVerifyError::MalformedAttest("extraData truncated".to_owned()))?;
     if extra != expected_nonce {
         return Err(AttestVerifyError::NonceMismatch);
+    }
+    // TPMS_CLOCK_INFO: clock(8) + resetCount(4) + restartCount(4) + safe(1) = 17 bytes.
+    let safe_off = extra_end
+        .checked_add(16)
+        .ok_or_else(|| AttestVerifyError::MalformedAttest("clockInfo overflow".to_owned()))?;
+    let safe_flag = attest
+        .get(safe_off)
+        .copied()
+        .ok_or_else(|| AttestVerifyError::MalformedAttest("clockInfo truncated".to_owned()))?;
+    if safe_flag != 1 {
+        return Err(AttestVerifyError::MalformedAttest(
+            "TPMS_CLOCK_INFO.safe must be 1 (YES)".to_owned(),
+        ));
     }
     pos = extra_end
         .checked_add(25) // TPMS_CLOCK_INFO(17) + firmwareVersion(8)
@@ -320,9 +374,18 @@ pub fn verify_quote_response(
         )));
     }
     pos = pos.saturating_add(2);
+    let digest_end = pos
+        .checked_add(32)
+        .ok_or_else(|| AttestVerifyError::MalformedAttest("pcrDigest overflow".to_owned()))?;
     let pcr_digest = attest
-        .get(pos..pos.saturating_add(32))
+        .get(pos..digest_end)
         .ok_or_else(|| AttestVerifyError::MalformedAttest("pcrDigest truncated".to_owned()))?;
+    if digest_end != attest.len() {
+        return Err(AttestVerifyError::MalformedAttest(format!(
+            "unexpected {} trailing byte(s) after pcrDigest",
+            attest.len().saturating_sub(digest_end)
+        )));
+    }
 
     let mut expected_indices = Vec::new();
     for idx in 0u32..=23 {
@@ -378,6 +441,17 @@ pub fn verify_quote_response(
     })
 }
 
+/// Offline verifier checking AK fingerprint, ECDSA P-256 signature, `TPMS_ATTEST` magic/type,
+/// replay nonce, PCR mask, SHA-256 `pcrDigest`, optional pinned PCRs, and TCG log header.
+pub fn verify_quote_response(
+    resp: &GetAttestationQuoteResponse,
+    expected_nonce: &[u8],
+    expected_pcr_mask: u32,
+    expected_pcrs: Option<&BTreeMap<u32, Vec<u8>>>,
+) -> Result<VerifiedQuoteSummary, AttestVerifyError> {
+    verify_quote_response_with_ak(resp, expected_nonce, expected_pcr_mask, expected_pcrs, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +482,127 @@ mod tests {
         assert_eq!(classify_tcg_event_log(&agile), "crypto-agile-spec-id-03");
         assert_eq!(classify_tcg_event_log(&[0u8; 32]), "sha1-legacy");
         assert_eq!(classify_tcg_event_log(&[0u8; 8]), "unknown");
+    }
+
+    fn build_signed_quote(
+        qs_bytes: &[u8],
+        nonce: &[u8],
+        safe_flag: u8,
+        pcr_mask: u32,
+        pcr_values: &BTreeMap<u32, Vec<u8>>,
+        trailing: &[u8],
+    ) -> GetAttestationQuoteResponse {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
+        let mut ak_spki = P256_SPKI_PREFIX.to_vec();
+        ak_spki.extend_from_slice(kp.public_key().as_ref());
+        let ak_key_id = encode_hex(digest::digest(&digest::SHA256, &ak_spki).as_ref());
+
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        for idx in 0u32..=23 {
+            if (pcr_mask & (1u32 << idx)) != 0 {
+                ctx.update(&pcr_values[&idx]);
+            }
+        }
+        let pcr_digest = ctx.finish();
+
+        let mut attest = Vec::new();
+        attest.extend_from_slice(&TPM_GENERATED_VALUE.to_be_bytes());
+        attest.extend_from_slice(&TPM_ST_ATTEST_QUOTE.to_be_bytes());
+        attest.extend_from_slice(&u16::try_from(qs_bytes.len()).unwrap().to_be_bytes());
+        attest.extend_from_slice(qs_bytes);
+        attest.extend_from_slice(&u16::try_from(nonce.len()).unwrap().to_be_bytes());
+        attest.extend_from_slice(nonce);
+        attest.extend_from_slice(&0u64.to_be_bytes());
+        attest.extend_from_slice(&1u32.to_be_bytes());
+        attest.extend_from_slice(&1u32.to_be_bytes());
+        attest.push(safe_flag);
+        attest.extend_from_slice(&1u64.to_be_bytes());
+        attest.extend_from_slice(&1u32.to_be_bytes());
+        attest.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+        attest.push(3);
+        attest.push((pcr_mask & 0xff) as u8);
+        attest.push(((pcr_mask >> 8) & 0xff) as u8);
+        attest.push(((pcr_mask >> 16) & 0xff) as u8);
+        attest.extend_from_slice(&32u16.to_be_bytes());
+        attest.extend_from_slice(pcr_digest.as_ref());
+        attest.extend_from_slice(trailing);
+
+        let sig = kp.sign(&rng, &attest).unwrap();
+        GetAttestationQuoteResponse {
+            ak_key_id,
+            ak_public_der: ak_spki,
+            tpms_attest: attest,
+            signature: sig.as_ref().to_vec(),
+            signature_algorithm: ATTESTATION_SIG_ALG.to_owned(),
+            pcr_mask,
+            pcr_values: pcr_values.iter().map(|(&k, v)| (k, v.clone())).collect(),
+            tcg_event_log: Vec::new(),
+            quoted_unix_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn enforces_expected_ak_pcr_mask_qs_bounds_safe_flag_and_no_trailing_bytes() {
+        let nonce = b"0123456789abcdef";
+        let mask = 1u32 << 7;
+        let mut pcrs = BTreeMap::new();
+        pcrs.insert(7, vec![0x42u8; 32]);
+        let mut qs = vec![0x00, 0x0b];
+        qs.extend_from_slice(&[0x11u8; 32]);
+
+        let valid = build_signed_quote(&qs, nonce, 1, mask, &pcrs, &[]);
+        let parsed_ak = parse_expected_ak_arg(&valid.ak_key_id).unwrap();
+        assert_eq!(parsed_ak, valid.ak_key_id);
+        assert!(parse_expected_ak_arg("abcd").is_err());
+
+        let ok =
+            verify_quote_response_with_ak(&valid, nonce, mask, None, Some(&parsed_ak)).unwrap();
+        assert_eq!(ok.ak_key_id, valid.ak_key_id);
+
+        // Wrong --expected-ak rejected.
+        let wrong_ak = "00".repeat(32);
+        assert!(matches!(
+            verify_quote_response_with_ak(&valid, nonce, mask, None, Some(&wrong_ak)),
+            Err(AttestVerifyError::InvalidAttestationKey(_))
+        ));
+
+        // Mismatched resp.pcr_mask rejected.
+        let mut bad_mask = valid.clone();
+        bad_mask.pcr_mask = (1 << 7) | (1 << 11);
+        assert!(matches!(
+            verify_quote_response_with_ak(&bad_mask, nonce, mask, None, None),
+            Err(AttestVerifyError::PcrMaskMismatch { .. })
+        ));
+
+        // Trailing byte after pcrDigest rejected even when validly signed.
+        let trailing = build_signed_quote(&qs, nonce, 1, mask, &pcrs, &[0xAA]);
+        assert!(matches!(
+            verify_quote_response_with_ak(&trailing, nonce, mask, None, None),
+            Err(AttestVerifyError::MalformedAttest(_))
+        ));
+
+        // qualifiedSigner length < 4 or > 68 rejected.
+        let qs_short = build_signed_quote(&[0x01, 0x02, 0x03], nonce, 1, mask, &pcrs, &[]);
+        assert!(matches!(
+            verify_quote_response_with_ak(&qs_short, nonce, mask, None, None),
+            Err(AttestVerifyError::MalformedAttest(_))
+        ));
+        let qs_long = build_signed_quote(&[0x01; 69], nonce, 1, mask, &pcrs, &[]);
+        assert!(matches!(
+            verify_quote_response_with_ak(&qs_long, nonce, mask, None, None),
+            Err(AttestVerifyError::MalformedAttest(_))
+        ));
+
+        // TPMS_CLOCK_INFO.safe == 0 rejected.
+        let unsafe_clk = build_signed_quote(&qs, nonce, 0, mask, &pcrs, &[]);
+        assert!(matches!(
+            verify_quote_response_with_ak(&unsafe_clk, nonce, mask, None, None),
+            Err(AttestVerifyError::MalformedAttest(_))
+        ));
     }
 }
