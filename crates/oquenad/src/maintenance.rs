@@ -226,7 +226,7 @@ pub fn generate_ephemeral_maintenance_cert(
 #[must_use]
 pub fn format_maintenance_banner_fields(
     tpm_ek_fingerprint: &str,
-    cert_sha256: &str,
+    leaf_digest_hex: &str,
     attestation_fp: &str,
     listen: Option<SocketAddr>,
 ) -> String {
@@ -235,7 +235,7 @@ pub fn format_maintenance_banner_fields(
         "=== IBITUS-OS DAY-0 MAINTENANCE MODE ===\n\
          LISTEN={ep}\n\
          TPM_EK_FINGERPRINT=sha256:{tpm_ek_fingerprint}\n\
-         MAINTENANCE_TLS_CERT_SHA256=sha256:{cert_sha256}\n\
+         MAINTENANCE_TLS_CERT_SHA256=sha256:{leaf_digest_hex}\n\
          MAINTENANCE_ATTESTATION_FP=sha256:{attestation_fp}\n\
          === AWAITING INITIAL ibctl apply ===\n"
     )
@@ -632,15 +632,20 @@ where
         }));
     }
 
-    let cert_fp = encode_lower_hex(digest::digest(&digest::SHA256, &cert.cert_der).as_ref());
+    let leaf_digest_hex =
+        encode_lower_hex(digest::digest(&digest::SHA256, &cert.cert_der).as_ref());
     let mut att_ctx = digest::Context::new(&digest::SHA256);
     att_ctx.update(b"ibitus-maintenance-v1\0");
     att_ctx.update(ek.fingerprint_sha256.as_bytes());
     att_ctx.update(b"\0");
-    att_ctx.update(cert_fp.as_bytes());
+    att_ctx.update(leaf_digest_hex.as_bytes());
     let att_fp = encode_lower_hex(att_ctx.finish().as_ref());
-    let banner =
-        format_maintenance_banner_fields(&ek.fingerprint_sha256, &cert_fp, &att_fp, bound_tcp);
+    let banner = format_maintenance_banner_fields(
+        &ek.fingerprint_sha256,
+        &leaf_digest_hex,
+        &att_fp,
+        bound_tcp,
+    );
     print!("{banner}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
