@@ -608,5 +608,46 @@ mod tests {
             verify_quote_response_with_ak(&unsafe_clk, nonce, mask, None, None),
             Err(AttestVerifyError::MalformedAttest(_))
         ));
+
+        // Wrong signature algorithm, wrong AK ID, bad DER signature, nonce/PCR mismatches.
+        let mut bad_alg = valid.clone();
+        bad_alg.signature_algorithm = "rsa".to_owned();
+        assert!(verify_quote_response(&bad_alg, nonce, mask, None).is_err());
+
+        let mut bad_ak_id = valid.clone();
+        bad_ak_id.ak_key_id = "ff".repeat(32);
+        assert!(verify_quote_response(&bad_ak_id, nonce, mask, None).is_err());
+
+        let mut bad_sig = valid.clone();
+        bad_sig.signature = vec![0x30u8; 8];
+        assert!(verify_quote_response(&bad_sig, nonce, mask, None).is_err());
+
+        assert!(verify_quote_response(&valid, &[0x99u8; 32], mask, None).is_err());
+
+        let mut missing_pcr = valid.clone();
+        missing_pcr.pcr_values.clear();
+        assert!(verify_quote_response(&missing_pcr, nonce, mask, None).is_err());
+
+        let mut wrong_len_pcr = valid.clone();
+        wrong_len_pcr.pcr_values.insert(7, vec![0x42u8; 16]);
+        assert!(verify_quote_response(&wrong_len_pcr, nonce, mask, None).is_err());
+
+        let mut wrong_val_pcr = valid.clone();
+        wrong_val_pcr.pcr_values.insert(7, vec![0x99u8; 32]);
+        assert!(verify_quote_response(&wrong_val_pcr, nonce, mask, None).is_err());
+
+        let mut pinned_ok = BTreeMap::new();
+        pinned_ok.insert(7, vec![0x42u8; 32]);
+        assert!(verify_quote_response(&valid, nonce, mask, Some(&pinned_ok)).is_ok());
+
+        let mut pinned_bad = BTreeMap::new();
+        pinned_bad.insert(7, vec![0x11u8; 32]);
+        assert!(verify_quote_response(&valid, nonce, mask, Some(&pinned_bad)).is_err());
+
+        let mut pinned_absent = BTreeMap::new();
+        pinned_absent.insert(11, vec![0x11u8; 32]);
+        assert!(verify_quote_response(&valid, nonce, mask, Some(&pinned_absent)).is_err());
+
+        assert!(verify_quote_response(&valid, nonce, 1u32 << 11, None).is_err());
     }
 }

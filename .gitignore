@@ -21,7 +21,8 @@
 mutants.out/
 mutants.out.old/
 /fuzz/target/
-/fuzz/corpus/
+/fuzz/corpus/*/*
+!/fuzz/corpus/*/seed_*
 /fuzz/artifacts/
 /.sumex-data*/
 /.site-dist/

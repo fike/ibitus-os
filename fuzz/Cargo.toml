@@ -12,9 +12,16 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+arond = { path = "../crates/arond" }
+ibitus-cotis-rt = { path = "../crates/ibitus-cotis-rt" }
 ipisd = { path = "../crates/ipisd" }
 libfuzzer-sys = "0.4"
+maiand = { path = "../crates/maiand" }
+ocad = { path = "../crates/ocad" }
 oquenad = { path = "../crates/oquenad" }
+pisand = { path = "../crates/pisand" }
+pisasud = { path = "../crates/pisasud" }
+quatiara = { git = "https://github.com/fike/quatiara", rev = "5e08fd65821efe349d8498174789d756a7ee9314", version = "0.2.0", default-features = false, features = ["grpc-transport", "policy"] }
 serde_json = "1.0"
 tecus = { path = "../crates/tecus" }
 
@@ -35,6 +42,83 @@ bench = false
 [[bin]]
 name = "fuzz_tecus_wal"
 path = "fuzz_targets/fuzz_tecus_wal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_node_config"
+path = "fuzz_targets/fuzz_node_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_oci"
+path = "fuzz_targets/fuzz_oci.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sysext"
+path = "fuzz_targets/fuzz_sysext.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_debug_session"
+path = "fuzz_targets/fuzz_debug_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_day0"
+path = "fuzz_targets/fuzz_day0.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_luks"
+path = "fuzz_targets/fuzz_luks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_metrics"
+path = "fuzz_targets/fuzz_metrics.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_netlink"
+path = "fuzz_targets/fuzz_netlink.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dhcp_slaac"
+path = "fuzz_targets/fuzz_dhcp_slaac.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tpm"
+path = "fuzz_targets/fuzz_tpm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_svid_http1"
+path = "fuzz_targets/fuzz_svid_http1.rs"
 test = false
 doc = false
 bench = false

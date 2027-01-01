@@ -1,0 +1,5 @@
+[[cotes]]
+name = "oquenad"
+exec = "/usr/libexec/ibitus/oquenad"
+memory_max_bytes = 67108864
+pids_max = 64

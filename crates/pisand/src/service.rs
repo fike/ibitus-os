@@ -1500,3 +1500,7 @@ mod tests {
         assert!(state.load_peers().is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod service_extra_tests;

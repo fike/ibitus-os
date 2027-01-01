@@ -365,3 +365,132 @@ impl PisasuState {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn recovers_all_registered_saga_steps_and_handles_invalid_contexts() {
+        use tecus::SagaStore as _;
+
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("tecus/pisasud.jsonl");
+        let store = Arc::new(tecus::JsonlSagaStore::open(&wal).unwrap());
+        let mut ota_cfg = crate::ota::OtaConfig::default();
+        ota_cfg.slot_targets.esp_linux_dir = dir.path().join("esp");
+        let state = PisasuState::open(
+            dir.path(),
+            SagaRunner::new(store.clone()),
+            "0.2.0",
+            &"a".repeat(64),
+        )
+        .unwrap()
+        .with_ota_config(ota_cfg);
+
+        // Write sysext registry entry with staged image + verity files and clean it up.
+        let staged_dir = dir.path().join("pisasu/sysexts-verified");
+        fs::create_dir_all(&staged_dir).unwrap();
+        let staged_img = staged_dir.join("ext1.123.erofs");
+        let staged_ver = staged_dir.join("ext1.123.erofs.verity");
+        let extra_leftover = staged_dir.join("ext1.999.erofs");
+        fs::write(&staged_img, b"img").unwrap();
+        fs::write(&staged_ver, b"ver").unwrap();
+        fs::write(&extra_leftover, b"left").unwrap();
+        let reg_path = dir.path().join("pisasu/sysexts.json");
+        let list = vec![crate::sysext::SysextEntry {
+            name: "ext1".to_owned(),
+            version: "1".to_owned(),
+            verity_root_hash: "a".repeat(64),
+            image_path: "/tmp/ext1.erofs".to_owned(),
+            staged_image_path: staged_img.display().to_string(),
+            staged_verity_path: staged_ver.display().to_string(),
+            mount_path: crate::sysext::sysext_mount_path(dir.path(), "ext1")
+                .display()
+                .to_string(),
+            verified: true,
+            mounted: true,
+        }];
+        atomic_write_json(&reg_path, &list).unwrap();
+        state.cleanup_sysext_for_recovery("ext1").unwrap();
+        assert!(!staged_img.exists());
+        assert!(!staged_ver.exists());
+        assert!(!extra_leftover.exists());
+        let after: Vec<crate::sysext::SysextEntry> = read_bounded_json(&reg_path).unwrap();
+        assert!(!after[0].mounted);
+        assert!(after[0].staged_image_path.is_empty());
+        assert!(after[0].staged_verity_path.is_empty());
+
+        // Exercise recovery replay for rollback_esp_uki (valid + traversal rejection),
+        // confirm_esp_uki_healthy (valid + malformed), install_esp_uki (valid + None),
+        // write_power_request, and slot recovery steps.
+        let esp_dir = state.ota_config.slot_targets.esp_linux_dir.clone();
+        fs::create_dir_all(&esp_dir).unwrap();
+        fs::write(esp_dir.join("ibitus-a.efi"), b"uki-a").unwrap();
+
+        let append_step = |id: &str, name: &str, ctx: Option<serde_json::Value>| {
+            let sid = tecus::SagaId::from_string(id);
+            store
+                .append(tecus::SagaEvent::new(
+                    sid.clone(),
+                    1,
+                    tecus::SagaEventKind::Started {
+                        saga_name: "rec".to_owned(),
+                    },
+                ))
+                .unwrap();
+            store
+                .append(tecus::SagaEvent::new(
+                    sid,
+                    2,
+                    tecus::SagaEventKind::StepSucceeded {
+                        step: name.to_owned(),
+                        context: ctx,
+                    },
+                ))
+                .unwrap();
+        };
+        append_step("R-INSTALL-NONE", "install_esp_uki", None);
+        append_step(
+            "R-INSTALL-BAD",
+            "install_esp_uki",
+            Some(serde_json::json!({"bad": 1})),
+        );
+        append_step(
+            "R-ROLLBACK-TRAV",
+            "rollback_esp_uki",
+            Some(serde_json::json!({
+                "removed_backups": [],
+                "restored_names": ["../escape.efi"]
+            })),
+        );
+        append_step("R-ROLLBACK-NONE", "rollback_esp_uki", None);
+        append_step("R-CONFIRM-NONE", "confirm_esp_uki_healthy", None);
+        append_step(
+            "R-CONFIRM-BAD",
+            "confirm_esp_uki_healthy",
+            Some(serde_json::json!({"bad": 1})),
+        );
+        append_step("R-SLOT-NONE", "rollback_active_slot", None);
+        append_step(
+            "R-SLOT-BAD",
+            "mark_slot_boot_confirmed",
+            Some(serde_json::json!("bad")),
+        );
+        append_step("R-PWR-NONE", "write_power_request", None);
+        append_step(
+            "R-SYSEXT-UNMNT",
+            "unmount_sysext",
+            Some(serde_json::json!({"name": "ext1"})),
+        );
+
+        let report = state.recover_incomplete_sagas().unwrap();
+        assert!(
+            report.recovered.len() >= 4,
+            "recovered={:?}",
+            report.recovered
+        );
+        assert!(report.failed.len() >= 3, "failed={:?}", report.failed);
+    }
+}

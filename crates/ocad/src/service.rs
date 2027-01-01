@@ -1206,3 +1206,7 @@ impl CotisService for OcadServiceImpl {
         Ok(Response::new(ListCotisStatsResponse { stats }))
     }
 }
+
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod service_extra_tests;

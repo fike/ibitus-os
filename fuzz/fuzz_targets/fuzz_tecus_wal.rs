@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
+use tecus::migration::wal_metadata_registry;
 use tecus::store::{SagaEvent, reconstruct_records};
 
 fuzz_target!(|data: &[u8]| {
@@ -14,6 +15,14 @@ fuzz_target!(|data: &[u8]| {
                 events.push(ev);
             }
         }
-        let _ = reconstruct_records(&events);
+        let records = reconstruct_records(&events);
+        for (key, rec) in &records {
+            assert_eq!(key, &rec.saga_id, "reconstructed map key must match record saga_id");
+        }
+        if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(text) {
+            let reg = wal_metadata_registry();
+            let _ = reg.read_schema_version(&doc);
+            let _ = reg.migrate_to(&mut doc, reg.current_version());
+        }
     }
 });

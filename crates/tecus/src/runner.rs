@@ -1202,4 +1202,79 @@ mod tests {
             .unwrap();
         assert_eq!(out.saga_id, chosen);
     }
+
+    struct DefaultTraitStep(&'static str);
+
+    impl SagaStep<TestCtx> for DefaultTraitStep {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn execute(&self, ctx: &mut TestCtx) -> Result<(), String> {
+            ctx.log.push(format!("exec:{}", self.0));
+            Ok(())
+        }
+        fn compensate(&self, ctx: &mut TestCtx) -> Result<(), String> {
+            if ctx.fail_comp == Some(self.0) {
+                return Err("default-undo-err".to_owned());
+            }
+            ctx.log.push(format!("undo:{}", self.0));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn default_step_trait_methods_and_partial_duplicate_recovery() {
+        let step = DefaultTraitStep("plain");
+        let mut ctx = TestCtx {
+            fail_comp: Some("plain"),
+            ..Default::default()
+        };
+        assert!(step.context_json(&ctx).is_none());
+        assert_eq!(
+            step.compensate_recovered(&mut ctx, None).unwrap_err(),
+            "default-undo-err"
+        );
+
+        // Two StepSucceeded("dup") with only ONE CompensateSucceeded("dup") leaves 1 to undo.
+        let store = Arc::new(InMemorySagaStore::new());
+        let sid = SagaId::from_string("SAGA-PARTIAL-DUP");
+        for (seq, ev) in [
+            (
+                1,
+                SagaEventKind::Started {
+                    saga_name: "dup".to_owned(),
+                },
+            ),
+            (
+                2,
+                SagaEventKind::StepSucceeded {
+                    step: "dup".to_owned(),
+                    context: None,
+                },
+            ),
+            (
+                3,
+                SagaEventKind::StepSucceeded {
+                    step: "dup".to_owned(),
+                    context: None,
+                },
+            ),
+            (
+                4,
+                SagaEventKind::CompensateSucceeded {
+                    step: "dup".to_owned(),
+                },
+            ),
+        ] {
+            store.append(SagaEvent::new(sid.clone(), seq, ev)).unwrap();
+        }
+        let dup_step = NamedStep("dup");
+        let mut reg: HashMap<&str, &dyn SagaStep<TestCtx>> = HashMap::new();
+        reg.insert("dup", &dup_step);
+        let mut rctx = TestCtx::default();
+        let runner = SagaRunner::new(store);
+        let rec = runner.recover_incomplete(&reg, &mut rctx).unwrap();
+        assert_eq!(rec, vec![sid]);
+        assert_eq!(rctx.log, vec!["undo:dup"]);
+    }
 }
