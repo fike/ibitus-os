@@ -548,7 +548,7 @@ fn seal_passphrase_with_transport(
     passphrase: &[u8],
     pcr_policy_path: &Path,
     pinned_pcrs: &[u8],
-) -> Result<(Vec<u8>, String, String), String> {
+) -> Result<Vec<u8>, String> {
     send_tpm2_startup_clear(transport).map_err(|e| format!("TPM2_Startup: {e}"))?;
     let ek_id = {
         let mut adapter = WireAdapter(transport);
@@ -569,9 +569,14 @@ fn seal_passphrase_with_transport(
         let hex = encode_lower_hex(val);
         summary.push_str(&format!("pcr{idx}={}..", &hex[..12]));
     }
+    println!(
+        "ibitus-install: tpm-ek fingerprint=sha256:{}",
+        ek_id.fingerprint_sha256
+    );
     let sealed = seal_pcr_authorized_v3(transport, passphrase, &pinned_vals, &bundle)
         .map_err(|e| format!("seal IBTPMv3 PolicyAuthorize: {e}"))?;
-    Ok((sealed, ek_id.fingerprint_sha256, summary))
+    println!("ibitus-install: sealed IBTPMv3 state-luks.sealed ({summary})");
+    Ok(sealed)
 }
 
 fn open_tpm_and_seal(
@@ -580,18 +585,15 @@ fn open_tpm_and_seal(
     pcr_policy_path: &Path,
     pinned_pcrs: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let (sealed, ek_fp, pcr_summary) = if let Some(ref sock) = cfg.swtpm_sock {
+    if let Some(ref sock) = cfg.swtpm_sock {
         let mut t = UnixSocketTpmTransport::connect(sock)
             .map_err(|e: LuksError| format!("connect swtpm '{}': {e}", sock.display()))?;
-        seal_passphrase_with_transport(&mut t, passphrase, pcr_policy_path, pinned_pcrs)?
+        seal_passphrase_with_transport(&mut t, passphrase, pcr_policy_path, pinned_pcrs)
     } else {
         let mut t = FileTpmTransport::open(&cfg.tpm_device)
             .map_err(|e: LuksError| format!("open TPM '{}': {e}", cfg.tpm_device.display()))?;
-        seal_passphrase_with_transport(&mut t, passphrase, pcr_policy_path, pinned_pcrs)?
-    };
-    println!("ibitus-install: tpm-ek fingerprint=sha256:{ek_fp}");
-    println!("ibitus-install: sealed IBTPMv3 state-luks.sealed ({pcr_summary})");
-    Ok(sealed)
+        seal_passphrase_with_transport(&mut t, passphrase, pcr_policy_path, pinned_pcrs)
+    }
 }
 
 fn write_file_sync(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -669,18 +671,18 @@ fn stage_files_on_esp(
 
 fn mount_early_pid1_fs() {
     for (src, target, fstype) in [
+        ("devtmpfs", "/dev", "devtmpfs"),
         ("proc", "/proc", "proc"),
         ("sysfs", "/sys", "sysfs"),
         ("tmpfs", "/tmp", "tmpfs"),
     ] {
         let _ = fs::create_dir_all(target);
-        match mount(
-            src,
-            target,
-            fstype,
-            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-            None,
-        ) {
+        let flags = if fstype == "devtmpfs" {
+            MountFlags::NOSUID | MountFlags::NOEXEC
+        } else {
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC
+        };
+        match mount(src, target, fstype, flags, None) {
             Ok(()) | Err(Errno::BUSY) => {}
             Err(err) => eprintln!("ibitus-install warning: mount {target}: {err}"),
         }
@@ -775,7 +777,7 @@ fn run_install(cfg: &InstallConfig) -> Result<(), String> {
         pbkdf2_iterations: payloads.manifest.luks_pbkdf2_iterations,
         ..Luks2FormatParams::default()
     };
-    let (luks_uuid, volume_key) = format_luks2_at_offset(
+    let (_luks_uuid, volume_key) = format_luks2_at_offset(
         &mut disk,
         layout.state.byte_offset,
         layout.state.byte_len,
@@ -792,7 +794,7 @@ fn run_install(cfg: &InstallConfig) -> Result<(), String> {
         &payloads.state_ext4_path,
     )?;
     drop(volume_key);
-    println!("ibitus-install: formatted LUKS2 state (uuid={luks_uuid}, encrypted={enc_bytes} B)");
+    println!("ibitus-install: formatted LUKS2 state (encrypted={enc_bytes} B)");
     drop(disk);
 
     let sealed_blob = open_tpm_and_seal(

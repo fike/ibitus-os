@@ -222,21 +222,36 @@ pub fn generate_ephemeral_maintenance_cert(
     })
 }
 
-/// Formats the machine-parseable serial/VGA banner displayed during Day-0 Maintenance Mode.
+/// Formats the machine-parseable serial/VGA banner from public SHA-256 fingerprint strings only.
 #[must_use]
-pub fn format_maintenance_banner(
-    info: &EphemeralMaintenanceCert,
+pub fn format_maintenance_banner_fields(
+    tpm_ek_fingerprint: &str,
+    cert_sha256: &str,
+    attestation_fp: &str,
     listen: Option<SocketAddr>,
 ) -> String {
     let ep = listen.map_or_else(|| "uds".to_owned(), |a| a.to_string());
     format!(
         "=== IBITUS-OS DAY-0 MAINTENANCE MODE ===\n\
          LISTEN={ep}\n\
-         TPM_EK_FINGERPRINT=sha256:{}\n\
-         MAINTENANCE_TLS_CERT_SHA256=sha256:{}\n\
-         MAINTENANCE_ATTESTATION_FP=sha256:{}\n\
-         === AWAITING INITIAL ibctl apply ===\n",
-        info.tpm_ek_fingerprint, info.cert_sha256, info.attestation_fp
+         TPM_EK_FINGERPRINT=sha256:{tpm_ek_fingerprint}\n\
+         MAINTENANCE_TLS_CERT_SHA256=sha256:{cert_sha256}\n\
+         MAINTENANCE_ATTESTATION_FP=sha256:{attestation_fp}\n\
+         === AWAITING INITIAL ibctl apply ===\n"
+    )
+}
+
+/// Formats the machine-parseable serial/VGA banner displayed during Day-0 Maintenance Mode.
+#[must_use]
+pub fn format_maintenance_banner(
+    info: &EphemeralMaintenanceCert,
+    listen: Option<SocketAddr>,
+) -> String {
+    format_maintenance_banner_fields(
+        &info.tpm_ek_fingerprint,
+        &info.cert_sha256,
+        &info.attestation_fp,
+        listen,
     )
 }
 
@@ -617,7 +632,15 @@ where
         }));
     }
 
-    let banner = format_maintenance_banner(&cert, bound_tcp);
+    let cert_fp = encode_lower_hex(digest::digest(&digest::SHA256, &cert.cert_der).as_ref());
+    let mut att_ctx = digest::Context::new(&digest::SHA256);
+    att_ctx.update(b"ibitus-maintenance-v1\0");
+    att_ctx.update(ek.fingerprint_sha256.as_bytes());
+    att_ctx.update(b"\0");
+    att_ctx.update(cert_fp.as_bytes());
+    let att_fp = encode_lower_hex(att_ctx.finish().as_ref());
+    let banner =
+        format_maintenance_banner_fields(&ek.fingerprint_sha256, &cert_fp, &att_fp, bound_tcp);
     print!("{banner}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
