@@ -10,7 +10,7 @@ use rustix::process::{Pid, Signal, kill_process, wait};
 use thiserror::Error;
 
 use crate::cgroup::{CgroupError, CgroupV2Manager};
-use crate::manifest::SystemCotisSpec;
+use crate::manifest::{DEFAULT_READY_TIMEOUT_MS, SystemCotisSpec};
 
 /// Fixed capacity of the supervisor event ring buffer to prevent heap growth in PID 1.
 pub const MAX_EVENTS: usize = 256;
@@ -45,6 +45,11 @@ pub enum EventKind {
     CircuitOpened {
         /// Consecutive failures recorded.
         failures: u32,
+    },
+    /// Readiness wait for a dependency timed out; starting in degraded mode without deadlock.
+    ReadinessTimeout {
+        /// Blocking dependency name whose readiness gate expired.
+        dependency: String,
     },
 }
 
@@ -119,6 +124,16 @@ pub trait ProcessDriver {
 
     /// Returns monotonic elapsed milliseconds since driver initialization.
     fn now_ms(&self) -> u64;
+
+    /// Non-blocking readiness check verifying `path` exists as a socket or regular file.
+    fn path_ready(&self, path: &Path) -> bool {
+        rustix::fs::lstat(path).is_ok_and(|st| {
+            matches!(
+                rustix::fs::FileType::from_raw_mode(st.st_mode),
+                rustix::fs::FileType::Socket | rustix::fs::FileType::RegularFile
+            )
+        })
+    }
 }
 
 /// Builds the OS `Command` for spawning `spec`, always routing through `self_exe --cotis-exec`
@@ -315,6 +330,8 @@ struct ManagedCotis {
     circuit_open: bool,
     started_at_ms: Option<u64>,
     next_restart_at_ms: Option<u64>,
+    pending_deps: bool,
+    dep_wait_started_at_ms: Option<u64>,
 }
 
 /// Bounded synchronous System Cotis supervisor (`ipisd`).
@@ -345,6 +362,8 @@ impl<D: ProcessDriver> Supervisor<D> {
                 circuit_open: false,
                 started_at_ms: None,
                 next_restart_at_ms: None,
+                pending_deps: false,
+                dep_wait_started_at_ms: None,
             })
             .collect();
         Self {
@@ -357,11 +376,23 @@ impl<D: ProcessDriver> Supervisor<D> {
         }
     }
 
-    /// Provisions cgroup v2 directories and attempts to spawn every System Cotis once,
-    /// isolating per-Cotis failures with backoff rather than aborting sibling Cotes.
+    /// Provisions cgroup v2 directories and attempts to spawn every ready System Cotis once,
+    /// deferring Cotes with unsatisfied `after` / `ready_path` dependencies non-blockingly so
+    /// watchdog petting continues uninterrupted.
     pub fn start_all(&mut self) -> Result<(), SupervisorError> {
         let now = self.driver.now_ms();
+        for cotis in &mut self.cotes {
+            cotis.pending_deps = false;
+            cotis.dep_wait_started_at_ms = None;
+        }
         for idx in 0..self.cotes.len() {
+            if self.dependencies_blocking_name(idx).is_some() {
+                if let Some(cotis) = self.cotes.get_mut(idx) {
+                    cotis.pending_deps = true;
+                    cotis.dep_wait_started_at_ms = Some(now);
+                }
+                continue;
+            }
             if let Err(err) = self.try_spawn_cotis(idx, now, false) {
                 eprintln!("ipisd supervisor start warning: {err}");
             }
@@ -369,8 +400,27 @@ impl<D: ProcessDriver> Supervisor<D> {
         Ok(())
     }
 
-    /// Executes one non-blocking synchronous reaping, deadline-restart, and uptime-reset tick
-    /// across all System Cotes, isolating per-Cotis failures so siblings remain supervised.
+    fn dependencies_blocking_name(&self, idx: usize) -> Option<String> {
+        let spec = &self.cotes.get(idx)?.spec;
+        for dep_name in &spec.after {
+            let Some(dep) = self.cotes.iter().find(|c| &c.spec.name == dep_name) else {
+                return Some(dep_name.clone());
+            };
+            if dep.pid.is_none() {
+                return Some(dep_name.clone());
+            }
+            if let Some(ref ready_path) = dep.spec.ready_path
+                && !self.driver.path_ready(Path::new(ready_path))
+            {
+                return Some(dep_name.clone());
+            }
+        }
+        None
+    }
+
+    /// Executes one non-blocking synchronous reaping, readiness-DAG dispatch, deadline-restart,
+    /// and uptime-reset tick across all System Cotes, isolating per-Cotis failures so siblings
+    /// remain supervised.
     pub fn tick(&mut self) -> Result<(), SupervisorError> {
         let _ = self.driver.reap_orphans();
         let now = self.driver.now_ms();
@@ -387,6 +437,13 @@ impl<D: ProcessDriver> Supervisor<D> {
             let restart_due = cotis.next_restart_at_ms;
             let failures_before = cotis.consecutive_failures;
             let started_at = cotis.started_at_ms;
+            let pending_deps = cotis.pending_deps;
+            let dep_wait_start = cotis.dep_wait_started_at_ms;
+            let ready_timeout_ms = if cotis.spec.ready_timeout_ms == 0 {
+                DEFAULT_READY_TIMEOUT_MS
+            } else {
+                cotis.spec.ready_timeout_ms
+            };
 
             if let Some(pid) = active_pid {
                 let exit_opt = match self.driver.poll_exit(pid) {
@@ -405,6 +462,39 @@ impl<D: ProcessDriver> Supervisor<D> {
                     && let Some(cotis_mut) = self.cotes.get_mut(idx)
                 {
                     cotis_mut.consecutive_failures = 0;
+                }
+            } else if pending_deps {
+                match self.dependencies_blocking_name(idx) {
+                    None => {
+                        if let Some(cotis_mut) = self.cotes.get_mut(idx) {
+                            cotis_mut.pending_deps = false;
+                            cotis_mut.dep_wait_started_at_ms = None;
+                        }
+                        if let Err(err) = self.try_spawn_cotis(idx, now, false) {
+                            eprintln!("ipisd supervisor start warning: {err}");
+                        }
+                    }
+                    Some(blocking_dep) => {
+                        let wait_start = dep_wait_start.unwrap_or(now);
+                        if now.saturating_sub(wait_start) >= ready_timeout_ms {
+                            eprintln!(
+                                "ipisd supervisor readiness timeout for '{name}' waiting on '{blocking_dep}'; proceeding degraded"
+                            );
+                            self.push_event(
+                                &name,
+                                EventKind::ReadinessTimeout {
+                                    dependency: blocking_dep,
+                                },
+                            );
+                            if let Some(cotis_mut) = self.cotes.get_mut(idx) {
+                                cotis_mut.pending_deps = false;
+                                cotis_mut.dep_wait_started_at_ms = None;
+                            }
+                            if let Err(err) = self.try_spawn_cotis(idx, now, false) {
+                                eprintln!("ipisd supervisor start warning: {err}");
+                            }
+                        }
+                    }
                 }
             } else if let Some(due) = restart_due
                 && now >= due
@@ -531,6 +621,8 @@ impl<D: ProcessDriver> Supervisor<D> {
             cotis.pid = None;
             cotis.started_at_ms = None;
             cotis.next_restart_at_ms = None;
+            cotis.pending_deps = false;
+            cotis.dep_wait_started_at_ms = None;
             if let Err(err) = self.cgroup.kill_cotis(&cotis.spec.name)
                 && first_err.is_none()
             {
@@ -644,6 +736,7 @@ mod tests {
         fail_spawn_names: HashSet<String>,
         terminated_pids: Vec<u32>,
         pid_to_name: HashMap<u32, String>,
+        ready_paths: HashSet<PathBuf>,
         sleep_calls: u64,
         clock_ms: u64,
     }
@@ -656,6 +749,7 @@ mod tests {
                 fail_spawn_names: HashSet::new(),
                 terminated_pids: Vec::new(),
                 pid_to_name: HashMap::new(),
+                ready_paths: HashSet::new(),
                 sleep_calls: 0,
                 clock_ms: 0,
             }
@@ -707,6 +801,10 @@ mod tests {
         fn now_ms(&self) -> u64 {
             self.clock_ms
         }
+
+        fn path_ready(&self, path: &Path) -> bool {
+            self.ready_paths.contains(path)
+        }
     }
 
     fn sample_specs() -> Vec<SystemCotisSpec> {
@@ -722,6 +820,9 @@ mod tests {
                 gid: None,
                 supplementary_gids: vec![],
                 capabilities: vec![],
+                after: vec![],
+                ready_path: None,
+                ready_timeout_ms: 0,
             },
             SystemCotisSpec {
                 name: "oquenad".to_owned(),
@@ -734,6 +835,9 @@ mod tests {
                 gid: None,
                 supplementary_gids: vec![],
                 capabilities: vec![],
+                after: vec![],
+                ready_path: None,
+                ready_timeout_ms: 0,
             },
         ]
     }
@@ -896,6 +1000,9 @@ mod tests {
             gid: None,
             supplementary_gids: vec![],
             capabilities: vec![],
+            after: vec![],
+            ready_path: None,
+            ready_timeout_ms: 0,
         }];
 
         let mut sup = Supervisor::new(
@@ -1020,5 +1127,108 @@ mod tests {
             "1\n"
         );
         assert!(sup.driver().now_ms() >= 500);
+    }
+
+    #[test]
+    fn enforces_nonblocking_readiness_dag_and_degraded_timeout_fallback() {
+        let dir = tempdir().unwrap();
+        let cg = CgroupV2Manager::new(dir.path());
+        cg.init_root_leaf("init.scope", 1).unwrap();
+
+        let mk_spec =
+            |name: &str, after: Vec<&str>, ready: Option<&str>, timeout_ms: u64| SystemCotisSpec {
+                name: name.to_owned(),
+                exec_path: format!("/usr/libexec/ibitus/{name}"),
+                args: vec![],
+                memory_max_bytes: 67_108_864,
+                pids_max: 64,
+                restart_on_failure: true,
+                uid: None,
+                gid: None,
+                supplementary_gids: vec![],
+                capabilities: vec![],
+                after: after.into_iter().map(str::to_owned).collect(),
+                ready_path: ready.map(str::to_owned),
+                ready_timeout_ms: timeout_ms,
+            };
+
+        let specs = vec![
+            mk_spec(
+                "pisand",
+                vec![],
+                Some("/run/ibitus/pisand/pisand.sock"),
+                5_000,
+            ),
+            mk_spec(
+                "ntp-daemon",
+                vec!["pisand"],
+                Some("/run/ibitus/ntp-daemon/observe"),
+                5_000,
+            ),
+            mk_spec(
+                "arond",
+                vec!["pisand", "ntp-daemon"],
+                Some("/run/ibitus/arond/arond.sock"),
+                5_000,
+            ),
+            mk_spec("oquenad", vec!["arond"], None, 1_000),
+        ];
+
+        let mut sup = Supervisor::new(
+            MockDriver::default(),
+            cg,
+            specs,
+            SupervisorConfig::default(),
+        );
+        sup.start_all().unwrap();
+
+        assert!(sup.active_pid("pisand").is_some());
+        assert_eq!(sup.active_pid("ntp-daemon"), None);
+        assert_eq!(sup.active_pid("arond"), None);
+        assert_eq!(sup.active_pid("oquenad"), None);
+        assert_eq!(sup.driver().sleep_calls, 0);
+
+        // Mark pisand ready -> ntp-daemon spawns immediately on tick.
+        sup.driver_mut()
+            .ready_paths
+            .insert(PathBuf::from("/run/ibitus/pisand/pisand.sock"));
+        sup.tick().unwrap();
+        assert!(sup.active_pid("ntp-daemon").is_some());
+        assert_eq!(sup.active_pid("arond"), None);
+        assert_eq!(sup.active_pid("oquenad"), None);
+
+        // Crash ntp-daemon while waiting; arond stays deferred until ntp-daemon restarts and is ready.
+        sup.driver_mut()
+            .crashed_names
+            .insert("ntp-daemon".to_owned());
+        sup.tick().unwrap();
+        assert_eq!(sup.active_pid("ntp-daemon"), None);
+        assert_eq!(sup.active_pid("arond"), None);
+        sup.driver_mut().crashed_names.remove("ntp-daemon");
+        sup.driver_mut().advance_ms(50);
+        sup.tick().unwrap();
+        assert!(sup.active_pid("ntp-daemon").is_some());
+        assert_eq!(sup.active_pid("arond"), None);
+
+        // Mark ntp-daemon ready -> arond spawns immediately; oquenad waits for arond.sock.
+        sup.driver_mut()
+            .ready_paths
+            .insert(PathBuf::from("/run/ibitus/ntp-daemon/observe"));
+        sup.tick().unwrap();
+        assert!(sup.active_pid("arond").is_some());
+        assert_eq!(sup.active_pid("oquenad"), None);
+
+        // Advance past oquenad's 1000ms readiness timeout -> proceeds degraded without circuit trip.
+        sup.driver_mut().advance_ms(1_000);
+        sup.tick().unwrap();
+        assert!(sup.active_pid("oquenad").is_some());
+        assert!(!sup.is_circuit_open("oquenad"));
+        assert!(sup.events().iter().any(|e| {
+            e.cotis_name == "oquenad"
+                && matches!(
+                    &e.kind,
+                    EventKind::ReadinessTimeout { dependency } if dependency == "arond"
+                )
+        }));
     }
 }

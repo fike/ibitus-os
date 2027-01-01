@@ -121,6 +121,18 @@ pub struct ArondArgs {
     #[arg(long, default_value_t = false)]
     pub require_nts: bool,
 
+    /// Optional absolute path to `ntp-ctl` binary polled to emit `--ntpd-status-path`.
+    #[arg(long)]
+    pub ntp_ctl: Option<PathBuf>,
+
+    /// Optional absolute path to `ntp.toml` passed to `ntp-ctl status -c`.
+    #[arg(long)]
+    pub ntp_config: Option<PathBuf>,
+
+    /// Steady-state polling interval in seconds for `ntp-ctl` status updates.
+    #[arg(long, default_value_t = crate::clock::DEFAULT_NTP_POLL_INTERVAL_SECS)]
+    pub ntp_poll_interval_secs: u64,
+
     /// Explicit opt-in allowing unencrypted `0600` PKCS#8 Factotum key custody when TPM 2.0 is unavailable.
     #[arg(long, default_value_t = false)]
     pub allow_software_key_custody: bool,
@@ -310,6 +322,7 @@ where
         LinuxTpmrmDevice::new(&args.tpmrm)
             .with_ak_blob_path(args.state_dir.join(ibitus_cotis_rt::ARON_AK_BLOB_REL)),
     );
+    let ntpd_status_path = args.ntpd_status_path.clone();
     let clock: Arc<dyn ClockProbe> = Arc::new(SystemClockProbe {
         simulated_offset_micros,
         require_kernel_sync: !args.allow_unsynced_rtc,
@@ -416,6 +429,59 @@ where
         jwks_guard = Some((tx, task));
     }
 
+    let mut ntp_guard: Option<(oneshot::Sender<()>, JoinHandle<()>)> = None;
+    if let Some(ntp_ctl) = args.ntp_ctl {
+        let ntp_config = args.ntp_config;
+        let steady_secs = args.ntp_poll_interval_secs.max(1);
+        let status_out = ntpd_status_path;
+        let (tx, mut rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let mut backoff_secs = 1u64;
+            loop {
+                let ctl_path = ntp_ctl.clone();
+                let cfg_path = ntp_config.clone();
+                let out_path = status_out.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let now_secs = SystemClockProbe::default().now_unix_secs();
+                    let snap = crate::clock::poll_ntp_ctl_once(
+                        &ctl_path,
+                        cfg_path.as_deref(),
+                        Duration::from_secs(crate::clock::DEFAULT_NTP_POLL_TIMEOUT_SECS),
+                        now_secs,
+                    )?;
+                    crate::clock::write_ntpd_status_atomic(&out_path, &snap)?;
+                    Ok::<bool, String>(snap.synchronized)
+                })
+                .await;
+
+                let synced = match res {
+                    Ok(Ok(is_synced)) => is_synced,
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "ntp-ctl status poll failed; retrying");
+                        false
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "ntp-ctl poll task join error");
+                        false
+                    }
+                };
+                let sleep_secs = if synced {
+                    backoff_secs = 1;
+                    steady_secs
+                } else {
+                    let wait = backoff_secs.min(steady_secs);
+                    backoff_secs = backoff_secs.saturating_mul(2).min(steady_secs);
+                    wait
+                };
+                tokio::select! {
+                    _ = &mut rx => break,
+                    () = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+                }
+            }
+        });
+        ntp_guard = Some((tx, task));
+    }
+
     let handle = serve_uds_with_policy(listener, state, policy, shutdown);
     tracing::info!(
         uds = %args.uds.display(),
@@ -429,6 +495,10 @@ where
         args.tpmrm.display()
     );
     let res = handle.wait().await.map_err(|e| e.to_string());
+    if let Some((tx, task)) = ntp_guard {
+        let _ = tx.send(());
+        let _ = task.await;
+    }
     if let Some((tx, task)) = svid_guard {
         let _ = tx.send(());
         let _ = task.await;
@@ -485,6 +555,25 @@ mod tests {
                 .unwrap()
                 .allow_software_key_custody
         );
+        let with_ntp = ArondArgs::try_parse_from([
+            "arond",
+            "--ntp-ctl",
+            "/usr/libexec/ibitus/ntp-ctl",
+            "--ntp-config",
+            "/usr/lib/ibitus/ntp.toml",
+            "--ntp-poll-interval-secs",
+            "5",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_ntp.ntp_ctl,
+            Some(PathBuf::from("/usr/libexec/ibitus/ntp-ctl"))
+        );
+        assert_eq!(
+            with_ntp.ntp_config,
+            Some(PathBuf::from("/usr/lib/ibitus/ntp.toml"))
+        );
+        assert_eq!(with_ntp.ntp_poll_interval_secs, 5);
 
         let dir = tempdir().unwrap();
         let bad = ArondArgs {
@@ -507,6 +596,9 @@ mod tests {
             allow_unsynced_rtc: false,
             ntpd_status_path: PathBuf::from(crate::clock::DEFAULT_NTPD_STATUS_PATH),
             require_nts: false,
+            ntp_ctl: None,
+            ntp_config: None,
+            ntp_poll_interval_secs: crate::clock::DEFAULT_NTP_POLL_INTERVAL_SECS,
             allow_software_key_custody: false,
             allowed_peer_uids: vec![],
             allowed_peer_cgroups: vec![],

@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed clock synchronization probe preventing stale SVID issuance (ADR-0004).
 
-use std::fs::{self, File};
-use std::io::Read as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rtime_clock::adjtime::{Timex, adjtimex};
-use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, open};
 use serde::{Deserialize, Serialize};
 
 /// Minimum valid wall-clock timestamp (2024-01-01T00:00:00Z).
@@ -24,6 +28,15 @@ pub const MAX_NTPD_STATUS_BYTES: usize = 65_536;
 
 /// Maximum permitted staleness of the `ntpd-rs` status snapshot in seconds.
 pub const MAX_NTPD_STATUS_STALENESS_SECS: u64 = 120;
+
+/// Default timeout for each one-shot `ntp-ctl status -f plain` invocation in seconds.
+pub const DEFAULT_NTP_POLL_TIMEOUT_SECS: u64 = 5;
+
+/// Default steady-state interval between `ntp-ctl` polls in seconds.
+pub const DEFAULT_NTP_POLL_INTERVAL_SECS: u64 = 15;
+
+const MAX_MISSING_POLLS_ACTIVE: u32 = 4;
+static NTPD_STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Clock status snapshot emitted for `ntpd-rs` NTS verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,13 +66,16 @@ pub fn read_ntpd_status(path: &Path) -> Option<NtpdStatusSnapshot> {
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return None;
     }
+    if (st.st_mode & 0o022) != 0 {
+        return None;
+    }
     let max_u64 = u64::try_from(MAX_NTPD_STATUS_BYTES).unwrap_or(u64::MAX);
     if st.st_size < 0 || u64::try_from(st.st_size).unwrap_or(u64::MAX) > max_u64 {
         return None;
     }
     let mut file = File::from(fd);
     let mut buf = Vec::new();
-    file.by_ref()
+    std::io::Read::by_ref(&mut file)
         .take(max_u64.saturating_add(1))
         .read_to_end(&mut buf)
         .ok()?;
@@ -67,6 +83,339 @@ pub fn read_ntpd_status(path: &Path) -> Option<NtpdStatusSnapshot> {
         return None;
     }
     serde_json::from_slice(&buf).ok()
+}
+
+/// Atomically writes `snapshot` to `path` (`0644`) refusing symlink targets/parents and
+/// `fsync`ing both the temporary file and its parent directory.
+pub fn write_ntpd_status_atomic(path: &Path, snapshot: &NtpdStatusSnapshot) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("ntpd status path must not be empty".to_owned());
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to overwrite symlink '{}'",
+            path.display()
+        ));
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(meta) = fs::symlink_metadata(parent)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing symlink parent directory '{}'",
+            parent.display()
+        ));
+    }
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("create ntpd status dir '{}': {e}", parent.display()))?;
+    let bytes =
+        serde_json::to_vec(snapshot).map_err(|e| format!("serialize ntpd status JSON: {e}"))?;
+    let seq = NTPD_STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("status.json");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let oflags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC).bits().cast_signed();
+    let mut tmp = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(oflags)
+        .mode(0o644)
+        .open(&tmp_path)
+        .map_err(|e| format!("open temp ntpd status '{}': {e}", tmp_path.display()))?;
+    let write_res = tmp
+        .write_all(&bytes)
+        .and_then(|()| {
+            fchmod(&tmp, Mode::from_raw_mode(0o644))
+                .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+        })
+        .and_then(|()| tmp.sync_all());
+    drop(tmp);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "write temp ntpd status '{}': {err}",
+            tmp_path.display()
+        ));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("rename ntpd status to '{}': {err}", path.display()));
+    }
+    let dir_fd = open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open ntpd status parent '{}': {e}", parent.display()))?;
+    File::from(dir_fd)
+        .sync_all()
+        .map_err(|e| format!("fsync ntpd status parent '{}': {e}", parent.display()))?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct ParsedNtpSource {
+    has_nts_tag: bool,
+    offset_micros: Option<i64>,
+    missing_polls: Option<u32>,
+    nts_cookies_avail: Option<u32>,
+}
+
+fn finish_ntp_source(src: ParsedNtpSource, active_offsets: &mut Vec<i64>) {
+    let is_nts = src.has_nts_tag || src.nts_cookies_avail.is_some_and(|avail| avail > 0);
+    let cookies_ok = src.nts_cookies_avail.unwrap_or(1) > 0;
+    let polls_ok = src.missing_polls.unwrap_or(0) < MAX_MISSING_POLLS_ACTIVE;
+    if is_nts
+        && cookies_ok
+        && polls_ok
+        && let Some(offset_micros) = src.offset_micros
+    {
+        active_offsets.push(offset_micros);
+    }
+}
+
+fn parse_offset_seconds_to_micros(raw: &str) -> Result<i64, String> {
+    let trimmed = raw.trim().trim_end_matches('s');
+    let secs = trimmed
+        .parse::<f64>()
+        .map_err(|_| format!("invalid ntp-ctl offset '{raw}'"))?;
+    if !secs.is_finite() {
+        return Err(format!("non-finite ntp-ctl offset '{raw}'"));
+    }
+    let micros = (secs * 1_000_000.0).round();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let clamped = if micros >= (i64::MAX as f64) {
+        i64::MAX
+    } else if micros <= (i64::MIN as f64) {
+        i64::MIN
+    } else {
+        micros as i64
+    };
+    Ok(clamped)
+}
+
+/// Parses `ntp-ctl status -f plain` output into an [`NtpdStatusSnapshot`].
+pub fn parse_ntp_ctl_plain(output: &str, now_unix_secs: u64) -> Result<NtpdStatusSnapshot, String> {
+    #[derive(PartialEq, Eq)]
+    enum Section {
+        Header,
+        Sync,
+        Sources,
+        Servers,
+    }
+
+    let mut section = Section::Header;
+    let mut stratum: Option<u8> = None;
+    let mut active_offsets = Vec::new();
+    let mut current_source: Option<ParsedNtpSource> = None;
+
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed {
+            "Synchronization status:" => {
+                section = Section::Sync;
+                continue;
+            }
+            "Sources:" => {
+                if let Some(src) = current_source.take() {
+                    finish_ntp_source(src, &mut active_offsets);
+                }
+                section = Section::Sources;
+                continue;
+            }
+            "Servers:" => {
+                if let Some(src) = current_source.take() {
+                    finish_ntp_source(src, &mut active_offsets);
+                }
+                section = Section::Servers;
+                continue;
+            }
+            _ => {}
+        }
+
+        match section {
+            Section::Sync => {
+                if let Some(rest) = trimmed.strip_prefix("Stratum:") {
+                    let parsed = rest
+                        .trim()
+                        .parse::<u8>()
+                        .map_err(|_| format!("invalid ntp-ctl stratum '{rest}'"))?;
+                    stratum = Some(parsed);
+                }
+            }
+            Section::Sources => {
+                if !raw_line.starts_with(['\t', ' ']) {
+                    if let Some(src) = current_source.take() {
+                        finish_ntp_source(src, &mut active_offsets);
+                    }
+                    current_source = Some(ParsedNtpSource {
+                        has_nts_tag: trimmed.contains("[NTS]"),
+                        ..ParsedNtpSource::default()
+                    });
+                } else if let Some(src) = current_source.as_mut() {
+                    if let Some(rest) = trimmed.strip_prefix("Offset:") {
+                        src.offset_micros = Some(parse_offset_seconds_to_micros(rest)?);
+                    } else if let Some(rest) = trimmed.strip_prefix("Missing polls:") {
+                        let parsed = rest
+                            .trim()
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid ntp-ctl missing polls '{rest}'"))?;
+                        src.missing_polls = Some(parsed);
+                    } else if let Some(rest) = trimmed.strip_prefix("NTS cookies:") {
+                        let token = rest.split_whitespace().next().unwrap_or("");
+                        let avail_str = token.split('/').next().unwrap_or("");
+                        let avail = avail_str
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid ntp-ctl NTS cookies '{rest}'"))?;
+                        src.nts_cookies_avail = Some(avail);
+                    }
+                }
+            }
+            Section::Header | Section::Servers => {}
+        }
+    }
+
+    if let Some(src) = current_source.take() {
+        finish_ntp_source(src, &mut active_offsets);
+    }
+
+    let stratum = stratum.ok_or_else(|| "ntp-ctl output missing 'Stratum:' field".to_owned())?;
+    let nts_peers_active = u32::try_from(active_offsets.len()).unwrap_or(u32::MAX);
+    active_offsets.sort_unstable();
+    let offset_micros = if active_offsets.is_empty() {
+        0
+    } else {
+        active_offsets[active_offsets.len() / 2]
+    };
+    let synchronized = stratum > 0 && stratum < 16 && nts_peers_active >= 1;
+
+    Ok(NtpdStatusSnapshot {
+        updated_unix_secs: now_unix_secs,
+        nts_peers_active,
+        stratum,
+        offset_micros,
+        synchronized,
+    })
+}
+
+fn validate_abs_no_ctrl(label: &str, path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!("{label} '{}' must be absolute", path.display()));
+    }
+    let Some(s) = path.to_str() else {
+        return Err(format!("{label} '{}' must be valid UTF-8", path.display()));
+    };
+    if s.bytes().any(|b| b.is_ascii_control()) {
+        return Err(format!(
+            "{label} '{}' contains control characters",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Runs one-shot `ntp-ctl status -f plain` with a cleared environment, bounded output readers,
+/// and a strict wall-clock timeout, returning the parsed [`NtpdStatusSnapshot`].
+pub fn poll_ntp_ctl_once(
+    ntp_ctl: &Path,
+    ntp_config: Option<&Path>,
+    timeout: Duration,
+    now_unix_secs: u64,
+) -> Result<NtpdStatusSnapshot, String> {
+    validate_abs_no_ctrl("ntp-ctl", ntp_ctl)?;
+    let mut cmd = Command::new(ntp_ctl);
+    cmd.env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args(["status", "-f", "plain"]);
+    if let Some(cfg) = ntp_config {
+        validate_abs_no_ctrl("ntp-config", cfg)?;
+        cmd.arg("-c").arg(cfg);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn '{}': {e}", ntp_ctl.display()))?;
+    let max_read = u64::try_from(MAX_NTPD_STATUS_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "missing ntp-ctl stdout pipe".to_owned())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "missing ntp-ctl stderr pipe".to_owned())?;
+
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.take(max_read).read_to_end(&mut buf);
+        buf
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.take(4097).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!("ntp-ctl timed out after {}ms", timeout.as_millis()));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("wait on ntp-ctl failed: {err}"));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .join()
+        .map_err(|_| "ntp-ctl stdout reader panicked".to_owned())?;
+    let stderr_bytes = stderr_handle
+        .join()
+        .map_err(|_| "ntp-ctl stderr reader panicked".to_owned())?;
+
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        return Err(format!(
+            "ntp-ctl exited with {status}: {}",
+            stderr_text.trim()
+        ));
+    }
+    if stdout_bytes.len() > MAX_NTPD_STATUS_BYTES {
+        return Err(format!(
+            "ntp-ctl stdout exceeded {MAX_NTPD_STATUS_BYTES} bytes"
+        ));
+    }
+    let stdout_text =
+        String::from_utf8(stdout_bytes).map_err(|e| format!("ntp-ctl stdout not UTF-8: {e}"))?;
+    parse_ntp_ctl_plain(&stdout_text, now_unix_secs)
 }
 
 /// Evaluates whether `snapshot` represents a fresh, NTS-authenticated sync within `max_skew_micros`.
@@ -517,7 +866,7 @@ mod tests {
             synchronized: true,
         };
         assert!(is_ntpd_snapshot_verified(&good, now, 500_000));
-        fs::write(&status_path, serde_json::to_vec(&good).unwrap()).unwrap();
+        write_ntpd_status_atomic(&status_path, &good).unwrap();
 
         let probe_ok = SystemClockProbe {
             require_kernel_sync: false,
@@ -536,7 +885,7 @@ mod tests {
             ..good.clone()
         };
         assert!(!is_ntpd_snapshot_verified(&stale, now, 500_000));
-        fs::write(&status_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+        write_ntpd_status_atomic(&status_path, &stale).unwrap();
         let r_stale = probe_ok.check();
         assert!(!r_stale.synchronized);
         assert!(!r_stale.nts_verified);
@@ -573,5 +922,124 @@ mod tests {
         let link = dir.path().join("status.link");
         std::os::unix::fs::symlink(&status_path, &link).unwrap();
         assert!(read_ntpd_status(&link).is_none());
+    }
+
+    #[test]
+    fn parses_ntp_ctl_plain_writes_atomic_status_and_validates_modes_and_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let multi_peer = "\
+Synchronization status:
+\tDispersion:\t0.002100s
+\tDelay:\t\t0.015000s
+\tStratum:\t2
+
+Sources:
+
+time.cloudflare.com 162.159.200.1:123 [NTS] (1)
+\tOffset:\t\t\t+0.001250
+\tPoll interval:\t\t64s
+\tMissing polls:\t\t0
+\tNTS cookies:\t\t8/8 available
+
+ntppool.example 198.51.100.1:123 [NTS] (2)
+\tOffset:\t\t\t-0.000500
+\tPoll interval:\t\t64s
+\tMissing polls:\t\t1
+\tNTS cookies:\t\t7/8 available
+
+legacy.example 203.0.113.1:123 (3)
+\tOffset:\t\t\t+0.250000
+\tMissing polls:\t\t0
+
+stale.example 192.0.2.1:123 [NTS] (4)
+\tOffset:\t\t\t+0.090000
+\tMissing polls:\t\t5
+\tNTS cookies:\t\t8/8 available
+
+nocookie.example 192.0.2.2:123 [NTS] (5)
+\tOffset:\t\t\t-0.080000
+\tMissing polls:\t\t0
+\tNTS cookies:\t\t0/8 available
+
+Servers:
+
+127.0.0.1:123
+\tStratum:\t16
+";
+        let now = 1_767_225_600;
+        let snap = parse_ntp_ctl_plain(multi_peer, now).unwrap();
+        assert_eq!(snap.updated_unix_secs, now);
+        assert_eq!(snap.stratum, 2);
+        assert_eq!(snap.nts_peers_active, 2);
+        // Sorted active offsets: [-500, 1250] -> index len/2 = 1 -> 1250.
+        assert_eq!(snap.offset_micros, 1_250);
+        assert!(snap.synchronized);
+
+        let three_peer = "\
+Synchronization status:
+\tStratum:\t3
+
+Sources:
+
+a 192.0.2.10:123 [NTS] (1)
+\tOffset:\t\t\t-0.002000
+\tMissing polls:\t\t0
+\tNTS cookies:\t\t8/8 available
+
+b 192.0.2.11:123 [NTS] (2)
+\tOffset:\t\t\t+0.000500
+\tMissing polls:\t\t0
+\tNTS cookies:\t\t8/8 available
+
+c 192.0.2.12:123 [NTS] (3)
+\tOffset:\t\t\t+0.004000
+\tMissing polls:\t\t0
+\tNTS cookies:\t\t8/8 available
+";
+        let snap3 = parse_ntp_ctl_plain(three_peer, now).unwrap();
+        assert_eq!(snap3.nts_peers_active, 3);
+        assert_eq!(snap3.offset_micros, 500);
+
+        let unsync = "\
+Synchronization status:
+\tStratum:\t16
+
+Sources:
+";
+        let snap_unsync = parse_ntp_ctl_plain(unsync, now).unwrap();
+        assert!(!snap_unsync.synchronized);
+        assert_eq!(snap_unsync.nts_peers_active, 0);
+        assert_eq!(snap_unsync.offset_micros, 0);
+
+        assert!(parse_ntp_ctl_plain("no stratum here", now).is_err());
+
+        // Atomic write produces 0644 regular file and round-trips through read_ntpd_status.
+        let dir = tempfile::tempdir().unwrap();
+        let status_path = dir.path().join("ntpd-rs/status.json");
+        write_ntpd_status_atomic(&status_path, &snap).unwrap();
+        assert_eq!(
+            fs::metadata(&status_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(read_ntpd_status(&status_path), Some(snap));
+
+        // Group-writable status file must be rejected fail-closed.
+        fs::set_permissions(&status_path, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(read_ntpd_status(&status_path).is_none());
+
+        // Relative ntp-ctl path is rejected before spawn.
+        assert!(
+            poll_ntp_ctl_once(Path::new("ntp-ctl"), None, Duration::from_secs(1), now).is_err()
+        );
+        assert!(
+            poll_ntp_ctl_once(
+                Path::new("/usr/libexec/ibitus/ntp-ctl"),
+                Some(Path::new("ntp.toml")),
+                Duration::from_secs(1),
+                now,
+            )
+            .is_err()
+        );
     }
 }

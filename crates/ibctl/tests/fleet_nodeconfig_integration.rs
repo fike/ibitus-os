@@ -473,18 +473,17 @@ async fn ibctl_doctor_passes_when_all_seven_healthy_and_prints_report_before_fai
         std::future::pending(),
     );
 
-    // NTS-verified clock snapshot for arond.
+    // NTS-verified clock snapshot for arond (0644 non-group/world-writable).
     let ntpd_status = dir.path().join("ntpd-status.json");
-    fs::write(
+    arond::clock::write_ntpd_status_atomic(
         &ntpd_status,
-        serde_json::to_vec(&NtpdStatusSnapshot {
+        &NtpdStatusSnapshot {
             updated_unix_secs: now_unix_secs(),
             nts_peers_active: 2,
             stratum: 2,
             offset_micros: 15,
             synchronized: true,
-        })
-        .unwrap(),
+        },
     )
     .unwrap();
     let clock_probe = SystemClockProbe {

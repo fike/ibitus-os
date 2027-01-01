@@ -1457,7 +1457,7 @@ async fn conditional_nodeconfig_rbac_blocks_unauthorized_diff_and_apply_subdomai
             "node-rbac",
             "ibitus.internal",
             SagaRunner::new(Arc::new(InMemorySagaStore::new())),
-            TelemetryMode::Synthetic,
+            TelemetryMode::Live,
             BackendEndpoints::empty(),
         )
         .unwrap()
@@ -1689,7 +1689,7 @@ async fn policy_bundle_runtime_expiry_and_concurrent_install_serialization() {
             SagaRunner::new(Arc::new(
                 JsonlSagaStore::open(state_dir.join("tecus/oquenad.jsonl")).unwrap(),
             )),
-            TelemetryMode::Synthetic,
+            TelemetryMode::Live,
             BackendEndpoints::empty(),
         )
         .unwrap()

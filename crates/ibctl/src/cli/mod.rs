@@ -967,6 +967,16 @@ where
     ignore_stdout_broken_pipe(res, stdout.broken_pipe)
 }
 
+fn transport_timeouts_for_rpc_secs(rpc_secs: u64) -> TransportTimeouts {
+    let defaults = TransportTimeouts::default();
+    let rpc = Duration::from_secs(rpc_secs.max(1));
+    TransportTimeouts {
+        connect: defaults.connect.min(rpc),
+        tls_handshake: defaults.tls_handshake.min(rpc),
+        rpc,
+    }
+}
+
 async fn connect_for_resolved(
     conn: &ResolvedConnection,
     rpc_secs: u64,
@@ -979,10 +989,7 @@ async fn connect_for_resolved(
                 .map_err(crate::client::ClientError::from)?;
         build_mtls_client_config(&materials, &conn.trust_domain)?
     };
-    let timeouts = TransportTimeouts {
-        rpc: Duration::from_secs(rpc_secs),
-        ..Default::default()
-    };
+    let timeouts = transport_timeouts_for_rpc_secs(rpc_secs);
     Ok(IbitusClient::connect(&target, tls, conn.server_name.as_deref(), timeouts).await?)
 }
 
@@ -1580,5 +1587,30 @@ mod tests {
             ignore_stdout_broken_pipe(other_io, true),
             Err(IbctlError::Io(err)) if err.kind() == std::io::ErrorKind::Other
         ));
+    }
+
+    #[test]
+    fn transport_timeouts_cap_connect_and_tls_handshake_to_rpc_deadline() {
+        let defaults = TransportTimeouts::default();
+
+        let zero = transport_timeouts_for_rpc_secs(0);
+        assert_eq!(zero.connect, Duration::from_secs(1));
+        assert_eq!(zero.tls_handshake, Duration::from_secs(1));
+        assert_eq!(zero.rpc, Duration::from_secs(1));
+
+        let one = transport_timeouts_for_rpc_secs(1);
+        assert_eq!(one.connect, Duration::from_secs(1));
+        assert_eq!(one.tls_handshake, Duration::from_secs(1));
+        assert_eq!(one.rpc, Duration::from_secs(1));
+
+        let two = transport_timeouts_for_rpc_secs(2);
+        assert_eq!(two.connect, Duration::from_secs(2));
+        assert_eq!(two.tls_handshake, Duration::from_secs(2));
+        assert_eq!(two.rpc, Duration::from_secs(2));
+
+        let thirty = transport_timeouts_for_rpc_secs(30);
+        assert_eq!(thirty.connect, defaults.connect);
+        assert_eq!(thirty.tls_handshake, defaults.tls_handshake);
+        assert_eq!(thirty.rpc, Duration::from_secs(30));
     }
 }
