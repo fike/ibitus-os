@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CLI configuration parsing, `SIGHUP` certificate/CA reload, and startup orchestration for `oquenad`.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::net::SocketAddr;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
-use aws_lc_rs::digest;
 use clap::Parser;
 use ibitus_cotis_rt::{bind_secure_uds, parse_socket_mode, shutdown_signal};
 use tecus::{JsonlSagaStore, SagaRunner};
@@ -18,12 +19,14 @@ use zeroize::Zeroizing;
 
 /// Default polling interval for automatic TLS credential (`ca_cert`, `server_cert`, `server_key`) hot-reload.
 pub const DEFAULT_TLS_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_TLS_CERT_BYTES: usize = 256 * 1024;
+const MAX_TLS_KEY_BYTES: usize = 64 * 1024;
 
 use crate::backend::BackendEndpoints;
 use crate::node_config::PolicyTrustAnchors;
 use crate::server::{OquenadHandle, serve_tcp, serve_uds};
 use crate::service::{NodeState, TelemetryMode};
-use crate::tls::{ReloadableTlsHandles, build_mtls_server_config_reloadable, load_certified_key};
+use crate::tls::{ReloadableTlsHandles, build_mtls_server_config_reloadable};
 
 /// Command-line flags for the `oquenad` API gateway System Cotis.
 #[derive(Debug, Parser)]
@@ -143,9 +146,14 @@ pub struct OquenadArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileFingerprint {
-    mtime_nanos: Option<u128>,
+    dev: u64,
+    ino: u64,
     len: u64,
-    sha256: Vec<u8>,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    mode: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,20 +163,79 @@ struct TlsWatchSnapshot {
     key: FileFingerprint,
 }
 
-fn read_file_fingerprint(path: &Path) -> Result<FileFingerprint, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-    let len = meta.len();
-    let mtime_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos());
-    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let sha256 = digest::digest(&digest::SHA256, &bytes).as_ref().to_vec();
+fn open_regular_tls_file(
+    path: &Path,
+    max_bytes: usize,
+    enforce_private_mode: bool,
+) -> Result<(fs::File, fs::Metadata), String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("fstat {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "TLS file '{}' must be a regular file",
+            path.display()
+        ));
+    }
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > max_u64 {
+        return Err(format!(
+            "TLS file '{}' ({} bytes) exceeds maximum {max_bytes} bytes",
+            path.display(),
+            meta.len()
+        ));
+    }
+    if enforce_private_mode && (meta.mode() & 0o077) != 0 {
+        return Err(format!(
+            "TLS private key '{}' must not be group/other accessible (mode {:04o}; require 0600 or 0400)",
+            path.display(),
+            meta.mode() & 0o777
+        ));
+    }
+    Ok((file, meta))
+}
+
+fn read_bounded_tls_file(
+    path: &Path,
+    max_bytes: usize,
+    enforce_private_mode: bool,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let (file, _meta) = open_regular_tls_file(path, max_bytes, enforce_private_mode)?;
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(buf.as_mut())
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "TLS file '{}' exceeded maximum {max_bytes} bytes while reading",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_file_fingerprint(
+    path: &Path,
+    max_bytes: usize,
+    enforce_private_mode: bool,
+) -> Result<FileFingerprint, String> {
+    // Metadata-only check via O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC: never reads private key bytes during polling.
+    let (_file, meta) = open_regular_tls_file(path, max_bytes, enforce_private_mode)?;
     Ok(FileFingerprint {
-        mtime_nanos,
-        len,
-        sha256,
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+        mode: meta.mode() & 0o7777,
     })
 }
 
@@ -179,9 +246,9 @@ async fn snapshot_tls_files(
 ) -> Result<TlsWatchSnapshot, String> {
     tokio::task::spawn_blocking(move || {
         Ok(TlsWatchSnapshot {
-            ca: read_file_fingerprint(&ca_path)?,
-            cert: read_file_fingerprint(&cert_path)?,
-            key: read_file_fingerprint(&key_path)?,
+            ca: read_file_fingerprint(&ca_path, MAX_TLS_CERT_BYTES, false)?,
+            cert: read_file_fingerprint(&cert_path, MAX_TLS_CERT_BYTES, false)?,
+            key: read_file_fingerprint(&key_path, MAX_TLS_KEY_BYTES, true)?,
         })
     })
     .await
@@ -194,11 +261,13 @@ async fn read_tls_materials(
     key_path: PathBuf,
 ) -> Result<(Vec<u8>, Vec<u8>, Zeroizing<Vec<u8>>), String> {
     tokio::task::spawn_blocking(move || {
-        let ca_pem = fs::read(&ca_path).map_err(|e| format!("read ca_cert: {e}"))?;
-        let cert_pem = fs::read(&cert_path).map_err(|e| format!("read server_cert: {e}"))?;
-        let key_pem =
-            Zeroizing::new(fs::read(&key_path).map_err(|e| format!("read server_key: {e}"))?);
-        Ok((ca_pem, cert_pem, key_pem))
+        let ca_pem = read_bounded_tls_file(&ca_path, MAX_TLS_CERT_BYTES, false)
+            .map_err(|e| format!("read ca_cert: {e}"))?;
+        let cert_pem = read_bounded_tls_file(&cert_path, MAX_TLS_CERT_BYTES, false)
+            .map_err(|e| format!("read server_cert: {e}"))?;
+        let key_pem = read_bounded_tls_file(&key_path, MAX_TLS_KEY_BYTES, true)
+            .map_err(|e| format!("read server_key: {e}"))?;
+        Ok((ca_pem.to_vec(), cert_pem.to_vec(), key_pem))
     })
     .await
     .map_err(|e| format!("TLS file read task failed: {e}"))?
@@ -217,25 +286,9 @@ pub(crate) async fn reload_tls_from_paths(
     )
     .await?;
 
-    // Validate BOTH candidate server certificate/key and CA bundle before swapping either.
-    let next_key = Arc::new(
-        load_certified_key(&cert_pem, &key_pem)
-            .map_err(|e| format!("invalid server cert/key: {e}"))?,
-    );
-    let next_verifier = handles
-        .ca_verifier
-        .build_candidate(&ca_pem)
-        .map_err(|e| format!("invalid CA bundle: {e}"))?;
-
     handles
-        .cert_resolver
-        .swap_certified_key(next_key)
-        .map_err(|e| e.to_string())?;
-    handles
-        .ca_verifier
-        .swap_verifier(next_verifier)
-        .map_err(|e| e.to_string())?;
-    Ok(())
+        .reload_atomic(&ca_pem, &cert_pem, &key_pem)
+        .map_err(|e| e.to_string())
 }
 
 async fn start_listeners(
@@ -328,7 +381,9 @@ async fn start_listeners(
         }
         Ok(false) => {}
         Err(err) => {
-            tracing::warn!(error = %err, "failed reloading persisted Cedar policy bundle on startup; keeping baseline policy");
+            return Err(format!(
+                "failed reloading persisted Cedar policy bundle on startup (fail-closed): {err}"
+            ));
         }
     }
 
@@ -475,6 +530,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair};
     use rustls::pki_types::{CertificateDer, UnixTime};
     use rustls::server::danger::ClientCertVerifier;
@@ -510,6 +567,7 @@ mod tests {
         fs::write(&ca_path, ca_cert.pem()).unwrap();
         fs::write(&cert_path, srv_cert.pem()).unwrap();
         fs::write(&key_path, srv_key.serialize_pem()).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
         (ca_path, cert_path, key_path, cli_cert)
     }
 
@@ -790,6 +848,7 @@ mod tests {
         fs::copy(&ca1, &active_ca).unwrap();
         fs::copy(&cert1, &active_cert).unwrap();
         fs::copy(&key1, &active_key).unwrap();
+        fs::set_permissions(&active_key, fs::Permissions::from_mode(0o600)).unwrap();
 
         let uds = dir.path().join("watch-oquenad.sock");
         let wal = dir.path().join("tecus/watch.jsonl");
@@ -835,6 +894,7 @@ mod tests {
         // Now write matching key and CA -> watcher automatically reloads cleanly.
         fs::copy(&ca2, &active_ca).unwrap();
         fs::copy(&key2, &active_key).unwrap();
+        fs::set_permissions(&active_key, fs::Permissions::from_mode(0o600)).unwrap();
         tokio::time::sleep(Duration::from_millis(75)).await;
 
         let _ = stop_tx.send(());
@@ -869,7 +929,15 @@ mod tests {
         .unwrap();
         fs::write(
             &bg_anchors,
-            serde_json::json!({ "break_glass_approvers": { "op-1": bg_key_b64 } }).to_string(),
+            serde_json::json!({
+                "break_glass_approvers": {
+                    "op-1": {
+                        "spiffe_id": "spiffe://ibitus.internal/role/operator/alice",
+                        "public_key": bg_key_b64
+                    }
+                }
+            })
+            .to_string(),
         )
         .unwrap();
 
@@ -899,10 +967,20 @@ mod tests {
             Some(bg_anchors.as_path())
         );
 
+        // Fail-closed startup: corrupt persisted policy-bundle.json must abort start_listeners().
+        assert!(start_listeners(&args).await.is_err());
+
+        // Remove corrupt bundle and verify startup succeeds while preserving revision floor 7.
+        fs::remove_file(state_dir.join("oquenad/policy-bundle.json")).unwrap();
         let (handles, _tls) = start_listeners(&args).await.unwrap();
         for handle in handles {
             handle.shutdown().await.unwrap();
         }
+        fs::write(
+            state_dir.join("oquenad/policy-bundle.json"),
+            r#"{"corrupt":true}"#,
+        )
+        .unwrap();
 
         // Confirm CLI-loaded keyrings and floor preservation directly on NodeState.
         let mut st = NodeState::new_synthetic(
@@ -962,5 +1040,46 @@ mod tests {
                 "oquenad must never accept dev escape hatch {forbidden_dev_flag}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_insecure_mode_symlinked_and_oversized_tls_key_files() {
+        let dir = tempdir().unwrap();
+        let (ca, cert, key, _) = write_test_pki(dir.path(), "tlsguard");
+
+        // 0644 private key rejected (M1).
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        let bad_mode = OquenadArgs::try_parse_from([
+            "oquenad",
+            "--listen",
+            "127.0.0.1:0",
+            "--ca-cert",
+            ca.to_str().unwrap(),
+            "--server-cert",
+            cert.to_str().unwrap(),
+            "--server-key",
+            key.to_str().unwrap(),
+            "--wal-path",
+            dir.path().join("wal1.jsonl").to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(start_listeners(&bad_mode).await.is_err());
+        assert!(
+            snapshot_tls_files(ca.clone(), cert.clone(), key.clone())
+                .await
+                .is_err()
+        );
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Symlinked key rejected (O_NOFOLLOW).
+        let sym_key = dir.path().join("sym.key");
+        std::os::unix::fs::symlink(&key, &sym_key).unwrap();
+        assert!(read_file_fingerprint(&sym_key, MAX_TLS_KEY_BYTES, true).is_err());
+
+        // Oversized key rejected (> 64 KiB).
+        let huge_key = dir.path().join("huge.key");
+        fs::write(&huge_key, vec![b'A'; MAX_TLS_KEY_BYTES + 1]).unwrap();
+        fs::set_permissions(&huge_key, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_file_fingerprint(&huge_key, MAX_TLS_KEY_BYTES, true).is_err());
     }
 }

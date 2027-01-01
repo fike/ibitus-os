@@ -114,12 +114,13 @@ fn build_client_tls(ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) -> Arc<Clien
     let key = PrivateKeyDer::from_pem_slice(key_pem).unwrap();
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let cfg = ClientConfig::builder_with_provider(provider)
+    let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .unwrap()
         .with_root_certificates(root_store)
         .with_client_auth_cert(certs, key)
         .unwrap();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
     Arc::new(cfg)
 }
 
@@ -164,6 +165,13 @@ fn setup_state() -> (Arc<NodeState>, tempfile::TempDir) {
     std::fs::write(
         sysroot.path().join("proc/mounts"),
         "/dev/dm-0 / erofs ro,relatime 0 0\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(sysroot.path().join("sys/block/dm-0/dm")).unwrap();
+    std::fs::write(sysroot.path().join("sys/block/dm-0/ro"), "1\n").unwrap();
+    std::fs::write(
+        sysroot.path().join("sys/block/dm-0/dm/uuid"),
+        "CRYPT-VERITY-test\n",
     )
     .unwrap();
     let store = Arc::new(InMemorySagaStore::new());
@@ -271,10 +279,14 @@ async fn uds_and_tcp_enforce_mtls_and_cedar_rbac() {
         .into_inner();
     assert!(slot_after.boot_confirmed);
 
-    // Phase-1-deferred streaming update endpoints return Unimplemented after Cedar passes.
+    // Phase-1-deferred streaming update endpoints return Unimplemented after Cedar and input validation pass.
     assert_eq!(
         pisasu_op
-            .stage_update(StageUpdateRequest::default())
+            .stage_update(StageUpdateRequest {
+                tuf_target: "https://updates.ibitus.internal/v0.3.0/manifest.json".to_owned(),
+                expected_verity_root_hash: String::new(),
+                dry_run: true,
+            })
             .await
             .unwrap_err()
             .code(),
@@ -804,4 +816,41 @@ async fn live_svid_rotation_triggers_oquenad_auto_reload_without_dropped_rpcs() 
 
     let _ = stop_tx.send(());
     srv_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn rejects_tls_client_without_h2_alpn() {
+    let pki = TestPki::new();
+    let (srv_cert, srv_key) = pki.issue_server("spiffe://ibitus.internal/system/oquenad");
+    let (op_cert, op_key) = pki.issue_client("spiffe://ibitus.internal/role/operator/alice");
+    let (tls_cfg, _) = build_mtls_server_config(&pki.ca_pem, &srv_cert, &srv_key).unwrap();
+    let (state, _sysroot) = setup_state();
+
+    let dir = tempdir().unwrap();
+    let uds_path = dir.path().join("alpn.sock");
+    let listener = UnixListener::bind(&uds_path).unwrap();
+    let handle = serve_uds(listener, tls_cfg, state);
+
+    // Client offers no h2 ALPN (empty alpn_protocols).
+    let mut no_alpn = (*build_client_tls(&pki.ca_pem, &op_cert, &op_key)).clone();
+    no_alpn.alpn_protocols.clear();
+    let connector = TlsConnector::from(Arc::new(no_alpn));
+    let raw = UnixStream::connect(&uds_path).await.unwrap();
+    let sni = ServerName::try_from("localhost").unwrap().to_owned();
+    let res = connector.connect(sni, raw).await;
+    // Server either rejects during TLS handshake (NoApplicationProtocol) or immediately drops connection.
+    match res {
+        Err(_) => {}
+        Ok(mut stream) => {
+            stream.write_all(b"PRI * HTTP/2.0\r\n\r\n").await.ok();
+            let mut buf = [0u8; 32];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap_or(0);
+            assert_eq!(n, 0, "server must close non-h2 ALPN TLS connections");
+        }
+    }
+
+    handle.shutdown().await.unwrap();
 }

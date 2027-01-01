@@ -4,11 +4,12 @@
 use std::sync::{Arc, RwLock};
 
 use quatiara::spiffe::{SpiffeError, SpiffeId};
-use rustls::client::danger::HandshakeSignatureValid;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{
     ClientHello, NoServerSessionStorage, ResolvesServerCert, WebPkiClientVerifier,
@@ -18,9 +19,11 @@ use rustls::version::TLS13;
 use rustls::{
     DigitallySignedStruct, DistinguishedName, Error as RustlsError, ServerConfig, SignatureScheme,
 };
+use std::net::IpAddr;
 use thiserror::Error;
 use x509_parser::extensions::GeneralName;
 use x509_parser::parse_x509_certificate;
+use x509_parser::time::ASN1Time;
 
 /// Verified mTLS peer identity injected into `tonic::Request::extensions()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,11 +71,29 @@ pub fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+#[derive(Debug)]
+pub(crate) struct SharedTlsState {
+    certified_key: Arc<CertifiedKey>,
+    client_verifier: Arc<dyn ClientCertVerifier>,
+}
+
+#[derive(Debug)]
+enum CertResolverSlot {
+    Standalone(RwLock<Arc<CertifiedKey>>),
+    Shared(Arc<RwLock<SharedTlsState>>),
+}
+
+#[derive(Debug)]
+enum ClientVerifierSlot {
+    Standalone(RwLock<Arc<dyn ClientCertVerifier>>),
+    Shared(Arc<RwLock<SharedTlsState>>),
+}
+
 /// Lock-minimal atomic server certificate resolver supporting live TLS certificate rotation
 /// without restarting listeners or leaking descriptors/tasks.
 #[derive(Debug)]
 pub struct ReloadableCertResolver {
-    current: RwLock<Arc<CertifiedKey>>,
+    slot: CertResolverSlot,
 }
 
 impl ReloadableCertResolver {
@@ -80,8 +101,14 @@ impl ReloadableCertResolver {
     pub fn from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Self, TlsError> {
         let key = load_certified_key(cert_pem, key_pem)?;
         Ok(Self {
-            current: RwLock::new(Arc::new(key)),
+            slot: CertResolverSlot::Standalone(RwLock::new(Arc::new(key))),
         })
+    }
+
+    fn from_shared(shared: Arc<RwLock<SharedTlsState>>) -> Self {
+        Self {
+            slot: CertResolverSlot::Shared(shared),
+        }
     }
 
     /// Atomically swaps the active TLS certificate and key in place after validating `ServerAuth`
@@ -92,18 +119,33 @@ impl ReloadableCertResolver {
     }
 
     pub(crate) fn swap_certified_key(&self, next: Arc<CertifiedKey>) -> Result<(), TlsError> {
-        let mut guard = self
-            .current
-            .write()
-            .map_err(|_| TlsError::Rustls("cert resolver lock poisoned".to_owned()))?;
-        *guard = next;
+        match &self.slot {
+            CertResolverSlot::Standalone(lock) => {
+                let mut guard = lock
+                    .write()
+                    .map_err(|_| TlsError::Rustls("cert resolver lock poisoned".to_owned()))?;
+                *guard = next;
+            }
+            CertResolverSlot::Shared(lock) => {
+                let mut guard = lock
+                    .write()
+                    .map_err(|_| TlsError::Rustls("shared TLS state lock poisoned".to_owned()))?;
+                guard.certified_key = next;
+            }
+        }
         Ok(())
     }
 }
 
 impl ResolvesServerCert for ReloadableCertResolver {
     fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        self.current.read().ok().map(|guard| Arc::clone(&*guard))
+        match &self.slot {
+            CertResolverSlot::Standalone(lock) => lock.read().ok().map(|guard| Arc::clone(&*guard)),
+            CertResolverSlot::Shared(lock) => lock
+                .read()
+                .ok()
+                .map(|guard| Arc::clone(&guard.certified_key)),
+        }
     }
 }
 
@@ -111,7 +153,7 @@ impl ResolvesServerCert for ReloadableCertResolver {
 /// trust-bundle rotation inside a single `Arc<ServerConfig>`.
 #[derive(Debug)]
 pub struct ReloadableClientCertVerifier {
-    current: RwLock<Arc<dyn ClientCertVerifier>>,
+    slot: ClientVerifierSlot,
     provider: Arc<CryptoProvider>,
 }
 
@@ -120,9 +162,16 @@ impl ReloadableClientCertVerifier {
     pub fn from_ca_pem(ca_pem: &[u8], provider: Arc<CryptoProvider>) -> Result<Self, TlsError> {
         let verifier = build_client_verifier(ca_pem, Arc::clone(&provider))?;
         Ok(Self {
-            current: RwLock::new(verifier),
+            slot: ClientVerifierSlot::Standalone(RwLock::new(verifier)),
             provider,
         })
+    }
+
+    fn from_shared(shared: Arc<RwLock<SharedTlsState>>, provider: Arc<CryptoProvider>) -> Self {
+        Self {
+            slot: ClientVerifierSlot::Shared(shared),
+            provider,
+        }
     }
 
     /// Atomically replaces the active CA trust bundle after validating the replacement PEM.
@@ -139,19 +188,34 @@ impl ReloadableClientCertVerifier {
     }
 
     pub(crate) fn swap_verifier(&self, next: Arc<dyn ClientCertVerifier>) -> Result<(), TlsError> {
-        let mut guard = self
-            .current
-            .write()
-            .map_err(|_| TlsError::Rustls("CA verifier lock poisoned".to_owned()))?;
-        *guard = next;
+        match &self.slot {
+            ClientVerifierSlot::Standalone(lock) => {
+                let mut guard = lock
+                    .write()
+                    .map_err(|_| TlsError::Rustls("CA verifier lock poisoned".to_owned()))?;
+                *guard = next;
+            }
+            ClientVerifierSlot::Shared(lock) => {
+                let mut guard = lock
+                    .write()
+                    .map_err(|_| TlsError::Rustls("shared TLS state lock poisoned".to_owned()))?;
+                guard.client_verifier = next;
+            }
+        }
         Ok(())
     }
 
     fn current(&self) -> Result<Arc<dyn ClientCertVerifier>, RustlsError> {
-        self.current
-            .read()
-            .map(|guard| Arc::clone(&*guard))
-            .map_err(|_| RustlsError::General("CA verifier lock poisoned".to_owned()))
+        match &self.slot {
+            ClientVerifierSlot::Standalone(lock) => lock
+                .read()
+                .map(|guard| Arc::clone(&*guard))
+                .map_err(|_| RustlsError::General("CA verifier lock poisoned".to_owned())),
+            ClientVerifierSlot::Shared(lock) => lock
+                .read()
+                .map(|guard| Arc::clone(&guard.client_verifier))
+                .map_err(|_| RustlsError::General("shared TLS state lock poisoned".to_owned())),
+        }
     }
 }
 
@@ -212,6 +276,35 @@ pub struct ReloadableTlsHandles {
     pub cert_resolver: Arc<ReloadableCertResolver>,
     /// Active mTLS client CA trust-bundle verifier.
     pub ca_verifier: Arc<ReloadableClientCertVerifier>,
+    shared: Arc<RwLock<SharedTlsState>>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ReloadableTlsHandles {
+    /// Validates candidate server certificate/key chain against `ca_pem` and candidate CA bundle,
+    /// then swaps BOTH atomically under a single `RwLock` write acquisition.
+    pub fn reload_atomic(
+        &self,
+        ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) -> Result<(), TlsError> {
+        let next_verifier = self
+            .ca_verifier
+            .build_candidate(ca_pem)
+            .map_err(|e| TlsError::Rustls(format!("invalid CA bundle: {e}")))?;
+        let next_key = Arc::new(
+            load_certified_key_for_ca(cert_pem, key_pem, ca_pem, Arc::clone(&self.provider))
+                .map_err(|e| TlsError::Rustls(format!("invalid server cert/key: {e}")))?,
+        );
+        let mut guard = self
+            .shared
+            .write()
+            .map_err(|_| TlsError::Rustls("shared TLS state lock poisoned".to_owned()))?;
+        guard.certified_key = next_key;
+        guard.client_verifier = next_verifier;
+        Ok(())
+    }
 }
 
 /// Builds a strict TLS 1.3-only mutual-TLS `ServerConfig` enforcing hybrid Post-Quantum ML-KEM
@@ -255,16 +348,24 @@ pub fn build_mtls_server_config_reloadable(
         ];
     }
     let provider = Arc::new(base_provider);
-    let ca_verifier = Arc::new(ReloadableClientCertVerifier::from_ca_pem(
+    let initial_verifier = build_client_verifier(ca_pem, Arc::clone(&provider))?;
+    let initial_key = Arc::new(load_certified_key_for_ca(
+        server_cert_pem,
+        server_key_pem,
         ca_pem,
         Arc::clone(&provider),
     )?);
-    let cert_resolver = Arc::new(ReloadableCertResolver::from_pem(
-        server_cert_pem,
-        server_key_pem,
-    )?);
+    let shared = Arc::new(RwLock::new(SharedTlsState {
+        certified_key: initial_key,
+        client_verifier: initial_verifier,
+    }));
+    let ca_verifier = Arc::new(ReloadableClientCertVerifier::from_shared(
+        Arc::clone(&shared),
+        Arc::clone(&provider),
+    ));
+    let cert_resolver = Arc::new(ReloadableCertResolver::from_shared(Arc::clone(&shared)));
 
-    let mut config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&TLS13])
         .map_err(|e| TlsError::Rustls(e.to_string()))?
         .with_client_cert_verifier(Arc::clone(&ca_verifier) as Arc<dyn ClientCertVerifier>)
@@ -280,6 +381,8 @@ pub fn build_mtls_server_config_reloadable(
         ReloadableTlsHandles {
             cert_resolver,
             ca_verifier,
+            shared,
+            provider,
         },
     ))
 }
@@ -287,8 +390,13 @@ pub fn build_mtls_server_config_reloadable(
 /// Extracts and validates the single SPIFFE ID URI from an X.509 leaf certificate DER payload,
 /// rejecting certificates carrying any additional URI SAN (regardless of scheme or casing).
 pub fn extract_spiffe_id(cert_der: &[u8]) -> Result<SpiffeId, TlsError> {
-    let (_, cert) =
+    let (rem, cert) =
         parse_x509_certificate(cert_der).map_err(|e| TlsError::InvalidSpiffeCert(e.to_string()))?;
+    if !rem.is_empty() {
+        return Err(TlsError::InvalidSpiffeCert(
+            "certificate DER contains trailing bytes".to_owned(),
+        ));
+    }
 
     let san = cert
         .subject_alternative_name()
@@ -359,9 +467,149 @@ fn build_client_verifier(
         .map_err(|e| TlsError::Rustls(e.to_string()))
 }
 
-fn validate_server_leaf_eku(cert_der: &[u8]) -> Result<(), TlsError> {
-    let (_, cert) = parse_x509_certificate(cert_der)
+pub(crate) fn load_certified_key_for_ca(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    ca_pem: &[u8],
+    provider: Arc<CryptoProvider>,
+) -> Result<CertifiedKey, TlsError> {
+    let certified = load_certified_key(cert_pem, key_pem)?;
+    validate_server_chain_against_ca(&certified.cert, ca_pem, provider)?;
+    Ok(certified)
+}
+
+fn validate_server_chain_against_ca(
+    certs: &[CertificateDer<'_>],
+    ca_pem: &[u8],
+    provider: Arc<CryptoProvider>,
+) -> Result<(), TlsError> {
+    let leaf_der = certs
+        .first()
+        .ok_or(TlsError::MissingPemItem("certificate"))?;
+    let (rem, leaf) = parse_x509_certificate(leaf_der.as_ref())
         .map_err(|e| TlsError::Rustls(format!("parse leaf cert: {e}")))?;
+    if !rem.is_empty() {
+        return Err(TlsError::Rustls(
+            "server leaf certificate DER contains trailing bytes".to_owned(),
+        ));
+    }
+    let now_asn1 = ASN1Time::now();
+    if !leaf.validity().is_valid_at(now_asn1) {
+        return Err(TlsError::Rustls(
+            "server leaf certificate is expired or not yet valid".to_owned(),
+        ));
+    }
+    let ca_certs = parse_certs(ca_pem)?;
+    if ca_certs.is_empty() {
+        return Err(TlsError::MissingPemItem("CA certificate"));
+    }
+
+    // Prefer rustls WebPkiServerVerifier when the leaf carries a DNS or IP SAN.
+    let server_name_opt = leaf
+        .subject_alternative_name()
+        .ok()
+        .flatten()
+        .and_then(|san| {
+            san.value.general_names.iter().find_map(|gn| match gn {
+                GeneralName::DNSName(dns) => ServerName::try_from((*dns).to_owned()).ok(),
+                GeneralName::IPAddress(bytes) => {
+                    let ip: Option<IpAddr> = match *bytes {
+                        [a, b, c, d] => Some(IpAddr::from([*a, *b, *c, *d])),
+                        b if b.len() == 16 => {
+                            let arr: [u8; 16] = b.try_into().ok()?;
+                            Some(IpAddr::from(arr))
+                        }
+                        _ => None,
+                    };
+                    ip.map(ServerName::from)
+                }
+                _ => None,
+            })
+        });
+
+    if let Some(server_name) = server_name_opt {
+        let mut root_store = rustls::RootCertStore::empty();
+        for ca in ca_certs {
+            root_store
+                .add(ca)
+                .map_err(|e| TlsError::Rustls(e.to_string()))?;
+        }
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(root_store), provider)
+            .build()
+            .map_err(|e| TlsError::Rustls(e.to_string()))?;
+        let intermediates = certs.get(1..).unwrap_or(&[]);
+        verifier
+            .verify_server_cert(leaf_der, intermediates, &server_name, &[], UnixTime::now())
+            .map_err(|e| TlsError::Rustls(format!("server certificate chain rejected: {e}")))?;
+        return Ok(());
+    }
+
+    // Fallback for SPIFFE-only URI SAN leaves: cryptographically verify leaf -> intermediates -> CA.
+    let parsed_intermediates: Vec<_> = certs
+        .get(1..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|der| {
+            let (irem, icert) = parse_x509_certificate(der.as_ref())
+                .map_err(|e| TlsError::Rustls(format!("parse intermediate cert: {e}")))?;
+            if !irem.is_empty() {
+                return Err(TlsError::Rustls(
+                    "intermediate certificate DER contains trailing bytes".to_owned(),
+                ));
+            }
+            if !icert.validity().is_valid_at(now_asn1) || !icert.is_ca() {
+                return Err(TlsError::Rustls(
+                    "intermediate certificate is expired or not a CA".to_owned(),
+                ));
+            }
+            Ok(icert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let parsed_roots: Vec<_> = ca_certs
+        .iter()
+        .map(|der| {
+            let (rrem, rcert) = parse_x509_certificate(der.as_ref())
+                .map_err(|e| TlsError::Rustls(format!("parse CA cert: {e}")))?;
+            if !rrem.is_empty() {
+                return Err(TlsError::Rustls(
+                    "CA certificate DER contains trailing bytes".to_owned(),
+                ));
+            }
+            Ok(rcert)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut current = &leaf;
+    for _depth in 0..=parsed_intermediates.len() {
+        if parsed_roots.iter().any(|root| {
+            root.validity().is_valid_at(now_asn1)
+                && root.is_ca()
+                && current.issuer() == root.subject()
+                && current.verify_signature(Some(root.public_key())).is_ok()
+        }) {
+            return Ok(());
+        }
+        let Some(next) = parsed_intermediates.iter().find(|inter| {
+            current.issuer() == inter.subject()
+                && current.verify_signature(Some(inter.public_key())).is_ok()
+        }) else {
+            break;
+        };
+        current = next;
+    }
+    Err(TlsError::Rustls(
+        "server certificate chain does not verify to trusted CA bundle".to_owned(),
+    ))
+}
+
+fn validate_server_leaf_eku(cert_der: &[u8]) -> Result<(), TlsError> {
+    let (rem, cert) = parse_x509_certificate(cert_der)
+        .map_err(|e| TlsError::Rustls(format!("parse leaf cert: {e}")))?;
+    if !rem.is_empty() {
+        return Err(TlsError::Rustls(
+            "server leaf certificate DER contains trailing bytes".to_owned(),
+        ));
+    }
     let eku = cert
         .extended_key_usage()
         .map_err(|e| TlsError::Rustls(format!("parse leaf EKU: {e}")))?
@@ -513,20 +761,24 @@ mod tests {
             key1.serialize_pem().as_bytes(),
         )
         .unwrap();
-        let before = Arc::clone(&*resolver.current.read().unwrap());
+        let read_key = |r: &ReloadableCertResolver| match &r.slot {
+            CertResolverSlot::Standalone(lock) => Arc::clone(&*lock.read().unwrap()),
+            CertResolverSlot::Shared(lock) => Arc::clone(&lock.read().unwrap().certified_key),
+        };
+        let before = read_key(&resolver);
         assert!(
             resolver
                 .reload_pem(cert2.pem().as_bytes(), key1.serialize_pem().as_bytes())
                 .is_err()
         );
-        let after_bad = Arc::clone(&*resolver.current.read().unwrap());
+        let after_bad = read_key(&resolver);
         assert!(Arc::ptr_eq(&before, &after_bad));
 
         // Valid reload swaps cleanly.
         resolver
             .reload_pem(cert2.pem().as_bytes(), key2.serialize_pem().as_bytes())
             .unwrap();
-        let after_good = Arc::clone(&*resolver.current.read().unwrap());
+        let after_good = read_key(&resolver);
         assert!(!Arc::ptr_eq(&before, &after_good));
     }
 
@@ -631,6 +883,102 @@ mod tests {
                 .ca_verifier
                 .verify_client_cert(&cli2_der, &[], now)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_der_expired_leaf_and_wrong_ca_including_spiffe_only_leaves() {
+        let (ca1_key, ca1_params, ca1_cert) = make_ca("chain-ca-1");
+        let issuer1 = Issuer::from_params(&ca1_params, &ca1_key);
+        let (ca2_key, ca2_params, ca2_cert) = make_ca("chain-ca-2");
+        let issuer2 = Issuer::from_params(&ca2_params, &ca2_key);
+
+        // Trailing DER byte rejected by extract_spiffe_id and validate_server_leaf_eku (L5).
+        let spiffe_cert = make_spiffe_cert(&["spiffe://ibitus.internal/role/operator/alice"]);
+        let mut with_trailing = spiffe_cert.clone();
+        with_trailing.push(0x00);
+        assert!(extract_spiffe_id(&with_trailing).is_err());
+        assert!(validate_server_leaf_eku(&with_trailing).is_err());
+
+        // Wrong CA rejected on initial build and atomic reload (M1).
+        let (srv1_cert, srv1_key) =
+            make_server_cert(&issuer1, Some(ExtendedKeyUsagePurpose::ServerAuth));
+        let (srv2_cert, srv2_key) =
+            make_server_cert(&issuer2, Some(ExtendedKeyUsagePurpose::ServerAuth));
+        assert!(
+            build_mtls_server_config_reloadable(
+                ca1_cert.pem().as_bytes(),
+                srv2_cert.pem().as_bytes(),
+                srv2_key.serialize_pem().as_bytes(),
+                true,
+            )
+            .is_err()
+        );
+        let (_cfg, handles) = build_mtls_server_config_reloadable(
+            ca1_cert.pem().as_bytes(),
+            srv1_cert.pem().as_bytes(),
+            srv1_key.serialize_pem().as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            handles
+                .reload_atomic(
+                    ca1_cert.pem().as_bytes(),
+                    srv2_cert.pem().as_bytes(),
+                    srv2_key.serialize_pem().as_bytes(),
+                )
+                .is_err()
+        );
+
+        // Expired leaf rejected (M1).
+        let exp_key = KeyPair::generate().unwrap();
+        let mut exp_params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        exp_params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        exp_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        exp_params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        let exp_cert = exp_params.signed_by(&exp_key, &issuer1).unwrap();
+        assert!(
+            handles
+                .reload_atomic(
+                    ca1_cert.pem().as_bytes(),
+                    exp_cert.pem().as_bytes(),
+                    exp_key.serialize_pem().as_bytes(),
+                )
+                .is_err()
+        );
+
+        // SPIFFE-only URI SAN leaf chain verification: trusted CA succeeds, wrong CA fails (M1).
+        let spiffe_key = KeyPair::generate().unwrap();
+        let mut spiffe_params = CertificateParams::default();
+        spiffe_params.subject_alt_names = vec![rcgen::SanType::URI(
+            "spiffe://ibitus.internal/system/oquenad"
+                .try_into()
+                .unwrap(),
+        )];
+        spiffe_params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        let spiffe_leaf = spiffe_params.signed_by(&spiffe_key, &issuer1).unwrap();
+        assert!(
+            handles
+                .reload_atomic(
+                    ca1_cert.pem().as_bytes(),
+                    spiffe_leaf.pem().as_bytes(),
+                    spiffe_key.serialize_pem().as_bytes(),
+                )
+                .is_ok()
+        );
+        assert!(
+            handles
+                .reload_atomic(
+                    ca2_cert.pem().as_bytes(),
+                    spiffe_leaf.pem().as_bytes(),
+                    spiffe_key.serialize_pem().as_bytes(),
+                )
+                .is_err()
         );
     }
 }

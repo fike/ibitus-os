@@ -14,7 +14,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use ibitus_cotis_rt::dirfs::{
     EntryKind, create_marker_file_atomic, fsync_dir, open_char_device_nofollow, open_dir_nofollow,
     open_file_for_luks_erase, openat_dir_nofollow, openat_regular_for_shred, poll_readable,
-    read_dir_names, statat_kind_nofollow, unlinkat_in_dir,
+    poll_writable, read_dir_names, statat_kind_nofollow, unlinkat_in_dir,
 };
 use zeroize::Zeroizing;
 
@@ -204,6 +204,34 @@ pub fn build_tpm2_clear_command() -> Vec<u8> {
     cmd
 }
 
+fn parse_tpm2_clear_response(resp: &[u8], bytes_read: usize) -> Result<(), String> {
+    if bytes_read < 10 {
+        return Err(format!(
+            "truncated TPM2_Clear response ({bytes_read} bytes)"
+        ));
+    }
+    let size_bytes = resp
+        .get(2..6)
+        .ok_or_else(|| "TPM2_Clear response size out of bounds".to_owned())?;
+    let declared_size =
+        u32::from_be_bytes([size_bytes[0], size_bytes[1], size_bytes[2], size_bytes[3]]);
+    let declared_usize = usize::try_from(declared_size)
+        .map_err(|_| "TPM2_Clear response size overflow".to_owned())?;
+    if declared_usize < 10 || declared_usize != bytes_read {
+        return Err(format!(
+            "TPM2_Clear responseSize mismatch (declared={declared_usize}, read={bytes_read})"
+        ));
+    }
+    let rc_bytes = resp
+        .get(6..10)
+        .ok_or_else(|| "TPM2_Clear response header out of bounds".to_owned())?;
+    let rc = u32::from_be_bytes([rc_bytes[0], rc_bytes[1], rc_bytes[2], rc_bytes[3]]);
+    if rc != 0 {
+        return Err(format!("TPM2_Clear failed with response code 0x{rc:08x}"));
+    }
+    Ok(())
+}
+
 /// Sends `TPM2_Clear(TPM_RH_LOCKOUT)` to `tpm_device` when configured. Returns `Ok(false)` if
 /// `tpm_device` is `None` or does not exist; fails closed on invalid device type or non-zero RC.
 pub fn clear_tpm_device_if_configured(tpm_device: Option<&Path>) -> Result<bool, String> {
@@ -217,35 +245,77 @@ pub fn clear_tpm_device_if_configured(tpm_device: Option<&Path>) -> Result<bool,
     };
 
     let cmd = build_tpm2_clear_command();
-    file.write_all(&cmd)
-        .map_err(|e| format!("write TPM2_Clear to '{}': {e}", dev.display()))?;
-
-    let ready = poll_readable(&file, TPM_POLL_TIMEOUT_MS)
-        .map_err(|e| format!("poll TPM device '{}': {e}", dev.display()))?;
-    if !ready {
-        return Err(format!(
-            "timed out waiting for TPM2_Clear response on '{}'",
-            dev.display()
-        ));
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(u64::try_from(TPM_POLL_TIMEOUT_MS).unwrap_or(5_000));
+    let mut written = 0usize;
+    while written < cmd.len() {
+        let Some(rem) = cmd.get(written..) else {
+            break;
+        };
+        match file.write(rem) {
+            Ok(0) => {
+                return Err(format!(
+                    "short write (EOF) sending TPM2_Clear to '{}'",
+                    dev.display()
+                ));
+            }
+            Ok(n) => written = written.saturating_add(n),
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let left_ms = i64::try_from(
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(0);
+                if left_ms <= 0
+                    || !poll_writable(&file, left_ms)
+                        .map_err(|e| format!("poll TPM device writable '{}': {e}", dev.display()))?
+                {
+                    return Err(format!(
+                        "timed out writing TPM2_Clear command to '{}'",
+                        dev.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(format!("write TPM2_Clear to '{}': {err}", dev.display()));
+            }
+        }
     }
 
     let mut resp = Zeroizing::new(vec![0u8; MAX_TPM_RESPONSE_BYTES]);
-    let n = file
-        .read(resp.as_mut_slice())
-        .map_err(|e| format!("read TPM2_Clear response from '{}': {e}", dev.display()))?;
-    if n < 10 {
-        return Err(format!(
-            "truncated TPM2_Clear response ({n} bytes) on '{}'",
-            dev.display()
-        ));
-    }
-    let rc_bytes = resp
-        .get(6..10)
-        .ok_or_else(|| "TPM2_Clear response header out of bounds".to_owned())?;
-    let rc = u32::from_be_bytes([rc_bytes[0], rc_bytes[1], rc_bytes[2], rc_bytes[3]]);
-    if rc != 0 {
-        return Err(format!("TPM2_Clear failed with response code 0x{rc:08x}"));
-    }
+    let n = loop {
+        match file.read(resp.as_mut_slice()) {
+            Ok(read_n) => break read_n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let left_ms = i64::try_from(
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(0);
+                if left_ms <= 0
+                    || !poll_readable(&file, left_ms)
+                        .map_err(|e| format!("poll TPM device '{}': {e}", dev.display()))?
+                {
+                    return Err(format!(
+                        "timed out waiting for TPM2_Clear response on '{}'",
+                        dev.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "read TPM2_Clear response from '{}': {err}",
+                    dev.display()
+                ));
+            }
+        }
+    };
+    parse_tpm2_clear_response(resp.as_slice(), n)
+        .map_err(|err| format!("{err} on '{}'", dev.display()))?;
     Ok(true)
 }
 
@@ -884,5 +954,25 @@ mod tests {
         assert!(!state_partition_requires_luks_device(
             &state_dir, &mi, &sys_block
         ));
+    }
+
+    #[test]
+    fn validates_tpm2_clear_response_size_and_rc() {
+        let ok_resp = [0x80, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x00];
+        assert!(parse_tpm2_clear_response(&ok_resp, 10).is_ok());
+        // Truncated (< 10 bytes).
+        assert!(parse_tpm2_clear_response(&ok_resp[..9], 9).is_err());
+        // Declared size > bytes read.
+        let mut big = ok_resp;
+        big[5] = 0x0b;
+        assert!(parse_tpm2_clear_response(&big, 10).is_err());
+        // Declared size < bytes read.
+        let mut extra = ok_resp.to_vec();
+        extra.push(0x00);
+        assert!(parse_tpm2_clear_response(&extra, 11).is_err());
+        // Non-zero TPM RC.
+        let mut bad_rc = ok_resp;
+        bad_rc[9] = 0x01;
+        assert!(parse_tpm2_clear_response(&bad_rc, 10).is_err());
     }
 }

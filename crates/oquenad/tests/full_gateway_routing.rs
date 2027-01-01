@@ -59,14 +59,14 @@ async fn connect_mtls(addr: String, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let key = PrivateKeyDer::from_pem_slice(key_pem).unwrap();
-    let cfg = Arc::new(
-        ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(certs, key)
-            .unwrap(),
-    );
+    let mut client_cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certs, key)
+        .unwrap();
+    client_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let cfg = Arc::new(client_cfg);
     let connector = TlsConnector::from(cfg);
 
     Endpoint::from_shared(format!("https://{addr}"))

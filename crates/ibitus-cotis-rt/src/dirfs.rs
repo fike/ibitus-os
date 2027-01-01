@@ -231,6 +231,17 @@ pub fn poll_readable(file: &File, timeout_ms: i64) -> io::Result<bool> {
     Ok(ready > 0)
 }
 
+/// Polls `file` until writable or `timeout_ms` elapses. Returns `Ok(true)` if writable.
+pub fn poll_writable(file: &File, timeout_ms: i64) -> io::Result<bool> {
+    let mut pfd = [PollFd::new(file, PollFlags::OUT)];
+    let timeout = Timespec {
+        tv_sec: timeout_ms / 1_000,
+        tv_nsec: (timeout_ms % 1_000) * 1_000_000,
+    };
+    let ready = poll(&mut pfd, Some(&timeout)).map_err(os_err)?;
+    Ok(ready > 0)
+}
+
 /// Opens a regular file or block device for LUKS2 erasure with `O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
 /// Returns `Ok(None)` when `path` does not exist.
 pub fn open_file_for_luks_erase(path: &Path) -> io::Result<Option<(File, EntryKind, u64)>> {

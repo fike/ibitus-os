@@ -66,14 +66,39 @@ pub const BREAK_GLASS_REPLAY_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 
 const BACKEND_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
+const MAX_BREAK_GLASS_TTL_SECS: i64 = 900;
+const MAX_NODE_CONFIG_SYSCTLS: usize = 64;
+const MAX_NODE_CONFIG_INTERFACES: usize = 32;
+const MAX_NODE_CONFIG_CIDRS_PER_IFACE: usize = 32;
+const MAX_NODE_CONFIG_DNS_PER_IFACE: usize = 16;
+const MAX_NODE_CONFIG_WG_PEERS: usize = 256;
+const MAX_NODE_CONFIG_ALLOWED_IPS_PER_PEER: usize = 64;
+const MAX_NODE_CONFIG_VOLUMES: usize = 64;
+
+/// Trusted break-glass operator key explicitly bound to an operator [`SpiffeId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreakGlassApproverKey {
+    /// Expected operator SPIFFE identity (`role == "operator"`).
+    pub spiffe_id: SpiffeId,
+    /// Raw 32-byte Ed25519 verifying public key bound to `spiffe_id`.
+    pub public_key: [u8; 32],
+}
+
 /// Trusted Ed25519 verifying keys (`key_id -> 32-byte raw public key`) with strict separation
-/// between policy bundle signers and break-glass operator approvers.
+/// between policy bundle signers and SPIFFE-bound break-glass operator approvers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PolicyTrustAnchors {
     /// Map of policy bundle signer key identifier to 32-byte raw Ed25519 public key.
     pub signers: BTreeMap<String, [u8; 32]>,
-    /// Separate keyring of break-glass operator approver keys (`key_id -> [u8; 32]`).
-    pub break_glass_approvers: BTreeMap<String, [u8; 32]>,
+    /// Separate keyring of break-glass operator approver keys bound to explicit `SpiffeId`s.
+    pub break_glass_approvers: BTreeMap<String, BreakGlassApproverKey>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiskBreakGlassApproverEntry {
+    spiffe_id: String,
+    public_key: String,
 }
 
 #[derive(Deserialize)]
@@ -82,7 +107,39 @@ struct DiskTrustAnchorsWrapper {
     #[serde(default)]
     signers: BTreeMap<String, String>,
     #[serde(default)]
-    break_glass_approvers: BTreeMap<String, String>,
+    break_glass_approvers: BTreeMap<String, DiskBreakGlassApproverEntry>,
+}
+
+fn parse_break_glass_key_map(
+    raw_map: BTreeMap<String, DiskBreakGlassApproverEntry>,
+) -> Result<BTreeMap<String, BreakGlassApproverKey>, String> {
+    let mut out = BTreeMap::new();
+    for (key_id, entry) in raw_map {
+        let trimmed_id = key_id.trim();
+        if trimmed_id.is_empty() || trimmed_id.len() > 128 || trimmed_id.contains('\0') {
+            return Err(format!(
+                "invalid break-glass key_id '{key_id}' in trust anchors"
+            ));
+        }
+        let spiffe_id = SpiffeId::parse(entry.spiffe_id.trim())
+            .map_err(|e| format!("invalid break-glass spiffe_id for '{trimmed_id}': {e}"))?;
+        if spiffe_id.role_from_path() != Some("operator") {
+            return Err(format!(
+                "break-glass spiffe_id '{}' for '{trimmed_id}' must carry role 'operator'",
+                entry.spiffe_id
+            ));
+        }
+        let public_key = decode_ed25519_pubkey(&entry.public_key)
+            .map_err(|e| format!("invalid Ed25519 public key for '{trimmed_id}': {e}"))?;
+        out.insert(
+            trimmed_id.to_owned(),
+            BreakGlassApproverKey {
+                spiffe_id,
+                public_key,
+            },
+        );
+    }
+    Ok(out)
 }
 
 fn parse_ed25519_key_map(
@@ -111,11 +168,11 @@ impl PolicyTrustAnchors {
         }
     }
 
-    /// Constructs [`PolicyTrustAnchors`] from distinct policy signer and break-glass approver maps.
+    /// Constructs [`PolicyTrustAnchors`] from distinct policy signer and SPIFFE-bound break-glass approver maps.
     #[must_use]
     pub fn from_keyrings(
         signers: BTreeMap<String, [u8; 32]>,
-        break_glass_approvers: BTreeMap<String, [u8; 32]>,
+        break_glass_approvers: BTreeMap<String, BreakGlassApproverKey>,
     ) -> Self {
         Self {
             signers,
@@ -127,7 +184,7 @@ impl PolicyTrustAnchors {
     #[must_use]
     pub fn with_break_glass_approvers(
         mut self,
-        break_glass_approvers: BTreeMap<String, [u8; 32]>,
+        break_glass_approvers: BTreeMap<String, BreakGlassApproverKey>,
     ) -> Self {
         self.break_glass_approvers = break_glass_approvers;
         self
@@ -153,7 +210,7 @@ impl PolicyTrustAnchors {
         let raw = read_regular_file_bounded(path, MAX_TRUST_ANCHORS_BYTES)?;
         if let Ok(wrapped) = serde_json::from_slice::<DiskTrustAnchorsWrapper>(&raw) {
             let signers = parse_ed25519_key_map(wrapped.signers)?;
-            let break_glass_approvers = parse_ed25519_key_map(wrapped.break_glass_approvers)?;
+            let break_glass_approvers = parse_break_glass_key_map(wrapped.break_glass_approvers)?;
             Ok(Self {
                 signers,
                 break_glass_approvers,
@@ -166,12 +223,11 @@ impl PolicyTrustAnchors {
         }
     }
 
-    /// Loads a dedicated break-glass operator approver keyring JSON file using `O_NOFOLLOW | O_CLOEXEC`.
-    ///
-    /// Accepts either `{"break_glass_approvers": {"key_id": "<base64_or_hex>"}}` or a flat object
-    /// `{"key_id": "<base64_or_hex>"}`. Rejects wrapper files containing only `signers` to avoid
-    /// accidentally reusing policy bundle signing keys for break-glass approvals.
-    pub fn load_break_glass_from_path(path: &Path) -> Result<BTreeMap<String, [u8; 32]>, String> {
+    /// Loads a dedicated SPIFFE-bound break-glass operator approver keyring JSON file using
+    /// `O_NOFOLLOW | O_CLOEXEC`. Rejects wrapper files containing only `signers` or unbound keys.
+    pub fn load_break_glass_from_path(
+        path: &Path,
+    ) -> Result<BTreeMap<String, BreakGlassApproverKey>, String> {
         let raw = read_regular_file_bounded(path, MAX_TRUST_ANCHORS_BYTES)?;
         if let Ok(wrapped) = serde_json::from_slice::<DiskTrustAnchorsWrapper>(&raw) {
             if wrapped.break_glass_approvers.is_empty() && !wrapped.signers.is_empty() {
@@ -180,12 +236,16 @@ impl PolicyTrustAnchors {
                     path.display()
                 ));
             }
-            parse_ed25519_key_map(wrapped.break_glass_approvers)
+            parse_break_glass_key_map(wrapped.break_glass_approvers)
         } else {
-            let flat = serde_json::from_slice::<BTreeMap<String, String>>(&raw).map_err(|e| {
-                format!("parse break-glass trust anchors '{}': {e}", path.display())
-            })?;
-            parse_ed25519_key_map(flat)
+            let flat = serde_json::from_slice::<BTreeMap<String, DiskBreakGlassApproverEntry>>(&raw)
+                .map_err(|e| {
+                    format!(
+                        "parse break-glass trust anchors '{}' (expected explicit spiffe_id + public_key entries): {e}",
+                        path.display()
+                    )
+                })?;
+            parse_break_glass_key_map(flat)
         }
     }
 }
@@ -1216,7 +1276,11 @@ fn verify_single_break_glass_approval(
     if spiffe.role_from_path() != Some("operator") {
         return None;
     }
-    let pub_key = anchors.break_glass_approvers.get(key_id)?;
+    let approver_entry = anchors.break_glass_approvers.get(key_id)?;
+    if spiffe != approver_entry.spiffe_id {
+        return None;
+    }
+    let pub_key = &approver_entry.public_key;
     if anchors
         .signers
         .values()
@@ -1248,6 +1312,33 @@ fn verify_single_break_glass_approval(
     })
 }
 
+fn verify_persisted_break_glass_if_present(
+    proto: &SignedPolicyBundle,
+    anchors: &PolicyTrustAnchors,
+    trust_domain: &str,
+    node_id: &str,
+    now_ms: u64,
+) -> Result<(), String> {
+    if proto.break_glass_approvals.is_empty() {
+        return Ok(());
+    }
+    let summary = verify_break_glass_approvals_sync(proto, anchors, trust_domain, node_id, now_ms)
+        .map_err(|s| s.message().to_owned())?;
+    if !(1..=MAX_BREAK_GLASS_TTL_SECS).contains(&summary.ttl_seconds) {
+        return Err(format!(
+            "persisted break-glass TTL {}s outside allowed 1..={MAX_BREAK_GLASS_TTL_SECS}s",
+            summary.ttl_seconds
+        ));
+    }
+    let verified_count = i64::try_from(summary.verified.len()).unwrap_or(0);
+    if verified_count < REQUIRED_BREAK_GLASS_QUORUM {
+        return Err(format!(
+            "persisted break-glass approvals ({verified_count}) below required quorum {REQUIRED_BREAK_GLASS_QUORUM}"
+        ));
+    }
+    Ok(())
+}
+
 /// Reloads `<state_dir>/oquenad/policy-bundle.json` on startup if it exists and validates
 /// cleanly against `state.policy_trust_anchors`. Always loads the persisted revision floor first
 /// so missing, corrupt, or expired bundles never reset `active_policy_revision` to `0`.
@@ -1276,6 +1367,13 @@ pub(crate) fn reload_persisted_policy_bundle_for_state(state: &NodeState) -> Res
         now_ms,
     )
     .map_err(|s| s.message().to_owned())?;
+    verify_persisted_break_glass_if_present(
+        &proto,
+        &state.policy_trust_anchors,
+        &state.trust_domain,
+        &state.node_id,
+        now_ms,
+    )?;
     let next_rev = persist_policy_revision_floor(&state.state_dir, proto.revision, false)?;
     swap_evaluator(state, compiled, next_rev, proto.expires_unix_ms)?;
     Ok(true)
@@ -1323,6 +1421,31 @@ pub fn validate_node_config(cfg: &NodeConfig, state: &NodeState) -> Result<(), S
         )));
     }
 
+    if cfg.sysctls.len() > MAX_NODE_CONFIG_SYSCTLS {
+        return Err(Status::invalid_argument(format!(
+            "sysctls count {} exceeds maximum {MAX_NODE_CONFIG_SYSCTLS}",
+            cfg.sysctls.len()
+        )));
+    }
+    if cfg.interfaces.len() > MAX_NODE_CONFIG_INTERFACES {
+        return Err(Status::invalid_argument(format!(
+            "interfaces count {} exceeds maximum {MAX_NODE_CONFIG_INTERFACES}",
+            cfg.interfaces.len()
+        )));
+    }
+    if cfg.wireguard_peers.len() > MAX_NODE_CONFIG_WG_PEERS {
+        return Err(Status::invalid_argument(format!(
+            "wireguard_peers count {} exceeds maximum {MAX_NODE_CONFIG_WG_PEERS}",
+            cfg.wireguard_peers.len()
+        )));
+    }
+    if cfg.volumes.len() > MAX_NODE_CONFIG_VOLUMES {
+        return Err(Status::invalid_argument(format!(
+            "volumes count {} exceeds maximum {MAX_NODE_CONFIG_VOLUMES}",
+            cfg.volumes.len()
+        )));
+    }
+
     let mut seen_sysctls = HashSet::with_capacity(cfg.sysctls.len());
     for entry in &cfg.sysctls {
         validate_sysctl_entry(&entry.key, &entry.value).map_err(Status::invalid_argument)?;
@@ -1345,6 +1468,20 @@ pub fn validate_node_config(cfg: &NodeConfig, state: &NodeState) -> Result<(), S
         }
         validate_mtu(iface.mtu).map_err(|e| Status::invalid_argument(e.to_string()))?;
         validate_vlan_id(iface.vlan_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if iface.cidr_addrs.len() > MAX_NODE_CONFIG_CIDRS_PER_IFACE {
+            return Err(Status::invalid_argument(format!(
+                "cidr_addrs count {} on '{}' exceeds maximum {MAX_NODE_CONFIG_CIDRS_PER_IFACE}",
+                iface.cidr_addrs.len(),
+                iface.name
+            )));
+        }
+        if iface.dns_servers.len() > MAX_NODE_CONFIG_DNS_PER_IFACE {
+            return Err(Status::invalid_argument(format!(
+                "dns_servers count {} on '{}' exceeds maximum {MAX_NODE_CONFIG_DNS_PER_IFACE}",
+                iface.dns_servers.len(),
+                iface.name
+            )));
+        }
         for cidr in &iface.cidr_addrs {
             validate_cidr(cidr).map_err(Status::invalid_argument)?;
         }
@@ -1364,6 +1501,13 @@ pub fn validate_node_config(cfg: &NodeConfig, state: &NodeState) -> Result<(), S
         validate_wg_pubkey_b64(&peer.peer_public_key_b64).map_err(Status::invalid_argument)?;
         if !peer.endpoint.is_empty() {
             validate_endpoint(&peer.endpoint).map_err(Status::invalid_argument)?;
+        }
+        if peer.allowed_ips.len() > MAX_NODE_CONFIG_ALLOWED_IPS_PER_PEER {
+            return Err(Status::invalid_argument(format!(
+                "allowed_ips count {} on '{}' exceeds maximum {MAX_NODE_CONFIG_ALLOWED_IPS_PER_PEER}",
+                peer.allowed_ips.len(),
+                peer.interface_name
+            )));
         }
         for cidr in &peer.allowed_ips {
             validate_cidr(cidr).map_err(Status::invalid_argument)?;
@@ -1927,6 +2071,18 @@ pub(crate) async fn apply_node_config(
 
     let _mutation_guard = state.config_mutation_lock.lock().await;
 
+    // Re-evaluate Cedar authorization under config_mutation_lock to eliminate authz-before-lock TOCTOU.
+    state.authorize_node(ext, Action::NodeConfigApply)?;
+    if !desired.interfaces.is_empty() || !desired.wireguard_peers.is_empty() {
+        state.authorize_node(ext, Action::PisanManage)?;
+    }
+    if !desired.volumes.is_empty() {
+        state.authorize_node(ext, Action::StorageManage)?;
+    }
+    if desired.policy_bundle.is_some() {
+        state.authorize_node(ext, Action::PolicyBundleInstall)?;
+    }
+
     let (drifts, snapshot) = compute_drifts(state, ext, &desired, Action::PisanManage).await?;
 
     let compiled_policy = if let Some(bundle) = desired.policy_bundle.as_ref() {
@@ -2072,6 +2228,9 @@ pub(crate) async fn install_policy_bundle(
         .ok_or_else(|| Status::invalid_argument("InstallPolicyBundleRequest.bundle is required"))?;
 
     let _mutation_guard = state.config_mutation_lock.lock().await;
+
+    // Re-evaluate Cedar authorization under config_mutation_lock to eliminate authz-before-lock TOCTOU.
+    state.authorize_node(ext, Action::PolicyBundleInstall)?;
 
     let (compiled, verified_bg) =
         verify_and_compile_policy_for_rpc(state, ext, &bundle, req.dry_run).await?;
@@ -2745,18 +2904,31 @@ impl SagaStep<()> for PolicyBundleRecoveryStep<'_> {
                         s.message()
                     )
                 })?;
-                let floor_target = proto
-                    .revision
-                    .max(explicit_prev_floor.unwrap_or(wal_prev_rev))
-                    .max(persisted_floor)
-                    .max(current_rev);
+                let (floor_target, allow_decrease) = match explicit_prev_floor {
+                    Some(prev_floor) => (prev_floor.max(proto.revision), true),
+                    None => (
+                        proto
+                            .revision
+                            .max(wal_prev_rev)
+                            .max(persisted_floor)
+                            .max(current_rev),
+                        false,
+                    ),
+                };
                 match compiled_status {
                     CompiledBundleStatus::Active(restored) => {
+                        verify_persisted_break_glass_if_present(
+                            &proto,
+                            &self.state.policy_trust_anchors,
+                            &self.state.trust_domain,
+                            &self.state.node_id,
+                            now_ms,
+                        )?;
                         atomic_write_bytes_0600(&canonical_path, prev_json.as_bytes())?;
                         let next_rev = persist_policy_revision_floor(
                             &self.state.state_dir,
                             floor_target,
-                            false,
+                            allow_decrease,
                         )?;
                         swap_evaluator(self.state, restored, next_rev, proto.expires_unix_ms)?;
                     }
@@ -2765,7 +2937,7 @@ impl SagaStep<()> for PolicyBundleRecoveryStep<'_> {
                         let next_rev = persist_policy_revision_floor(
                             &self.state.state_dir,
                             floor_target,
-                            false,
+                            allow_decrease,
                         )?;
                         swap_evaluator(
                             self.state,
@@ -2930,7 +3102,7 @@ fn remove_file_if_exists(path: &Path) -> Result<(), String> {
     }
 }
 
-fn validate_iface_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_iface_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 15
         || name == "."
@@ -2944,7 +3116,7 @@ fn validate_iface_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_cidr(cidr: &str) -> Result<(), String> {
+pub(crate) fn validate_cidr(cidr: &str) -> Result<(), String> {
     let Some((addr_str, prefix_str)) = cidr.split_once('/') else {
         return Err(format!("invalid CIDR address '{cidr}'"));
     };
@@ -3502,19 +3674,35 @@ mod tests {
         let bg_approvers = BTreeMap::from([
             (
                 "op-alice".to_owned(),
-                kp1.public_key().as_ref().try_into().unwrap(),
+                BreakGlassApproverKey {
+                    spiffe_id: SpiffeId::parse("spiffe://ibitus.internal/role/operator/alice")
+                        .unwrap(),
+                    public_key: kp1.public_key().as_ref().try_into().unwrap(),
+                },
             ),
             (
                 "op-alice-alias".to_owned(),
-                kp1.public_key().as_ref().try_into().unwrap(),
+                BreakGlassApproverKey {
+                    spiffe_id: SpiffeId::parse("spiffe://ibitus.internal/role/operator/alice")
+                        .unwrap(),
+                    public_key: kp1.public_key().as_ref().try_into().unwrap(),
+                },
             ),
             (
                 "op-bob".to_owned(),
-                kp2.public_key().as_ref().try_into().unwrap(),
+                BreakGlassApproverKey {
+                    spiffe_id: SpiffeId::parse("spiffe://ibitus.internal/role/operator/bob")
+                        .unwrap(),
+                    public_key: kp2.public_key().as_ref().try_into().unwrap(),
+                },
             ),
             (
                 "pol-reused".to_owned(),
-                kp_pol.public_key().as_ref().try_into().unwrap(),
+                BreakGlassApproverKey {
+                    spiffe_id: SpiffeId::parse("spiffe://ibitus.internal/role/operator/carol")
+                        .unwrap(),
+                    public_key: kp_pol.public_key().as_ref().try_into().unwrap(),
+                },
             ),
         ]);
         let anchors = PolicyTrustAnchors::from_keyrings(signers, bg_approvers);
@@ -3897,7 +4085,12 @@ mod tests {
         fs::write(
             &bg_only_path,
             serde_json::json!({
-                "break_glass_approvers": { "op-alice": STANDARD.encode(kp1.public_key().as_ref()) }
+                "break_glass_approvers": {
+                    "op-alice": {
+                        "spiffe_id": "spiffe://ibitus.internal/role/operator/alice",
+                        "public_key": STANDARD.encode(kp1.public_key().as_ref())
+                    }
+                }
             })
             .to_string(),
         )
@@ -3908,6 +4101,18 @@ mod tests {
                 .len(),
             1
         );
+
+        // Legacy unbound string-only break-glass keyring must be rejected (M4).
+        let legacy_bg_path = dir.path().join("bg-legacy.json");
+        fs::write(
+            &legacy_bg_path,
+            serde_json::json!({
+                "break_glass_approvers": { "op-alice": STANDARD.encode(kp1.public_key().as_ref()) }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(PolicyTrustAnchors::load_break_glass_from_path(&legacy_bg_path).is_err());
     }
 
     #[test]
@@ -4477,5 +4682,276 @@ mod tests {
         assert_eq!(rec_backend.name(), "reconcile_volumes");
         rec_backend.execute(&mut ()).unwrap();
         rec_backend.compensate(&mut ()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn h1_toctou_h2_floor_rollback_m3_m4_break_glass_and_m8_caps() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(state_dir.join("oquenad")).unwrap();
+
+        let pkcs_pol = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp_pol = Ed25519KeyPair::from_pkcs8(pkcs_pol.as_ref()).unwrap();
+        let pkcs1 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp1 = Ed25519KeyPair::from_pkcs8(pkcs1.as_ref()).unwrap();
+        let pkcs2 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp2 = Ed25519KeyPair::from_pkcs8(pkcs2.as_ref()).unwrap();
+
+        let alice_spiffe = SpiffeId::parse("spiffe://ibitus.internal/role/operator/alice").unwrap();
+        let bob_spiffe = SpiffeId::parse("spiffe://ibitus.internal/role/operator/bob").unwrap();
+        let anchors = PolicyTrustAnchors::from_keyrings(
+            BTreeMap::from([(
+                "pol-root".to_owned(),
+                kp_pol.public_key().as_ref().try_into().unwrap(),
+            )]),
+            BTreeMap::from([
+                (
+                    "op-alice".to_owned(),
+                    BreakGlassApproverKey {
+                        spiffe_id: alice_spiffe.clone(),
+                        public_key: kp1.public_key().as_ref().try_into().unwrap(),
+                    },
+                ),
+                (
+                    "op-bob".to_owned(),
+                    BreakGlassApproverKey {
+                        spiffe_id: bob_spiffe.clone(),
+                        public_key: kp2.public_key().as_ref().try_into().unwrap(),
+                    },
+                ),
+            ]),
+        );
+
+        let now = now_unix_ms();
+        let state = Arc::new(
+            NodeState::new_synthetic(
+                "node-sec",
+                "ibitus.internal",
+                SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+            )
+            .unwrap()
+            .with_state_dir(&state_dir)
+            .with_policy_trust_anchors(anchors.clone()),
+        );
+
+        // H1: hold config_mutation_lock while bob queues apply_node_config + install_policy_bundle,
+        // swap in a Cedar policy forbidding bob, then release the lock -> both must fail PermissionDenied.
+        let forbid_bob = r#"forbid(principal == Ibitus::Principal::"spiffe://ibitus.internal/role/operator/bob", action, resource);"#;
+        let bundle_forbid_bob = sign_bundle(
+            "pol-root",
+            &kp_pol,
+            "node-sec",
+            1,
+            forbid_bob,
+            (now - 1_000, now + 600_000),
+            false,
+        );
+        let compiled_forbid_bob = validate_and_compile_policy_bundle(
+            &bundle_forbid_bob,
+            &anchors,
+            "ibitus.internal",
+            "node-sec",
+            0,
+            now,
+        )
+        .unwrap();
+        let mut bob_ext = tonic::Extensions::new();
+        bob_ext.insert(crate::PeerIdentity::from_spiffe_id(bob_spiffe.clone()));
+
+        let guard = state.config_mutation_lock.lock().await;
+        let st_apply = Arc::clone(&state);
+        let ext_apply = bob_ext.clone();
+        let apply_task = tokio::spawn(async move {
+            apply_node_config(
+                &st_apply,
+                &ext_apply,
+                ApplyNodeConfigRequest {
+                    desired: Some(NodeConfig {
+                        schema_version: 1,
+                        node_id: "node-sec".to_owned(),
+                        trust_domain: "ibitus.internal".to_owned(),
+                        ..Default::default()
+                    }),
+                    dry_run: true,
+                },
+            )
+            .await
+        });
+        let bundle_next = sign_bundle(
+            "pol-root",
+            &kp_pol,
+            "node-sec",
+            2,
+            "",
+            (now - 1_000, now + 600_000),
+            false,
+        );
+        let st_pol = Arc::clone(&state);
+        let pol_task = tokio::spawn(async move {
+            install_policy_bundle(
+                &st_pol,
+                &bob_ext,
+                InstallPolicyBundleRequest {
+                    bundle: Some(bundle_next),
+                    dry_run: true,
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        swap_evaluator(&state, compiled_forbid_bob, 1, now + 600_000).unwrap();
+        drop(guard);
+        assert_eq!(
+            apply_task.await.unwrap().unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            pol_task.await.unwrap().unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // H2: compensating incomplete rev 5 saga back to rev 4 lowers policy-revision.json to 4,
+        // allowing fresh NodeState::reload_persisted_policy_bundle() to succeed at rev 4.
+        let bundle_rev4 = sign_bundle(
+            "pol-root",
+            &kp_pol,
+            "node-sec",
+            4,
+            "",
+            (now - 1_000, now + 600_000),
+            false,
+        );
+        let prev_rev4_json =
+            serde_json::to_string(&PersistedPolicyBundle::from(&bundle_rev4)).unwrap();
+        persist_policy_revision_floor(&state_dir, 5, false).unwrap();
+        let rec_step = PolicyBundleRecoveryStep { state: &state };
+        rec_step
+            .compensate_recovered(
+                &mut (),
+                Some(&serde_json::json!({
+                    "bundle_path": policy_bundle_path(&state_dir).display().to_string(),
+                    "previous_revision": 4,
+                    "previous_revision_floor": 4,
+                    "previous_json": prev_rev4_json,
+                })),
+            )
+            .unwrap();
+        assert_eq!(load_policy_revision_floor(&state_dir).unwrap(), 4);
+        let restarted = NodeState::new_synthetic(
+            "node-sec",
+            "ibitus.internal",
+            SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+        )
+        .unwrap()
+        .with_state_dir(&state_dir)
+        .with_policy_trust_anchors(anchors.clone());
+        assert!(restarted.reload_persisted_policy_bundle().unwrap());
+        assert_eq!(restarted.active_policy_revision.load(Ordering::SeqCst), 4);
+
+        // M4: key holder op-alice signing an approval naming bob's SPIFFE ID must be rejected.
+        let mut bg_bundle = sign_bundle(
+            "pol-root",
+            &kp_pol,
+            "node-sec",
+            6,
+            "",
+            (now - 1_000, now + 300_000),
+            true,
+        );
+        let spoof_msg = canonical_break_glass_signing_message(&BreakGlassSigningInput {
+            trust_domain: "ibitus.internal",
+            node_id: "node-sec",
+            revision: 6,
+            policy_cedar: &bg_bundle.policy_cedar,
+            issued_unix_ms: bg_bundle.issued_unix_ms,
+            expires_unix_ms: bg_bundle.expires_unix_ms,
+            approver_spiffe: "spiffe://ibitus.internal/role/operator/bob",
+            key_id: "op-alice",
+            ticket_id: "INC-SPOOF",
+            approved_unix_ms: now - 500,
+        })
+        .unwrap();
+        bg_bundle.break_glass_approvals = vec![BreakGlassApproval {
+            approver: Some(quatiara::v0::SpiffeId {
+                trust_domain: bob_spiffe.trust_domain().to_owned(),
+                path: bob_spiffe.path().to_owned(),
+            }),
+            key_id: "op-alice".to_owned(),
+            ticket_id: "INC-SPOOF".to_owned(),
+            approved_unix_ms: now - 500,
+            signature: kp1.sign(&spoof_msg).as_ref().to_vec(),
+        }];
+        assert!(
+            verify_persisted_break_glass_if_present(
+                &bg_bundle,
+                &anchors,
+                "ibitus.internal",
+                "node-sec",
+                now
+            )
+            .is_err()
+        );
+
+        // M3: persisted break-glass bundle with insufficient quorum (< 2) or TTL > 900s rejected on reload.
+        let bg_json = serde_json::to_string(&PersistedPolicyBundle::from(&bg_bundle)).unwrap();
+        fs::write(policy_bundle_path(&state_dir), &bg_json).unwrap();
+        persist_policy_revision_floor(&state_dir, 6, false).unwrap();
+        assert!(restarted.reload_persisted_policy_bundle().is_err());
+
+        // M8: collection caps enforced in validate_node_config.
+        let mut too_many_sysctls = NodeConfig {
+            schema_version: 1,
+            node_id: "node-sec".to_owned(),
+            trust_domain: "ibitus.internal".to_owned(),
+            ..Default::default()
+        };
+        too_many_sysctls.sysctls = (0..65)
+            .map(|i| quatiara::v0::SysctlEntry {
+                key: format!("net.ipv4.ip_forward.{i}"),
+                value: "1".to_owned(),
+            })
+            .collect();
+        assert_eq!(
+            validate_node_config(&too_many_sysctls, &state)
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        let too_many_ifaces = NodeConfig {
+            schema_version: 1,
+            node_id: "node-sec".to_owned(),
+            trust_domain: "ibitus.internal".to_owned(),
+            interfaces: (0..33)
+                .map(|i| quatiara::v0::NodeConfigInterface {
+                    name: format!("eth{i}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_node_config(&too_many_ifaces, &state)
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        let too_many_vols = NodeConfig {
+            schema_version: 1,
+            node_id: "node-sec".to_owned(),
+            trust_domain: "ibitus.internal".to_owned(),
+            volumes: (0..65)
+                .map(|i| NodeConfigVolume {
+                    volume_id: format!("vol-{i}"),
+                    size_bytes: 4_096,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_node_config(&too_many_vols, &state)
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
     }
 }
