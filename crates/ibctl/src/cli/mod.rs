@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Modular command-line parser and dispatch across all 7 `quatiara.v0` services (`ibctl`).
+//! Modular command-line dispatch across all 7 `quatiara.v0` services (`ibctl`).
 
+mod args;
 mod cotis;
 #[cfg(test)]
 mod docs_tests;
@@ -10,921 +11,33 @@ mod storage_pisan;
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use quatiara::v0::{CotisTier, DiskCacheMode, NodeEventKind, TelemetryFormat};
+use clap::{CommandFactory, Parser};
 use tokio::task::JoinSet;
+
+pub use args::*;
+pub use cotis::{run_debug_session_interactive, run_debug_session_interactive_with_stderr};
 
 use crate::client::{
     EndpointTarget, IbitusClient, MtlsClientMaterials, TransportTimeouts, build_mtls_client_config,
 };
-use crate::completions::ShellKind;
 use crate::contexts::{
-    ConnectionOverrides, ContextArgs, EnvConnectionVars, MAX_FANOUT_CONCURRENCY, NodeContext,
-    ResolvedConnection, exec_context, parse_nodes_list, read_contexts_file,
+    ConnectionOverrides, EnvConnectionVars, MAX_FANOUT_CONCURRENCY, NodeContext,
+    ResolvedConnection, exec_context_with_options, parse_nodes_list, read_contexts_file,
     resolve_connection_with_env, resolve_contexts_path, validate_context_name,
 };
 use crate::doctor;
 use crate::error::IbctlError;
 pub use crate::format::OutputFormat;
-use crate::format::sanitize_cell;
-pub use cotis::{run_debug_session_interactive, run_debug_session_interactive_with_stderr};
+use crate::format::{
+    RenderOptions, detect_color_enabled, format_output, render_table_with_options, sanitize_cell,
+};
 
 /// Default per-RPC timeout in seconds for unary and snapshot operations.
 pub const DEFAULT_UNARY_TIMEOUT_SECS: u64 = 30;
 /// Default timeout in seconds for long-lived streaming RPCs (`kmsg --follow`, `capture`).
 pub const DEFAULT_LONG_STREAM_TIMEOUT_SECS: u64 = 3600;
-
-/// Execution tier flag values accepted by `ibctl cotis allocate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CotisTierArg {
-    /// Tier 1 OCI native container.
-    Oci,
-    /// Tier 2A ephemeral MicroVM (Firecracker).
-    MicrovmEphemeral,
-    /// Tier 2B stateful MicroVM (Cloud Hypervisor).
-    MicrovmStateful,
-    /// Tier 3 capability WASI 0.3 component.
-    Wasi,
-}
-
-impl From<CotisTierArg> for CotisTier {
-    fn from(arg: CotisTierArg) -> Self {
-        match arg {
-            CotisTierArg::Oci => Self::Oci,
-            CotisTierArg::MicrovmEphemeral => Self::MicrovmEphemeral,
-            CotisTierArg::MicrovmStateful => Self::MicrovmStateful,
-            CotisTierArg::Wasi => Self::WasiCapability,
-        }
-    }
-}
-
-/// Disk cache durability policy flag values accepted by `ibctl cotis allocate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum DiskCacheModeArg {
-    /// Leave unset / non-MicroVM default.
-    Unspecified,
-    /// Durable writeback caching (mandatory for Tier 2 MicroVMs under ADR-0006).
-    Writeback,
-    /// Write-through durability mode.
-    Writethrough,
-    /// O_DIRECT synchronous I/O mode.
-    DirectSync,
-}
-
-impl From<DiskCacheModeArg> for DiskCacheMode {
-    fn from(arg: DiskCacheModeArg) -> Self {
-        match arg {
-            DiskCacheModeArg::Unspecified => Self::Unspecified,
-            DiskCacheModeArg::Writeback => Self::Writeback,
-            DiskCacheModeArg::Writethrough => Self::Writethrough,
-            DiskCacheModeArg::DirectSync => Self::DirectSync,
-        }
-    }
-}
-
-/// Structured node event kind filter accepted by `ibctl inspect watch --kind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum NodeEventKindArg {
-    /// Cotis restart or lifecycle transition.
-    CotisRestart,
-    /// Cedar policy authorization denial.
-    CedarDenial,
-    /// A/B slot transition or boot confirmation.
-    SlotChange,
-    /// X.509-SVID expiry warning or rotation error.
-    SvidExpiryWarning,
-    /// NVMe/EDAC/thermal/clock hardware health alert.
-    HardwareAlert,
-    /// Archived pstore/ramoops kernel crash dump.
-    CrashDumpCollected,
-    /// Signed Cedar policy bundle update.
-    PolicyUpdated,
-}
-
-impl From<NodeEventKindArg> for NodeEventKind {
-    fn from(arg: NodeEventKindArg) -> Self {
-        match arg {
-            NodeEventKindArg::CotisRestart => Self::CotisRestart,
-            NodeEventKindArg::CedarDenial => Self::CedarDenial,
-            NodeEventKindArg::SlotChange => Self::SlotChange,
-            NodeEventKindArg::SvidExpiryWarning => Self::SvidExpiryWarning,
-            NodeEventKindArg::HardwareAlert => Self::HardwareAlert,
-            NodeEventKindArg::CrashDumpCollected => Self::CrashDumpCollected,
-            NodeEventKindArg::PolicyUpdated => Self::PolicyUpdated,
-        }
-    }
-}
-
-/// Metrics export serialization format accepted by `ibctl inspect metrics --format`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum TelemetryFormatArg {
-    /// OpenMetrics 1.0 text exposition format.
-    Openmetrics,
-    /// OTLP/gRPC protobuf `ExportMetricsServiceRequest` payload.
-    OtlpGrpc,
-}
-
-impl From<TelemetryFormatArg> for TelemetryFormat {
-    fn from(arg: TelemetryFormatArg) -> Self {
-        match arg {
-            TelemetryFormatArg::Openmetrics => Self::Openmetrics,
-            TelemetryFormatArg::OtlpGrpc => Self::OtlpGrpc,
-        }
-    }
-}
-
-/// Top-level `ibctl` CLI options and subcommands.
-#[derive(Debug, Clone, Parser)]
-#[command(
-    name = "ibctl",
-    version,
-    about = "Remote mTLS operator CLI for IbitusOS"
-)]
-pub struct IbctlCli {
-    /// Target `oquenad` endpoint (`unix:///abs/path` or `https://host:port`).
-    /// Falls back to `IBITUS_ENDPOINT` only when no context or `--nodes` profile is pinned.
-    #[arg(long, global = true, conflicts_with = "nodes")]
-    pub endpoint: Option<String>,
-
-    /// Named context from `contexts.toml` to target.
-    #[arg(long, global = true, conflicts_with = "nodes")]
-    pub context: Option<String>,
-
-    /// Comma-separated list of context names for concurrent bounded fan-out.
-    #[arg(long, global = true)]
-    pub nodes: Option<String>,
-
-    /// Override path to `contexts.toml` (defaults to `$XDG_CONFIG_HOME/ibitus/contexts.toml`).
-    #[arg(long, global = true)]
-    pub contexts_file: Option<PathBuf>,
-
-    /// PEM-encoded trust bundle CA certificate(s).
-    /// Falls back to `IBITUS_CA_CERT` only when no context or `--nodes` profile is pinned.
-    #[arg(long, global = true)]
-    pub ca_cert: Option<PathBuf>,
-
-    /// PEM-encoded operator client certificate chain.
-    /// Falls back to `IBITUS_CLIENT_CERT` only when no context or `--nodes` profile is pinned.
-    #[arg(long, global = true)]
-    pub client_cert: Option<PathBuf>,
-
-    /// PEM-encoded operator client private key.
-    /// Falls back to `IBITUS_CLIENT_KEY` only when no context or `--nodes` profile is pinned.
-    #[arg(long, global = true)]
-    pub client_key: Option<PathBuf>,
-
-    /// Optional TLS SNI override (defaults to host from `--endpoint`, or `localhost` for UDS).
-    #[arg(long, global = true)]
-    pub server_name: Option<String>,
-
-    /// Expected SPIFFE trust domain for verifying server `spiffe://<trust_domain>/system/oquenad`.
-    /// Falls back to `IBITUS_TRUST_DOMAIN` only when no context or `--nodes` profile is pinned.
-    #[arg(long, global = true)]
-    pub trust_domain: Option<String>,
-
-    /// Output format (`table` or `json`).
-    #[arg(long, short = 'o', global = true, value_enum, default_value_t = OutputFormat::Table)]
-    pub output: OutputFormat,
-
-    /// Per-RPC deadline in seconds (defaults to 30s, or 3600s for streaming/debug sessions).
-    #[arg(long, global = true)]
-    pub timeout_secs: Option<u64>,
-
-    /// Target resource group.
-    #[command(subcommand)]
-    pub command: TopCommand,
-}
-
-/// Top-level resource command groups covering all 7 `quatiara.v0` services.
-#[derive(Debug, Clone, Subcommand)]
-pub enum TopCommand {
-    /// Sovereign node info, health, System Cotes, policy install, and power control (`NodeService`).
-    Node(NodeArgs),
-    /// A/B immutable update slots and sagas (`PisasuService`).
-    Pisasu(PisasuArgs),
-    /// Persistent state partition, volumes, and OCI images (`StorageService`).
-    Storage(StorageArgs),
-    /// Networking interfaces, WireGuard peers, and datapath stats (`PisanService`).
-    Pisan(PisanArgs),
-    /// TPM 2.0 attestation, clock readiness, trust bundle, and JWT-SVIDs (`AronService`).
-    Aron(AronArgs),
-    /// Multi-tier workload Cotis lifecycle and ephemeral debug Cotes (`CotisService`).
-    Cotis(CotisArgs),
-    /// Zero-SSH process, cgroup, kernel log, LSM audit, and support bundle inspection (`InspectService`).
-    Inspect(InspectArgs),
-    /// Remote cryptographic wipe and factory reset (`NodeService.ResetNode` alias for `node reset`).
-    Reset(NodeResetArgs),
-    /// Declaratively reconcile a TOML or JSON `NodeConfig` manifest (`NodeService.ApplyNodeConfig`).
-    Apply {
-        /// Path to TOML or JSON `NodeConfig` manifest file.
-        #[arg(long)]
-        file: PathBuf,
-        /// Show computed configuration diff alongside apply result.
-        #[arg(long, default_value_t = false)]
-        diff: bool,
-        /// Validate and compute drifts without mutating node state.
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-    },
-    /// Compare a TOML or JSON `NodeConfig` manifest against live node state (`NodeService.DiffNodeConfig`).
-    Diff {
-        /// Path to TOML or JSON `NodeConfig` manifest file.
-        #[arg(long)]
-        file: PathBuf,
-    },
-    /// Run 7 PQ-mTLS node readiness checks against target node(s).
-    Doctor,
-    /// Manage saved node connection profiles in `~/.config/ibitus/contexts.toml`.
-    Context(ContextArgs),
-    /// Generate shell completion scripts (`bash`, `zsh`, `fish`).
-    Completions {
-        /// Target shell dialect.
-        #[arg(value_enum)]
-        shell: ShellKind,
-    },
-}
-
-/// Arguments shared by `ibctl node reset` and top-level `ibctl reset`.
-#[derive(Debug, Clone, Args)]
-pub struct NodeResetArgs {
-    /// Cryptographically wipe LUKS2 headers and `/var/lib/ibitus` state directories.
-    #[arg(
-        long,
-        default_value_t = true,
-        action = clap::ArgAction::Set,
-        num_args = 0..=1,
-        default_missing_value = "true"
-    )]
-    pub wipe_state: bool,
-    /// Overwrite and remove TPM-sealed blobs, Factotum keys, and gateway keys.
-    #[arg(
-        long,
-        default_value_t = true,
-        action = clap::ArgAction::Set,
-        num_args = 0..=1,
-        default_missing_value = "true"
-    )]
-    pub clear_tpm_seal: bool,
-    /// Write Maintenance Mode marker and reboot instead of powering off.
-    #[arg(long, default_value_t = false)]
-    pub reboot_to_maintenance: bool,
-    /// Required exact confirmation token (`RESET:<node_id>`).
-    #[arg(long)]
-    pub confirm_token: String,
-    /// Audit reason recorded in `tecus` WAL prior to erasure.
-    #[arg(long, default_value = "operator-factory-reset")]
-    pub reason: String,
-}
-
-/// Arguments for `ibctl node`.
-#[derive(Debug, Clone, Args)]
-pub struct NodeArgs {
-    /// Node subcommand.
-    #[command(subcommand)]
-    pub command: NodeSubcommand,
-}
-
-/// `ibctl node` operations.
-#[derive(Debug, Clone, Subcommand)]
-pub enum NodeSubcommand {
-    /// Show sovereign node metadata.
-    Info,
-    /// Show node health, clock sync, and dm-verity enforcement.
-    Health,
-    /// Show Day-0 bootstrap seed discovery and Ed25519 verification status.
-    Day0Status,
-    /// List compartmentalized System Cotes supervised by `ipisd`.
-    SystemCotes,
-    /// Trigger a controlled host reboot via Cedar `NodeAdmin`.
-    Reboot {
-        /// Audit reason recorded in `tecus` WAL.
-        #[arg(long, default_value = "operator-reboot")]
-        reason: String,
-        /// Force reboot even if workloads are active.
-        #[arg(long, default_value_t = false)]
-        force: bool,
-        /// Confirm destructive reboot without an interactive prompt.
-        #[arg(long, short = 'y', default_value_t = false)]
-        yes: bool,
-    },
-    /// Trigger a controlled host poweroff via Cedar `NodeAdmin`.
-    Shutdown {
-        /// Audit reason recorded in `tecus` WAL.
-        #[arg(long, default_value = "operator-shutdown")]
-        reason: String,
-        /// Force poweroff even if workloads are active.
-        #[arg(long, default_value_t = false)]
-        force: bool,
-        /// Confirm destructive shutdown without an interactive prompt.
-        #[arg(long, short = 'y', default_value_t = false)]
-        yes: bool,
-    },
-    /// Remote cryptographic wipe and factory reset guarded by Cedar `NodeReset`.
-    Reset(NodeResetArgs),
-    /// Verify and hot-swap a signed Cedar policy bundle (`NodeService.InstallPolicyBundle`).
-    InstallPolicy {
-        /// Path to TOML or JSON `SignedPolicyBundle` manifest file.
-        #[arg(long)]
-        file: PathBuf,
-        /// Validate signatures, quorum, and Cedar compilation without activating.
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-    },
-}
-
-/// Arguments for `ibctl pisasu`.
-#[derive(Debug, Clone, Args)]
-pub struct PisasuArgs {
-    /// Pisasu subcommand.
-    #[command(subcommand)]
-    pub command: PisasuSubcommand,
-}
-
-/// `ibctl pisasu` operations.
-#[derive(Debug, Clone, Subcommand)]
-pub enum PisasuSubcommand {
-    /// Show active A/B slot, boot confirmation status, and per-slot metadata.
-    Status,
-    /// Mark current A/B slot boot healthy via transactional `tecus` saga.
-    ConfirmBoot {
-        /// Optional audit notes stored with the confirmation request.
-        #[arg(long, default_value = "")]
-        notes: String,
-    },
-    /// Stage an update into the inactive A/B slot.
-    Stage {
-        /// TUF metadata target version/URI.
-        #[arg(long)]
-        uri: String,
-        /// Expected 64-hex SHA-256 `dm-verity` root hash.
-        #[arg(long)]
-        verity_hash: String,
-        /// Validate staging preconditions without mutating slots.
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-    },
-    /// Commit a staged A/B update for next boot.
-    Commit {
-        /// Saga ID returned by `stage`.
-        #[arg(long, default_value = "")]
-        saga_id: String,
-        /// Reboot immediately after committing.
-        #[arg(long, default_value_t = false)]
-        reboot: bool,
-    },
-    /// Roll back to the opposite bootable slot or abort unconfirmed staging.
-    Rollback {
-        /// Reason for rollback.
-        #[arg(long, default_value = "manual-rollback")]
-        reason: String,
-        /// Confirm destructive rollback without an interactive prompt.
-        #[arg(long, short = 'y', default_value_t = false)]
-        yes: bool,
-    },
-    /// Query status of a `tecus` saga by ID.
-    Saga {
-        /// Saga ULID identifier.
-        #[arg(long)]
-        id: String,
-    },
-    /// Manage signed immutable EROFS `sysext` system extensions.
-    Sysext(SysextArgs),
-}
-
-/// Arguments for `ibctl pisasu sysext`.
-#[derive(Debug, Clone, Args)]
-pub struct SysextArgs {
-    /// Sysext subcommand.
-    #[command(subcommand)]
-    pub command: SysextSubcommand,
-}
-
-/// `ibctl pisasu sysext` operations.
-#[derive(Debug, Clone, Subcommand)]
-pub enum SysextSubcommand {
-    /// List registered `sysext` extensions.
-    List,
-    /// Verify signature and mount a read-only EROFS `sysext` image.
-    Mount {
-        /// Extension identifier.
-        #[arg(long)]
-        name: String,
-        /// Path to EROFS `sysext` image file on the node.
-        #[arg(long)]
-        image: String,
-        /// Expected 64-hex `dm-verity` root hash.
-        #[arg(long)]
-        verity_hash: String,
-        /// Path to Ed25519 signature file (raw 64-byte or JSON `{key_id,signature_b64}`).
-        #[arg(long)]
-        signature: PathBuf,
-    },
-    /// Unmount a previously mounted `sysext` extension.
-    Unmount {
-        /// Extension identifier.
-        #[arg(long)]
-        name: String,
-    },
-}
-
-/// Arguments for `ibctl storage`.
-#[derive(Debug, Clone, Args)]
-pub struct StorageArgs {
-    /// Storage subcommand.
-    #[command(subcommand)]
-    pub command: StorageSubcommand,
-}
-
-/// `ibctl storage` operations.
-#[derive(Debug, Clone, Subcommand)]
-pub enum StorageSubcommand {
-    /// Show `/var/lib/ibitus` filesystem capacity and encryption posture.
-    Status,
-    /// List persisted volumes.
-    Volumes,
-    /// Create a persistent volume directory under `/var/lib/ibitus/volumes`.
-    CreateVolume {
-        /// Volume identifier (`[a-z0-9_-]`).
-        #[arg(long)]
-        name: String,
-        /// Quota size in bytes.
-        #[arg(long)]
-        size_bytes: u64,
-    },
-    /// Delete a persisted volume directory.
-    DeleteVolume {
-        /// Volume identifier.
-        #[arg(long)]
-        name: String,
-        /// Confirm destructive volume deletion without an interactive prompt.
-        #[arg(long, short = 'y', default_value_t = false)]
-        yes: bool,
-    },
-    /// List locally pulled OCI/WASI image records.
-    Images,
-    /// Register/pull an image reference and SHA-256 digest.
-    PullImage {
-        /// Image reference.
-        #[arg(long)]
-        image_ref: String,
-        /// Optional `sha256:<64 hex>` digest (required for remote OCI/WASI references).
-        #[arg(long, default_value = "")]
-        digest: String,
-        /// Require Cosign/Sigstore signature verification before admitting the image.
-        #[arg(long, default_value_t = false)]
-        cosign_required: bool,
-        /// Path to trusted Cosign public key PEM (EC P-256 or Ed25519 SPKI).
-        #[arg(long)]
-        cosign_pubkey: Option<PathBuf>,
-        /// Required Fulcio certificate identity pattern for keyless Cosign verification.
-        #[arg(long, default_value = "")]
-        cosign_identity: String,
-        /// Required Fulcio OIDC issuer for keyless Cosign verification.
-        #[arg(long, default_value = "")]
-        cosign_issuer: String,
-        /// Require a Rekor transparency log entry bundle.
-        #[arg(long, default_value_t = false)]
-        cosign_rekor: bool,
-    },
-    /// Prune unused image records.
-    PruneImages {
-        /// Prune all images instead of keeping first pinned entry.
-        #[arg(long, default_value_t = false)]
-        all: bool,
-        /// Confirm pruning all images without an interactive prompt.
-        #[arg(long, short = 'y', default_value_t = false)]
-        yes: bool,
-    },
-    /// Wrap and export a LUKS2 recovery key escrow envelope using an EC P-256 public key PEM.
-    EscrowKey {
-        /// Path to PEM-encoded EC P-256 SubjectPublicKeyInfo (`BEGIN PUBLIC KEY`).
-        #[arg(long)]
-        wrapping_pubkey: PathBuf,
-        /// Optional output path for raw `IBESC1\0` wrapped bytes (written with mode `0600`).
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-}
-
-/// Arguments for `ibctl pisan`.
-#[derive(Debug, Clone, Args)]
-pub struct PisanArgs {
-    /// Pisan subcommand.
-    #[command(subcommand)]
-    pub command: PisanSubcommand,
-}
-
-/// `ibctl pisan` operations.
-#[derive(Debug, Clone, Subcommand)]
-pub enum PisanSubcommand {
-    /// List network interfaces discovered via sysfs + `NETLINK_ROUTE`.
-    Interfaces,
-    /// Configure interface MTU, CIDRs, VLAN, DHCPv4/SLAAC, DNS, and static routes via `NETLINK_ROUTE`.
-    Configure {
-        /// Interface name (e.g. `eth0`).
-        #[arg(long)]
-        name: String,
-        /// Interface MTU (576..=9000, or 0 to keep current).
-        #[arg(long, default_value_t = 0)]
-        mtu: u32,
-        /// CIDR addresses (`ip/prefix`).
-        #[arg(long = "cidr")]
-        cidrs: Vec<String>,
-        /// Optional VLAN ID.
-        #[arg(long, default_value_t = 0)]
-        vlan_id: u32,
-        /// Enable DHCPv4 lease acquisition on this interface.
-        #[arg(long, default_value_t = false)]
-        dhcp_v4: bool,
-        /// Enable IPv6 SLAAC router solicitation and autoconfiguration on this interface.
-        #[arg(long, default_value_t = false)]
-        slaac_v6: bool,
-        /// DNS resolver IP address (repeatable).
-        #[arg(long = "dns")]
-        dns_servers: Vec<String>,
-        /// Static route formatted as `DST_CIDR@GW[:METRIC]` (repeatable).
-        #[arg(long = "route")]
-        routes: Vec<String>,
-    },
-    /// Configure a WireGuard mesh peer.
-    WireguardPeer {
-        /// WireGuard interface (e.g. `wg0`).
-        #[arg(long)]
-        iface: String,
-        /// Base64 Curve25519 peer public key.
-        #[arg(long)]
-        pubkey: String,
-        /// Remote UDP `host:port` endpoint.
-        #[arg(long = "peer-endpoint", alias = "wg-endpoint")]
-        peer_endpoint: String,
-        /// Allowed peer CIDRs.
-        #[arg(long = "allowed-ip")]
-        allowed_ips: Vec<String>,
-        /// Persistent keepalive in seconds.
-        #[arg(long, default_value_t = 25)]
-        keepalive: u32,
-    },
-    /// Remove a WireGuard mesh peer from an interface.
-    WireguardRemove {
-        /// WireGuard interface (e.g. `wg0`).
-        #[arg(long)]
-        iface: String,
-        /// Base64 Curve25519 peer public key.
-        #[arg(long)]
-        pubkey: String,
-    },
-    /// Show WireGuard/asoium/raicus mesh readiness.
-    Mesh,
-    /// Show kernel datapath packet & drop statistics.
-    Stats,
-}
-
-/// Arguments for `ibctl aron`.
-#[derive(Debug, Clone, Args)]
-pub struct AronArgs {
-    /// Aron subcommand.
-    #[command(subcommand)]
-    pub command: AronSubcommand,
-}
-
-/// `ibctl aron` operations.
-#[derive(Debug, Clone, Subcommand)]
-pub enum AronSubcommand {
-    /// Show TPM 2.0 resource manager and Bottom Turtle attestation status.
-    Status,
-    /// Fetch X.509 authority DER bundle metadata.
-    Bundle {
-        /// Optional trust domain filter.
-        #[arg(long = "bundle-trust-domain", default_value = "")]
-        bundle_trust_domain: String,
-    },
-    /// Query fail-closed clock readiness gate.
-    Clock,
-    /// Mint an audience-scoped ES256 JWT-SVID via Factotum (`arond`).
-    MintJwt {
-        /// Target audience claim(s).
-        #[arg(long = "audience", required = true)]
-        audiences: Vec<String>,
-        /// Subject Cotis identifier.
-        #[arg(long, default_value = "default")]
-        subject_cotis_id: String,
-    },
-    /// Request a signed TPM 2.0 remote attestation quote and verify it offline by default.
-    Quote {
-        /// Optional hex-encoded nonce (8..=64 bytes). Generated via OS CSPRNG when omitted.
-        #[arg(long)]
-        nonce: Option<String>,
-        /// Optional PCR selection bitmask (decimal or `0x` hex; defaults to PCRs 7, 11, 12).
-        #[arg(long)]
-        pcr_mask: Option<String>,
-        /// Skip offline cryptographic verification (emits raw quote marked `verified: false`).
-        #[arg(long, default_value_t = false)]
-        no_verify: bool,
-        /// Optional expected PCR digest pin(s) formatted as `IDX=64-HEX` (repeatable).
-        #[arg(long = "expected-pcr")]
-        expected_pcr: Vec<String>,
-    },
-}
-
-/// Arguments for `ibctl cotis`.
-#[derive(Debug, Clone, Args)]
-pub struct CotisArgs {
-    /// Cotis subcommand.
-    #[command(subcommand)]
-    pub command: CotisSubcommand,
-}
-
-/// `ibctl cotis` operations.
-#[derive(Debug, Clone, Subcommand)]
-pub enum CotisSubcommand {
-    /// Allocate a new isolated Workload Cotis.
-    Allocate {
-        /// Unique Cotis ID.
-        #[arg(long)]
-        id: String,
-        /// Execution tier (`oci`, `microvm-ephemeral`, `microvm-stateful`, `wasi`).
-        #[arg(long, value_enum)]
-        tier: CotisTierArg,
-        /// Artifact/image reference.
-        #[arg(long)]
-        image: String,
-        /// Entrypoint executable and arguments (`--cmd /usr/libexec/ibitus/ibitus-cotis-probe`).
-        #[arg(long = "cmd", required = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-        /// Optional trailing arguments appended after `--cmd` (`ibctl cotis allocate ... -- --flag val`).
-        #[arg(last = true)]
-        command_args: Vec<String>,
-        /// Environment variables (`KEY=VALUE`).
-        #[arg(long = "env")]
-        env: Vec<String>,
-        /// Private bind mounts (`SRC:DST[:ro|:rw[:dax]]`).
-        #[arg(long = "mount")]
-        mounts: Vec<String>,
-        /// MicroVM disk cache durability mode (`unspecified`, `writeback`, `writethrough`, `direct-sync`).
-        #[arg(long, value_enum)]
-        disk_cache_mode: Option<DiskCacheModeArg>,
-        /// Optional workload SPIFFE identity (`spiffe://<trust_domain>/<path>`).
-        #[arg(long)]
-        workload_spiffe_id: Option<String>,
-        /// Mark workload as trusted first-party (required for Tier 1 OCI).
-        #[arg(long, default_value_t = false)]
-        trusted: bool,
-        /// Request Linux `io_uring` (rejected outside Tier 2 MicroVMs).
-        #[arg(long, default_value_t = false)]
-        io_uring: bool,
-        /// Memory cap in MiB.
-        #[arg(long, default_value_t = 32)]
-        memory_mb: u64,
-        /// CPU quota microseconds per period.
-        #[arg(long, default_value_t = 100_000)]
-        cpu_quota_micros: u64,
-        /// CPU period microseconds.
-        #[arg(long, default_value_t = 100_000)]
-        cpu_period_micros: u64,
-        /// PID cap.
-        #[arg(long, default_value_t = 32)]
-        pids_max: u32,
-        /// Cgroup v2 I/O weight (`10..=1000`).
-        #[arg(long, default_value_t = 100)]
-        io_weight: u64,
-    },
-    /// Start an allocated Cotis.
-    Start {
-        /// Cotis ID.
-        #[arg(long)]
-        id: String,
-    },
-    /// Stop a running or frozen Cotis.
-    Stop {
-        /// Cotis ID.
-        #[arg(long)]
-        id: String,
-        /// Graceful shutdown timeout seconds.
-        #[arg(long, default_value_t = 2)]
-        grace: u32,
-    },
-    /// Freeze a running Cotis via cgroup v2 freezer.
-    Freeze {
-        /// Cotis ID.
-        #[arg(long)]
-        id: String,
-    },
-    /// Thaw a frozen Cotis.
-    Thaw {
-        /// Cotis ID.
-        #[arg(long)]
-        id: String,
-    },
-    /// Free a stopped/allocated Cotis and remove artifacts.
-    Free {
-        /// Cotis ID.
-        #[arg(long)]
-        id: String,
-        /// Confirm destructive Cotis removal without an interactive prompt.
-        #[arg(long, short = 'y', default_value_t = false)]
-        yes: bool,
-    },
-    /// Inspect status of a single Cotis.
-    Get {
-        /// Cotis ID.
-        #[arg(long)]
-        id: String,
-    },
-    /// List all allocated/running Cotes.
-    List,
-    /// Snapshot a MicroVM Cotis state to disk.
-    Snapshot {
-        /// Cotis ID.
-        #[arg(long)]
-        id: String,
-        /// Snapshot identifier.
-        #[arg(long)]
-        snapshot_id: String,
-    },
-    /// Restore a MicroVM Cotis from snapshot (`allow_dirty_disk_restore` defaults false per ADR-0006).
-    Restore {
-        /// Cotis ID.
-        #[arg(long)]
-        id: String,
-        /// Snapshot identifier.
-        #[arg(long)]
-        snapshot_id: String,
-        /// Override ADR-0006 dirty-disk safety guard (audited & blocked unless explicitly enabled).
-        #[arg(long, default_value_t = false)]
-        allow_dirty_disk_restore: bool,
-    },
-    /// Hotplug resource limits on an existing Cotis (preserves omitted fields).
-    Hotplug {
-        /// Cotis ID.
-        #[arg(long)]
-        id: String,
-        /// Updated memory cap in MiB.
-        #[arg(long)]
-        memory_mb: Option<u64>,
-        /// Updated PID cap.
-        #[arg(long)]
-        pids_max: Option<u32>,
-        /// Updated CPU quota microseconds per period.
-        #[arg(long)]
-        cpu_quota_micros: Option<u64>,
-        /// Updated CPU period microseconds.
-        #[arg(long)]
-        cpu_period_micros: Option<u64>,
-        /// Updated cgroup v2 I/O weight.
-        #[arg(long)]
-        io_weight: Option<u64>,
-    },
-    /// Attach an ephemeral bounded-TTL Debug Cotis to a target workload Cotis.
-    Debug {
-        /// Target workload Cotis ID.
-        #[arg(long)]
-        target: String,
-        /// Debug image reference.
-        #[arg(long)]
-        image: String,
-        /// Ephemeral TTL in seconds (`1..=900`).
-        #[arg(long)]
-        ttl: u32,
-        /// Approved eBPF diagnostic profile names.
-        #[arg(long = "ebpf-profile")]
-        ebpf_profiles: Vec<String>,
-        /// Immediately open an interactive `OpenDebugSession` stream after attaching.
-        #[arg(long, default_value_t = false)]
-        interactive: bool,
-        /// Initial terminal columns when `--interactive` is enabled (defaults to 80).
-        #[arg(long)]
-        cols: Option<u32>,
-        /// Initial terminal rows when `--interactive` is enabled (defaults to 24).
-        #[arg(long)]
-        rows: Option<u32>,
-    },
-    /// Open an interactive non-shell `OpenDebugSession` stream on an attached Debug Cotis.
-    DebugSession {
-        /// Attached Debug Cotis identifier (`dbg-<target>-<ulid>`).
-        #[arg(long)]
-        id: String,
-        /// Session TTL in seconds (`1..=900`).
-        #[arg(long)]
-        ttl: u32,
-        /// Initial terminal columns (defaults to 80).
-        #[arg(long)]
-        cols: Option<u32>,
-        /// Initial terminal rows (defaults to 24).
-        #[arg(long)]
-        rows: Option<u32>,
-    },
-}
-
-/// Arguments for `ibctl inspect`.
-#[derive(Debug, Clone, Args)]
-pub struct InspectArgs {
-    /// Inspect subcommand.
-    #[command(subcommand)]
-    pub command: InspectSubcommand,
-}
-
-/// `ibctl inspect` zero-SSH observability operations.
-#[derive(Debug, Clone, Subcommand)]
-pub enum InspectSubcommand {
-    /// List processes with PID, Cotis, RSS, and open FDs.
-    Processes {
-        /// Optional Cotis filter.
-        #[arg(long, default_value = "")]
-        cotis_id: String,
-    },
-    /// Read live cgroup v2 CPU/memory/PID/OOM telemetry for a Cotis.
-    Cgroup {
-        /// Target Cotis ID.
-        #[arg(long)]
-        cotis_id: String,
-    },
-    /// Read Linux kernel ring buffer messages (`/dev/kmsg`).
-    Kmsg {
-        /// Number of trailing entries to return.
-        #[arg(long, default_value_t = 25)]
-        tail: u32,
-        /// Follow live kernel log updates incrementally until Ctrl+C / EOF.
-        #[arg(long, default_value_t = false)]
-        follow: bool,
-    },
-    /// Read recorded LSM / Cedar denial audit events.
-    Lsm {
-        /// Optional Cotis filter.
-        #[arg(long, default_value = "")]
-        cotis_id: String,
-        /// Only show denied attempts (use `--denied-only false` or `--all` to include allowed events).
-        #[arg(
-            long,
-            default_value_t = true,
-            action = clap::ArgAction::Set,
-            num_args = 0..=1,
-            default_missing_value = "true",
-            conflicts_with = "all"
-        )]
-        denied_only: bool,
-        /// Show both allowed and denied LSM events.
-        #[arg(long, default_value_t = false)]
-        all: bool,
-    },
-    /// Stream captured eBPF packet frames for a target workload Cotis.
-    Capture {
-        /// Target workload Cotis ID.
-        #[arg(long)]
-        target: String,
-        /// Maximum number of packets to capture.
-        #[arg(long, default_value_t = 100)]
-        max_packets: u32,
-        /// Snapshot capture length per packet in bytes.
-        #[arg(long, default_value_t = 256)]
-        snaplen: u32,
-        /// Optional path to write captured frames as a 0600 libpcap (.pcap) file.
-        #[arg(long)]
-        pcap_out: Option<PathBuf>,
-    },
-    /// Download a sanitized POSIX ustar forensic support bundle `.tar`.
-    Bundle {
-        /// Local filesystem path to write the `.tar` archive (`0600` mode).
-        #[arg(long)]
-        out: PathBuf,
-        /// Optional Cotis filter.
-        #[arg(long, default_value = "")]
-        cotis_id: String,
-        /// Skip secret sanitization (default sanitizes PEM/JWT/Bearer tokens).
-        #[arg(long, default_value_t = false)]
-        no_sanitize: bool,
-    },
-    /// Show NVMe SMART, EDAC ECC, thermal zone, and archived `pstore` crash telemetry.
-    Hardware,
-    /// Stream structured node lifecycle, Cedar, slot, SVID, hardware, and crash events.
-    Watch {
-        /// Filter by event kind (repeatable).
-        #[arg(long = "kind", value_enum)]
-        kinds: Vec<NodeEventKindArg>,
-        /// Optional Cotis filter.
-        #[arg(long, default_value = "")]
-        cotis_id: String,
-        /// Follow live events incrementally until Ctrl+C / EOF.
-        #[arg(long, default_value_t = false)]
-        follow: bool,
-        /// Number of trailing historical events to emit before following or exiting.
-        #[arg(long, default_value_t = 25)]
-        tail: u32,
-    },
-    /// Export an on-demand OpenMetrics 1.0 or OTLP/gRPC metrics snapshot.
-    Metrics {
-        /// Metrics serialization format (`openmetrics` or `otlp-grpc`).
-        #[arg(long, value_enum, default_value_t = TelemetryFormatArg::Openmetrics)]
-        format: TelemetryFormatArg,
-        /// Write raw payload bytes directly to stdout (ideal for scrapers or binary OTLP).
-        #[arg(long, default_value_t = false)]
-        raw: bool,
-    },
-    /// Show configured OpenMetrics / OTLP telemetry export endpoints.
-    TelemetryConfig,
-}
 
 struct TrackingWriter<W> {
     inner: W,
@@ -995,7 +108,7 @@ where
         Err(err) => return Err(IbctlError::Clap(err)),
     };
     let mut stdout = TrackingWriter::new(std::io::stdout());
-    let res = execute_cli_to_writer(cli, &mut stdout).await;
+    let res = Box::pin(execute_cli_to_writer(cli, &mut stdout)).await;
     ignore_stdout_broken_pipe(res, stdout.broken_pipe)
 }
 
@@ -1072,29 +185,234 @@ fn command_supports_fanout(cmd: &TopCommand) -> bool {
         TopCommand::Context(_)
             | TopCommand::Completions { .. }
             | TopCommand::Reset(_)
-            | TopCommand::Node(NodeArgs {
-                command: NodeSubcommand::Reset(_),
-            })
             | TopCommand::Apply { .. }
             | TopCommand::Diff { .. }
-            | TopCommand::Inspect(InspectArgs {
-                command: InspectSubcommand::Kmsg { follow: true, .. }
-                    | InspectSubcommand::Watch { follow: true, .. }
-                    | InspectSubcommand::Capture { .. }
-                    | InspectSubcommand::Bundle { .. }
-                    | InspectSubcommand::Metrics { raw: true, .. },
-            })
-            | TopCommand::Storage(StorageArgs {
-                command: StorageSubcommand::EscrowKey { out: Some(_), .. },
-            })
-            | TopCommand::Cotis(CotisArgs {
-                command: CotisSubcommand::DebugSession { .. }
-                    | CotisSubcommand::Debug {
-                        interactive: true,
-                        ..
-                    },
-            })
+    ) && !matches!(
+        cmd,
+        TopCommand::Node(n) if matches!(n.command, NodeSubcommand::Reset(_))
+    ) && !matches!(
+        cmd,
+        TopCommand::Inspect(i) if matches!(
+            i.command,
+            InspectSubcommand::Kmsg { follow: true, .. }
+                | InspectSubcommand::Watch { follow: true, .. }
+                | InspectSubcommand::Capture { .. }
+                | InspectSubcommand::Bundle { .. }
+                | InspectSubcommand::Metrics { raw: true, .. }
+        )
+    ) && !matches!(
+        cmd,
+        TopCommand::Storage(s) if matches!(s.command, StorageSubcommand::EscrowKey { out: Some(_), .. })
+    ) && !matches!(
+        cmd,
+        TopCommand::Cotis(c) if matches!(
+            c.command,
+            CotisSubcommand::DebugSession { .. }
+                | CotisSubcommand::Debug { interactive: true, .. }
+        )
     )
+}
+
+fn command_is_mutating(cmd: &TopCommand) -> bool {
+    match cmd {
+        TopCommand::Node(n) => matches!(
+            n.command,
+            NodeSubcommand::Reboot { dry_run: false, .. }
+                | NodeSubcommand::Shutdown { dry_run: false, .. }
+                | NodeSubcommand::Reset(_)
+                | NodeSubcommand::InstallPolicy { dry_run: false, .. }
+        ),
+        TopCommand::Pisasu(p) => matches!(
+            p.command,
+            PisasuSubcommand::ConfirmBoot { .. }
+                | PisasuSubcommand::Stage { dry_run: false, .. }
+                | PisasuSubcommand::Commit { dry_run: false, .. }
+                | PisasuSubcommand::Rollback { dry_run: false, .. }
+                | PisasuSubcommand::Sysext(SysextArgs {
+                    command: SysextSubcommand::Mount { .. } | SysextSubcommand::Unmount { .. }
+                })
+        ),
+        TopCommand::Storage(s) => match &s.command {
+            StorageSubcommand::CreateVolume { .. }
+            | StorageSubcommand::PullImage(_)
+            | StorageSubcommand::EscrowKey { .. } => true,
+            StorageSubcommand::DeleteVolume { dry_run: false, .. }
+            | StorageSubcommand::PruneImages { dry_run: false, .. } => true,
+            StorageSubcommand::Volume(v) => matches!(
+                v.command,
+                StorageVolumeSubcommand::Create { .. }
+                    | StorageVolumeSubcommand::Delete { dry_run: false, .. }
+            ),
+            StorageSubcommand::Image(i) => matches!(
+                i.command,
+                StorageImageSubcommand::Pull(_)
+                    | StorageImageSubcommand::Prune { dry_run: false, .. }
+            ),
+            _ => false,
+        },
+        TopCommand::Pisan(p) => match &p.command {
+            PisanSubcommand::Configure(_) | PisanSubcommand::WireguardPeer(_) => true,
+            PisanSubcommand::WireguardRemove { dry_run: false, .. } => true,
+            PisanSubcommand::Interface(i) => {
+                matches!(i.command, PisanInterfaceSubcommand::Configure(_))
+            }
+            PisanSubcommand::Wireguard(w) => matches!(
+                w.command,
+                PisanWireguardSubcommand::AddPeer(_)
+                    | PisanWireguardSubcommand::RemovePeer { dry_run: false, .. }
+            ),
+            _ => false,
+        },
+        TopCommand::Cotis(c) => matches!(
+            c.command,
+            CotisSubcommand::Allocate(_)
+                | CotisSubcommand::Start { .. }
+                | CotisSubcommand::Stop { .. }
+                | CotisSubcommand::Freeze { .. }
+                | CotisSubcommand::Thaw { .. }
+                | CotisSubcommand::Free { dry_run: false, .. }
+                | CotisSubcommand::Snapshot { .. }
+                | CotisSubcommand::Restore { .. }
+                | CotisSubcommand::Hotplug { .. }
+                | CotisSubcommand::Debug { .. }
+        ),
+        TopCommand::Reset(_) | TopCommand::Apply { dry_run: false, .. } => true,
+        TopCommand::Aron(_)
+        | TopCommand::Inspect(_)
+        | TopCommand::Diff { .. }
+        | TopCommand::Doctor(_)
+        | TopCommand::Context(_)
+        | TopCommand::Completions { .. }
+        | TopCommand::Apply { dry_run: true, .. } => false,
+    }
+}
+
+fn destructive_target_info(cmd: &TopCommand) -> Option<(&'static str, String, bool, bool)> {
+    match cmd {
+        TopCommand::Node(n) => match &n.command {
+            NodeSubcommand::Reboot {
+                reason,
+                yes,
+                dry_run,
+                ..
+            } => Some(("node reboot", reason.clone(), *yes, *dry_run)),
+            NodeSubcommand::Shutdown {
+                reason,
+                yes,
+                dry_run,
+                ..
+            } => Some(("node shutdown", reason.clone(), *yes, *dry_run)),
+            _ => None,
+        },
+        TopCommand::Storage(s) => match &s.command {
+            StorageSubcommand::DeleteVolume { name, yes, dry_run } => {
+                Some(("storage delete-volume", name.clone(), *yes, *dry_run))
+            }
+            StorageSubcommand::PruneImages {
+                all: true,
+                yes,
+                dry_run,
+            } => Some((
+                "storage prune-images --all",
+                "all images".to_owned(),
+                *yes,
+                *dry_run,
+            )),
+            StorageSubcommand::Volume(v) => match &v.command {
+                StorageVolumeSubcommand::Delete { name, yes, dry_run } => {
+                    Some(("storage volume delete", name.clone(), *yes, *dry_run))
+                }
+                _ => None,
+            },
+            StorageSubcommand::Image(i) => match &i.command {
+                StorageImageSubcommand::Prune {
+                    all: true,
+                    yes,
+                    dry_run,
+                } => Some((
+                    "storage image prune --all",
+                    "all images".to_owned(),
+                    *yes,
+                    *dry_run,
+                )),
+                _ => None,
+            },
+            _ => None,
+        },
+        TopCommand::Cotis(c) => match &c.command {
+            CotisSubcommand::Free { id, yes, dry_run } => {
+                Some(("cotis free", id.clone(), *yes, *dry_run))
+            }
+            _ => None,
+        },
+        TopCommand::Pisasu(p) => match &p.command {
+            PisasuSubcommand::Rollback {
+                reason,
+                yes,
+                dry_run,
+            } => Some(("pisasu rollback", reason.clone(), *yes, *dry_run)),
+            PisasuSubcommand::Commit {
+                saga_id,
+                reboot: true,
+                yes,
+                dry_run,
+            } => Some(("pisasu commit --reboot", saga_id.clone(), *yes, *dry_run)),
+            _ => None,
+        },
+        TopCommand::Pisan(p) => match &p.command {
+            PisanSubcommand::WireguardRemove {
+                iface,
+                yes,
+                dry_run,
+                ..
+            } => Some(("pisan wireguard-remove", iface.clone(), *yes, *dry_run)),
+            PisanSubcommand::Wireguard(w) => match &w.command {
+                PisanWireguardSubcommand::RemovePeer {
+                    iface,
+                    yes,
+                    dry_run,
+                    ..
+                } => Some(("pisan wireguard remove-peer", iface.clone(), *yes, *dry_run)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn dry_run_preview_info(cmd: &TopCommand) -> Option<(&'static str, String)> {
+    if let Some((action, target, _, true)) = destructive_target_info(cmd) {
+        return Some((action, target));
+    }
+    match cmd {
+        TopCommand::Pisasu(p) => match &p.command {
+            PisasuSubcommand::Commit {
+                saga_id,
+                reboot: false,
+                dry_run: true,
+                ..
+            } => Some(("pisasu commit", saga_id.clone())),
+            _ => None,
+        },
+        TopCommand::Storage(s) => match &s.command {
+            StorageSubcommand::PruneImages {
+                all: false,
+                dry_run: true,
+                ..
+            } => Some(("storage prune-images", "unused images".to_owned())),
+            StorageSubcommand::Image(i) => match &i.command {
+                StorageImageSubcommand::Prune {
+                    all: false,
+                    dry_run: true,
+                    ..
+                } => Some(("storage image prune", "unused images".to_owned())),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn confirm_destructive_action_with_io<R: std::io::BufRead, W: Write>(
@@ -1127,9 +445,24 @@ fn confirm_destructive_action_with_io<R: std::io::BufRead, W: Write>(
     }
 }
 
+fn validate_allocate_command_tokens(command: &[String]) -> Result<(), IbctlError> {
+    let Some(first) = command.first() else {
+        return Err(IbctlError::InvalidArgument(
+            "cotis allocate --cmd requires an executable path".to_owned(),
+        ));
+    };
+    if first.starts_with('-') {
+        return Err(IbctlError::InvalidArgument(format!(
+            "cotis allocate --cmd executable '{first}' must not start with '-'; pass executable flags after --"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_cli_preconditions_with_io<R: std::io::BufRead, W: Write>(
     cli: &IbctlCli,
     is_tty: bool,
+    stdout_is_tty: bool,
     reader: R,
     prompt_writer: W,
 ) -> Result<(), IbctlError> {
@@ -1138,74 +471,89 @@ fn validate_cli_preconditions_with_io<R: std::io::BufRead, W: Write>(
             "--timeout-secs must be >= 1".to_owned(),
         ));
     }
-    match &cli.command {
-        TopCommand::Node(NodeArgs {
-            command: NodeSubcommand::Reboot { reason, yes, .. },
-        }) => confirm_destructive_action_with_io(
-            "node reboot",
-            reason,
-            *yes,
-            is_tty,
-            reader,
-            prompt_writer,
-        ),
-        TopCommand::Node(NodeArgs {
-            command: NodeSubcommand::Shutdown { reason, yes, .. },
-        }) => confirm_destructive_action_with_io(
-            "node shutdown",
-            reason,
-            *yes,
-            is_tty,
-            reader,
-            prompt_writer,
-        ),
-        TopCommand::Storage(StorageArgs {
-            command: StorageSubcommand::DeleteVolume { name, yes },
-        }) => confirm_destructive_action_with_io(
-            "storage delete-volume",
-            name,
-            *yes,
-            is_tty,
-            reader,
-            prompt_writer,
-        ),
-        TopCommand::Storage(StorageArgs {
-            command: StorageSubcommand::PruneImages { all: true, yes },
-        }) => confirm_destructive_action_with_io(
-            "storage prune-images --all",
-            "all images",
-            *yes,
-            is_tty,
-            reader,
-            prompt_writer,
-        ),
-        TopCommand::Cotis(CotisArgs {
-            command: CotisSubcommand::Free { id, yes },
-        }) => confirm_destructive_action_with_io(
-            "cotis free",
-            id,
-            *yes,
-            is_tty,
-            reader,
-            prompt_writer,
-        ),
-        TopCommand::Pisasu(PisasuArgs {
-            command: PisasuSubcommand::Rollback { reason, yes },
-        }) => confirm_destructive_action_with_io(
-            "pisasu rollback",
-            reason,
-            *yes,
-            is_tty,
-            reader,
-            prompt_writer,
-        ),
-        _ => Ok(()),
+    if let TopCommand::Cotis(c) = &cli.command
+        && let CotisSubcommand::Allocate(alloc) = &c.command
+    {
+        validate_allocate_command_tokens(&alloc.command)?;
     }
+    if let TopCommand::Inspect(i) = &cli.command
+        && let InspectSubcommand::Metrics {
+            format: TelemetryFormatArg::OtlpGrpc,
+            raw: true,
+        } = &i.command
+        && stdout_is_tty
+    {
+        return Err(IbctlError::InvalidArgument(
+            "refusing to write raw binary OTLP protobuf bytes to an interactive TTY; redirect stdout or omit --raw"
+                .to_owned(),
+        ));
+    }
+    if let Some((action, target, yes, dry_run)) = destructive_target_info(&cli.command)
+        && !dry_run
+    {
+        confirm_destructive_action_with_io(action, &target, yes, is_tty, reader, prompt_writer)?;
+    }
+    if let Some(ref nodes_raw) = cli.nodes
+        && command_is_mutating(&cli.command)
+    {
+        let parsed = parse_nodes_list(nodes_raw)?;
+        match cli.confirm_fleet {
+            Some(n) if n == parsed.len() => {}
+            Some(n) => {
+                return Err(IbctlError::InvalidArgument(format!(
+                    "--confirm-fleet {n} does not match target node count {}",
+                    parsed.len()
+                )));
+            }
+            None => {
+                return Err(IbctlError::InvalidArgument(format!(
+                    "mutating --nodes command across {} node(s) requires --confirm-fleet {}",
+                    parsed.len(),
+                    parsed.len()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_cli_preconditions(cli: &IbctlCli) -> Result<(), IbctlError> {
     let is_tty = rustix::termios::isatty(std::io::stdin());
-    validate_cli_preconditions_with_io(cli, is_tty, std::io::stdin().lock(), std::io::stderr())
+    let stdout_is_tty = rustix::termios::isatty(std::io::stdout());
+    validate_cli_preconditions_with_io(
+        cli,
+        is_tty,
+        stdout_is_tty,
+        std::io::stdin().lock(),
+        std::io::stderr(),
+    )
+}
+
+fn render_dry_run_preview(
+    opts: RenderOptions,
+    action: &str,
+    target: &str,
+    nodes: Option<&[String]>,
+) -> Result<String, IbctlError> {
+    let view = serde_json::json!({
+        "dry_run": true,
+        "action": action,
+        "target": target,
+        "nodes": nodes,
+    });
+    let node_label = nodes.map_or_else(|| "-".to_owned(), |list| list.join(","));
+    format_output(opts.format, &view, || {
+        render_table_with_options(
+            &["DRY_RUN", "ACTION", "TARGET", "NODES"],
+            &[vec![
+                "true".to_owned(),
+                action.to_owned(),
+                target.to_owned(),
+                node_label,
+            ]],
+            opts,
+        )
+    })
 }
 
 struct NodeFanoutOutcome {
@@ -1217,33 +565,34 @@ struct NodeFanoutOutcome {
 
 async fn execute_single_node_buffered(
     client: &IbitusClient,
-    out: OutputFormat,
+    opts: RenderOptions,
     cmd: TopCommand,
     rpc_secs: u64,
 ) -> Result<String, IbctlError> {
     match cmd {
-        TopCommand::Node(n) => node::exec_node(client, out, n.command).await,
-        TopCommand::Pisasu(p) => node::exec_pisasu(client, out, p.command).await,
-        TopCommand::Aron(a) => node::exec_aron(client, out, a.command).await,
-        TopCommand::Storage(s) => storage_pisan::exec_storage(client, out, s.command).await,
-        TopCommand::Pisan(p) => storage_pisan::exec_pisan(client, out, p.command).await,
-        TopCommand::Cotis(c) => cotis::exec_cotis(client, out, c.command).await,
+        TopCommand::Node(n) => node::exec_node(client, opts, n.command).await,
+        TopCommand::Pisasu(p) => node::exec_pisasu(client, opts, p.command).await,
+        TopCommand::Aron(a) => node::exec_aron(client, opts, a.command).await,
+        TopCommand::Storage(s) => storage_pisan::exec_storage(client, opts, s.command).await,
+        TopCommand::Pisan(p) => storage_pisan::exec_pisan(client, opts, p.command).await,
+        TopCommand::Cotis(c) => cotis::exec_cotis(client, opts, c.command).await,
         TopCommand::Inspect(i) => {
             let mut buf = Vec::new();
-            inspect::exec_inspect_to_writer(client, out, i.command, &mut buf, rpc_secs).await?;
+            inspect::exec_inspect_to_writer(client, opts, i.command, &mut buf, rpc_secs, false)
+                .await?;
             let rendered = String::from_utf8(buf).map_err(|e| {
                 IbctlError::InvalidArgument(format!("non-UTF8 inspect output: {e}"))
             })?;
             Ok(rendered.trim_end_matches('\n').to_owned())
         }
-        TopCommand::Reset(r) => node::exec_node(client, out, NodeSubcommand::Reset(r)).await,
+        TopCommand::Reset(r) => node::exec_node(client, opts, NodeSubcommand::Reset(r)).await,
         TopCommand::Apply {
             file,
             diff,
             dry_run,
-        } => node::exec_apply(client, out, &file, diff, dry_run).await,
-        TopCommand::Diff { file } => node::exec_diff(client, out, &file).await,
-        TopCommand::Doctor | TopCommand::Context(_) | TopCommand::Completions { .. } => {
+        } => node::exec_apply(client, opts, &file, diff, dry_run).await,
+        TopCommand::Diff { file } => node::exec_diff(client, opts, &file).await,
+        TopCommand::Doctor(_) | TopCommand::Context(_) | TopCommand::Completions { .. } => {
             Err(IbctlError::InvalidArgument(
                 "command cannot be dispatched as a buffered node RPC".to_owned(),
             ))
@@ -1253,6 +602,7 @@ async fn execute_single_node_buffered(
 
 async fn execute_fanout_to_writer(
     cli: IbctlCli,
+    opts: RenderOptions,
     nodes_raw: &str,
     rpc_secs: u64,
     writer: &mut (dyn Write + Send),
@@ -1268,6 +618,13 @@ async fn execute_fanout_to_writer(
         ));
     }
     let node_names = parse_nodes_list(nodes_raw)?;
+    if let Some((action, target)) = dry_run_preview_info(&cli.command) {
+        let rendered = render_dry_run_preview(opts, action, &target, Some(&node_names))?;
+        writeln!(writer, "{rendered}")?;
+        writer.flush()?;
+        return Ok(());
+    }
+
     let path = resolve_contexts_path(cli.contexts_file.as_deref())?;
     let file = read_contexts_file(&path)?.ok_or_else(|| {
         IbctlError::InvalidArgument(format!(
@@ -1309,7 +666,7 @@ async fn execute_fanout_to_writer(
                      node_name: String,
                      conn: ResolvedConnection,
                      cmd: TopCommand,
-                     out: OutputFormat| {
+                     opts: RenderOptions| {
         join_set.spawn(async move {
             let outcome = match connect_for_resolved(&conn, rpc_secs).await {
                 Err(err) => NodeFanoutOutcome {
@@ -1319,8 +676,9 @@ async fn execute_fanout_to_writer(
                     error: Some(sanitize_cell(&err.to_string())),
                 },
                 Ok(client) => match cmd {
-                    TopCommand::Doctor => {
-                        let report = doctor::run_doctor(&client).await;
+                    TopCommand::Doctor(doc_args) => {
+                        let report =
+                            doctor::run_doctor_with_profile(&client, doc_args.profile).await;
                         let ok = report.healthy;
                         let error = (!ok).then(|| {
                             format!(
@@ -1329,8 +687,17 @@ async fn execute_fanout_to_writer(
                             )
                         });
                         let result_json = serde_json::to_value(&report).ok();
-                        let table_text =
-                            doctor::render_doctor_report(OutputFormat::Table, &report).ok();
+                        let table_text = doctor::render_doctor_report_with_options(
+                            RenderOptions {
+                                format: match opts.format {
+                                    OutputFormat::Wide => OutputFormat::Wide,
+                                    _ => OutputFormat::Table,
+                                },
+                                ..opts
+                            },
+                            &report,
+                        )
+                        .ok();
                         NodeFanoutOutcome {
                             ok,
                             result_json,
@@ -1339,8 +706,8 @@ async fn execute_fanout_to_writer(
                         }
                     }
                     other => {
-                        match execute_single_node_buffered(&client, out, other, rpc_secs).await {
-                            Ok(rendered) => match out {
+                        match execute_single_node_buffered(&client, opts, other, rpc_secs).await {
+                            Ok(rendered) => match opts.format {
                                 OutputFormat::Json => {
                                     let val = serde_json::from_str::<serde_json::Value>(&rendered)
                                         .unwrap_or(serde_json::Value::String(rendered));
@@ -1351,7 +718,7 @@ async fn execute_fanout_to_writer(
                                         error: None,
                                     }
                                 }
-                                OutputFormat::Table => NodeFanoutOutcome {
+                                OutputFormat::Table | OutputFormat::Wide => NodeFanoutOutcome {
                                     ok: true,
                                     result_json: None,
                                     table_text: Some(rendered),
@@ -1380,7 +747,7 @@ async fn execute_fanout_to_writer(
             node_name,
             conn,
             cli.command.clone(),
-            cli.output,
+            opts,
         );
         next_idx += 1;
     }
@@ -1404,7 +771,7 @@ async fn execute_fanout_to_writer(
                 node_name,
                 conn,
                 cli.command.clone(),
-                cli.output,
+                opts,
             );
             next_idx += 1;
         }
@@ -1413,7 +780,7 @@ async fn execute_fanout_to_writer(
     let ordered: Vec<(String, NodeFanoutOutcome)> = outcomes.into_iter().flatten().collect();
     let failed_count = ordered.iter().filter(|(_, o)| !o.ok).count();
 
-    match cli.output {
+    match opts.format {
         OutputFormat::Json => {
             let json_items: Vec<serde_json::Value> = ordered
                 .iter()
@@ -1443,7 +810,7 @@ async fn execute_fanout_to_writer(
             let rendered = serde_json::to_string_pretty(&json_items)?;
             writeln!(writer, "{rendered}")?;
         }
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Wide => {
             let mut sections = Vec::with_capacity(ordered.len());
             for (name, outcome) in &ordered {
                 let status = if outcome.ok { "ok" } else { "error" };
@@ -1496,6 +863,12 @@ pub async fn execute_cli_to_writer(
     cli: IbctlCli,
     writer: &mut (dyn Write + Send),
 ) -> Result<(), IbctlError> {
+    let opts = RenderOptions {
+        format: cli.output,
+        no_header: cli.no_header,
+        color: detect_color_enabled(),
+    };
+
     match &cli.command {
         TopCommand::Context(ctx_args) => {
             if cli.nodes.is_some() {
@@ -1503,10 +876,11 @@ pub async fn execute_cli_to_writer(
                     "--nodes is not supported with `ibctl context`".to_owned(),
                 ));
             }
-            let rendered = exec_context(
+            let rendered = exec_context_with_options(
                 cli.contexts_file.as_deref(),
-                cli.output,
+                opts,
                 ctx_args.command.clone(),
+                &mut std::io::stderr(),
             )?;
             writeln!(writer, "{rendered}")?;
             writer.flush()?;
@@ -1529,18 +903,20 @@ pub async fn execute_cli_to_writer(
     validate_cli_preconditions(&cli)?;
 
     let is_long_stream = matches!(
-        cli.command,
-        TopCommand::Inspect(InspectArgs {
-            command: InspectSubcommand::Kmsg { follow: true, .. }
+        &cli.command,
+        TopCommand::Inspect(i) if matches!(
+            i.command,
+            InspectSubcommand::Kmsg { follow: true, .. }
                 | InspectSubcommand::Watch { follow: true, .. }
-                | InspectSubcommand::Capture { .. },
-        }) | TopCommand::Cotis(CotisArgs {
-            command: CotisSubcommand::DebugSession { .. }
-                | CotisSubcommand::Debug {
-                    interactive: true,
-                    ..
-                },
-        })
+                | InspectSubcommand::Capture { .. }
+        )
+    ) || matches!(
+        &cli.command,
+        TopCommand::Cotis(c) if matches!(
+            c.command,
+            CotisSubcommand::DebugSession { .. }
+                | CotisSubcommand::Debug { interactive: true, .. }
+        )
     );
     let rpc_secs = match cli.timeout_secs {
         Some(secs) => secs.max(1),
@@ -1549,54 +925,91 @@ pub async fn execute_cli_to_writer(
     };
 
     if let Some(nodes_raw) = cli.nodes.clone() {
-        return Box::pin(execute_fanout_to_writer(cli, &nodes_raw, rpc_secs, writer)).await;
+        return execute_fanout_to_writer(cli, opts, &nodes_raw, rpc_secs, writer).await;
+    }
+
+    if let Some((action, target)) = dry_run_preview_info(&cli.command) {
+        let rendered = render_dry_run_preview(opts, action, &target, None)?;
+        writeln!(writer, "{rendered}")?;
+        writer.flush()?;
+        return Ok(());
+    }
+
+    if let TopCommand::Doctor(ref doc_args) = cli.command {
+        let contexts_path = cli
+            .contexts_file
+            .clone()
+            .or_else(|| resolve_contexts_path(None).ok());
+        let conn_res = resolve_single_connection(&cli);
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
+        let connect_timeout = transport_timeouts_for_rpc_secs(rpc_secs).connect;
+        let preflight = doctor::run_local_preflight(
+            contexts_path.as_deref(),
+            conn_res.as_ref(),
+            connect_timeout,
+            now_secs,
+        )
+        .await;
+        if preflight.iter().any(|c| !c.passed) {
+            let report = doctor::DoctorReport::from_profile_and_checks(
+                doc_args.profile,
+                preflight,
+                Vec::new(),
+            );
+            return doctor::write_doctor_report(opts, &report, writer);
+        }
+        let conn = conn_res?;
+        let client = connect_for_resolved(&conn, rpc_secs).await?;
+        let mut remote = doctor::run_doctor_with_profile(&client, doc_args.profile).await;
+        remote.preflight = preflight;
+        return doctor::write_doctor_report(opts, &remote, writer);
     }
 
     let conn = resolve_single_connection(&cli)?;
-    let client = Box::pin(connect_for_resolved(&conn, rpc_secs)).await?;
+    let client = connect_for_resolved(&conn, rpc_secs).await?;
+    let stdout_is_tty = rustix::termios::isatty(std::io::stdout());
 
     match cli.command {
         TopCommand::Node(n) => {
-            let rendered = Box::pin(node::exec_node(&client, cli.output, n.command)).await?;
+            let rendered = node::exec_node(&client, opts, n.command).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Pisasu(p) => {
-            let rendered = Box::pin(node::exec_pisasu(&client, cli.output, p.command)).await?;
+            let rendered = node::exec_pisasu(&client, opts, p.command).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Aron(a) => {
-            let rendered = Box::pin(node::exec_aron(&client, cli.output, a.command)).await?;
+            let rendered = node::exec_aron(&client, opts, a.command).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Storage(s) => {
-            let rendered =
-                Box::pin(storage_pisan::exec_storage(&client, cli.output, s.command)).await?;
+            let rendered = storage_pisan::exec_storage(&client, opts, s.command).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Pisan(p) => {
-            let rendered =
-                Box::pin(storage_pisan::exec_pisan(&client, cli.output, p.command)).await?;
+            let rendered = storage_pisan::exec_pisan(&client, opts, p.command).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Cotis(c) => {
-            Box::pin(cotis::exec_cotis_to_writer(
-                &client, cli.output, c.command, writer, rpc_secs,
-            ))
-            .await?;
+            cotis::exec_cotis_to_writer(&client, opts, c.command, writer, rpc_secs).await?;
         }
         TopCommand::Inspect(i) => {
-            Box::pin(inspect::exec_inspect_to_writer(
-                &client, cli.output, i.command, writer, rpc_secs,
-            ))
+            inspect::exec_inspect_to_writer(
+                &client,
+                opts,
+                i.command,
+                writer,
+                rpc_secs,
+                stdout_is_tty,
+            )
             .await?;
         }
         TopCommand::Reset(r) => {
-            let rendered = Box::pin(node::exec_node(
-                &client,
-                cli.output,
-                NodeSubcommand::Reset(r),
-            ))
-            .await?;
+            let rendered = node::exec_node(&client, opts, NodeSubcommand::Reset(r)).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Apply {
@@ -1604,18 +1017,14 @@ pub async fn execute_cli_to_writer(
             diff,
             dry_run,
         } => {
-            let rendered =
-                Box::pin(node::exec_apply(&client, cli.output, &file, diff, dry_run)).await?;
+            let rendered = node::exec_apply(&client, opts, &file, diff, dry_run).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Diff { file } => {
-            let rendered = Box::pin(node::exec_diff(&client, cli.output, &file)).await?;
+            let rendered = node::exec_diff(&client, opts, &file).await?;
             writeln!(writer, "{rendered}")?;
         }
-        TopCommand::Doctor => {
-            Box::pin(doctor::exec_doctor_to_writer(&client, cli.output, writer)).await?;
-        }
-        TopCommand::Context(_) | TopCommand::Completions { .. } => {}
+        TopCommand::Doctor(_) | TopCommand::Context(_) | TopCommand::Completions { .. } => {}
     }
     writer.flush()?;
     Ok(())
@@ -1624,7 +1033,7 @@ pub async fn execute_cli_to_writer(
 /// Connects to `oquenad` using `cli` options and returns buffered formatted output as a `String`.
 pub async fn execute_cli(cli: IbctlCli) -> Result<String, IbctlError> {
     let mut buf = Vec::new();
-    execute_cli_to_writer(cli, &mut buf).await?;
+    Box::pin(execute_cli_to_writer(cli, &mut buf)).await?;
     let rendered = String::from_utf8(buf)
         .map_err(|e| IbctlError::InvalidArgument(format!("non-UTF8 output buffer: {e}")))?;
     Ok(rendered.trim_end_matches('\n').to_owned())
@@ -1777,8 +1186,14 @@ mod tests {
             vec!["ibctl", "pisasu", "rollback"],
         ] {
             let cli = IbctlCli::try_parse_from(args.clone()).unwrap();
-            let err = validate_cli_preconditions_with_io(&cli, false, std::io::empty(), Vec::new())
-                .unwrap_err();
+            let err = validate_cli_preconditions_with_io(
+                &cli,
+                false,
+                false,
+                std::io::empty(),
+                Vec::new(),
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, IbctlError::InvalidArgument(_)),
                 "expected InvalidArgument for {args:?}, got {err:?}"
@@ -1787,6 +1202,7 @@ mod tests {
             let aborted = validate_cli_preconditions_with_io(
                 &cli,
                 true,
+                false,
                 std::io::Cursor::new(b"n\n"),
                 &mut prompt,
             )
@@ -1797,6 +1213,7 @@ mod tests {
                 validate_cli_preconditions_with_io(
                     &cli,
                     true,
+                    false,
                     std::io::Cursor::new(b"yes\n"),
                     Vec::new(),
                 )
@@ -1806,21 +1223,42 @@ mod tests {
             with_yes.push("--yes");
             let cli_yes = IbctlCli::try_parse_from(with_yes).unwrap();
             assert!(
-                validate_cli_preconditions_with_io(&cli_yes, false, std::io::empty(), Vec::new())
-                    .is_ok()
+                validate_cli_preconditions_with_io(
+                    &cli_yes,
+                    false,
+                    false,
+                    std::io::empty(),
+                    Vec::new(),
+                )
+                .is_ok()
             );
         }
         let prune_safe = IbctlCli::try_parse_from(["ibctl", "storage", "prune-images"]).unwrap();
         assert!(
-            validate_cli_preconditions_with_io(&prune_safe, false, std::io::empty(), Vec::new())
-                .is_ok()
+            validate_cli_preconditions_with_io(
+                &prune_safe,
+                false,
+                false,
+                std::io::empty(),
+                Vec::new(),
+            )
+            .is_ok()
         );
 
-        // --timeout-secs 0 is rejected instead of clamping to 1s.
-        let zero_to =
-            IbctlCli::try_parse_from(["ibctl", "--timeout-secs", "0", "node", "info"]).unwrap();
+        // --timeout-secs 0 is rejected at parse time and in preconditions instead of clamping to 1s.
+        assert!(
+            IbctlCli::try_parse_from(["ibctl", "--timeout-secs", "0", "node", "info"]).is_err()
+        );
+        let mut zero_to = IbctlCli::try_parse_from(["ibctl", "node", "info"]).unwrap();
+        zero_to.timeout_secs = Some(0);
         assert!(matches!(
-            validate_cli_preconditions_with_io(&zero_to, false, std::io::empty(), Vec::new()),
+            validate_cli_preconditions_with_io(
+                &zero_to,
+                false,
+                false,
+                std::io::empty(),
+                Vec::new(),
+            ),
             Err(IbctlError::InvalidArgument(_))
         ));
 
@@ -1850,9 +1288,8 @@ mod tests {
             "--clear-tpm-seal",
         ])
         .unwrap();
-        if let TopCommand::Node(NodeArgs {
-            command: NodeSubcommand::Reset(r),
-        }) = bare.command
+        if let TopCommand::Node(n) = bare.command
+            && let NodeSubcommand::Reset(r) = n.command
         {
             assert!(r.wipe_state);
             assert!(r.clear_tpm_seal);
@@ -1892,5 +1329,295 @@ mod tests {
         assert!(!dbg_err.to_string().contains("I/O error:"));
         let to_err = IbctlError::DebugSessionTimedOut(5);
         assert!(!to_err.to_string().contains("I/O error:"));
+    }
+
+    #[test]
+    fn enforces_aliases_dry_run_fleet_confirm_tty_refusal_se8_and_help_hygiene() {
+        // SE-8: TopCommand stays compact and parses safely on a 2 MiB thread stack.
+        assert!(std::mem::size_of::<TopCommand>() <= 64);
+        let parsed = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                IbctlCli::try_parse_from([
+                    "ibctl",
+                    "cotis",
+                    "allocate",
+                    "--cotis-id",
+                    "c1",
+                    "--tier",
+                    "oci",
+                    "--image",
+                    "img",
+                    "--cmd",
+                    "/bin/true",
+                ])
+                .unwrap()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(matches!(parsed.command, TopCommand::Cotis(_)));
+        let sample_cli = IbctlCli::try_parse_from(["ibctl", "node", "info"]).unwrap();
+        let fut = execute_cli(sample_cli);
+        assert!(std::mem::size_of_val(&fut) <= 1024);
+        drop(fut);
+
+        // CLI-10: Zero literal backticks anywhere in Clap help output.
+        fn assert_no_backticks(cmd: &clap::Command, path: &str) {
+            let mut copy = cmd.clone();
+            let help = copy.render_help().to_string();
+            assert!(
+                !help.contains('`'),
+                "literal backtick in help for {path}: {help}"
+            );
+            for sub in cmd.get_subcommands() {
+                if sub.get_name() != "help" {
+                    assert_no_backticks(sub, &format!("{path} {}", sub.get_name()));
+                }
+            }
+        }
+        assert_no_backticks(&IbctlCli::command(), "ibctl");
+
+        // CLI-3: All 8 destructive ops require --yes (or TTY prompt) unless --dry-run is set.
+        for args in [
+            vec!["ibctl", "node", "reboot"],
+            vec!["ibctl", "node", "shutdown"],
+            vec!["ibctl", "storage", "delete-volume", "--name", "v1"],
+            vec!["ibctl", "storage", "prune-images", "--all"],
+            vec!["ibctl", "cotis", "free", "--id", "c1"],
+            vec!["ibctl", "pisasu", "rollback"],
+            vec!["ibctl", "pisasu", "commit", "--reboot", "--saga-id", "s1"],
+            vec![
+                "ibctl",
+                "pisan",
+                "wireguard-remove",
+                "--iface",
+                "wg0",
+                "--pubkey",
+                "k",
+            ],
+        ] {
+            let cli = IbctlCli::try_parse_from(args.clone()).unwrap();
+            let err = validate_cli_preconditions_with_io(
+                &cli,
+                false,
+                false,
+                std::io::empty(),
+                Vec::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, IbctlError::InvalidArgument(_)),
+                "args={args:?}"
+            );
+
+            let mut prompt = Vec::new();
+            let aborted = validate_cli_preconditions_with_io(
+                &cli,
+                true,
+                false,
+                std::io::Cursor::new(b"n\n"),
+                &mut prompt,
+            )
+            .unwrap_err();
+            assert!(matches!(aborted, IbctlError::Aborted(_)));
+            assert!(String::from_utf8_lossy(&prompt).contains("[y/N]"));
+
+            let mut with_yes = args.clone();
+            with_yes.push("--yes");
+            let cli_yes = IbctlCli::try_parse_from(with_yes).unwrap();
+            assert!(
+                validate_cli_preconditions_with_io(
+                    &cli_yes,
+                    false,
+                    false,
+                    std::io::empty(),
+                    Vec::new()
+                )
+                .is_ok()
+            );
+
+            let mut with_dry = args;
+            with_dry.push("--dry-run");
+            let cli_dry = IbctlCli::try_parse_from(with_dry).unwrap();
+            assert!(
+                validate_cli_preconditions_with_io(
+                    &cli_dry,
+                    false,
+                    false,
+                    std::io::empty(),
+                    Vec::new()
+                )
+                .is_ok()
+            );
+            assert!(dry_run_preview_info(&cli_dry.command).is_some());
+        }
+
+        // CLI-3: --confirm-fleet enforced on mutating --nodes calls.
+        let fleet_missing =
+            IbctlCli::try_parse_from(["ibctl", "--nodes", "n1,n2", "cotis", "start", "--id", "c1"])
+                .unwrap();
+        assert!(
+            validate_cli_preconditions_with_io(
+                &fleet_missing,
+                false,
+                false,
+                std::io::empty(),
+                Vec::new()
+            )
+            .is_err()
+        );
+        let fleet_wrong = IbctlCli::try_parse_from([
+            "ibctl",
+            "--nodes",
+            "n1,n2",
+            "--confirm-fleet",
+            "1",
+            "cotis",
+            "start",
+            "--id",
+            "c1",
+        ])
+        .unwrap();
+        assert!(
+            validate_cli_preconditions_with_io(
+                &fleet_wrong,
+                false,
+                false,
+                std::io::empty(),
+                Vec::new()
+            )
+            .is_err()
+        );
+        let fleet_ok = IbctlCli::try_parse_from([
+            "ibctl",
+            "--nodes",
+            "n1,n2",
+            "--confirm-fleet",
+            "2",
+            "cotis",
+            "start",
+            "--id",
+            "c1",
+        ])
+        .unwrap();
+        assert!(
+            validate_cli_preconditions_with_io(
+                &fleet_ok,
+                false,
+                false,
+                std::io::empty(),
+                Vec::new()
+            )
+            .is_ok()
+        );
+
+        // CLI-5/6 aliases parse cleanly.
+        assert!(IbctlCli::try_parse_from(["ibctl", "update", "status"]).is_ok());
+        assert!(IbctlCli::try_parse_from(["ibctl", "network", "interface", "list"]).is_ok());
+        assert!(
+            IbctlCli::try_parse_from([
+                "ibctl",
+                "network",
+                "wg",
+                "remove-peer",
+                "--iface",
+                "wg0",
+                "--pubkey",
+                "k",
+                "--yes"
+            ])
+            .is_ok()
+        );
+        assert!(
+            IbctlCli::try_parse_from(["ibctl", "identity", "mint-jwt", "--audience", "a", "--raw"])
+                .is_ok()
+        );
+        assert!(IbctlCli::try_parse_from(["ibctl", "storage", "volume", "list"]).is_ok());
+        assert!(IbctlCli::try_parse_from(["ibctl", "storage", "image", "list"]).is_ok());
+        assert!(
+            IbctlCli::try_parse_from([
+                "ibctl",
+                "inspect",
+                "metrics",
+                "--metrics-format",
+                "otlp-grpc"
+            ])
+            .is_ok()
+        );
+        assert!(
+            IbctlCli::try_parse_from(["ibctl", "inspect", "bundle", "--out-file", "/tmp/b.tar"])
+                .is_ok()
+        );
+
+        // CLI-7: Refuse raw binary OTLP on interactive TTY.
+        let otlp_raw = IbctlCli::try_parse_from([
+            "ibctl",
+            "inspect",
+            "metrics",
+            "--format",
+            "otlp-grpc",
+            "--raw",
+        ])
+        .unwrap();
+        assert!(
+            validate_cli_preconditions_with_io(
+                &otlp_raw,
+                false,
+                true,
+                std::io::empty(),
+                Vec::new()
+            )
+            .is_err()
+        );
+        assert!(
+            validate_cli_preconditions_with_io(
+                &otlp_raw,
+                false,
+                false,
+                std::io::empty(),
+                Vec::new()
+            )
+            .is_ok()
+        );
+
+        // CLI-12: --timeout-secs 0 rejected at Clap parse time.
+        assert!(
+            IbctlCli::try_parse_from(["ibctl", "--timeout-secs", "0", "node", "info"]).is_err()
+        );
+
+        // CLI-13: --cmd starting with '-' rejected.
+        let bad_cmd = IbctlCli::try_parse_from([
+            "ibctl", "cotis", "allocate", "--id", "c1", "--tier", "oci", "--image", "img", "--cmd",
+            "--oops",
+        ])
+        .unwrap();
+        assert!(
+            validate_cli_preconditions_with_io(
+                &bad_cmd,
+                false,
+                false,
+                std::io::empty(),
+                Vec::new()
+            )
+            .is_err()
+        );
+
+        // CLI-6: --no-wipe-state and --no-clear-tpm-seal work cleanly.
+        let no_flags = IbctlCli::try_parse_from([
+            "ibctl",
+            "reset",
+            "--confirm-token",
+            "RESET:n1",
+            "--no-wipe-state",
+            "--no-clear-tpm-seal",
+        ])
+        .unwrap();
+        if let TopCommand::Reset(r) = no_flags.command {
+            assert!(!r.effective_wipe_state());
+            assert!(!r.effective_clear_tpm_seal());
+        } else {
+            panic!("expected Reset");
+        }
     }
 }

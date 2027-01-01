@@ -14,12 +14,12 @@ use quatiara::v0::{
 use quatiara::validation::validate_debug_ttl_seconds;
 use rustix::termios::{self, OptionalActions, Termios};
 
-use super::CotisSubcommand;
+use super::{CotisAllocateArgs, CotisSubcommand};
 use crate::client::IbitusClient;
 use crate::error::IbctlError;
 use crate::format::{
-    OutputFormat, format_cotis_state, format_cotis_tier, format_disk_cache_mode, format_output,
-    render_table, sanitize_cell,
+    OutputFormat, RenderOptions, format_bytes_human, format_cotis_state, format_cotis_tier,
+    format_disk_cache_mode, format_output, render_table_with_options, sanitize_cell,
 };
 
 const DEFAULT_DEBUG_COLS: u32 = 80;
@@ -205,7 +205,7 @@ fn resolve_debug_dims(cols: Option<u32>, rows: Option<u32>) -> (Option<u32>, Opt
 
 pub(super) async fn exec_cotis_to_writer(
     client: &IbitusClient,
-    out: OutputFormat,
+    opts: RenderOptions,
     cmd: CotisSubcommand,
     writer: &mut (dyn Write + Send),
     stream_timeout_secs: u64,
@@ -221,7 +221,7 @@ pub(super) async fn exec_cotis_to_writer(
             let open = validate_debug_session_open(id, ttl, cols, rows)?;
             let code = run_debug_session_interactive_with_stderr(
                 client,
-                out,
+                opts.format,
                 open,
                 writer,
                 &mut std::io::stderr(),
@@ -248,10 +248,15 @@ pub(super) async fn exec_cotis_to_writer(
             let r = client
                 .attach_debug_cotis(target, image, ttl, ebpf_profiles)
                 .await?;
+            let _ = writeln!(
+                std::io::stderr(),
+                "ibctl: attached debug cotis {}",
+                sanitize_cell(&r.debug_cotis_id)
+            );
             let open = validate_debug_session_open(r.debug_cotis_id, ttl, cols, rows)?;
             let code = run_debug_session_interactive_with_stderr(
                 client,
-                out,
+                opts.format,
                 open,
                 writer,
                 &mut std::io::stderr(),
@@ -265,7 +270,7 @@ pub(super) async fn exec_cotis_to_writer(
             Ok(())
         }
         other => {
-            let rendered = exec_cotis(client, out, other).await?;
+            let rendered = exec_cotis(client, opts, other).await?;
             writeln!(writer, "{rendered}")?;
             Ok(())
         }
@@ -342,6 +347,8 @@ pub async fn run_debug_session_interactive_with_stderr(
     let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(effective_secs));
     let mut exit_code: i32 = 0;
     let mut timed_out = false;
+    let mut stdout_san = DebugStreamSanitizer::default();
+    let mut stderr_san = DebugStreamSanitizer::default();
 
     loop {
         tokio::select! {
@@ -382,7 +389,14 @@ pub async fn run_debug_session_interactive_with_stderr(
             } => {
                 match res {
                     Ok(Ok(Some(msg))) => {
-                        if let Some(code) = write_debug_output_frame(out, &msg, stdout_writer, stderr_writer)? {
+                        if let Some(code) = write_debug_output_frame_sanitized(
+                            out,
+                            &msg,
+                            stdout_writer,
+                            stderr_writer,
+                            &mut stdout_san,
+                            &mut stderr_san,
+                        )? {
                             exit_code = code;
                         }
                         stdout_writer.flush()?;
@@ -418,11 +432,123 @@ pub async fn run_debug_session_interactive_with_stderr(
     Ok(exit_code)
 }
 
+#[derive(Default)]
+enum SanState {
+    #[default]
+    Normal,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+    Dcs,
+    DcsEsc,
+}
+
+/// Stateful stream sanitizer stripping ANSI CSI/OSC/DCS/C0/C1/bidi sequences across chunk
+/// boundaries while preserving `\n`, `\r`, and `\t` (`#97.4`).
+#[derive(Default)]
+struct DebugStreamSanitizer {
+    state: SanState,
+}
+
+impl DebugStreamSanitizer {
+    fn sanitize(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(bytes);
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match self.state {
+                SanState::Normal => {
+                    if ch == '\x1b' {
+                        self.state = SanState::Esc;
+                    } else if matches!(ch, '\n' | '\r' | '\t') {
+                        out.push(ch);
+                    } else {
+                        let code = ch as u32;
+                        if code < 0x20
+                            || code == 0x7f
+                            || (0x80..=0x9f).contains(&code)
+                            || code == 0x061c
+                            || code == 0x200e
+                            || code == 0x200f
+                            || (0x202a..=0x202e).contains(&code)
+                            || (0x2066..=0x2069).contains(&code)
+                        {
+                            continue;
+                        }
+                        out.push(ch);
+                    }
+                }
+                SanState::Esc => {
+                    self.state = match ch {
+                        '[' => SanState::Csi,
+                        ']' => SanState::Osc,
+                        'P' | '_' | '^' | 'X' => SanState::Dcs,
+                        _ => SanState::Normal,
+                    };
+                }
+                SanState::Csi => {
+                    if ('@'..='~').contains(&ch) {
+                        self.state = SanState::Normal;
+                    }
+                }
+                SanState::Osc => {
+                    if ch == '\x07' {
+                        self.state = SanState::Normal;
+                    } else if ch == '\x1b' {
+                        self.state = SanState::OscEsc;
+                    }
+                }
+                SanState::OscEsc => {
+                    if ch == '\\' {
+                        self.state = SanState::Normal;
+                    } else if ch != '\x1b' {
+                        self.state = SanState::Osc;
+                    }
+                }
+                SanState::Dcs => {
+                    if ch == '\x1b' {
+                        self.state = SanState::DcsEsc;
+                    }
+                }
+                SanState::DcsEsc => {
+                    if ch == '\\' {
+                        self.state = SanState::Normal;
+                    } else if ch != '\x1b' {
+                        self.state = SanState::Dcs;
+                    }
+                }
+            }
+        }
+        out.into_bytes()
+    }
+}
+
+#[cfg(test)]
 fn write_debug_output_frame(
     out: OutputFormat,
     msg: &DebugSessionOutput,
     stdout_writer: &mut (dyn Write + Send),
     stderr_writer: &mut (dyn Write + Send),
+) -> Result<Option<i32>, IbctlError> {
+    let mut out_san = DebugStreamSanitizer::default();
+    let mut err_san = DebugStreamSanitizer::default();
+    write_debug_output_frame_sanitized(
+        out,
+        msg,
+        stdout_writer,
+        stderr_writer,
+        &mut out_san,
+        &mut err_san,
+    )
+}
+
+fn write_debug_output_frame_sanitized(
+    out: OutputFormat,
+    msg: &DebugSessionOutput,
+    stdout_writer: &mut (dyn Write + Send),
+    stderr_writer: &mut (dyn Write + Send),
+    stdout_san: &mut DebugStreamSanitizer,
+    stderr_san: &mut DebugStreamSanitizer,
 ) -> Result<Option<i32>, IbctlError> {
     let mut seen_exit = None;
     match msg.frame.as_ref() {
@@ -434,41 +560,39 @@ fn write_debug_output_frame(
                 }))?;
                 writeln!(stdout_writer, "{line}")?;
             }
-            OutputFormat::Table => {
+            OutputFormat::Table | OutputFormat::Wide => {
                 writeln!(stdout_writer, "[audit_event_id: {}]", sanitize_cell(id))?;
             }
         },
-        Some(debug_session_output::Frame::Stdout(bytes)) => {
-            let text = String::from_utf8_lossy(bytes);
-            match out {
-                OutputFormat::Json => {
-                    let line = serde_json::to_string(&serde_json::json!({
-                        "type": "stdout",
-                        "data": text,
-                    }))?;
-                    writeln!(stdout_writer, "{line}")?;
-                }
-                OutputFormat::Table => {
-                    stdout_writer.write_all(bytes)?;
-                }
+        Some(debug_session_output::Frame::Stdout(bytes)) => match out {
+            OutputFormat::Json => {
+                let text = String::from_utf8_lossy(bytes);
+                let line = serde_json::to_string(&serde_json::json!({
+                    "type": "stdout",
+                    "data": text,
+                }))?;
+                writeln!(stdout_writer, "{line}")?;
             }
-        }
-        Some(debug_session_output::Frame::Stderr(bytes)) => {
-            let text = String::from_utf8_lossy(bytes);
-            match out {
-                OutputFormat::Json => {
-                    let line = serde_json::to_string(&serde_json::json!({
-                        "type": "stderr",
-                        "data": text,
-                    }))?;
-                    writeln!(stdout_writer, "{line}")?;
-                }
-                OutputFormat::Table => {
-                    stderr_writer.write_all(bytes)?;
-                    stderr_writer.flush()?;
-                }
+            OutputFormat::Table | OutputFormat::Wide => {
+                let clean = stdout_san.sanitize(bytes);
+                stdout_writer.write_all(&clean)?;
             }
-        }
+        },
+        Some(debug_session_output::Frame::Stderr(bytes)) => match out {
+            OutputFormat::Json => {
+                let text = String::from_utf8_lossy(bytes);
+                let line = serde_json::to_string(&serde_json::json!({
+                    "type": "stderr",
+                    "data": text,
+                }))?;
+                writeln!(stdout_writer, "{line}")?;
+            }
+            OutputFormat::Table | OutputFormat::Wide => {
+                let clean = stderr_san.sanitize(bytes);
+                stderr_writer.write_all(&clean)?;
+                stderr_writer.flush()?;
+            }
+        },
         Some(debug_session_output::Frame::ExitCode(code)) => {
             seen_exit = Some(*code);
             match out {
@@ -479,7 +603,7 @@ fn write_debug_output_frame(
                     }))?;
                     writeln!(stdout_writer, "{line}")?;
                 }
-                OutputFormat::Table => {
+                OutputFormat::Table | OutputFormat::Wide => {
                     writeln!(stdout_writer, "[exit_code: {code}]")?;
                 }
             }
@@ -491,28 +615,30 @@ fn write_debug_output_frame(
 
 pub(super) async fn exec_cotis(
     client: &IbitusClient,
-    out: OutputFormat,
+    opts: RenderOptions,
     cmd: CotisSubcommand,
 ) -> Result<String, IbctlError> {
     match cmd {
-        CotisSubcommand::Allocate {
-            id,
-            tier,
-            image,
-            mut command,
-            command_args,
-            env,
-            mounts,
-            disk_cache_mode,
-            workload_spiffe_id,
-            trusted,
-            io_uring,
-            memory_mb,
-            cpu_quota_micros,
-            cpu_period_micros,
-            pids_max,
-            io_weight,
-        } => {
+        CotisSubcommand::Allocate(alloc) => {
+            let CotisAllocateArgs {
+                id,
+                tier,
+                image,
+                mut command,
+                command_args,
+                env,
+                mounts,
+                disk_cache_mode,
+                workload_spiffe_id,
+                trusted,
+                io_uring,
+                memory_mb,
+                cpu_quota_micros,
+                cpu_period_micros,
+                pids_max,
+                io_weight,
+            } = *alloc;
+            super::validate_allocate_command_tokens(&command)?;
             command.extend(command_args);
             let mut env_map = HashMap::with_capacity(env.len());
             for item in &env {
@@ -571,11 +697,11 @@ pub(super) async fn exec_cotis(
                 .await?
                 .cotis
                 .unwrap_or_default();
-            format_cotis_record(out, &r)
+            format_cotis_record(opts, &r)
         }
         CotisSubcommand::Start { id } => {
             let r = client.start_cotis(id).await?.cotis.unwrap_or_default();
-            format_cotis_record(out, &r)
+            format_cotis_record(opts, &r)
         }
         CotisSubcommand::Stop { id, grace } => {
             let r = client
@@ -583,26 +709,34 @@ pub(super) async fn exec_cotis(
                 .await?
                 .cotis
                 .unwrap_or_default();
-            format_cotis_record(out, &r)
+            format_cotis_record(opts, &r)
         }
         CotisSubcommand::Freeze { id } => {
             let r = client.freeze_cotis(id).await?.cotis.unwrap_or_default();
-            format_cotis_record(out, &r)
+            format_cotis_record(opts, &r)
         }
         CotisSubcommand::Thaw { id } => {
             let r = client.thaw_cotis(id).await?.cotis.unwrap_or_default();
-            format_cotis_record(out, &r)
+            format_cotis_record(opts, &r)
         }
-        CotisSubcommand::Free { id, yes: _ } => {
+        CotisSubcommand::Free {
+            id,
+            yes: _,
+            dry_run: _,
+        } => {
             let r = client.free_cotis(id.clone()).await?;
             let view = serde_json::json!({ "cotis_id": id, "removed": r.removed });
-            format_output(out, &view, || {
-                render_table(&["COTIS_ID", "REMOVED"], &[vec![id, r.removed.to_string()]])
+            format_output(opts.format, &view, || {
+                render_table_with_options(
+                    &["COTIS_ID", "REMOVED"],
+                    &[vec![id, r.removed.to_string()]],
+                    opts,
+                )
             })
         }
         CotisSubcommand::Get { id } => {
             let r = client.get_cotis(id).await?.cotis.unwrap_or_default();
-            format_cotis_record(out, &r)
+            format_cotis_record(opts, &r)
         }
         CotisSubcommand::List => {
             let r = client.list_cotes().await?;
@@ -629,7 +763,7 @@ pub(super) async fn exec_cotis(
                     })
                 })
                 .collect();
-            format_output(out, &items, || {
+            format_output(opts.format, &items, || {
                 let rows: Vec<Vec<String>> = r
                     .cotes
                     .iter()
@@ -647,7 +781,7 @@ pub(super) async fn exec_cotis(
                         ]
                     })
                     .collect();
-                render_table(&["COTIS_ID", "TIER", "STATE", "PID"], &rows)
+                render_table_with_options(&["COTIS_ID", "TIER", "STATE", "PID"], &rows, opts)
             })
         }
         CotisSubcommand::Snapshot { id, snapshot_id } => {
@@ -657,10 +791,11 @@ pub(super) async fn exec_cotis(
                 "snapshot_id": r.snapshot_id,
                 "digest_sha256": r.digest_sha256,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["COTIS_ID", "SNAPSHOT_ID", "DIGEST_SHA256"],
                     &[vec![id, r.snapshot_id, r.digest_sha256]],
+                    opts,
                 )
             })
         }
@@ -673,7 +808,7 @@ pub(super) async fn exec_cotis(
                 .restore_cotis(id, snapshot_id, allow_dirty_disk_restore)
                 .await?;
             let rec = r.cotis.unwrap_or_default();
-            format_cotis_record(out, &rec)
+            format_cotis_record(opts, &rec)
         }
         CotisSubcommand::Hotplug {
             id,
@@ -716,7 +851,7 @@ pub(super) async fn exec_cotis(
                 .await?
                 .cotis
                 .unwrap_or_default();
-            format_cotis_record(out, &r)
+            format_cotis_record(opts, &r)
         }
         CotisSubcommand::Debug {
             target,
@@ -733,10 +868,11 @@ pub(super) async fn exec_cotis(
                 "debug_cotis_id": r.debug_cotis_id,
                 "expires_unix_ms": r.expires_unix_ms,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["DEBUG_COTIS_ID", "EXPIRES_UNIX_MS"],
                     &[vec![r.debug_cotis_id, r.expires_unix_ms.to_string()]],
+                    opts,
                 )
             })
         }
@@ -749,7 +885,7 @@ pub(super) async fn exec_cotis(
     }
 }
 
-fn format_cotis_record(out: OutputFormat, rec: &CotisRecord) -> Result<String, IbctlError> {
+fn format_cotis_record(opts: RenderOptions, rec: &CotisRecord) -> Result<String, IbctlError> {
     let spec = rec.spec.as_ref();
     let cotis_id = spec.map_or("", |s| s.cotis_id.as_str());
     let tier = spec.map_or("UNSPECIFIED", |s| format_cotis_tier(s.tier));
@@ -775,17 +911,18 @@ fn format_cotis_record(out: OutputFormat, rec: &CotisRecord) -> Result<String, I
         "disk_cache_mode": disk_cache_mode,
         "created_unix_ms": rec.created_unix_ms,
     });
-    format_output(out, &view, || {
-        render_table(
-            &["COTIS_ID", "TIER", "STATE", "PID", "MEM_BYTES", "PIDS_MAX"],
+    format_output(opts.format, &view, || {
+        render_table_with_options(
+            &["COTIS_ID", "TIER", "STATE", "PID", "MEMORY", "PIDS_MAX"],
             &[vec![
                 cotis_id.to_owned(),
                 tier.to_owned(),
                 state.to_owned(),
                 rec.pid.to_string(),
-                memory_max_bytes.to_string(),
+                format_bytes_human(memory_max_bytes),
                 pids_max.to_string(),
             ]],
+            opts,
         )
     })
 }
@@ -876,5 +1013,16 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
         assert_eq!(parsed["type"], "stderr");
         assert_eq!(parsed["data"], "boom\n");
+    }
+
+    #[test]
+    fn stream_sanitizer_strips_split_ansi_osc_dcs_while_preserving_newlines_and_tabs() {
+        let mut san = DebugStreamSanitizer::default();
+        let p1 = san.sanitize(b"hi\x1b[31");
+        let p2 = san.sanitize(b"m\t\r\nworld\x1b]0;title");
+        let p3 = san.sanitize(b"\x07ok\x1bPignored\x1b");
+        let p4 = san.sanitize("\\done\x00\u{202E}!".as_bytes());
+        let combined = [p1, p2, p3, p4].concat();
+        assert_eq!(String::from_utf8(combined).unwrap(), "hi\t\r\nworldokdone!");
     }
 }

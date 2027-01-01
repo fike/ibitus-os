@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Storage and Pisan networking command handlers (`ibctl`).
 
-use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::Engine as _;
@@ -9,12 +8,18 @@ use base64::engine::general_purpose::STANDARD;
 use quatiara::v0::{ConfigureInterfaceRequest, ConfigureWireGuardPeerRequest, StaticRoute};
 use serde::Serialize;
 
-use super::{PisanSubcommand, StorageSubcommand};
+use super::{
+    PisanConfigureArgs, PisanInterfaceSubcommand, PisanSubcommand, PisanWireguardSubcommand,
+    PullImageArgs, StorageImageSubcommand, StorageSubcommand, StorageVolumeSubcommand,
+    WireguardPeerArgs,
+};
 use crate::client::IbitusClient;
 use crate::error::IbctlError;
-use crate::format::{OutputFormat, format_output, render_table};
+use crate::format::{RenderOptions, format_bytes_human, format_output, render_table_with_options};
+use crate::fsutil;
 
-const MAX_WRAPPING_PUBKEY_BYTES: u64 = 16_384;
+const MAX_WRAPPING_PUBKEY_BYTES: usize = 16_384;
+const MAX_COSIGN_PUBKEY_BYTES: usize = 16_384;
 
 #[derive(Serialize)]
 struct StorageStatusView {
@@ -57,9 +62,28 @@ struct InterfaceView {
 
 pub(super) async fn exec_storage(
     client: &IbitusClient,
-    out: OutputFormat,
+    opts: RenderOptions,
     cmd: StorageSubcommand,
 ) -> Result<String, IbctlError> {
+    let cmd = match cmd {
+        StorageSubcommand::Volume(v) => match v.command {
+            StorageVolumeSubcommand::List => StorageSubcommand::Volumes,
+            StorageVolumeSubcommand::Create { name, size_bytes } => {
+                StorageSubcommand::CreateVolume { name, size_bytes }
+            }
+            StorageVolumeSubcommand::Delete { name, yes, dry_run } => {
+                StorageSubcommand::DeleteVolume { name, yes, dry_run }
+            }
+        },
+        StorageSubcommand::Image(i) => match i.command {
+            StorageImageSubcommand::List => StorageSubcommand::Images,
+            StorageImageSubcommand::Pull(p) => StorageSubcommand::PullImage(p),
+            StorageImageSubcommand::Prune { all, yes, dry_run } => {
+                StorageSubcommand::PruneImages { all, yes, dry_run }
+            }
+        },
+        other => other,
+    };
     match cmd {
         StorageSubcommand::Status => {
             let r = client.storage_status().await?;
@@ -73,16 +97,16 @@ pub(super) async fn exec_storage(
                 recovery_key_escrowed: r.recovery_key_escrowed,
                 luks_uuid: r.luks_uuid,
             };
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &[
                         "FILESYSTEM",
                         "ENCRYPTED",
                         "TPM_SEALED",
                         "ESCROWED",
                         "LUKS_UUID",
-                        "TOTAL_BYTES",
-                        "FREE_BYTES",
+                        "TOTAL",
+                        "FREE",
                     ],
                     &[vec![
                         view.filesystem.clone(),
@@ -94,9 +118,10 @@ pub(super) async fn exec_storage(
                         } else {
                             view.luks_uuid.clone()
                         },
-                        view.total_bytes.to_string(),
-                        view.free_bytes.to_string(),
+                        format_bytes_human(view.total_bytes),
+                        format_bytes_human(view.free_bytes),
                     ]],
+                    opts,
                 )
             })
         }
@@ -112,21 +137,22 @@ pub(super) async fn exec_storage(
                     encrypted: v.encrypted,
                 })
                 .collect();
-            format_output(out, &views, || {
+            format_output(opts.format, &views, || {
                 let rows: Vec<Vec<String>> = views
                     .iter()
                     .map(|v| {
                         vec![
                             v.volume_id.clone(),
-                            v.size_bytes.to_string(),
+                            format_bytes_human(v.size_bytes),
                             v.encrypted.to_string(),
                             v.mount_path.clone(),
                         ]
                     })
                     .collect();
-                render_table(
-                    &["VOLUME_ID", "SIZE_BYTES", "ENCRYPTED", "MOUNT_PATH"],
+                render_table_with_options(
+                    &["VOLUME_ID", "SIZE", "ENCRYPTED", "MOUNT_PATH"],
                     &rows,
+                    opts,
                 )
             })
         }
@@ -142,24 +168,30 @@ pub(super) async fn exec_storage(
                 mount_path: v.mount_path,
                 encrypted: v.encrypted,
             };
-            format_output(out, &view, || {
-                render_table(
-                    &["VOLUME_ID", "SIZE_BYTES", "MOUNT_PATH"],
+            format_output(opts.format, &view, || {
+                render_table_with_options(
+                    &["VOLUME_ID", "SIZE", "MOUNT_PATH"],
                     &[vec![
                         view.volume_id.clone(),
-                        view.size_bytes.to_string(),
+                        format_bytes_human(view.size_bytes),
                         view.mount_path.clone(),
                     ]],
+                    opts,
                 )
             })
         }
-        StorageSubcommand::DeleteVolume { name, yes: _ } => {
+        StorageSubcommand::DeleteVolume {
+            name,
+            yes: _,
+            dry_run: _,
+        } => {
             let r = client.delete_volume(name.clone()).await?;
             let view = serde_json::json!({ "volume_id": name, "deleted": r.deleted });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["VOLUME_ID", "DELETED"],
                     &[vec![name, r.deleted.to_string()]],
+                    opts,
                 )
             })
         }
@@ -177,36 +209,46 @@ pub(super) async fn exec_storage(
                     verified_signer: i.verified_signer,
                 })
                 .collect();
-            format_output(out, &views, || {
+            format_output(opts.format, &views, || {
                 let rows: Vec<Vec<String>> = views
                     .iter()
                     .map(|i| {
                         vec![
                             i.image_ref.clone(),
                             i.digest_sha256.clone(),
-                            i.size_bytes.to_string(),
+                            format_bytes_human(i.size_bytes),
+                            i.signature_verified.to_string(),
+                            if i.verified_signer.is_empty() {
+                                "-".to_owned()
+                            } else {
+                                i.verified_signer.clone()
+                            },
                         ]
                     })
                     .collect();
-                render_table(&["IMAGE_REF", "DIGEST", "SIZE_BYTES"], &rows)
+                render_table_with_options(
+                    &["IMAGE_REF", "DIGEST", "SIZE", "VERIFIED", "SIGNER"],
+                    &rows,
+                    opts,
+                )
             })
         }
-        StorageSubcommand::PullImage {
-            image_ref,
-            digest,
-            cosign_required,
-            cosign_pubkey,
-            cosign_identity,
-            cosign_issuer,
-            cosign_rekor,
-        } => {
+        StorageSubcommand::PullImage(pull) => {
+            let PullImageArgs {
+                image_ref,
+                digest,
+                cosign_required,
+                cosign_pubkey,
+                cosign_identity,
+                cosign_issuer,
+                cosign_rekor,
+            } = *pull;
             let trusted_public_key_pem = match cosign_pubkey {
-                Some(path) => fs::read(&path).map_err(|e| {
-                    IbctlError::InvalidArgument(format!(
-                        "read cosign pubkey '{}': {e}",
-                        path.display()
-                    ))
-                })?,
+                Some(path) => fsutil::read_regular_file_bounded(
+                    &path,
+                    MAX_COSIGN_PUBKEY_BYTES,
+                    "cosign pubkey",
+                )?,
                 None => Vec::new(),
             };
             let need_policy = cosign_required
@@ -234,8 +276,8 @@ pub(super) async fn exec_storage(
                 signature_verified: img.signature_verified,
                 verified_signer: img.verified_signer,
             };
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["IMAGE_REF", "DIGEST", "VERIFIED", "SIGNER"],
                     &[vec![
                         view.image_ref.clone(),
@@ -243,22 +285,28 @@ pub(super) async fn exec_storage(
                         view.signature_verified.to_string(),
                         view.verified_signer.clone(),
                     ]],
+                    opts,
                 )
             })
         }
-        StorageSubcommand::PruneImages { all, yes: _ } => {
+        StorageSubcommand::PruneImages {
+            all,
+            yes: _,
+            dry_run: _,
+        } => {
             let r = client.prune_images(!all).await?;
             let view = serde_json::json!({
                 "removed_count": r.removed_count,
                 "reclaimed_bytes": r.reclaimed_bytes,
             });
-            format_output(out, &view, || {
-                render_table(
-                    &["REMOVED", "RECLAIMED_BYTES"],
+            format_output(opts.format, &view, || {
+                render_table_with_options(
+                    &["REMOVED", "RECLAIMED"],
                     &[vec![
                         r.removed_count.to_string(),
-                        r.reclaimed_bytes.to_string(),
+                        format_bytes_human(r.reclaimed_bytes),
                     ]],
+                    opts,
                 )
             })
         }
@@ -266,7 +314,11 @@ pub(super) async fn exec_storage(
             wrapping_pubkey,
             out: out_path,
         } => {
-            if matches!(out, OutputFormat::Table) && out_path.is_none() {
+            if matches!(
+                opts.format,
+                crate::format::OutputFormat::Table | crate::format::OutputFormat::Wide
+            ) && out_path.is_none()
+            {
                 return Err(IbctlError::InvalidArgument(
                     "storage escrow-key in table mode requires --out <PATH> to save the wrapped recovery key (or pass --output json to print wrapped_recovery_key_b64)".to_owned(),
                 ));
@@ -274,27 +326,17 @@ pub(super) async fn exec_storage(
             if let Some(ref dest) = out_path {
                 super::inspect::validate_bundle_output_path(dest)?;
             }
-            let meta = fs::symlink_metadata(&wrapping_pubkey).map_err(|e| {
-                IbctlError::InvalidArgument(format!(
-                    "read wrapping pubkey '{}': {e}",
-                    wrapping_pubkey.display()
-                ))
-            })?;
-            if !meta.file_type().is_file()
-                || meta.len() == 0
-                || meta.len() > MAX_WRAPPING_PUBKEY_BYTES
-            {
+            let pem_bytes = fsutil::read_regular_file_bounded(
+                &wrapping_pubkey,
+                MAX_WRAPPING_PUBKEY_BYTES,
+                "wrapping pubkey",
+            )?;
+            if pem_bytes.is_empty() {
                 return Err(IbctlError::InvalidArgument(format!(
                     "wrapping pubkey '{}' must be a regular file of 1..={MAX_WRAPPING_PUBKEY_BYTES} bytes",
                     wrapping_pubkey.display()
                 )));
             }
-            let pem_bytes = fs::read(&wrapping_pubkey).map_err(|e| {
-                IbctlError::InvalidArgument(format!(
-                    "read wrapping pubkey '{}': {e}",
-                    wrapping_pubkey.display()
-                ))
-            })?;
             let r = client.escrow_recovery_key(pem_bytes).await?;
             let wrapped_len = r.wrapped_recovery_key.len();
             let written_path = if let Some(ref dest) = out_path {
@@ -321,8 +363,8 @@ pub(super) async fn exec_storage(
                 })
             };
             let out_path_cell = written_path.unwrap_or_else(|| "-".to_owned());
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &[
                         "FINGERPRINT_SHA256",
                         "KEYSLOT",
@@ -337,17 +379,42 @@ pub(super) async fn exec_storage(
                         r.created_unix_ms.to_string(),
                         out_path_cell,
                     ]],
+                    opts,
                 )
             })
         }
+        StorageSubcommand::Volume(_) | StorageSubcommand::Image(_) => Err(
+            IbctlError::InvalidArgument("internal nested storage dispatch error".to_owned()),
+        ),
     }
 }
 
 pub(super) async fn exec_pisan(
     client: &IbitusClient,
-    out: OutputFormat,
+    opts: RenderOptions,
     cmd: PisanSubcommand,
 ) -> Result<String, IbctlError> {
+    let cmd = match cmd {
+        PisanSubcommand::Interface(i) => match i.command {
+            PisanInterfaceSubcommand::List => PisanSubcommand::Interfaces,
+            PisanInterfaceSubcommand::Configure(cfg) => PisanSubcommand::Configure(cfg),
+        },
+        PisanSubcommand::Wireguard(w) => match w.command {
+            PisanWireguardSubcommand::AddPeer(peer) => PisanSubcommand::WireguardPeer(peer),
+            PisanWireguardSubcommand::RemovePeer {
+                iface,
+                pubkey,
+                yes,
+                dry_run,
+            } => PisanSubcommand::WireguardRemove {
+                iface,
+                pubkey,
+                yes,
+                dry_run,
+            },
+        },
+        other => other,
+    };
     match cmd {
         PisanSubcommand::Interfaces => {
             let r = client.list_interfaces().await?;
@@ -362,7 +429,7 @@ pub(super) async fn exec_pisan(
                     cidr_addrs: i.cidr_addrs,
                 })
                 .collect();
-            format_output(out, &views, || {
+            format_output(opts.format, &views, || {
                 let rows: Vec<Vec<String>> = views
                     .iter()
                     .map(|i| {
@@ -375,19 +442,20 @@ pub(super) async fn exec_pisan(
                         ]
                     })
                     .collect();
-                render_table(&["IFINDEX", "NAME", "UP", "MTU", "CIDRS"], &rows)
+                render_table_with_options(&["IFINDEX", "NAME", "UP", "MTU", "CIDRS"], &rows, opts)
             })
         }
-        PisanSubcommand::Configure {
-            name,
-            mtu,
-            cidrs,
-            vlan_id,
-            dhcp_v4,
-            slaac_v6,
-            dns_servers,
-            routes,
-        } => {
+        PisanSubcommand::Configure(cfg) => {
+            let PisanConfigureArgs {
+                name,
+                mtu,
+                cidrs,
+                vlan_id,
+                dhcp_v4,
+                slaac_v6,
+                dns_servers,
+                routes,
+            } = *cfg;
             let dns_servers = validate_dns_servers(&dns_servers)?;
             let static_routes = routes
                 .iter()
@@ -414,8 +482,8 @@ pub(super) async fn exec_pisan(
                 mtu: iface.mtu,
                 cidr_addrs: iface.cidr_addrs,
             };
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["NAME", "UP", "MTU", "CIDRS"],
                     &[vec![
                         view.name.clone(),
@@ -423,16 +491,18 @@ pub(super) async fn exec_pisan(
                         view.mtu.to_string(),
                         view.cidr_addrs.join(","),
                     ]],
+                    opts,
                 )
             })
         }
-        PisanSubcommand::WireguardPeer {
-            iface,
-            pubkey,
-            peer_endpoint,
-            allowed_ips,
-            keepalive,
-        } => {
+        PisanSubcommand::WireguardPeer(peer) => {
+            let WireguardPeerArgs {
+                iface,
+                pubkey,
+                peer_endpoint,
+                allowed_ips,
+                keepalive,
+            } = *peer;
             let r = client
                 .configure_wireguard_peer(ConfigureWireGuardPeerRequest {
                     interface_name: iface.clone(),
@@ -446,23 +516,30 @@ pub(super) async fn exec_pisan(
                 "interface_name": iface,
                 "configured": r.configured,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["INTERFACE", "CONFIGURED"],
                     &[vec![iface, r.configured.to_string()]],
+                    opts,
                 )
             })
         }
-        PisanSubcommand::WireguardRemove { iface, pubkey } => {
+        PisanSubcommand::WireguardRemove {
+            iface,
+            pubkey,
+            yes: _,
+            dry_run: _,
+        } => {
             let r = client.remove_wireguard_peer(iface.clone(), pubkey).await?;
             let view = serde_json::json!({
                 "interface_name": iface,
                 "removed": r.removed,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["INTERFACE", "REMOVED"],
                     &[vec![iface, r.removed.to_string()]],
+                    opts,
                 )
             })
         }
@@ -474,8 +551,8 @@ pub(super) async fn exec_pisan(
                 "raicus_sockmap_loaded": r.raicus_sockmap_loaded,
                 "active_peers": r.active_peers,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["WIREGUARD", "ASOIUM", "RAICUS_SOCKMAP", "PEERS"],
                     &[vec![
                         r.wireguard_active.to_string(),
@@ -483,6 +560,7 @@ pub(super) async fn exec_pisan(
                         r.raicus_sockmap_loaded.to_string(),
                         r.active_peers.to_string(),
                     ]],
+                    opts,
                 )
             })
         }
@@ -494,8 +572,8 @@ pub(super) async fn exec_pisan(
                 "lsm_denied_connects": r.lsm_denied_connects,
                 "dropped_packets": r.dropped_packets,
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["SOCKMAP_PKTS", "ASOIUM_CONNS", "LSM_DENIED", "DROPPED"],
                     &[vec![
                         r.sockmap_bypassed_packets.to_string(),
@@ -503,9 +581,13 @@ pub(super) async fn exec_pisan(
                         r.lsm_denied_connects.to_string(),
                         r.dropped_packets.to_string(),
                     ]],
+                    opts,
                 )
             })
         }
+        PisanSubcommand::Interface(_) | PisanSubcommand::Wireguard(_) => Err(
+            IbctlError::InvalidArgument("internal nested pisan dispatch error".to_owned()),
+        ),
     }
 }
 
@@ -656,6 +738,7 @@ pub(crate) fn parse_static_route(raw: &str) -> Result<StaticRoute, IbctlError> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs;
     use std::net::{IpAddr, Ipv4Addr};
     use std::os::unix::fs::symlink;
     use std::sync::{Arc, Mutex};
@@ -808,24 +891,15 @@ mod tests {
         .unwrap();
         match cli.command {
             TopCommand::Pisan(p) => match p.command {
-                PisanSubcommand::Configure {
-                    name,
-                    mtu,
-                    cidrs,
-                    vlan_id,
-                    dhcp_v4,
-                    slaac_v6,
-                    dns_servers,
-                    routes,
-                } => {
-                    assert_eq!(name, "eth0");
-                    assert_eq!(mtu, 1500);
-                    assert_eq!(cidrs, vec!["10.0.2.15/24"]);
-                    assert_eq!(vlan_id, 100);
-                    assert!(dhcp_v4);
-                    assert!(slaac_v6);
-                    assert_eq!(dns_servers, vec!["1.1.1.1", "9.9.9.9"]);
-                    assert_eq!(routes, vec!["10.20.0.0/16@10.0.2.1:50"]);
+                PisanSubcommand::Configure(cfg) => {
+                    assert_eq!(cfg.name, "eth0");
+                    assert_eq!(cfg.mtu, 1500);
+                    assert_eq!(cfg.cidrs, vec!["10.0.2.15/24"]);
+                    assert_eq!(cfg.vlan_id, 100);
+                    assert!(cfg.dhcp_v4);
+                    assert!(cfg.slaac_v6);
+                    assert_eq!(cfg.dns_servers, vec!["1.1.1.1", "9.9.9.9"]);
+                    assert_eq!(cfg.routes, vec!["10.20.0.0/16@10.0.2.1:50"]);
                 }
                 other => panic!("unexpected subcommand: {other:?}"),
             },
@@ -844,9 +918,16 @@ mod tests {
         .unwrap();
         match rm_cli.command {
             TopCommand::Pisan(p) => match p.command {
-                PisanSubcommand::WireguardRemove { iface, pubkey } => {
+                PisanSubcommand::WireguardRemove {
+                    iface,
+                    pubkey,
+                    yes,
+                    dry_run,
+                } => {
                     assert_eq!(iface, "wg0");
                     assert_eq!(pubkey, "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=");
+                    assert!(!yes);
+                    assert!(!dry_run);
                 }
                 other => panic!("unexpected subcommand: {other:?}"),
             },
@@ -1002,15 +1083,19 @@ mod tests {
         .await
         .unwrap();
 
+        use crate::format::OutputFormat;
+        let tbl_opts = RenderOptions::from(OutputFormat::Table);
+        let json_opts = RenderOptions::from(OutputFormat::Json);
+
         // Storage table and edge paths.
-        let status_tbl = exec_storage(&client, OutputFormat::Table, StorageSubcommand::Status)
+        let status_tbl = exec_storage(&client, tbl_opts, StorageSubcommand::Status)
             .await
             .unwrap();
         assert!(status_tbl.contains("FILESYSTEM"));
 
         let created_tbl = exec_storage(
             &client,
-            OutputFormat::Table,
+            tbl_opts,
             StorageSubcommand::CreateVolume {
                 name: "unit-vol".to_owned(),
                 size_bytes: 4096,
@@ -1020,7 +1105,7 @@ mod tests {
         .unwrap();
         assert!(created_tbl.contains("unit-vol"));
 
-        let vols_tbl = exec_storage(&client, OutputFormat::Table, StorageSubcommand::Volumes)
+        let vols_tbl = exec_storage(&client, tbl_opts, StorageSubcommand::Volumes)
             .await
             .unwrap();
         assert!(vols_tbl.contains("unit-vol"));
@@ -1028,8 +1113,8 @@ mod tests {
         let digest = format!("sha256:{}", "b".repeat(64));
         let pulled_tbl = exec_storage(
             &client,
-            OutputFormat::Table,
-            StorageSubcommand::PullImage {
+            tbl_opts,
+            StorageSubcommand::PullImage(Box::new(PullImageArgs {
                 image_ref: "oci://unit:1".to_owned(),
                 digest,
                 cosign_required: false,
@@ -1037,7 +1122,7 @@ mod tests {
                 cosign_identity: String::new(),
                 cosign_issuer: String::new(),
                 cosign_rekor: false,
-            },
+            })),
         )
         .await
         .unwrap();
@@ -1046,8 +1131,8 @@ mod tests {
         assert!(
             exec_storage(
                 &client,
-                OutputFormat::Json,
-                StorageSubcommand::PullImage {
+                json_opts,
+                StorageSubcommand::PullImage(Box::new(PullImageArgs {
                     image_ref: "oci://unit:2".to_owned(),
                     digest: format!("sha256:{}", "c".repeat(64)),
                     cosign_required: true,
@@ -1055,23 +1140,25 @@ mod tests {
                     cosign_identity: String::new(),
                     cosign_issuer: String::new(),
                     cosign_rekor: false,
-                },
+                })),
             )
             .await
             .is_err()
         );
 
-        let imgs_tbl = exec_storage(&client, OutputFormat::Table, StorageSubcommand::Images)
+        let imgs_tbl = exec_storage(&client, tbl_opts, StorageSubcommand::Images)
             .await
             .unwrap();
         assert!(imgs_tbl.contains("oci://unit:1"));
+        assert!(imgs_tbl.contains("VERIFIED"));
 
         let pruned_tbl = exec_storage(
             &client,
-            OutputFormat::Table,
+            tbl_opts,
             StorageSubcommand::PruneImages {
                 all: true,
                 yes: true,
+                dry_run: false,
             },
         )
         .await
@@ -1080,10 +1167,11 @@ mod tests {
 
         let del_tbl = exec_storage(
             &client,
-            OutputFormat::Table,
+            tbl_opts,
             StorageSubcommand::DeleteVolume {
                 name: "unit-vol".to_owned(),
                 yes: true,
+                dry_run: false,
             },
         )
         .await
@@ -1091,7 +1179,7 @@ mod tests {
         assert!(del_tbl.contains("DELETED"));
 
         let wrap_pub = dir.path().join("wrap.pub.pem");
-        fs::write(
+        std::fs::write(
             &wrap_pub,
             KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
                 .unwrap()
@@ -1100,7 +1188,7 @@ mod tests {
         .unwrap();
         let escrow_json = exec_storage(
             &client,
-            OutputFormat::Json,
+            json_opts,
             StorageSubcommand::EscrowKey {
                 wrapping_pubkey: wrap_pub.clone(),
                 out: None,
@@ -1113,7 +1201,7 @@ mod tests {
         let escrow_out = dir.path().join("nested/escrow.bin");
         let escrow_tbl = exec_storage(
             &client,
-            OutputFormat::Table,
+            tbl_opts,
             StorageSubcommand::EscrowKey {
                 wrapping_pubkey: wrap_pub.clone(),
                 out: Some(escrow_out.clone()),
@@ -1127,7 +1215,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                fs::metadata(&escrow_out).unwrap().permissions().mode() & 0o777,
+                std::fs::metadata(&escrow_out).unwrap().permissions().mode() & 0o777,
                 0o600
             );
         }
@@ -1135,7 +1223,7 @@ mod tests {
         // Table mode without --out must fail closed BEFORE reading pubkey or calling RPC.
         let missing_out_err = exec_storage(
             &client,
-            OutputFormat::Table,
+            tbl_opts,
             StorageSubcommand::EscrowKey {
                 wrapping_pubkey: dir.path().join("nonexistent-not-read.pem"),
                 out: None,
@@ -1152,7 +1240,7 @@ mod tests {
         assert!(
             exec_storage(
                 &client,
-                OutputFormat::Table,
+                tbl_opts,
                 StorageSubcommand::EscrowKey {
                     wrapping_pubkey: dir.path().join("nonexistent-not-read.pem"),
                     out: Some(sym_out),
@@ -1163,11 +1251,11 @@ mod tests {
         );
 
         let empty_wrap = dir.path().join("empty.pem");
-        fs::write(&empty_wrap, b"").unwrap();
+        std::fs::write(&empty_wrap, b"").unwrap();
         assert!(
             exec_storage(
                 &client,
-                OutputFormat::Json,
+                json_opts,
                 StorageSubcommand::EscrowKey {
                     wrapping_pubkey: empty_wrap,
                     out: None,
@@ -1181,7 +1269,7 @@ mod tests {
         assert!(
             exec_storage(
                 &client,
-                OutputFormat::Json,
+                json_opts,
                 StorageSubcommand::EscrowKey {
                     wrapping_pubkey: sym_wrap,
                     out: None,
@@ -1193,7 +1281,7 @@ mod tests {
         assert!(
             exec_storage(
                 &client,
-                OutputFormat::Json,
+                json_opts,
                 StorageSubcommand::EscrowKey {
                     wrapping_pubkey: dir.path().join("nonexistent.pem"),
                     out: None,
@@ -1204,15 +1292,15 @@ mod tests {
         );
 
         // Pisan table & validation error paths.
-        let ifaces_tbl = exec_pisan(&client, OutputFormat::Table, PisanSubcommand::Interfaces)
+        let ifaces_tbl = exec_pisan(&client, tbl_opts, PisanSubcommand::Interfaces)
             .await
             .unwrap();
         assert!(ifaces_tbl.contains("IFINDEX"));
 
         let cfg_tbl = exec_pisan(
             &client,
-            OutputFormat::Table,
-            PisanSubcommand::Configure {
+            tbl_opts,
+            PisanSubcommand::Configure(Box::new(PisanConfigureArgs {
                 name: "eth0".to_owned(),
                 mtu: 1420,
                 cidrs: vec!["10.0.2.15/24".to_owned()],
@@ -1221,7 +1309,7 @@ mod tests {
                 slaac_v6: false,
                 dns_servers: vec!["1.1.1.1".to_owned()],
                 routes: vec!["10.20.0.0/16@10.0.2.1:50".to_owned()],
-            },
+            })),
         )
         .await
         .unwrap();
@@ -1230,37 +1318,39 @@ mod tests {
         let wg_key = STANDARD.encode([5u8; 32]);
         let wg_tbl = exec_pisan(
             &client,
-            OutputFormat::Table,
-            PisanSubcommand::WireguardPeer {
+            tbl_opts,
+            PisanSubcommand::WireguardPeer(Box::new(WireguardPeerArgs {
                 iface: "wg0".to_owned(),
                 pubkey: wg_key.clone(),
                 peer_endpoint: "198.51.100.1:51820".to_owned(),
                 allowed_ips: vec!["10.99.0.0/24".to_owned()],
                 keepalive: 25,
-            },
+            })),
         )
         .await
         .unwrap();
         assert!(wg_tbl.contains("CONFIGURED"));
 
-        let mesh_tbl = exec_pisan(&client, OutputFormat::Table, PisanSubcommand::Mesh)
+        let mesh_tbl = exec_pisan(&client, tbl_opts, PisanSubcommand::Mesh)
             .await
             .unwrap();
         assert!(mesh_tbl.contains("WIREGUARD"));
 
         let wg_rm_tbl = exec_pisan(
             &client,
-            OutputFormat::Table,
+            tbl_opts,
             PisanSubcommand::WireguardRemove {
                 iface: "wg0".to_owned(),
                 pubkey: wg_key,
+                yes: true,
+                dry_run: false,
             },
         )
         .await
         .unwrap();
         assert!(wg_rm_tbl.contains("REMOVED"));
 
-        let stats_tbl = exec_pisan(&client, OutputFormat::Table, PisanSubcommand::Stats)
+        let stats_tbl = exec_pisan(&client, tbl_opts, PisanSubcommand::Stats)
             .await
             .unwrap();
         assert!(stats_tbl.contains("SOCKMAP_PKTS"));

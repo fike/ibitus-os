@@ -2,19 +2,20 @@
 //! Operator node context management (`~/.config/ibitus/contexts.toml`) and `--nodes` parsing.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, Permissions};
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use aws_lc_rs::rand::{SystemRandom, generate};
 use clap::{Args, Subcommand};
-use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, Serialize};
 
 use crate::client::{EndpointTarget, expected_oquenad_spiffe};
 use crate::error::IbctlError;
-use crate::format::{OutputFormat, format_output, render_table};
+use crate::format::{
+    OutputFormat, RenderOptions, format_output, format_output_with_wide, render_table_with_options,
+    sanitize_cell,
+};
+use crate::fsutil;
 
 /// Default `oquenad` UDS endpoint used when neither CLI/env nor context specifies one.
 pub const DEFAULT_ENDPOINT: &str = "unix:///run/ibitus/oquenad.sock";
@@ -77,7 +78,7 @@ pub struct ResolvedConnection {
     pub server_name: Option<String>,
 }
 
-/// Arguments for `ibctl context`.
+/// Arguments for ibctl context.
 #[derive(Debug, Clone, Args)]
 pub struct ContextArgs {
     /// Context subcommand.
@@ -85,47 +86,54 @@ pub struct ContextArgs {
     pub command: ContextSubcommand,
 }
 
-/// `ibctl context` operations managing `~/.config/ibitus/contexts.toml`.
+/// Arguments for ibctl context set.
+#[derive(Debug, Clone, Args)]
+pub struct ContextSetArgs {
+    /// Context name matching [a-zA-Z0-9._-] (1..=64 chars).
+    pub name: String,
+    /// Target oquenad endpoint (unix:///abs/path or https://host:port).
+    /// Required when creating a new context; omitted values preserve the existing endpoint.
+    #[arg(long)]
+    pub endpoint: Option<String>,
+    /// Optional SPIFFE trust domain for this context.
+    #[arg(long)]
+    pub trust_domain: Option<String>,
+    /// Optional CA certificate PEM path for this context.
+    #[arg(long)]
+    pub ca_cert: Option<PathBuf>,
+    /// Optional client certificate PEM path for this context.
+    #[arg(long)]
+    pub client_cert: Option<PathBuf>,
+    /// Optional client private key PEM path for this context.
+    #[arg(long)]
+    pub client_key: Option<PathBuf>,
+    /// Optional TLS SNI override for this context.
+    #[arg(long)]
+    pub server_name: Option<String>,
+    /// Also set this context as active_context.
+    #[arg(long = "use", default_value_t = false)]
+    pub set_active: bool,
+}
+
+/// ibctl context operations managing ~/.config/ibitus/contexts.toml.
 #[derive(Debug, Clone, Subcommand)]
 pub enum ContextSubcommand {
-    /// Create or update a named node context in `contexts.toml`.
-    Set {
-        /// Context name (`[a-zA-Z0-9._-]{1,64}`).
-        name: String,
-        /// Target `oquenad` endpoint (`unix:///abs/path` or `https://host:port`).
-        /// Required when creating a new context; omitted values preserve the existing endpoint.
-        #[arg(long)]
-        endpoint: Option<String>,
-        /// Optional SPIFFE trust domain for this context.
-        #[arg(long)]
-        trust_domain: Option<String>,
-        /// Optional CA certificate PEM path for this context.
-        #[arg(long)]
-        ca_cert: Option<PathBuf>,
-        /// Optional client certificate PEM path for this context.
-        #[arg(long)]
-        client_cert: Option<PathBuf>,
-        /// Optional client private key PEM path for this context.
-        #[arg(long)]
-        client_key: Option<PathBuf>,
-        /// Optional TLS SNI override for this context.
-        #[arg(long)]
-        server_name: Option<String>,
-        /// Also set this context as `active_context`.
-        #[arg(long = "use", default_value_t = false)]
-        set_active: bool,
-    },
-    /// Set the active default context in `contexts.toml`.
+    /// Create or update a named node context in contexts.toml.
+    #[command(
+        after_help = "Examples:\n  ibctl context set prod-01 --endpoint https://10.0.0.10:7443 --ca-cert ./ca.pem --client-cert ./cli.pem --client-key ./cli.key --use"
+    )]
+    Set(Box<ContextSetArgs>),
+    /// Set the active default context in contexts.toml.
     Use {
         /// Context name to activate.
         name: String,
     },
-    /// Delete a named context from `contexts.toml`.
+    /// Delete a named context from contexts.toml.
     Delete {
         /// Context name to delete.
         name: String,
     },
-    /// List all saved contexts in `contexts.toml`.
+    /// List all saved contexts in contexts.toml.
     List,
     /// Show the currently active context and its configured fields.
     Show,
@@ -188,88 +196,15 @@ pub(crate) fn resolve_contexts_path_from_env(
     ))
 }
 
-fn validate_contexts_path_not_symlink(path: &Path) -> Result<(), IbctlError> {
-    if path.as_os_str().is_empty() || path.file_name().is_none() {
-        return Err(IbctlError::InvalidArgument(
-            "contexts file path must name a regular file".to_owned(),
-        ));
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        match fs::symlink_metadata(parent) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(IbctlError::InvalidArgument(format!(
-                        "refusing symlink or non-directory parent '{}'",
-                        parent.display()
-                    )));
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(IbctlError::Io(err)),
-        }
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.file_type().is_file() {
-                return Err(IbctlError::InvalidArgument(format!(
-                    "refusing symlink or non-regular contexts file '{}'",
-                    path.display()
-                )));
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(IbctlError::Io(err)),
-    }
-    Ok(())
-}
-
-/// Reads and validates `contexts.toml` using `O_NOFOLLOW` and a strict `64 KiB` size bound.
-/// Returns `Ok(None)` when the file does not exist.
+/// Reads and validates `contexts.toml` enforcing owner UID, `0600` mode (`mode & 0o077 == 0`),
+/// `dirfd` + `O_NOFOLLOW | O_NONBLOCK`, and a strict `64 KiB` size bound.
+/// Returns `Ok(None)` when the file or its parent directory does not exist.
 pub fn read_contexts_file(path: &Path) -> Result<Option<ContextsFile>, IbctlError> {
-    validate_contexts_path_not_symlink(path)?;
-    let fd = match open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(rustix::io::Errno::LOOP) => {
-            return Err(IbctlError::InvalidArgument(format!(
-                "refusing symlink contexts file '{}'",
-                path.display()
-            )));
-        }
-        Err(err) => return Err(IbctlError::Io(std::io::Error::from(err))),
+    let Some(buf) =
+        fsutil::read_owner_0600_file_bounded(path, MAX_CONTEXTS_FILE_BYTES, "contexts file")?
+    else {
+        return Ok(None);
     };
-
-    let file = File::from(fd);
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(IbctlError::InvalidArgument(format!(
-            "contexts file '{}' must be a regular file",
-            path.display()
-        )));
-    }
-    let limit_u64 = u64::try_from(MAX_CONTEXTS_FILE_BYTES).unwrap_or(u64::MAX);
-    if meta.len() > limit_u64 {
-        return Err(IbctlError::InvalidArgument(format!(
-            "contexts file '{}' exceeds {MAX_CONTEXTS_FILE_BYTES} byte limit",
-            path.display()
-        )));
-    }
-
-    let mut buf = Vec::new();
-    file.take(limit_u64.saturating_add(1))
-        .read_to_end(&mut buf)?;
-    if buf.len() > MAX_CONTEXTS_FILE_BYTES {
-        return Err(IbctlError::InvalidArgument(format!(
-            "contexts file '{}' exceeds {MAX_CONTEXTS_FILE_BYTES} byte limit",
-            path.display()
-        )));
-    }
     let text = String::from_utf8(buf).map_err(|e| {
         IbctlError::InvalidArgument(format!(
             "contexts file '{}' is not valid UTF-8: {e}",
@@ -309,9 +244,9 @@ fn validate_node_context(name: &str, ctx: &NodeContext) -> Result<(), IbctlError
     Ok(())
 }
 
-/// Atomically writes `contexts.toml` with `0600` permissions using `O_CREAT|O_EXCL|O_NOFOLLOW`.
+/// Atomically writes `contexts.toml` with `0600` mode inside a `0700` owned parent directory
+/// using parent `dirfd` + `O_CREAT|O_EXCL|O_NOFOLLOW` + `renameat` + `fsync`.
 pub fn write_contexts_file_atomic(path: &Path, data: &ContextsFile) -> Result<(), IbctlError> {
-    validate_contexts_path_not_symlink(path)?;
     let serialized = toml::to_string_pretty(data).map_err(|e| {
         IbctlError::InvalidArgument(format!("failed serializing contexts TOML: {e}"))
     })?;
@@ -320,63 +255,7 @@ pub fn write_contexts_file_atomic(path: &Path, data: &ContextsFile) -> Result<()
             "serialized contexts TOML exceeds {MAX_CONTEXTS_FILE_BYTES} byte limit"
         )));
     }
-
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    if !parent.exists() {
-        fs::create_dir_all(parent)?;
-        let _ = fs::set_permissions(parent, Permissions::from_mode(0o700));
-    }
-
-    let rng = SystemRandom::new();
-    for _attempt in 0..16u32 {
-        let rand_bytes = generate::<[u8; 12]>(&rng).map_err(|_| {
-            IbctlError::InvalidArgument(
-                "CSPRNG failure generating temp contexts filename".to_owned(),
-            )
-        })?;
-        let mut suffix = String::with_capacity(24);
-        for b in rand_bytes.expose() {
-            use std::fmt::Write as _;
-            let _ = write!(suffix, "{b:02x}");
-        }
-        let tmp = parent.join(format!(".ibctl-contexts-{suffix}.tmp"));
-        match open(
-            &tmp,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        ) {
-            Ok(fd) => {
-                let mut file = File::from(fd);
-                let res = (|| -> Result<(), IbctlError> {
-                    file.set_permissions(Permissions::from_mode(0o600))?;
-                    file.write_all(serialized.as_bytes())?;
-                    file.sync_all()?;
-                    drop(file);
-                    validate_contexts_path_not_symlink(path)?;
-                    fs::rename(&tmp, path)?;
-                    if let Ok(dir) = File::open(parent) {
-                        let _ = dir.sync_all();
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = res {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                return Ok(());
-            }
-            Err(rustix::io::Errno::EXIST) => continue,
-            Err(err) => return Err(IbctlError::Io(std::io::Error::from(err))),
-        }
-    }
-
-    Err(IbctlError::InvalidArgument(format!(
-        "exhausted temporary filenames writing contexts '{}'",
-        path.display()
-    )))
+    fsutil::write_atomic_dirfd_0600(path, ".ibctl-contexts", serialized.as_bytes(), true)
 }
 
 /// CLI / environment overrides supplied when resolving a node connection.
@@ -457,36 +336,36 @@ pub fn resolve_connection_with_env(
         .or_else(|| fallback_env.and_then(|e| e.trust_domain.clone()))
         .unwrap_or_else(|| DEFAULT_TRUST_DOMAIN.to_owned());
 
+    let missing_cred_err = |flag: &str, env_var: &str| {
+        if ctx.is_some() {
+            IbctlError::InvalidArgument(format!(
+                "missing required {flag} in pinned context (ambient {env_var} is ignored; pass {flag} or update the context with `ibctl context set`)"
+            ))
+        } else {
+            IbctlError::InvalidArgument(format!("missing required {flag} (or {env_var})"))
+        }
+    };
+
     let ca_cert = cli
         .ca_cert
         .map(Path::to_path_buf)
         .or_else(|| ctx.and_then(|c| c.ca_cert.clone()))
         .or_else(|| fallback_env.and_then(|e| e.ca_cert.clone()))
-        .ok_or_else(|| {
-            IbctlError::InvalidArgument("missing required --ca-cert (or IBITUS_CA_CERT)".to_owned())
-        })?;
+        .ok_or_else(|| missing_cred_err("--ca-cert", "IBITUS_CA_CERT"))?;
 
     let client_cert = cli
         .client_cert
         .map(Path::to_path_buf)
         .or_else(|| ctx.and_then(|c| c.client_cert.clone()))
         .or_else(|| fallback_env.and_then(|e| e.client_cert.clone()))
-        .ok_or_else(|| {
-            IbctlError::InvalidArgument(
-                "missing required --client-cert (or IBITUS_CLIENT_CERT)".to_owned(),
-            )
-        })?;
+        .ok_or_else(|| missing_cred_err("--client-cert", "IBITUS_CLIENT_CERT"))?;
 
     let client_key = cli
         .client_key
         .map(Path::to_path_buf)
         .or_else(|| ctx.and_then(|c| c.client_key.clone()))
         .or_else(|| fallback_env.and_then(|e| e.client_key.clone()))
-        .ok_or_else(|| {
-            IbctlError::InvalidArgument(
-                "missing required --client-key (or IBITUS_CLIENT_KEY)".to_owned(),
-            )
-        })?;
+        .ok_or_else(|| missing_cred_err("--client-key", "IBITUS_CLIENT_KEY"))?;
 
     let server_name = cli
         .server_name
@@ -577,18 +456,47 @@ pub fn exec_context(
     out: OutputFormat,
     cmd: ContextSubcommand,
 ) -> Result<String, IbctlError> {
+    let mut stderr = std::io::stderr();
+    exec_context_with_options(
+        contexts_path_override,
+        RenderOptions::from(out),
+        cmd,
+        &mut stderr,
+    )
+}
+
+fn warn_missing_context_cert(stderr_writer: &mut dyn Write, label: &str, path: Option<&Path>) {
+    if let Some(p) = path
+        && !p.exists()
+    {
+        let _ = writeln!(
+            stderr_writer,
+            "warning: configured {label} '{}' does not exist on disk",
+            sanitize_cell(&p.display().to_string())
+        );
+    }
+}
+
+/// Executes `ibctl context {set,use,delete,list,show}` with explicit [`RenderOptions`] and stderr sink.
+pub fn exec_context_with_options(
+    contexts_path_override: Option<&Path>,
+    opts: RenderOptions,
+    cmd: ContextSubcommand,
+    stderr_writer: &mut dyn Write,
+) -> Result<String, IbctlError> {
     let path = resolve_contexts_path(contexts_path_override)?;
     match cmd {
-        ContextSubcommand::Set {
-            name,
-            endpoint,
-            trust_domain,
-            ca_cert,
-            client_cert,
-            client_key,
-            server_name,
-            set_active,
-        } => {
+        ContextSubcommand::Set(set_args) => {
+            let ContextSetArgs {
+                name,
+                endpoint,
+                trust_domain,
+                ca_cert,
+                client_cert,
+                client_key,
+                server_name,
+                set_active,
+            } = *set_args;
             validate_context_name(&name)?;
             let mut file = read_contexts_file(&path)?.unwrap_or_default();
             let existing = file.contexts.get(&name).cloned();
@@ -622,6 +530,9 @@ pub fn exec_context(
                     .or_else(|| existing.as_ref().and_then(|e| e.server_name.clone())),
             };
             validate_node_context(&name, &ctx)?;
+            warn_missing_context_cert(stderr_writer, "--ca-cert", ctx.ca_cert.as_deref());
+            warn_missing_context_cert(stderr_writer, "--client-cert", ctx.client_cert.as_deref());
+            warn_missing_context_cert(stderr_writer, "--client-key", ctx.client_key.as_deref());
             file.contexts.insert(name.clone(), ctx.clone());
             if set_active {
                 file.active_context = Some(name.clone());
@@ -635,8 +546,8 @@ pub fn exec_context(
                 "trust_domain": ctx.trust_domain,
                 "contexts_file": path.display().to_string(),
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["NAME", "ACTIVE", "ENDPOINT", "TRUST_DOMAIN"],
                     &[vec![
                         name,
@@ -644,6 +555,7 @@ pub fn exec_context(
                         ctx.endpoint,
                         ctx.trust_domain.unwrap_or_else(|| "-".to_owned()),
                     ]],
+                    opts,
                 )
             })
         }
@@ -667,10 +579,11 @@ pub fn exec_context(
                 "active_context": name,
                 "contexts_file": path.display().to_string(),
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["ACTIVE_CONTEXT", "CONTEXTS_FILE"],
                     &[vec![name, path.display().to_string()]],
+                    opts,
                 )
             })
         }
@@ -697,13 +610,14 @@ pub fn exec_context(
                 "active_context": file.active_context,
                 "contexts_file": path.display().to_string(),
             });
-            format_output(out, &view, || {
-                render_table(
+            format_output(opts.format, &view, || {
+                render_table_with_options(
                     &["DELETED", "ACTIVE_CONTEXT"],
                     &[vec![
                         name,
                         file.active_context.unwrap_or_else(|| "-".to_owned()),
                     ]],
+                    opts,
                 )
             })
         }
@@ -725,25 +639,73 @@ pub fn exec_context(
                     })
                 })
                 .collect();
-            format_output(out, &items, || {
-                let rows: Vec<Vec<String>> = file
-                    .contexts
-                    .iter()
-                    .map(|(name, ctx)| {
-                        vec![
-                            name.clone(),
-                            (file.active_context.as_deref() == Some(name.as_str())).to_string(),
-                            ctx.endpoint.clone(),
-                            ctx.trust_domain.clone().unwrap_or_else(|| "-".to_owned()),
-                            ctx.server_name.clone().unwrap_or_else(|| "-".to_owned()),
-                        ]
-                    })
-                    .collect();
-                render_table(
-                    &["NAME", "ACTIVE", "ENDPOINT", "TRUST_DOMAIN", "SERVER_NAME"],
-                    &rows,
-                )
-            })
+            let opt_path = |p: &Option<PathBuf>| {
+                p.as_ref()
+                    .map_or_else(|| "-".to_owned(), |x| x.display().to_string())
+            };
+            format_output_with_wide(
+                opts,
+                &items,
+                || {
+                    let rows: Vec<Vec<String>> = file
+                        .contexts
+                        .iter()
+                        .map(|(name, ctx)| {
+                            vec![
+                                name.clone(),
+                                (file.active_context.as_deref() == Some(name.as_str())).to_string(),
+                                ctx.endpoint.clone(),
+                                ctx.trust_domain.clone().unwrap_or_else(|| "-".to_owned()),
+                                ctx.server_name.clone().unwrap_or_else(|| "-".to_owned()),
+                            ]
+                        })
+                        .collect();
+                    let tbl = render_table_with_options(
+                        &["NAME", "ACTIVE", "ENDPOINT", "TRUST_DOMAIN", "SERVER_NAME"],
+                        &rows,
+                        opts,
+                    );
+                    if rows.is_empty() {
+                        format!(
+                            "{tbl}\nNo contexts saved yet. Run:\n  ibctl context set prod-01 --endpoint https://HOST:7443 --ca-cert CA.pem --client-cert CLIENT.pem --client-key CLIENT.key --use"
+                        )
+                    } else {
+                        tbl
+                    }
+                },
+                || {
+                    let rows: Vec<Vec<String>> = file
+                        .contexts
+                        .iter()
+                        .map(|(name, ctx)| {
+                            vec![
+                                name.clone(),
+                                (file.active_context.as_deref() == Some(name.as_str())).to_string(),
+                                ctx.endpoint.clone(),
+                                ctx.trust_domain.clone().unwrap_or_else(|| "-".to_owned()),
+                                ctx.server_name.clone().unwrap_or_else(|| "-".to_owned()),
+                                opt_path(&ctx.ca_cert),
+                                opt_path(&ctx.client_cert),
+                                opt_path(&ctx.client_key),
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &[
+                            "NAME",
+                            "ACTIVE",
+                            "ENDPOINT",
+                            "TRUST_DOMAIN",
+                            "SERVER_NAME",
+                            "CA_CERT",
+                            "CLIENT_CERT",
+                            "CLIENT_KEY",
+                        ],
+                        &rows,
+                        opts,
+                    )
+                },
+            )
         }
         ContextSubcommand::Show => {
             let file = read_contexts_file(&path)?.unwrap_or_default();
@@ -757,30 +719,70 @@ pub fn exec_context(
                 "context": active_ctx,
                 "contexts_file": path.display().to_string(),
             });
-            format_output(out, &view, || match (active_name, active_ctx) {
-                (Some(name), Some(ctx)) => render_table(
-                    &["ACTIVE_CONTEXT", "ENDPOINT", "TRUST_DOMAIN", "SERVER_NAME"],
-                    &[vec![
-                        name,
-                        ctx.endpoint,
-                        ctx.trust_domain.unwrap_or_else(|| "-".to_owned()),
-                        ctx.server_name.unwrap_or_else(|| "-".to_owned()),
-                    ]],
-                ),
-                (Some(name), None) => render_table(
-                    &["ACTIVE_CONTEXT", "ENDPOINT", "TRUST_DOMAIN", "SERVER_NAME"],
-                    &[vec![
-                        name,
-                        "<missing>".to_owned(),
-                        "-".to_owned(),
-                        "-".to_owned(),
-                    ]],
-                ),
-                (None, _) => render_table(
-                    &["ACTIVE_CONTEXT", "ENDPOINT", "TRUST_DOMAIN", "SERVER_NAME"],
-                    &[],
-                ),
-            })
+            let opt_path = |p: &Option<PathBuf>| {
+                p.as_ref()
+                    .map_or_else(|| "-".to_owned(), |x| x.display().to_string())
+            };
+            let show_headers = &[
+                "ACTIVE_CONTEXT",
+                "ENDPOINT",
+                "TRUST_DOMAIN",
+                "SERVER_NAME",
+                "CA_CERT",
+                "CLIENT_CERT",
+                "CLIENT_KEY",
+            ];
+            let wide_headers = &[
+                "ACTIVE_CONTEXT",
+                "ENDPOINT",
+                "TRUST_DOMAIN",
+                "SERVER_NAME",
+                "CA_CERT",
+                "CLIENT_CERT",
+                "CLIENT_KEY",
+                "CONTEXTS_FILE",
+            ];
+            let build_row = |with_file: bool| -> Vec<Vec<String>> {
+                match (&active_name, &active_ctx) {
+                    (Some(name), Some(ctx)) => {
+                        let mut row = vec![
+                            name.clone(),
+                            ctx.endpoint.clone(),
+                            ctx.trust_domain.clone().unwrap_or_else(|| "-".to_owned()),
+                            ctx.server_name.clone().unwrap_or_else(|| "-".to_owned()),
+                            opt_path(&ctx.ca_cert),
+                            opt_path(&ctx.client_cert),
+                            opt_path(&ctx.client_key),
+                        ];
+                        if with_file {
+                            row.push(path.display().to_string());
+                        }
+                        vec![row]
+                    }
+                    (Some(name), None) => {
+                        let mut row = vec![
+                            name.clone(),
+                            "<missing>".to_owned(),
+                            "-".to_owned(),
+                            "-".to_owned(),
+                            "-".to_owned(),
+                            "-".to_owned(),
+                            "-".to_owned(),
+                        ];
+                        if with_file {
+                            row.push(path.display().to_string());
+                        }
+                        vec![row]
+                    }
+                    (None, _) => Vec::new(),
+                }
+            };
+            format_output_with_wide(
+                opts,
+                &view,
+                || render_table_with_options(show_headers, &build_row(false), opts),
+                || render_table_with_options(wide_headers, &build_row(true), opts),
+            )
         }
     }
 }
@@ -887,35 +889,71 @@ mod tests {
 
     #[test]
     fn enforces_0600_atomic_writes_nofollow_and_64kib_read_bound() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempdir().unwrap();
         let ctx_path = dir.path().join("ibitus/contexts.toml");
 
-        let set_out = exec_context(
+        // Empty list prints onboarding hint.
+        let empty_list = exec_context(
             Some(&ctx_path),
-            OutputFormat::Json,
-            ContextSubcommand::Set {
+            OutputFormat::Table,
+            ContextSubcommand::List,
+        )
+        .unwrap();
+        assert!(empty_list.contains("ibctl context set"));
+
+        let mut stderr = Vec::new();
+        let set_out = exec_context_with_options(
+            Some(&ctx_path),
+            RenderOptions::from(OutputFormat::Json),
+            ContextSubcommand::Set(Box::new(ContextSetArgs {
                 name: "node-a".to_owned(),
                 endpoint: Some("https://127.0.0.1:7443".to_owned()),
                 trust_domain: Some("prod.internal".to_owned()),
-                ca_cert: Some(PathBuf::from("/etc/ibitus/ca.pem")),
+                ca_cert: Some(PathBuf::from("/etc/ibitus/missing-ca.pem")),
                 client_cert: Some(PathBuf::from("/etc/ibitus/cli.pem")),
                 client_key: Some(PathBuf::from("/etc/ibitus/cli.key")),
                 server_name: Some("node-a.prod.internal".to_owned()),
                 set_active: true,
-            },
+            })),
+            &mut stderr,
         )
         .unwrap();
+        assert!(String::from_utf8_lossy(&stderr).contains("warning: configured --ca-cert"));
         let set_json: serde_json::Value = serde_json::from_str(&set_out).unwrap();
         assert_eq!(set_json["active"], true);
         assert_eq!(
             fs::metadata(&ctx_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        assert_eq!(
+            fs::metadata(ctx_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let show_tbl = exec_context(
+            Some(&ctx_path),
+            OutputFormat::Table,
+            ContextSubcommand::Show,
+        )
+        .unwrap();
+        assert!(show_tbl.contains("CA_CERT"));
+        assert!(show_tbl.contains("/etc/ibitus/missing-ca.pem"));
+
+        // Overly permissive 0644 contexts.toml must be refused.
+        fs::set_permissions(&ctx_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_contexts_file(&ctx_path).is_err());
+        fs::set_permissions(&ctx_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         exec_context(
             Some(&ctx_path),
             OutputFormat::Json,
-            ContextSubcommand::Set {
+            ContextSubcommand::Set(Box::new(ContextSetArgs {
                 name: "node-b".to_owned(),
                 endpoint: Some("unix:///tmp/node-b.sock".to_owned()),
                 trust_domain: None,
@@ -924,7 +962,7 @@ mod tests {
                 client_key: None,
                 server_name: None,
                 set_active: false,
-            },
+            })),
         )
         .unwrap();
         exec_context(
@@ -959,7 +997,7 @@ mod tests {
             exec_context(
                 Some(&ctx_path),
                 OutputFormat::Json,
-                ContextSubcommand::Set {
+                ContextSubcommand::Set(Box::new(ContextSetArgs {
                     name: "missing-ep".to_owned(),
                     endpoint: None,
                     trust_domain: None,
@@ -968,7 +1006,7 @@ mod tests {
                     client_key: None,
                     server_name: None,
                     set_active: false,
-                },
+                })),
             )
             .is_err()
         );
@@ -977,7 +1015,7 @@ mod tests {
         exec_context(
             Some(&ctx_path),
             OutputFormat::Json,
-            ContextSubcommand::Set {
+            ContextSubcommand::Set(Box::new(ContextSetArgs {
                 name: "node-a".to_owned(),
                 endpoint: None,
                 trust_domain: None,
@@ -986,7 +1024,7 @@ mod tests {
                 client_key: None,
                 server_name: Some("updated-sni.internal".to_owned()),
                 set_active: false,
-            },
+            })),
         )
         .unwrap();
         let merged = read_contexts_file(&ctx_path).unwrap().unwrap();
@@ -1011,9 +1049,10 @@ mod tests {
         assert!(read_contexts_file(&sym).is_err());
         assert!(write_contexts_file_atomic(&sym, &ContextsFile::default()).is_err());
 
-        // > 64 KiB rejection.
+        // > 64 KiB rejection with valid 0600 permissions.
         let huge = dir.path().join("huge.toml");
         fs::write(&huge, vec![b'#'; MAX_CONTEXTS_FILE_BYTES + 1]).unwrap();
+        fs::set_permissions(&huge, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_contexts_file(&huge).is_err());
     }
 
@@ -1041,6 +1080,10 @@ mod tests {
             client_key: Some(PathBuf::from("/pinned/cli.key")),
             server_name: None,
         };
+        let pinned_incomplete = NodeContext {
+            endpoint: "https://pinned.internal:7443".to_owned(),
+            ..NodeContext::default()
+        };
         let env = EnvConnectionVars {
             endpoint: Some("https://evil-env.internal:9999".to_owned()),
             trust_domain: Some("evil.internal".to_owned()),
@@ -1048,6 +1091,17 @@ mod tests {
             client_cert: Some(PathBuf::from("/evil/cli.pem")),
             client_key: Some(PathBuf::from("/evil/cli.key")),
         };
+
+        // Pinned context missing CA cert must explain ambient IBITUS_CA_CERT is ignored.
+        let pin_err = resolve_connection_with_env(
+            ConnectionOverrides::default(),
+            Some(&pinned_incomplete),
+            Some(&env),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(pin_err.contains("pinned context"));
+        assert!(!pin_err.contains("(or IBITUS_CA_CERT)"));
 
         // Ambient IBITUS_* env vars MUST NOT override a pinned context!
         let resolved_pinned =
