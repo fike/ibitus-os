@@ -538,7 +538,16 @@ impl SagaStep<ResetSagaContext> for WriteMaintenanceModeStep {
     }
     fn compensate(&self, ctx: &mut ResetSagaContext) -> Result<(), String> {
         if ctx.marker_written && !ctx.destructive_started {
-            let _ = fs::remove_file(&self.cfg.maintenance_marker_path);
+            match fs::remove_file(&self.cfg.maintenance_marker_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "remove maintenance marker '{}': {err}",
+                        self.cfg.maintenance_marker_path.display()
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -581,32 +590,5 @@ pub(super) fn schedule_privileged_reset_request(path: PathBuf, payload: Vec<u8>)
 }
 
 pub(super) fn write_power_request_atomic(path: &Path, cmd: &str) -> std::io::Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent {
-        fs::create_dir_all(dir)?;
-    }
-    let seq = POWER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".power.request.tmp.{}.{}", std::process::id(), seq);
-    let tmp = match parent {
-        Some(dir) => dir.join(tmp_name),
-        None => Path::new(&tmp_name).to_path_buf(),
-    };
-
-    let write_and_rename = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
-        file.write_all(format!("{cmd}\n").as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)
-    })();
-
-    if write_and_rename.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write_and_rename
+    ibitus_cotis_rt::dirfs::create_marker_file_atomic(path, format!("{cmd}\n").as_bytes(), 0o600)
 }

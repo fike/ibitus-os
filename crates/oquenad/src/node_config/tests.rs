@@ -1321,12 +1321,30 @@ fn exercises_base64_hex_policy_bundle_errors_and_recovery_compensation() {
             )
             .is_err()
     );
-    let rec_backend = BackendStepRecovery {
-        step_name: "reconcile_volumes",
+    let dummy_backends = BackendEndpoints::empty();
+    let rec_vols = VolumeRecoveryStep {
+        backends: &dummy_backends,
     };
-    assert_eq!(rec_backend.name(), "reconcile_volumes");
-    rec_backend.execute(&mut ()).unwrap();
-    rec_backend.compensate(&mut ()).unwrap();
+    assert_eq!(rec_vols.name(), "reconcile_volumes");
+    rec_vols.execute(&mut ()).unwrap();
+    rec_vols.compensate(&mut ()).unwrap();
+    assert!(rec_vols.compensate_recovered(&mut (), None).is_ok());
+
+    let rec_ifaces = InterfaceRecoveryStep {
+        backends: &dummy_backends,
+    };
+    assert_eq!(rec_ifaces.name(), "reconcile_interfaces");
+    rec_ifaces.execute(&mut ()).unwrap();
+    rec_ifaces.compensate(&mut ()).unwrap();
+    assert!(rec_ifaces.compensate_recovered(&mut (), None).is_ok());
+
+    let rec_wg = WireGuardRecoveryStep {
+        backends: &dummy_backends,
+    };
+    assert_eq!(rec_wg.name(), "reconcile_wireguard_peers");
+    rec_wg.execute(&mut ()).unwrap();
+    rec_wg.compensate(&mut ()).unwrap();
+    assert!(rec_wg.compensate_recovered(&mut (), None).is_ok());
 }
 
 #[tokio::test]
@@ -1597,4 +1615,223 @@ async fn h1_toctou_h2_floor_rollback_m3_m4_break_glass_and_m8_caps() {
             .code(),
         tonic::Code::InvalidArgument
     );
+}
+
+#[tokio::test]
+async fn hardening_97_2_sr11_interface_undo_vlan_drifts_dirfs_remove_and_break_glass_key_id() {
+    let dir = tempdir().unwrap();
+
+    // 1. remove_file_if_exists refuses symlinks and unlinks regular files with parent fsync.
+    let target = dir.path().join("cfg/policy-bundle.json");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&target, b"{}").unwrap();
+    let sym = dir.path().join("cfg/sym.json");
+    std::os::unix::fs::symlink(&target, &sym).unwrap();
+    assert!(remove_file_if_exists(&sym).is_err());
+    assert!(target.exists());
+    remove_file_if_exists(&target).unwrap();
+    assert!(!target.exists());
+    remove_file_if_exists(&target).unwrap();
+
+    // 2. parse_break_glass_key_map rejects untrimmed and control-char key_ids.
+    let kp = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(kp.as_ref()).unwrap();
+    let pub_b64 = STANDARD.encode(kp.public_key().as_ref());
+    let mk_entry = || DiskBreakGlassApproverEntry {
+        spiffe_id: "spiffe://ibitus.internal/role/operator/alice".to_owned(),
+        public_key: pub_b64.clone(),
+    };
+    assert!(
+        parse_break_glass_key_map(BTreeMap::from([(" op-1 ".to_owned(), mk_entry())])).is_err()
+    );
+    assert!(parse_break_glass_key_map(BTreeMap::from([("op\n1".to_owned(), mk_entry())])).is_err());
+    assert!(parse_break_glass_key_map(BTreeMap::from([("op-1".to_owned(), mk_entry())])).is_ok());
+
+    // 3. compute_interface_drifts detects VLAN names and dhcp_v4/slaac_v6/dns true->false transitions.
+    let live = vec![
+        NetworkInterface {
+            name: "eth0".to_owned(),
+            ifindex: 2,
+            up: true,
+            mtu: 1500,
+            cidr_addrs: vec!["10.0.2.15/24".to_owned()],
+        },
+        NetworkInterface {
+            name: "eth0.100".to_owned(),
+            ifindex: 3,
+            up: true,
+            mtu: 1400,
+            cidr_addrs: vec!["10.100.0.2/24".to_owned()],
+        },
+    ];
+    let previous = PersistedNodeConfig {
+        schema_version: 1,
+        node_id: "n1".to_owned(),
+        trust_domain: "ibitus.internal".to_owned(),
+        sysctls: vec![],
+        interfaces: vec![PersistedInterface {
+            name: "eth0".to_owned(),
+            mtu: 1500,
+            cidr_addrs: vec!["10.0.2.15/24".to_owned()],
+            vlan_id: 0,
+            dhcp_v4: true,
+            slaac_v6: true,
+            dns_servers: vec!["1.1.1.1".to_owned()],
+        }],
+        wireguard_peers: vec![],
+        volumes: vec![],
+        policy_revision: 0,
+    };
+    let mut drifts = Vec::new();
+    compute_interface_drifts(
+        &[
+            NodeConfigInterface {
+                name: "eth0".to_owned(),
+                mtu: 1500,
+                cidr_addrs: vec!["10.0.2.15/24".to_owned()],
+                vlan_id: 0,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: vec![],
+            },
+            NodeConfigInterface {
+                name: "eth0".to_owned(),
+                mtu: 1500,
+                cidr_addrs: vec!["10.100.0.2/24".to_owned()],
+                vlan_id: 100,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: vec![],
+            },
+        ],
+        &live,
+        Some(&previous),
+        &mut drifts,
+    );
+    assert!(
+        drifts
+            .iter()
+            .any(|d| d.field_path == "interfaces.eth0.dynamic")
+    );
+    assert!(
+        drifts
+            .iter()
+            .any(|d| d.field_path == "interfaces.eth0.100.mtu")
+    );
+
+    // 4. ReconcileInterfacesStep context_json preserves full prior config and clearing VLAN undo.
+    let bridge = Arc::new(BackendBridge::spawn(
+        BackendEndpoints::empty(),
+        Arc::new(BackendPool::new()),
+    ));
+    let iface_step = ReconcileInterfacesStep {
+        bridge,
+        desired: vec![
+            NodeConfigInterface {
+                name: "eth0".to_owned(),
+                mtu: 1420,
+                cidr_addrs: vec!["10.0.2.15/24".to_owned()],
+                vlan_id: 0,
+                dhcp_v4: false,
+                slaac_v6: false,
+                dns_servers: vec![],
+            },
+            NodeConfigInterface {
+                name: "eth0".to_owned(),
+                mtu: 1400,
+                cidr_addrs: vec!["10.200.0.2/24".to_owned()],
+                vlan_id: 200,
+                dhcp_v4: true,
+                slaac_v6: false,
+                dns_servers: vec!["9.9.9.9".to_owned()],
+            },
+        ],
+        live_map: HashMap::from([("eth0".to_owned(), live[0].clone())]),
+        prev_persisted: previous.interfaces,
+    };
+    let wal_ctx = iface_step.context_json(&ApplySagaCtx::default()).unwrap();
+    let restore = wal_ctx["restore_interfaces"].as_array().unwrap();
+    assert_eq!(restore.len(), 2);
+    assert_eq!(restore[0]["name"], "eth0");
+    assert_eq!(restore[0]["dhcp_v4"], true);
+    assert_eq!(restore[0]["slaac_v6"], true);
+    assert_eq!(restore[0]["dns_servers"][0], "1.1.1.1");
+    assert_eq!(restore[1]["vlan_id"], 200);
+    assert_eq!(restore[1]["dhcp_v4"], false);
+
+    // 5. WAL recovery validation rejects oversized/malformed contexts cleanly without dialing.
+    let empty_ep = BackendEndpoints::empty();
+    let rec_vols = VolumeRecoveryStep {
+        backends: &empty_ep,
+    };
+    assert!(
+        rec_vols
+            .compensate_recovered(
+                &mut (),
+                Some(&serde_json::json!({ "delete_volumes": ["../bad"] }))
+            )
+            .is_err()
+    );
+    let rec_ifaces = InterfaceRecoveryStep {
+        backends: &empty_ep,
+    };
+    assert!(
+        rec_ifaces
+            .compensate_recovered(
+                &mut (),
+                Some(&serde_json::json!({ "restore_interfaces": [{ "name": "bad/name" }] }))
+            )
+            .is_err()
+    );
+    let rec_wg = WireGuardRecoveryStep {
+        backends: &empty_ep,
+    };
+    assert!(
+        rec_wg
+            .compensate_recovered(
+                &mut (),
+                Some(&serde_json::json!({
+                    "remove_peers": [{ "interface_name": "wg0", "peer_public_key_b64": "short" }]
+                }))
+            )
+            .is_err()
+    );
+
+    // 6. InstallPolicyBundleStep::compensate restores file + evaluator even when floor write fails.
+    let store = Arc::new(tecus::InMemorySagaStore::new());
+    let state = Arc::new(
+        NodeState::new_synthetic("node-sec", "ibitus.internal", tecus::SagaRunner::new(store))
+            .unwrap()
+            .with_state_dir(dir.path()),
+    );
+    let p_path = policy_bundle_path(dir.path());
+    fs::create_dir_all(p_path.parent().unwrap()).unwrap();
+    fs::write(&p_path, b"{\"new\":true}\n").unwrap();
+    state.active_policy_revision.store(5, Ordering::SeqCst);
+    let floor_path = dir.path().join("oquenad/policy-revision.json");
+    fs::create_dir_all(&floor_path).unwrap();
+    let compiled = state.active_evaluator();
+    let dummy_bundle = SignedPolicyBundle {
+        revision: 5,
+        policy_cedar: "forbid(principal, action, resource);".to_owned(),
+        ..Default::default()
+    };
+    let step = InstallPolicyBundleStep {
+        state: Arc::clone(&state),
+        bundle: dummy_bundle,
+        compiled,
+        verified_break_glass: vec![],
+        prev_policy_file: Some(b"{\"old\":true}\n".to_vec()),
+        prev_policy_eval: Arc::clone(&state.baseline_evaluator),
+        prev_policy_rev: 0,
+        prev_policy_expires_ms: 0,
+        prev_revision_floor: 0,
+    };
+    let mut s_ctx = ApplySagaCtx::default();
+    s_ctx.policy_step_mutated = true;
+    let err = step.compensate(&mut s_ctx).unwrap_err();
+    assert!(!err.is_empty());
+    assert!(!s_ctx.policy_step_mutated);
+    assert_eq!(fs::read(&p_path).unwrap(), b"{\"old\":true}\n");
+    assert_eq!(state.active_policy_revision.load(Ordering::SeqCst), 0);
 }

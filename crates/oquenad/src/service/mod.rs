@@ -8,7 +8,7 @@ mod telemetry;
 mod tests;
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -55,8 +55,6 @@ pub use telemetry::{
 
 use node_service::*;
 use telemetry::*;
-
-pub(super) static POWER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Shared node runtime state served by `oquenad`.
 pub struct NodeState {
@@ -276,14 +274,14 @@ impl NodeState {
         let s_sysctls = crate::node_config::SysctlRecoveryStep {
             sysroot: &self.telemetry_sysroot,
         };
-        let s_ifaces = crate::node_config::BackendStepRecovery {
-            step_name: "reconcile_interfaces",
+        let s_ifaces = crate::node_config::InterfaceRecoveryStep {
+            backends: &self.backends,
         };
-        let s_wg = crate::node_config::BackendStepRecovery {
-            step_name: "reconcile_wireguard_peers",
+        let s_wg = crate::node_config::WireGuardRecoveryStep {
+            backends: &self.backends,
         };
-        let s_vols = crate::node_config::BackendStepRecovery {
-            step_name: "reconcile_volumes",
+        let s_vols = crate::node_config::VolumeRecoveryStep {
+            backends: &self.backends,
         };
         let s_policy = crate::node_config::PolicyBundleRecoveryStep { state: self };
         let s_persist = crate::node_config::PersistNodeConfigRecoveryStep {

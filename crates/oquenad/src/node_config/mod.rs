@@ -9,9 +9,11 @@ mod sysctl;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +22,10 @@ use std::time::Duration;
 
 use aws_lc_rs::digest;
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
-use ibitus_cotis_rt::dirfs::create_marker_file_atomic;
+use ibitus_cotis_rt::dirfs::{
+    EntryKind, create_marker_file_atomic, fsync_dir, open_dir_nofollow, statat_kind_nofollow,
+    unlinkat_in_dir,
+};
 use ibitus_cotis_rt::now_unix_ms;
 use quatiara::policy::{Action, PolicyEvaluator, RequestContext, TargetResource};
 use quatiara::spiffe::SpiffeId;
@@ -56,8 +61,8 @@ pub(crate) use policy::{
 pub use reconcile::validate_node_config;
 pub(crate) use reconcile::{apply_node_config, diff_node_config, install_policy_bundle};
 pub(crate) use saga_steps::{
-    BackendStepRecovery, PersistNodeConfigRecoveryStep, PolicyBundleRecoveryStep,
-    SysctlRecoveryStep,
+    InterfaceRecoveryStep, PersistNodeConfigRecoveryStep, PolicyBundleRecoveryStep,
+    SysctlRecoveryStep, VolumeRecoveryStep, WireGuardRecoveryStep,
 };
 pub use sysctl::validate_sysctl_entry;
 
@@ -142,12 +147,16 @@ pub(super) fn parse_break_glass_key_map(
 ) -> Result<BTreeMap<String, BreakGlassApproverKey>, String> {
     let mut out = BTreeMap::new();
     for (key_id, entry) in raw_map {
-        let trimmed_id = key_id.trim();
-        if trimmed_id.is_empty() || trimmed_id.len() > 128 || trimmed_id.contains('\0') {
+        if key_id.is_empty()
+            || key_id.trim() != key_id
+            || key_id.len() > 128
+            || key_id.chars().any(char::is_control)
+        {
             return Err(format!(
                 "invalid break-glass key_id '{key_id}' in trust anchors"
             ));
         }
+        let trimmed_id = key_id.as_str();
         let spiffe_id = SpiffeId::parse(entry.spiffe_id.trim())
             .map_err(|e| format!("invalid break-glass spiffe_id for '{trimmed_id}': {e}"))?;
         if spiffe_id.role_from_path() != Some("operator") {
@@ -565,13 +574,34 @@ pub(super) fn atomic_write_bytes_0600(path: &Path, bytes: &[u8]) -> Result<(), S
 }
 
 pub(super) fn remove_file_if_exists(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!("refused symlink at '{}'", path.display()));
-            }
-            fs::remove_file(path).map_err(|e| format!("remove '{}': {e}", path.display()))
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("path '{}' has no file name", path.display()))?;
+    let dir_fd = match open_dir_nofollow(parent) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!(
+                "open parent dir '{}' (refusing symlink): {err}",
+                parent.display()
+            ));
         }
+    };
+    match statat_kind_nofollow(dir_fd.as_fd(), OsStr::new(file_name)) {
+        Ok(EntryKind::RegularFile) => {
+            unlinkat_in_dir(dir_fd.as_fd(), OsStr::new(file_name), false)
+                .map_err(|e| format!("remove '{}': {e}", path.display()))?;
+            fsync_dir(dir_fd.as_fd())
+                .map_err(|e| format!("fsync parent dir '{}': {e}", parent.display()))
+        }
+        Ok(other) => Err(format!(
+            "refused non-regular entry ({other:?}) at '{}'",
+            path.display()
+        )),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(format!("stat '{}': {err}", path.display())),
     }
