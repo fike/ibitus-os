@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-use rustix::fs::{Mode, OFlags, fchmod, open};
+use aws_lc_rs::rand::{SystemRandom, generate};
+use ibitus_cotis_rt::dirfs::{fsync_dir, open_dir_nofollow, statat_nofollow, unlinkat_in_dir};
+use rustix::fs::{FileType, Mode, OFlags, fchmod, openat, renameat};
 use thiserror::Error;
-use ulid::Ulid;
 
 use crate::sysfs::validate_iface_name;
 
@@ -56,8 +57,35 @@ impl InterfaceDns {
     }
 }
 
+/// Returns `true` when `ip` is a routable/usable unicast DNS resolver address (rejecting
+/// unspecified, multicast, loopback, and IPv4 limited broadcast addresses).
+#[must_use]
+pub fn is_valid_dns_ip(ip: IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_loopback() {
+        return false;
+    }
+    if let IpAddr::V4(v4) = ip
+        && v4.is_broadcast()
+    {
+        return false;
+    }
+    true
+}
+
+fn validate_dns_ips(servers: &[IpAddr]) -> Result<(), DnsError> {
+    for &ip in servers {
+        if !is_valid_dns_ip(ip) {
+            return Err(DnsError::InvalidServer(
+                ip.to_string(),
+                "unspecified, multicast, loopback, or broadcast addresses are not valid DNS servers",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates and parses a list of DNS IP address strings (`IpAddr` only, no control bytes or
-/// unspecified/multicast addresses).
+/// unspecified/multicast/loopback/broadcast addresses).
 pub fn parse_dns_servers(raw: &[String]) -> Result<Vec<IpAddr>, DnsError> {
     let mut parsed = Vec::with_capacity(raw.len());
     for entry in raw {
@@ -73,10 +101,10 @@ pub fn parse_dns_servers(raw: &[String]) -> Result<Vec<IpAddr>, DnsError> {
         let ip: IpAddr = entry.parse().map_err(|_| {
             DnsError::InvalidServer(entry.clone(), "must be a valid IPv4 or IPv6 address")
         })?;
-        if ip.is_unspecified() || ip.is_multicast() {
+        if !is_valid_dns_ip(ip) {
             return Err(DnsError::InvalidServer(
                 entry.clone(),
-                "unspecified or multicast addresses are not valid DNS servers",
+                "unspecified, multicast, loopback, or broadcast addresses are not valid DNS servers",
             ));
         }
         if !parsed.contains(&ip) {
@@ -123,6 +151,7 @@ impl DnsManager {
 
     /// Replaces static DNS servers for `iface` and atomically rewrites `resolv.conf`.
     pub fn set_static(&self, iface: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>, DnsError> {
+        validate_dns_ips(servers)?;
         self.update_source(iface, |entry| {
             entry.static_servers = servers.to_vec();
         })
@@ -130,6 +159,7 @@ impl DnsManager {
 
     /// Replaces DHCPv4 DNS servers for `iface` and atomically rewrites `resolv.conf`.
     pub fn set_dhcp_v4(&self, iface: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>, DnsError> {
+        validate_dns_ips(servers)?;
         self.update_source(iface, |entry| {
             entry.dhcp_v4_servers = servers.to_vec();
         })
@@ -137,6 +167,7 @@ impl DnsManager {
 
     /// Replaces SLAAC RDNSS DNS servers for `iface` and atomically rewrites `resolv.conf`.
     pub fn set_slaac_v6(&self, iface: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>, DnsError> {
+        validate_dns_ips(servers)?;
         self.update_source(iface, |entry| {
             entry.slaac_v6_servers = servers.to_vec();
         })
@@ -168,20 +199,27 @@ impl DnsManager {
             .write_lock
             .lock()
             .map_err(|_| DnsError::Io(std::io::Error::other("DNS write mutex poisoned")))?;
-        let merged = {
-            let mut map = self
+        let (candidate, merged) = {
+            let map = self
                 .per_interface
                 .lock()
                 .map_err(|_| DnsError::Io(std::io::Error::other("DNS state mutex poisoned")))?;
-            let entry = map.entry(iface.to_owned()).or_default();
+            let mut next_map = map.clone();
+            let entry = next_map.entry(iface.to_owned()).or_default();
             mutate(entry);
             if entry.is_empty() {
-                map.remove(iface);
+                next_map.remove(iface);
             }
-            merge_interface_dns(&map)
+            let merged = merge_interface_dns(&next_map);
+            (next_map, merged)
         };
         let path = self.resolv_conf_path();
         write_resolv_conf_atomic(&path, &merged)?;
+        let mut map = self
+            .per_interface
+            .lock()
+            .map_err(|_| DnsError::Io(std::io::Error::other("DNS state mutex poisoned")))?;
+        *map = candidate;
         Ok(merged)
     }
 }
@@ -211,25 +249,31 @@ fn write_resolv_conf_atomic(path: &Path, servers: &[IpAddr]) -> Result<(), DnsEr
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
-    match fs::symlink_metadata(parent) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(DnsError::UnsafePath(parent.display().to_string()));
-            }
-        }
+    let file_name = path
+        .components()
+        .next_back()
+        .and_then(|c| match c {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .ok_or_else(|| DnsError::UnsafePath(path.display().to_string()))?;
+
+    let dir_fd = match open_dir_nofollow(parent) {
+        Ok(fd) => fd,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(parent)?;
-            let meta = fs::symlink_metadata(parent)?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(DnsError::UnsafePath(parent.display().to_string()));
-            }
+            open_dir_nofollow(parent).map_err(|e| map_dir_open_err(parent, e))?
         }
-        Err(err) => return Err(DnsError::Io(err)),
-    }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err(DnsError::UnsafePath(path.display().to_string()));
+        Err(err) => return Err(map_dir_open_err(parent, err)),
+    };
+
+    match statat_nofollow(rustix::fd::AsFd::as_fd(&dir_fd), file_name) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
+            return Err(DnsError::UnsafePath(path.display().to_string()));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(map_dir_open_err(path, err)),
     }
 
     let mut content = String::from("# Generated by pisand (IbitusOS) - do not edit manually\n");
@@ -237,41 +281,80 @@ fn write_resolv_conf_atomic(path: &Path, servers: &[IpAddr]) -> Result<(), DnsEr
         content.push_str(&format!("nameserver {ip}\n"));
     }
 
-    let tmp = {
-        let mut raw = path.as_os_str().to_os_string();
-        raw.push(format!(".{}.{}.tmp", std::process::id(), Ulid::generate()));
-        PathBuf::from(raw)
-    };
+    let rand_suffix = random_hex8()?;
+    let tmp_name = format!(
+        ".{}.{}.{rand_suffix}.tmp",
+        file_name.to_string_lossy(),
+        std::process::id()
+    );
     let mode = Mode::from_raw_mode(0o644);
-    let fd = open(
-        &tmp,
+    let fd = openat(
+        &dir_fd,
+        tmp_name.as_str(),
         OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         mode,
     )
     .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
-    let _ = fchmod(&fd, mode);
+    if let Err(err) = fchmod(&fd, mode) {
+        drop(fd);
+        let _ = unlinkat_in_dir(
+            rustix::fd::AsFd::as_fd(&dir_fd),
+            std::ffi::OsStr::new(&tmp_name),
+            false,
+        );
+        return Err(DnsError::Io(std::io::Error::from_raw_os_error(
+            err.raw_os_error(),
+        )));
+    }
     let mut file = File::from(fd);
     if let Err(err) = file
         .write_all(content.as_bytes())
         .and_then(|()| file.sync_all())
     {
         drop(file);
-        let _ = fs::remove_file(&tmp);
+        let _ = unlinkat_in_dir(
+            rustix::fd::AsFd::as_fd(&dir_fd),
+            std::ffi::OsStr::new(&tmp_name),
+            false,
+        );
         return Err(DnsError::Io(err));
     }
     drop(file);
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(DnsError::Io(err));
+    if let Err(err) = renameat(&dir_fd, tmp_name.as_str(), &dir_fd, file_name) {
+        let _ = unlinkat_in_dir(
+            rustix::fd::AsFd::as_fd(&dir_fd),
+            std::ffi::OsStr::new(&tmp_name),
+            false,
+        );
+        return Err(DnsError::Io(std::io::Error::from_raw_os_error(
+            err.raw_os_error(),
+        )));
     }
-    let dir_fd = open(
-        parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
-    File::from(dir_fd).sync_all()?;
+    fsync_dir(rustix::fd::AsFd::as_fd(&dir_fd))?;
     Ok(())
+}
+
+fn map_dir_open_err(path: &Path, err: std::io::Error) -> DnsError {
+    if matches!(
+        err.raw_os_error(),
+        Some(libc_eloop) if libc_eloop == rustix::io::Errno::LOOP.raw_os_error()
+            || libc_eloop == rustix::io::Errno::NOTDIR.raw_os_error()
+    ) {
+        DnsError::UnsafePath(path.display().to_string())
+    } else {
+        DnsError::Io(err)
+    }
+}
+
+fn random_hex8() -> Result<String, DnsError> {
+    let rng = SystemRandom::new();
+    let bytes = generate::<[u8; 8]>(&rng)
+        .map_err(|_| DnsError::Io(std::io::Error::other("CSPRNG failure")))?;
+    let mut out = String::with_capacity(16);
+    for b in bytes.expose() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -292,6 +375,9 @@ mod tests {
         assert!(parse_dns_servers(&["not-an-ip".to_owned()]).is_err());
         assert!(parse_dns_servers(&["0.0.0.0".to_owned()]).is_err());
         assert!(parse_dns_servers(&["224.0.0.1".to_owned()]).is_err());
+        assert!(parse_dns_servers(&["127.0.0.1".to_owned()]).is_err());
+        assert!(parse_dns_servers(&["::1".to_owned()]).is_err());
+        assert!(parse_dns_servers(&["255.255.255.255".to_owned()]).is_err());
 
         let dir = tempdir().unwrap();
         let resolv = dir.path().join("run/resolv.conf");
@@ -330,7 +416,8 @@ mod tests {
         mgr.set_slaac_v6("eth2", &[]).unwrap();
         assert!(!mgr.snapshot().contains_key("eth2"));
 
-        // Reject symlink target.
+        // Reject symlink target and leave per_interface unchanged (rollback on failure).
+        let before_rollback = mgr.snapshot();
         let sym = dir.path().join("sym.conf");
         symlink(dir.path().join("victim"), &sym).unwrap();
         mgr.set_resolv_conf_path(&sym);
@@ -338,6 +425,20 @@ mod tests {
             mgr.set_static("eth0", &[IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]),
             Err(DnsError::UnsafePath(_))
         ));
+        assert_eq!(mgr.snapshot(), before_rollback);
+        assert!(matches!(
+            mgr.set_static("eth0", &[IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+            Err(DnsError::InvalidServer(_, _))
+        ));
+        assert!(matches!(
+            mgr.set_dhcp_v4("eth0", &[IpAddr::V4(Ipv4Addr::BROADCAST)]),
+            Err(DnsError::InvalidServer(_, _))
+        ));
+        assert!(matches!(
+            mgr.set_slaac_v6("eth0", &[IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)]),
+            Err(DnsError::InvalidServer(_, _))
+        ));
+        assert_eq!(mgr.snapshot(), before_rollback);
 
         // Reject symlinked parent directory.
         let real_parent = dir.path().join("real_parent");

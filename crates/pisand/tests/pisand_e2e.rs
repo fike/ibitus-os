@@ -624,11 +624,15 @@ async fn pisand_dhcpv4_slaac_and_multi_interface_dns_reconcile_and_cancel() {
         .interface
         .unwrap();
     assert!(eth0_cfg.cidr_addrs.iter().any(|c| c == "10.77.0.25/24"));
-    assert!(
-        eth0_cfg
-            .cidr_addrs
-            .iter()
-            .any(|c| c == "fd00:10::5054:ff:feaa:1/64")
+    let slaac_cidr = eth0_cfg
+        .cidr_addrs
+        .iter()
+        .find(|c| c.starts_with("fd00:10::") && c.ends_with("/64"))
+        .cloned()
+        .expect("RFC 7217 opaque SLAAC address assigned");
+    assert_ne!(
+        slaac_cidr, "fd00:10::5054:ff:feaa:1/64",
+        "SLAAC must emit opaque IID rather than EUI-64"
     );
     assert_eq!(state.dhcp_manager.active_task_count(), 1);
     assert_eq!(state.slaac_manager.active_task_count(), 1);
@@ -676,6 +680,23 @@ async fn pisand_dhcpv4_slaac_and_multi_interface_dns_reconcile_and_cancel() {
     assert!(!resolv_after_disable.contains("10.77.0.53"));
     assert!(!resolv_after_disable.contains("fd00:10::53"));
     assert!(resolv_after_disable.contains("nameserver 8.8.8.8\n"));
+    assert!(
+        rec_nl
+            .dump_addrs()
+            .unwrap()
+            .get(&2)
+            .is_none_or(|list| !list.contains(&slaac_cidr)),
+        "disabling slaac_v6 must remove tracked SLAAC address"
+    );
+    assert!(
+        !rec_nl
+            .routes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.ifindex == 2 && matches!(r.dst_ip, std::net::IpAddr::V6(_))),
+        "disabling slaac_v6 must remove tracked SLAAC default route"
+    );
 
     state.shutdown_background_tasks().await;
     srv_task.abort();

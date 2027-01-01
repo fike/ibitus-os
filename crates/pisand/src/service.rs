@@ -4,12 +4,18 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::os::fd::AsFd;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aws_lc_rs::rand::{SystemRandom, generate};
+use ibitus_cotis_rt::PeerAuthPolicy;
+use ibitus_cotis_rt::PeerCredentials;
+use ibitus_cotis_rt::dirfs::{fsync_dir, open_dir_nofollow, unlinkat_in_dir};
 use quatiara::v0::pisan_service_server::PisanService;
 use quatiara::v0::{
     ConfigureInterfaceRequest, ConfigureInterfaceResponse, ConfigureWireGuardPeerRequest,
@@ -17,10 +23,9 @@ use quatiara::v0::{
     GetMeshStatusRequest, GetMeshStatusResponse, ListInterfacesRequest, ListInterfacesResponse,
     NetworkInterface, RemoveWireGuardPeerRequest, RemoveWireGuardPeerResponse,
 };
-use rustix::fs::{Mode, OFlags, fchmod, open};
+use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, openat, renameat};
 use serde::{Deserialize, Serialize};
 use tonic::{Request, Response, Status};
-use ulid::Ulid;
 
 use crate::dhcp::{
     DEFAULT_DHCP_INITIAL_TIMEOUT, DhcpManager, DhcpStartConfig, DhcpTransport, UdpDhcpTransport,
@@ -39,8 +44,18 @@ use crate::sysfs::{
 };
 use crate::wg_netlink::{
     LinuxWireGuardDriver, WireGuardAllowedIp, WireGuardDriver, WireGuardPeerConfig,
-    ensure_private_pisan_dir, load_or_generate_wg_private_key, resolve_wg_endpoint,
+    ensure_private_pisan_dir, load_or_generate_wg_private_key, resolve_wg_endpoint_async,
 };
+
+const MAX_STATE_JSON_BYTES: usize = 1024 * 1024;
+const MAX_CIDRS_PER_IFACE: usize = 32;
+const MAX_STATIC_ROUTES_PER_IFACE: usize = 64;
+const MAX_DNS_PER_IFACE: usize = 16;
+const MAX_WG_ALLOWED_IPS_PER_PEER: usize = 64;
+const MAX_WG_PEERS: usize = 256;
+const MAX_WG_INTERFACES: usize = 32;
+const MAX_CONCURRENT_WG_DNS_LOOKUPS: usize = 8;
+const WG_DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Persisted WireGuard peer configuration saved by `pisand`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +108,12 @@ pub struct PisanState {
     config_lock: tokio::sync::Mutex<()>,
     /// Dynamically created/discovered WireGuard `(iface_name -> ifindex)` cache.
     wg_ifaces: Mutex<HashMap<String, u32>>,
+    /// Per-RPC peer authorization policy for read-only RPCs.
+    read_policy: PeerAuthPolicy,
+    /// Per-RPC peer authorization policy for mutating RPCs.
+    mutate_policy: PeerAuthPolicy,
+    /// Bounded concurrency guard for async WireGuard endpoint DNS resolution.
+    wg_dns_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl PisanState {
@@ -105,6 +126,8 @@ impl PisanState {
         let state_dir = state_dir.into();
         ensure_private_pisan_dir(&state_dir.join("pisan"))?;
         let dhcp_manager = Arc::new(DhcpManager::new(&state_dir));
+        let slaac_manager = Arc::new(SlaacManager::new(&state_dir)?);
+        let default_policy = PeerAuthPolicy::allow_current_uid();
         Ok(Self {
             state_dir,
             sys_net_root: PathBuf::from("/sys/class/net"),
@@ -117,13 +140,52 @@ impl PisanState {
             slaac_transport: Arc::new(Icmpv6SlaacTransport),
             dns: Arc::new(DnsManager::new(DEFAULT_RESOLV_CONF_PATH)),
             dhcp_manager,
-            slaac_manager: Arc::new(SlaacManager::default()),
+            slaac_manager,
             dhcp_initial_timeout: DEFAULT_DHCP_INITIAL_TIMEOUT,
             slaac_initial_timeout: DEFAULT_SLAAC_INITIAL_TIMEOUT,
             lock: Mutex::new(()),
             config_lock: tokio::sync::Mutex::new(()),
             wg_ifaces: Mutex::new(HashMap::new()),
+            read_policy: default_policy.clone(),
+            mutate_policy: default_policy,
+            wg_dns_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_WG_DNS_LOOKUPS)),
         })
+    }
+
+    /// Configures per-RPC `SO_PEERCRED` policies for read-only and mutating RPCs.
+    #[must_use]
+    pub fn with_peer_policies(
+        mut self,
+        read_policy: PeerAuthPolicy,
+        mutate_policy: PeerAuthPolicy,
+    ) -> Self {
+        self.read_policy = read_policy;
+        self.mutate_policy = mutate_policy;
+        self
+    }
+
+    /// Returns `true` when either per-RPC peer policy requires verified cgroup lookup.
+    #[must_use]
+    pub fn requires_peer_cgroup_lookup(&self) -> bool {
+        self.read_policy.requires_cgroup() || self.mutate_policy.requires_cgroup()
+    }
+
+    fn authorize_peer<T>(
+        &self,
+        request: &Request<T>,
+        policy: &PeerAuthPolicy,
+    ) -> Result<(), Status> {
+        let creds = request
+            .extensions()
+            .get::<PeerCredentials>()
+            .ok_or_else(|| Status::unauthenticated("missing verified UDS peer credentials"))?;
+        if !policy.authorize(creds) {
+            return Err(Status::permission_denied(format!(
+                "UDS peer uid={} cgroup={:?} denied by pisand policy",
+                creds.uid, creds.cgroup_path
+            )));
+        }
+        Ok(())
     }
 
     /// Overrides the target `resolv.conf` path (primarily for unit/integration tests).
@@ -143,11 +205,60 @@ impl PisanState {
 
     fn load_peers(&self) -> Result<Vec<StoredWireGuardPeer>, Status> {
         let p = self.peers_path();
-        if !p.exists() {
-            return Ok(Vec::new());
+        let parent = match p.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        let file_name = p
+            .components()
+            .next_back()
+            .and_then(|c| match c {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .ok_or_else(|| Status::internal("invalid wireguard state path"))?;
+        let dir_fd = match open_dir_nofollow(parent) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(Status::internal(err.to_string())),
+        };
+        let fd = match openat(
+            &dir_fd,
+            file_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(Status::internal(
+                    std::io::Error::from_raw_os_error(err.raw_os_error()).to_string(),
+                ));
+            }
+        };
+        let st = fstat(&fd).map_err(|e| {
+            Status::internal(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+        })?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(Status::internal("wireguard.json is not a regular file"));
         }
-        let raw = fs::read_to_string(&p).map_err(|e| Status::internal(e.to_string()))?;
-        serde_json::from_str(&raw).map_err(|e| Status::internal(e.to_string()))
+        let max_u64 = u64::try_from(MAX_STATE_JSON_BYTES).unwrap_or(u64::MAX);
+        if st.st_size < 0 || u64::try_from(st.st_size).unwrap_or(u64::MAX) > max_u64 {
+            return Err(Status::internal(format!(
+                "wireguard.json exceeds {MAX_STATE_JSON_BYTES} bytes"
+            )));
+        }
+        let mut raw = Vec::new();
+        File::from(fd)
+            .take(max_u64.saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        if raw.len() > MAX_STATE_JSON_BYTES {
+            return Err(Status::internal(format!(
+                "wireguard.json exceeds {MAX_STATE_JSON_BYTES} bytes"
+            )));
+        }
+        serde_json::from_slice(&raw).map_err(|e| Status::internal(e.to_string()))
     }
 
     fn save_peers(&self, peers: &[StoredWireGuardPeer]) -> Result<(), Status> {
@@ -159,14 +270,26 @@ impl PisanState {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),
         };
-        let tmp = {
-            let mut raw = p.as_os_str().to_os_string();
-            raw.push(format!(".{}.{}.tmp", std::process::id(), Ulid::generate()));
-            PathBuf::from(raw)
-        };
+        let file_name = p
+            .components()
+            .next_back()
+            .and_then(|c| match c {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .ok_or_else(|| Status::internal("invalid wireguard state path"))?;
+        ensure_private_pisan_dir(parent).map_err(Status::internal)?;
+        let dir_fd = open_dir_nofollow(parent).map_err(|e| Status::internal(e.to_string()))?;
+        let rand_suffix = random_hex8()?;
+        let tmp_name = format!(
+            ".{}.{}.{rand_suffix}.tmp",
+            file_name.to_string_lossy(),
+            std::process::id()
+        );
         let mode = Mode::from_raw_mode(0o600);
-        let fd = open(
-            &tmp,
+        let fd = openat(
+            &dir_fd,
+            tmp_name.as_str(),
             OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             mode,
         )
@@ -175,7 +298,7 @@ impl PisanState {
         })?;
         if let Err(err) = fchmod(&fd, mode) {
             drop(fd);
-            let _ = fs::remove_file(&tmp);
+            let _ = unlinkat_in_dir(dir_fd.as_fd(), std::ffi::OsStr::new(&tmp_name), false);
             return Err(Status::internal(
                 std::io::Error::from_raw_os_error(err.raw_os_error()).to_string(),
             ));
@@ -183,25 +306,17 @@ impl PisanState {
         let mut file = File::from(fd);
         if let Err(err) = file.write_all(&encoded).and_then(|()| file.sync_all()) {
             drop(file);
-            let _ = fs::remove_file(&tmp);
+            let _ = unlinkat_in_dir(dir_fd.as_fd(), std::ffi::OsStr::new(&tmp_name), false);
             return Err(Status::internal(err.to_string()));
         }
         drop(file);
-        if let Err(err) = fs::rename(&tmp, &p) {
-            let _ = fs::remove_file(&tmp);
-            return Err(Status::internal(err.to_string()));
+        if let Err(err) = renameat(&dir_fd, tmp_name.as_str(), &dir_fd, file_name) {
+            let _ = unlinkat_in_dir(dir_fd.as_fd(), std::ffi::OsStr::new(&tmp_name), false);
+            return Err(Status::internal(
+                std::io::Error::from_raw_os_error(err.raw_os_error()).to_string(),
+            ));
         }
-        let dir_fd = open(
-            parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| {
-            Status::internal(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
-        })?;
-        File::from(dir_fd)
-            .sync_all()
-            .map_err(|e| Status::internal(e.to_string()))?;
+        fsync_dir(dir_fd.as_fd()).map_err(|e| Status::internal(e.to_string()))?;
         Ok(())
     }
 
@@ -246,7 +361,9 @@ impl PisanState {
     }
 
     fn cache_wg_iface(&self, iface_name: &str, ifindex: u32) {
-        if let Ok(mut cache) = self.wg_ifaces.lock() {
+        if let Ok(mut cache) = self.wg_ifaces.lock()
+            && (cache.contains_key(iface_name) || cache.len() < MAX_WG_INTERFACES)
+        {
             cache.insert(iface_name.to_owned(), ifindex);
         }
     }
@@ -362,8 +479,10 @@ fn validate_static_routes(
 impl PisanService for PisandServiceImpl {
     async fn list_interfaces(
         &self,
-        _request: Request<ListInterfacesRequest>,
+        request: Request<ListInterfacesRequest>,
     ) -> Result<Response<ListInterfacesResponse>, Status> {
+        self.state
+            .authorize_peer(&request, &self.state.read_policy)?;
         let st = Arc::clone(&self.state);
         let interfaces = run_blocking(move || st.current_interfaces()).await?;
         Ok(Response::new(ListInterfacesResponse { interfaces }))
@@ -373,9 +492,29 @@ impl PisanService for PisandServiceImpl {
         &self,
         request: Request<ConfigureInterfaceRequest>,
     ) -> Result<Response<ConfigureInterfaceResponse>, Status> {
+        self.state
+            .authorize_peer(&request, &self.state.mutate_policy)?;
         let req = request.into_inner();
         validate_iface_name(&req.name).map_err(map_val_err)?;
         validate_mtu(req.mtu).map_err(map_val_err)?;
+        if req.cidr_addrs.len() > MAX_CIDRS_PER_IFACE {
+            return Err(Status::invalid_argument(format!(
+                "too many CIDR addresses ({} > {MAX_CIDRS_PER_IFACE})",
+                req.cidr_addrs.len()
+            )));
+        }
+        if req.static_routes.len() > MAX_STATIC_ROUTES_PER_IFACE {
+            return Err(Status::invalid_argument(format!(
+                "too many static routes ({} > {MAX_STATIC_ROUTES_PER_IFACE})",
+                req.static_routes.len()
+            )));
+        }
+        if req.dns_servers.len() > MAX_DNS_PER_IFACE {
+            return Err(Status::invalid_argument(format!(
+                "too many DNS servers ({} > {MAX_DNS_PER_IFACE})",
+                req.dns_servers.len()
+            )));
+        }
         if req.vlan_id > 4094 {
             return Err(Status::invalid_argument(format!(
                 "invalid VLAN ID {} (must be 0 or 1..=4094)",
@@ -579,11 +718,19 @@ impl PisanService for PisandServiceImpl {
         &self,
         request: Request<ConfigureWireGuardPeerRequest>,
     ) -> Result<Response<ConfigureWireGuardPeerResponse>, Status> {
+        self.state
+            .authorize_peer(&request, &self.state.mutate_policy)?;
         let req = request.into_inner();
         validate_iface_name(&req.interface_name).map_err(map_val_err)?;
         let peer_pubkey = validate_wg_pubkey(&req.peer_public_key_b64).map_err(map_val_err)?;
         if !req.endpoint.is_empty() {
             validate_endpoint(&req.endpoint).map_err(map_val_err)?;
+        }
+        if req.allowed_ips.len() > MAX_WG_ALLOWED_IPS_PER_PEER {
+            return Err(Status::invalid_argument(format!(
+                "too many WireGuard allowed_ips ({} > {MAX_WG_ALLOWED_IPS_PER_PEER})",
+                req.allowed_ips.len()
+            )));
         }
         let mut allowed_ips = Vec::with_capacity(req.allowed_ips.len());
         for cidr in &req.allowed_ips {
@@ -598,11 +745,19 @@ impl PisanService for PisandServiceImpl {
             ))
         })?;
 
+        let _dns_permit = self
+            .state
+            .wg_dns_semaphore
+            .acquire()
+            .await
+            .map_err(|_| Status::resource_exhausted("WireGuard DNS limiter closed"))?;
+        let endpoint_addr = resolve_wg_endpoint_async(&req.endpoint, WG_DNS_TIMEOUT)
+            .await
+            .map_err(Status::invalid_argument)?;
+        drop(_dns_permit);
+
         let st = Arc::clone(&self.state);
         run_blocking(move || {
-            let endpoint_addr =
-                resolve_wg_endpoint(&req.endpoint).map_err(Status::invalid_argument)?;
-
             let _guard = st
                 .lock
                 .lock()
@@ -611,9 +766,28 @@ impl PisanService for PisandServiceImpl {
             // Fail closed if targeting an existing non-WireGuard interface (e.g. eth0).
             st.ensure_not_non_wg_interface(&req.interface_name)?;
 
+            let mut peers = st.load_peers()?;
+            let is_existing_peer = peers.iter().any(|p| {
+                p.interface_name == req.interface_name
+                    && p.peer_public_key_b64 == req.peer_public_key_b64
+            });
+            if !is_existing_peer && peers.len() >= MAX_WG_PEERS {
+                return Err(Status::resource_exhausted(format!(
+                    "maximum WireGuard peer limit ({MAX_WG_PEERS}) reached"
+                )));
+            }
+
             let ifindex = match st.resolve_existing_wg_ifindex(&req.interface_name)? {
                 Some(idx) => idx,
                 None => {
+                    if let Ok(cache) = st.wg_ifaces.lock()
+                        && !cache.contains_key(&req.interface_name)
+                        && cache.len() >= MAX_WG_INTERFACES
+                    {
+                        return Err(Status::resource_exhausted(format!(
+                            "maximum WireGuard interface limit ({MAX_WG_INTERFACES}) reached"
+                        )));
+                    }
                     let idx = st
                         .netlink
                         .create_wireguard_link(&req.interface_name)
@@ -624,9 +798,7 @@ impl PisanService for PisandServiceImpl {
                     idx
                 }
             };
-            if let Ok(mut cache) = st.wg_ifaces.lock() {
-                cache.insert(req.interface_name.clone(), ifindex);
-            }
+            st.cache_wg_iface(&req.interface_name, ifindex);
 
             let priv_key = load_or_generate_wg_private_key(&st.state_dir, &req.interface_name)
                 .map_err(Status::internal)?;
@@ -644,7 +816,6 @@ impl PisanService for PisandServiceImpl {
                 .set_peer(ifindex, &peer_cfg)
                 .map_err(|e| Status::internal(e.to_string()))?;
 
-            let mut peers = st.load_peers()?;
             let next = StoredWireGuardPeer {
                 interface_name: req.interface_name,
                 peer_public_key_b64: req.peer_public_key_b64,
@@ -674,6 +845,8 @@ impl PisanService for PisandServiceImpl {
         &self,
         request: Request<RemoveWireGuardPeerRequest>,
     ) -> Result<Response<RemoveWireGuardPeerResponse>, Status> {
+        self.state
+            .authorize_peer(&request, &self.state.mutate_policy)?;
         let req = request.into_inner();
         validate_iface_name(&req.interface_name).map_err(map_val_err)?;
         let peer_pubkey = validate_wg_pubkey(&req.peer_public_key_b64).map_err(map_val_err)?;
@@ -720,8 +893,10 @@ impl PisanService for PisandServiceImpl {
 
     async fn get_mesh_status(
         &self,
-        _request: Request<GetMeshStatusRequest>,
+        request: Request<GetMeshStatusRequest>,
     ) -> Result<Response<GetMeshStatusResponse>, Status> {
+        self.state
+            .authorize_peer(&request, &self.state.read_policy)?;
         let st = Arc::clone(&self.state);
         let status = run_blocking(move || {
             let ifaces = st.current_interfaces()?;
@@ -786,7 +961,8 @@ impl PisanService for PisandServiceImpl {
 
             Ok(GetMeshStatusResponse {
                 wireguard_active: !active_wg.is_empty() || cache_wg_live,
-                asoium_l4_mtls_active: Path::new(&st.asoium_uds).exists(),
+                asoium_l4_mtls_active: fs::symlink_metadata(&st.asoium_uds)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_socket()),
                 raicus_sockmap_loaded: probe_raicus_bpf_loaded(&st.bpf_root),
                 active_peers,
             })
@@ -797,8 +973,10 @@ impl PisanService for PisandServiceImpl {
 
     async fn get_datapath_stats(
         &self,
-        _request: Request<GetDatapathStatsRequest>,
+        request: Request<GetDatapathStatsRequest>,
     ) -> Result<Response<GetDatapathStatsResponse>, Status> {
+        self.state
+            .authorize_peer(&request, &self.state.read_policy)?;
         let proc_net_dev = self.state.proc_net_dev.clone();
         let dropped_packets = run_blocking(move || Ok(read_dropped_packets(&proc_net_dev))).await?;
         Ok(Response::new(GetDatapathStatsResponse {
@@ -808,6 +986,16 @@ impl PisanService for PisandServiceImpl {
             dropped_packets,
         }))
     }
+}
+
+fn random_hex8() -> Result<String, Status> {
+    let rng = SystemRandom::new();
+    let bytes = generate::<[u8; 8]>(&rng).map_err(|_| Status::internal("CSPRNG failure"))?;
+    let mut out = String::with_capacity(16);
+    for b in bytes.expose() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
 }
 
 fn map_val_err(err: NetworkValidationError) -> Status {
@@ -958,10 +1146,20 @@ mod tests {
         assert!(!state.wg_ifaces.lock().unwrap().contains_key("wgdead"));
 
         // Re-seed disappeared WG device and verify get_mesh_status evicts both dead and non-WG entries.
+        let current_creds = PeerCredentials {
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+            pid: Some(std::process::id() as i32),
+            cgroup_path: None,
+        };
+        let with_creds = |mut req: Request<_>| {
+            req.extensions_mut().insert(current_creds.clone());
+            req
+        };
         state.cache_wg_iface("wgdead", 777);
         nl.override_non_wg.store(true, Ordering::SeqCst);
         let mesh = svc
-            .get_mesh_status(Request::new(GetMeshStatusRequest {}))
+            .get_mesh_status(with_creds(Request::new(GetMeshStatusRequest {})))
             .await
             .unwrap()
             .into_inner();
@@ -973,8 +1171,10 @@ mod tests {
         // Concurrent configure_interface calls complete cleanly under config_lock + state.lock.
         let s1 = svc.clone();
         let s2 = svc.clone();
+        let c1 = current_creds.clone();
+        let c2 = current_creds;
         let r1 = tokio::spawn(async move {
-            s1.configure_interface(Request::new(ConfigureInterfaceRequest {
+            let mut req = Request::new(ConfigureInterfaceRequest {
                 name: "eth0".to_owned(),
                 mtu: 1420,
                 cidr_addrs: vec!["10.50.0.1/24".to_owned()],
@@ -983,11 +1183,12 @@ mod tests {
                 slaac_v6: false,
                 dns_servers: vec!["1.1.1.1".to_owned()],
                 static_routes: vec![],
-            }))
-            .await
+            });
+            req.extensions_mut().insert(c1);
+            s1.configure_interface(req).await
         });
         let r2 = tokio::spawn(async move {
-            s2.configure_interface(Request::new(ConfigureInterfaceRequest {
+            let mut req = Request::new(ConfigureInterfaceRequest {
                 name: "eth0".to_owned(),
                 mtu: 1400,
                 cidr_addrs: vec!["10.50.0.2/24".to_owned()],
@@ -996,10 +1197,120 @@ mod tests {
                 slaac_v6: false,
                 dns_servers: vec!["9.9.9.9".to_owned()],
                 static_routes: vec![],
-            }))
-            .await
+            });
+            req.extensions_mut().insert(c2);
+            s2.configure_interface(req).await
         });
         assert!(r1.await.unwrap().is_ok());
         assert!(r2.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn enforces_read_vs_mutate_peercred_caps_socket_check_and_safe_wireguard_json() {
+        let dir = tempdir().unwrap();
+        let sys_net = dir.path().join("sys_net");
+        let eth0 = sys_net.join("eth0");
+        fs::create_dir_all(&eth0).unwrap();
+        fs::write(eth0.join("ifindex"), "2\n").unwrap();
+        fs::write(eth0.join("mtu"), "1500\n").unwrap();
+        fs::write(eth0.join("operstate"), "up\n").unwrap();
+        fs::write(eth0.join("flags"), "0x1003\n").unwrap();
+
+        let uid = rustix::process::geteuid().as_raw();
+        let read_only_uid = uid.saturating_add(1);
+        let nl = Arc::new(RecordingNetlinkDriver::default());
+        let mut state = PisanState::new(dir.path(), nl).unwrap().with_peer_policies(
+            PeerAuthPolicy::allow_uids(vec![uid, read_only_uid]),
+            PeerAuthPolicy::allow_uids(vec![uid]),
+        );
+        state.sys_net_root = sys_net;
+        state.bpf_root = dir.path().join("bpf");
+        let regular_asoium = dir.path().join("asoium-regular");
+        fs::write(&regular_asoium, b"not-a-socket").unwrap();
+        state.asoium_uds = regular_asoium.clone();
+        state.set_resolv_conf_path(dir.path().join("resolv.conf"));
+        let state = Arc::new(state);
+        let svc = PisandServiceImpl::new(Arc::clone(&state));
+
+        // Missing PeerCredentials fails closed with UNAUTHENTICATED.
+        assert_eq!(
+            svc.list_interfaces(Request::new(ListInterfacesRequest {}))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+
+        // Read-only peer can read but cannot mutate.
+        let mut read_req = Request::new(GetMeshStatusRequest {});
+        read_req.extensions_mut().insert(PeerCredentials {
+            uid: read_only_uid,
+            gid: 0,
+            pid: Some(123),
+            cgroup_path: None,
+        });
+        let mesh = svc.get_mesh_status(read_req).await.unwrap().into_inner();
+        assert!(
+            !mesh.asoium_l4_mtls_active,
+            "regular file must not report asoium UDS active"
+        );
+
+        let mut deny_mutate = Request::new(ConfigureInterfaceRequest {
+            name: "eth0".to_owned(),
+            mtu: 1500,
+            cidr_addrs: vec![],
+            vlan_id: 0,
+            dhcp_v4: false,
+            slaac_v6: false,
+            dns_servers: vec![],
+            static_routes: vec![],
+        });
+        deny_mutate.extensions_mut().insert(PeerCredentials {
+            uid: read_only_uid,
+            gid: 0,
+            pid: Some(123),
+            cgroup_path: None,
+        });
+        assert_eq!(
+            svc.configure_interface(deny_mutate)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // Cardinality cap rejects excessive CIDRs.
+        let mut too_many = Request::new(ConfigureInterfaceRequest {
+            name: "eth0".to_owned(),
+            mtu: 1500,
+            cidr_addrs: (1..=33).map(|i| format!("10.0.0.{i}/32")).collect(),
+            vlan_id: 0,
+            dhcp_v4: false,
+            slaac_v6: false,
+            dns_servers: vec![],
+            static_routes: vec![],
+        });
+        too_many.extensions_mut().insert(PeerCredentials {
+            uid,
+            gid: 0,
+            pid: Some(123),
+            cgroup_path: None,
+        });
+        assert_eq!(
+            svc.configure_interface(too_many).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // Symlinked wireguard.json must be rejected cleanly by load_peers.
+        let wg_json = state.peers_path();
+        let victim = dir.path().join("victim.json");
+        fs::write(&victim, b"[]").unwrap();
+        std::os::unix::fs::symlink(&victim, &wg_json).unwrap();
+        assert!(state.load_peers().is_err());
+
+        // Oversized wireguard.json must be rejected cleanly by load_peers.
+        fs::remove_file(&wg_json).unwrap();
+        fs::write(&wg_json, vec![b' '; MAX_STATE_JSON_BYTES + 1]).unwrap();
+        assert!(state.load_peers().is_err());
     }
 }

@@ -41,6 +41,15 @@ pub struct PisandArgs {
     #[arg(long = "allowed-peer-cgroup")]
     pub allowed_peer_cgroups: Vec<String>,
 
+    /// Optional `SO_PEERCRED` peer UID(s) permitted to invoke mutating RPCs (defaults to
+    /// `--allowed-peer-uid` / current UID when both mutate flags are omitted).
+    #[arg(long = "mutate-peer-uid")]
+    pub mutate_peer_uids: Vec<u32>,
+
+    /// Optional allowed cgroup v2 path(s) enforced on mutating RPCs.
+    #[arg(long = "mutate-peer-cgroup")]
+    pub mutate_peer_cgroups: Vec<String>,
+
     /// Hardened UDS permissions (`0600` or `0660`).
     #[arg(long, default_value = "0600")]
     pub socket_mode: String,
@@ -60,6 +69,9 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let svc = PisandServiceImpl::new(state);
+    // `pisand` enforces per-RPC `PeerCredentials` (including optional cgroup allowlists) inside
+    // each handler, so always enable verified peer cgroup lookup on the listener.
+    let policy = policy.with_peer_cgroup_lookup(true);
     let router = grpc_server_builder("pisand").add_service(
         PisanServiceServer::new(svc).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES),
     );
@@ -91,10 +103,26 @@ pub async fn run_cli(args: PisandArgs) -> Result<(), String> {
     if !args.allowed_peer_cgroups.is_empty() {
         policy = policy.with_cgroup_allowlist(args.allowed_peer_cgroups.clone());
     }
+    let read_policy = policy.clone();
+    let mutate_policy = if args.mutate_peer_uids.is_empty() && args.mutate_peer_cgroups.is_empty() {
+        policy.clone()
+    } else {
+        let mut mp = if args.mutate_peer_uids.is_empty() {
+            PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids)
+        } else {
+            PeerAuthPolicy::from_allowed_or_current(&args.mutate_peer_uids)
+        };
+        if !args.mutate_peer_cgroups.is_empty() {
+            mp = mp.with_cgroup_allowlist(args.mutate_peer_cgroups.clone());
+        }
+        mp
+    };
     let listener = bind_secure_uds(&args.uds, sock_mode, parent_mode).map_err(|e| e.to_string())?;
 
     let netlink = Arc::new(LinuxNetlinkDriver);
-    let state = Arc::new(PisanState::new(&args.state_dir, netlink)?);
+    let state = Arc::new(
+        PisanState::new(&args.state_dir, netlink)?.with_peer_policies(read_policy, mutate_policy),
+    );
 
     let handle = serve_uds_with_policy(listener, Arc::clone(&state), policy, shutdown_signal());
     tracing::info!(uds = %args.uds.display(), socket_mode = %args.socket_mode, "pisand ready");
@@ -133,6 +161,8 @@ mod tests {
             state_dir: dir.path().to_path_buf(),
             allowed_peer_uids: vec![],
             allowed_peer_cgroups: vec![],
+            mutate_peer_uids: vec![],
+            mutate_peer_cgroups: vec![],
             socket_mode: "0600".to_owned(),
         })
         .await
