@@ -20,10 +20,15 @@ fn valid_config() -> TrampolineConfig {
             source: PathBuf::from("/var/lib/ibitus/volumes/v1"),
             destination: PathBuf::from("/data"),
             read_only: true,
+            propagation: 0,
         }],
         env: BTreeMap::from([("IBITUS_APP".to_owned(), "ok".to_owned())]),
         landlock_tcp_bind_ports: Vec::new(),
         landlock_tcp_connect_ports: Vec::new(),
+        overlay_lower_dirs: Vec::new(),
+        overlay_upper_dir: None,
+        overlay_work_dir: None,
+        root_readonly: true,
         command: vec!["/usr/libexec/ibitus/ibitus-cotis-probe".to_owned()],
     }
 }
@@ -121,6 +126,7 @@ fn validates_trampoline_json_seccomp_vm_and_mountinfo_submounts() {
         source: PathBuf::from("/var/lib/ibitus/aron"),
         destination: PathBuf::from("/keys"),
         read_only: true,
+        propagation: 0,
     }];
     assert!(parse_trampoline_config_json(&serde_json::to_vec(&secret_mount).unwrap()).is_err());
 
@@ -304,6 +310,7 @@ fn validates_trampoline_json_seccomp_vm_and_mountinfo_submounts() {
         source: PathBuf::from("/var/lib/ibitus/volumes/v2"),
         destination: PathBuf::from("/var/data"),
         read_only: false,
+        propagation: 0,
     });
     isolated_cfg.landlock_tcp_bind_ports = vec![8080];
     isolated_cfg.landlock_tcp_connect_ports = vec![443];

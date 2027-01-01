@@ -90,6 +90,7 @@ pub(super) fn parse_mount_spec(raw: &str) -> Result<PrivateMount, IbctlError> {
         destination: parts[1].to_owned(),
         read_only,
         virtio_fs_dax,
+        ..Default::default()
     })
 }
 
@@ -693,6 +694,7 @@ pub(super) async fn exec_cotis(
                     disk_cache_mode: resolved_cache_mode,
                     workload_spiffe_id: spiffe,
                     trust_attestation: Vec::new(),
+                    ..Default::default()
                 })
                 .await?
                 .cotis

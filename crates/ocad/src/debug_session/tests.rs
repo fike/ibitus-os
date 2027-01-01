@@ -58,6 +58,7 @@ fn test_runtime() -> (tempfile::TempDir, Arc<OcadRuntime>) {
                     destination: "/data".to_owned(),
                     read_only: true,
                     virtio_fs_dax: false,
+                    ..Default::default()
                 }],
                 limits: Some(ResourceLimits {
                     memory_max_bytes: 32 * 1024 * 1024,
@@ -73,6 +74,7 @@ fn test_runtime() -> (tempfile::TempDir, Arc<OcadRuntime>) {
             child: None,
             starting: false,
             created_unix_ms: 1000,
+            log_broadcast: tokio::sync::broadcast::channel(16).0,
         },
     );
     (dir, rt)

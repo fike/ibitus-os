@@ -98,6 +98,7 @@ async fn pisand_lists_configures_vlans_routes_wg_and_stats() {
                 gateway: "10.42.0.1".to_owned(),
                 metric: 100,
             }],
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -124,11 +125,7 @@ async fn pisand_lists_configures_vlans_routes_wg_and_stats() {
                 name: "eth0".to_owned(),
                 mtu: 1200,
                 cidr_addrs: vec!["fd00::1/64".to_owned()],
-                vlan_id: 0,
-                dhcp_v4: false,
-                slaac_v6: false,
-                dns_servers: Vec::new(),
-                static_routes: Vec::new(),
+                ..Default::default()
             })
             .await
             .unwrap_err()
@@ -141,17 +138,12 @@ async fn pisand_lists_configures_vlans_routes_wg_and_stats() {
         client
             .configure_interface(ConfigureInterfaceRequest {
                 name: "eth0".to_owned(),
-                mtu: 0,
-                cidr_addrs: vec![],
-                vlan_id: 0,
-                dhcp_v4: false,
-                slaac_v6: false,
-                dns_servers: Vec::new(),
                 static_routes: vec![StaticRoute {
                     destination_cidr: "10.20.0.0/16".to_owned(),
                     gateway: "fe80::1".to_owned(),
                     metric: 10,
                 }],
+                ..Default::default()
             })
             .await
             .unwrap_err()
@@ -162,13 +154,8 @@ async fn pisand_lists_configures_vlans_routes_wg_and_stats() {
         client
             .configure_interface(ConfigureInterfaceRequest {
                 name: "eth0".to_owned(),
-                mtu: 0,
-                cidr_addrs: vec![],
-                vlan_id: 0,
-                dhcp_v4: false,
-                slaac_v6: false,
                 dns_servers: vec!["not-an-ip".to_owned()],
-                static_routes: Vec::new(),
+                ..Default::default()
             })
             .await
             .unwrap_err()
@@ -183,17 +170,12 @@ async fn pisand_lists_configures_vlans_routes_wg_and_stats() {
             client
                 .configure_interface(ConfigureInterfaceRequest {
                     name: "eth0".to_owned(),
-                    mtu: 0,
-                    cidr_addrs: vec![],
-                    vlan_id: 0,
-                    dhcp_v4: false,
-                    slaac_v6: false,
-                    dns_servers: Vec::new(),
                     static_routes: vec![StaticRoute {
                         destination_cidr: "10.20.0.0/16".to_owned(),
                         gateway: bad_gw.to_owned(),
                         metric: 10,
                     }],
+                    ..Default::default()
                 })
                 .await
                 .unwrap_err()
@@ -205,13 +187,8 @@ async fn pisand_lists_configures_vlans_routes_wg_and_stats() {
         client
             .configure_interface(ConfigureInterfaceRequest {
                 name: "very_long_nic01".to_owned(),
-                mtu: 0,
-                cidr_addrs: vec![],
                 vlan_id: 100,
-                dhcp_v4: false,
-                slaac_v6: false,
-                dns_servers: Vec::new(),
-                static_routes: Vec::new(),
+                ..Default::default()
             })
             .await
             .unwrap_err()
@@ -223,12 +200,8 @@ async fn pisand_lists_configures_vlans_routes_wg_and_stats() {
             .configure_interface(ConfigureInterfaceRequest {
                 name: "eth0".to_owned(),
                 mtu: 1200,
-                cidr_addrs: vec![],
-                vlan_id: 0,
-                dhcp_v4: false,
                 slaac_v6: true,
-                dns_servers: Vec::new(),
-                static_routes: Vec::new(),
+                ..Default::default()
             })
             .await
             .unwrap_err()
@@ -241,12 +214,7 @@ async fn pisand_lists_configures_vlans_routes_wg_and_stats() {
             .configure_interface(ConfigureInterfaceRequest {
                 name: "eth0".to_owned(),
                 mtu: 12,
-                cidr_addrs: vec![],
-                vlan_id: 0,
-                dhcp_v4: false,
-                slaac_v6: false,
-                dns_servers: Vec::new(),
-                static_routes: Vec::new(),
+                ..Default::default()
             })
             .await
             .unwrap_err()
@@ -257,13 +225,8 @@ async fn pisand_lists_configures_vlans_routes_wg_and_stats() {
         client
             .configure_interface(ConfigureInterfaceRequest {
                 name: "eth0".to_owned(),
-                mtu: 0,
-                cidr_addrs: vec![],
                 vlan_id: 5000,
-                dhcp_v4: false,
-                slaac_v6: false,
-                dns_servers: Vec::new(),
-                static_routes: Vec::new(),
+                ..Default::default()
             })
             .await
             .unwrap_err()
@@ -278,10 +241,8 @@ async fn pisand_lists_configures_vlans_routes_wg_and_stats() {
             mtu: 1500,
             cidr_addrs: vec!["172.16.100.2/24".to_owned()],
             vlan_id: 100,
-            dhcp_v4: false,
-            slaac_v6: false,
             dns_servers: vec!["172.16.100.1".to_owned()],
-            static_routes: Vec::new(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -301,12 +262,7 @@ async fn pisand_lists_configures_vlans_routes_wg_and_stats() {
             .configure_interface(ConfigureInterfaceRequest {
                 name: "eth99".to_owned(),
                 mtu: 1500,
-                cidr_addrs: vec![],
-                vlan_id: 0,
-                dhcp_v4: false,
-                slaac_v6: false,
-                dns_servers: Vec::new(),
-                static_routes: Vec::new(),
+                ..Default::default()
             })
             .await
             .unwrap_err()
@@ -611,12 +567,10 @@ async fn pisand_dhcpv4_slaac_and_multi_interface_dns_reconcile_and_cancel() {
         .configure_interface(ConfigureInterfaceRequest {
             name: "eth0".to_owned(),
             mtu: 1500,
-            cidr_addrs: vec![],
-            vlan_id: 0,
             dhcp_v4: true,
             slaac_v6: true,
             dns_servers: vec!["9.9.9.9".to_owned()],
-            static_routes: vec![],
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -642,11 +596,8 @@ async fn pisand_dhcpv4_slaac_and_multi_interface_dns_reconcile_and_cancel() {
             name: "eth1".to_owned(),
             mtu: 1500,
             cidr_addrs: vec!["192.168.10.2/24".to_owned()],
-            vlan_id: 0,
-            dhcp_v4: false,
-            slaac_v6: false,
             dns_servers: vec!["8.8.8.8".to_owned()],
-            static_routes: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -663,12 +614,7 @@ async fn pisand_dhcpv4_slaac_and_multi_interface_dns_reconcile_and_cancel() {
         .configure_interface(ConfigureInterfaceRequest {
             name: "eth0".to_owned(),
             mtu: 1500,
-            cidr_addrs: vec![],
-            vlan_id: 0,
-            dhcp_v4: false,
-            slaac_v6: false,
-            dns_servers: vec![],
-            static_routes: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -865,4 +811,123 @@ async fn pisand_datacenter_bond_vlan_vrf_bridge_and_sysctl_e2e() {
         )
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn configure_interface_rpc_creates_bond_bridge_vrf_and_rejects_mismatches() {
+    use quatiara::v0::{
+        BondConfig as ProtoBondConfig, BondMode as ProtoBondMode,
+        BondXmitHashPolicy as ProtoBondHashPolicy, BridgeConfig as ProtoBridgeConfig,
+        LinkKind as ProtoLinkKind, VrfConfig as ProtoVrfConfig,
+    };
+
+    let dir = tempdir().unwrap();
+    let sys_net = dir.path().join("sys_net");
+    for (name, idx) in [("eth0", "2"), ("eth1", "3")] {
+        let d = sys_net.join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("ifindex"), format!("{idx}\n")).unwrap();
+        fs::write(d.join("mtu"), "1500\n").unwrap();
+        fs::write(d.join("operstate"), "up\n").unwrap();
+        fs::write(d.join("flags"), "0x1003\n").unwrap();
+    }
+    let rec_nl = Arc::new(RecordingNetlinkDriver::default());
+    let mut state = PisanState::new(dir.path(), rec_nl.clone()).unwrap();
+    state.sys_net_root = sys_net;
+    state.set_resolv_conf_path(dir.path().join("resolv.conf"));
+    let state = Arc::new(state);
+    let uds = dir.path().join("pisand-dc.sock");
+    let listener = UnixListener::bind(&uds).unwrap();
+    let handle = serve_uds_with_shutdown(listener, Arc::clone(&state), std::future::pending());
+    let mut client = PisanServiceClient::new(connect_uds(uds).await);
+
+    let bond = client
+        .configure_interface(ConfigureInterfaceRequest {
+            name: "bond0".to_owned(),
+            mtu: 9000,
+            link_kind: ProtoLinkKind::Bond as i32,
+            bond: Some(ProtoBondConfig {
+                mode: ProtoBondMode::Ieee8023ad as i32,
+                miimon_ms: 100,
+                xmit_hash_policy: ProtoBondHashPolicy::Layer34 as i32,
+                lacp_rate_fast: true,
+                min_links: 1,
+            }),
+            slave_interfaces: vec!["eth0".to_owned(), "eth1".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .interface
+        .unwrap();
+    assert_eq!(bond.name, "bond0");
+    assert_eq!(bond.mtu, 9000);
+
+    let vrf = client
+        .configure_interface(ConfigureInterfaceRequest {
+            name: "vrf-k8s".to_owned(),
+            link_kind: ProtoLinkKind::Vrf as i32,
+            vrf: Some(ProtoVrfConfig { table_id: 120 }),
+            cidr_addrs: vec!["10.120.0.1/24".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .interface
+        .unwrap();
+    assert_eq!(vrf.name, "vrf-k8s");
+
+    let br = client
+        .configure_interface(ConfigureInterfaceRequest {
+            name: "br-k8s".to_owned(),
+            mtu: 1500,
+            link_kind: ProtoLinkKind::Bridge as i32,
+            bridge: Some(ProtoBridgeConfig {
+                stp_enabled: false,
+                vlan_filtering: true,
+            }),
+            master_interface: "vrf-k8s".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .interface
+        .unwrap();
+    assert_eq!(br.name, "br-k8s");
+
+    // Reject missing VRF config and mismatched link_kind vs config.
+    assert_eq!(
+        client
+            .configure_interface(ConfigureInterfaceRequest {
+                name: "vrf-bad".to_owned(),
+                link_kind: ProtoLinkKind::Vrf as i32,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        client
+            .configure_interface(ConfigureInterfaceRequest {
+                name: "eth0".to_owned(),
+                link_kind: ProtoLinkKind::Physical as i32,
+                bridge: Some(ProtoBridgeConfig {
+                    stp_enabled: false,
+                    vlan_filtering: true,
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    state.shutdown_background_tasks().await;
+    handle.shutdown().await.unwrap();
 }

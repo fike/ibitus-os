@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Persistent atomic state management for A/B update slots, volumes, and OCI image metadata.
 
+mod image_gc;
 mod recovery;
 mod storage;
 mod sysext_ops;
@@ -35,6 +36,7 @@ use crate::migrations::{
     images_registry, registry_for_store, slots_registry, volume_registry,
 };
 
+pub use image_gc::{ImagePruneOptions, ImagePruneOutcome, build_image_records};
 pub use recovery::RollbackEspRecoveryRecord;
 pub(crate) use validation::remove_regular_file_and_fsync_parent;
 pub use validation::{
@@ -180,6 +182,12 @@ pub struct ImageEntry {
     /// Verified signer identity or static-key fingerprint label.
     #[serde(default)]
     pub verified_signer: String,
+    /// Ordered content-addressed layer digests (`sha256:<hex>`).
+    #[serde(default)]
+    pub layer_digests: Vec<String>,
+    /// Last access/use timestamp in Unix epoch milliseconds (for LRU ImageGC).
+    #[serde(default)]
+    pub last_used_unix_ms: u64,
 }
 
 impl From<&ImageEntry> for ImageRecord {
@@ -191,6 +199,9 @@ impl From<&ImageEntry> for ImageRecord {
             pulled_unix_ms: e.pulled_unix_ms,
             signature_verified: e.signature_verified,
             verified_signer: e.verified_signer.clone(),
+            layer_digests: e.layer_digests.clone(),
+            unique_size_bytes: 0,
+            last_used_unix_ms: e.last_used_unix_ms,
         }
     }
 }

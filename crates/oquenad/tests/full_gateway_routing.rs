@@ -1027,6 +1027,22 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
         "reboot-maintenance\n"
     );
 
+    // Wave 5: HardwareInventory & Topology allowed before dynamic HardwareRead revocation.
+    node.get_hardware_inventory(quatiara::v0::GetHardwareInventoryRequest {})
+        .await
+        .unwrap();
+    node.get_topology(quatiara::v0::GetTopologyRequest {})
+        .await
+        .unwrap();
+    aud_node
+        .get_hardware_inventory(quatiara::v0::GetHardwareInventoryRequest {})
+        .await
+        .unwrap();
+    aud_node
+        .get_topology(quatiara::v0::GetTopologyRequest {})
+        .await
+        .unwrap();
+
     // Dynamic Cedar revocation of HardwareRead blocks ExportMetricsSnapshot, unfiltered/hardware
     // WatchEvents, and host-wide GenerateSupportBundle fail-closed.
     let revoked_eval = gw_state_ref
@@ -1077,6 +1093,70 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
             .generate_support_bundle(GenerateSupportBundleRequest {
                 cotis_id: String::new(),
                 sanitize_secrets: true,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    // Wave 5: Dynamic HardwareRead revocation also denies GetHardwareInventory; Topology stays readable,
+    // plus StorageDiskUsage, CotisStats, and CotisExec RBAC checks.
+    assert_eq!(
+        node.get_hardware_inventory(quatiara::v0::GetHardwareInventoryRequest {})
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        aud_node
+            .get_hardware_inventory(quatiara::v0::GetHardwareInventoryRequest {})
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert!(
+        aud_storage
+            .get_storage_disk_usage(quatiara::v0::GetStorageDiskUsageRequest {})
+            .await
+            .is_ok()
+    );
+    assert!(
+        aud_cotis
+            .list_cotis_stats(quatiara::v0::ListCotisStatsRequest {})
+            .await
+            .is_ok()
+    );
+    assert!(
+        aud_cotis
+            .get_cotis_stats(quatiara::v0::GetCotisStatsRequest {
+                cotis_id: "gw-app".to_owned(),
+            })
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        aud_cotis
+            .stream_cotis_logs(quatiara::v0::StreamCotisLogsRequest {
+                cotis_id: "gw-app".to_owned(),
+                follow: false,
+                tail_lines: 5,
+                since_unix_ms: 0,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        cotis
+            .stream_cotis_logs(quatiara::v0::StreamCotisLogsRequest {
+                cotis_id: "oquenad".to_owned(),
+                follow: false,
+                tail_lines: 5,
+                since_unix_ms: 0,
             })
             .await
             .unwrap_err()

@@ -40,7 +40,7 @@ dbg_macro = "deny"
 todo = "warn"
 
 [workspace.dependencies]
-quatiara = { git = "https://github.com/fike/quatiara", rev = "292d5ce2d8517112517f311ae133e0d167deea3e", version = "0.2.0", default-features = false, features = ["grpc-transport"] }
+quatiara = { git = "https://github.com/fike/quatiara", rev = "5e08fd65821efe349d8498174789d756a7ee9314", version = "0.2.0", default-features = false, features = ["grpc-transport"] }
 ibitus-cotis-rt = { path = "crates/ibitus-cotis-rt", version = "0.2.0" }
 ibitus-tpm2-wire = { path = "crates/ibitus-tpm2-wire", version = "0.2.0" }
 tecus = { path = "crates/tecus", version = "0.2.0" }

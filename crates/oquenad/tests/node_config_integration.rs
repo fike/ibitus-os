@@ -289,6 +289,15 @@ type MockDebugStream =
 #[tonic::async_trait]
 impl CotisService for MockCotisSvc {
     type OpenDebugSessionStream = MockDebugStream;
+    type ExecCotisStream =
+        tokio_stream::wrappers::ReceiverStream<Result<quatiara::v0::ExecCotisOutput, Status>>;
+    type AttachCotisStream =
+        tokio_stream::wrappers::ReceiverStream<Result<quatiara::v0::AttachCotisOutput, Status>>;
+    type StreamCotisLogsStream =
+        tokio_stream::wrappers::ReceiverStream<Result<quatiara::v0::CotisLogEntry, Status>>;
+    type PortForwardCotisStream = tokio_stream::wrappers::ReceiverStream<
+        Result<quatiara::v0::PortForwardCotisOutput, Status>,
+    >;
 
     async fn allocate_cotis(
         &self,
@@ -360,6 +369,42 @@ impl CotisService for MockCotisSvc {
         &self,
         _request: Request<AttachDebugCotisRequest>,
     ) -> Result<Response<AttachDebugCotisResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn exec_cotis(
+        &self,
+        _request: Request<Streaming<quatiara::v0::ExecCotisInput>>,
+    ) -> Result<Response<Self::ExecCotisStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn attach_cotis(
+        &self,
+        _request: Request<Streaming<quatiara::v0::AttachCotisInput>>,
+    ) -> Result<Response<Self::AttachCotisStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn stream_cotis_logs(
+        &self,
+        _request: Request<quatiara::v0::StreamCotisLogsRequest>,
+    ) -> Result<Response<Self::StreamCotisLogsStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn port_forward_cotis(
+        &self,
+        _request: Request<Streaming<quatiara::v0::PortForwardCotisInput>>,
+    ) -> Result<Response<Self::PortForwardCotisStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn get_cotis_stats(
+        &self,
+        _request: Request<quatiara::v0::GetCotisStatsRequest>,
+    ) -> Result<Response<quatiara::v0::GetCotisStatsResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn list_cotis_stats(
+        &self,
+        _request: Request<quatiara::v0::ListCotisStatsRequest>,
+    ) -> Result<Response<quatiara::v0::ListCotisStatsResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 

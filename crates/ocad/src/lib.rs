@@ -3,9 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cri_streaming;
 pub mod debug_session;
 pub mod policy;
 pub mod runtime;
 pub mod server;
 pub mod service;
+pub mod stats;
 pub mod trampoline;

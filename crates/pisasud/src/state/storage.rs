@@ -368,13 +368,16 @@ impl PisasuState {
             )
         };
 
+        let now_ms = now_unix_ms();
         self.record_pulled_image(ImageEntry {
             image_ref: image_ref.to_owned(),
             digest_sha256: digest,
             size_bytes,
-            pulled_unix_ms: now_unix_ms(),
+            pulled_unix_ms: now_ms,
             signature_verified,
             verified_signer,
+            layer_digests: Vec::new(),
+            last_used_unix_ms: now_ms,
         })
     }
 
@@ -413,86 +416,11 @@ impl PisasuState {
     /// `unused_only` is true), unlinks unreferenced OCI blobs in `<state_dir>/images/blobs/sha256/`
     /// after committing the updated index, and returns `(removed_count, reclaimed_bytes)`.
     pub fn prune_images(&self, unused_only: bool) -> Result<(u32, u64), StateError> {
-        let _guard = self
-            .storage_lock
-            .lock()
-            .map_err(|e| StateError::Io(e.to_string()))?;
-        let reg_path = self.state_dir.join("images/registry.json");
-        let blobs_sha256_dir = self.state_dir.join("images/blobs/sha256");
-        let mut reg = load_image_registry(&reg_path)?;
-        let (kept, removed): (Vec<ImageEntry>, Vec<ImageEntry>) = if unused_only {
-            let referenced = collect_referenced_images(&self.state_dir.join("cotes"));
-            reg.images
-                .into_iter()
-                .partition(|entry| referenced.contains(&entry.image_ref))
-        } else {
-            (Vec::new(), reg.images)
-        };
-        if removed.is_empty() {
-            return Ok((0, 0));
-        }
-
-        let mut live_digests = HashSet::new();
-        for entry in &kept {
-            let (_, digests) = collect_image_blob_digests(&blobs_sha256_dir, entry);
-            live_digests.extend(digests);
-        }
-
-        let mut candidate_digests = HashSet::new();
-        let mut metadata_only_bytes = 0u64;
-        for entry in &removed {
-            let (has_manifest_blob, digests) = collect_image_blob_digests(&blobs_sha256_dir, entry);
-            if has_manifest_blob {
-                candidate_digests.extend(digests);
-            } else {
-                metadata_only_bytes = metadata_only_bytes.saturating_add(entry.size_bytes);
-            }
-        }
-
-        let removed_count = u32::try_from(removed.len()).unwrap_or(u32::MAX);
-        reg.images = kept;
-        // Crash-safe order: persist pruned registry BEFORE unlinking blob files.
-        atomic_write_json(&reg_path, &reg)?;
-
-        let mut unlinked_bytes = 0u64;
-        let mut unlinked_any = false;
-        for hex in candidate_digests.difference(&live_digests) {
-            if validate_verity_hash(hex).is_err() {
-                continue;
-            }
-            let blob_path = blobs_sha256_dir.join(hex);
-            let Ok(meta) = fs::symlink_metadata(&blob_path) else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
-            }
-            match fs::remove_file(&blob_path) {
-                Ok(()) => {
-                    unlinked_any = true;
-                    unlinked_bytes = unlinked_bytes.saturating_add(meta.len());
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(StateError::Io(err.to_string())),
-            }
-        }
-        if unlinked_any {
-            let dir_fd = open(
-                &blobs_sha256_dir,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| {
-                StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
-            })?;
-            File::from(dir_fd)
-                .sync_all()
-                .map_err(|e| StateError::Io(e.to_string()))?;
-        }
-        Ok((
-            removed_count,
-            unlinked_bytes.saturating_add(metadata_only_bytes),
-        ))
+        let out = self.prune_images_with_policy(super::ImagePruneOptions {
+            unused_only,
+            ..Default::default()
+        })?;
+        Ok((out.removed_count, out.reclaimed_bytes))
     }
 }
 
@@ -576,10 +504,12 @@ pub(super) fn collect_referenced_images(cotes_dir: &Path) -> HashSet<String> {
         let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
             continue;
         };
-        if let Some(image_ref) = doc
+        let img_ref = doc
             .get("spec")
             .and_then(|s| s.get("image_ref"))
-            .and_then(serde_json::Value::as_str)
+            .or_else(|| doc.get("image_ref"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(image_ref) = img_ref
             && !image_ref.is_empty()
         {
             used.insert(image_ref.to_owned());

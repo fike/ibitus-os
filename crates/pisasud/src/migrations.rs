@@ -10,7 +10,7 @@ use tecus::{
 /// Current persisted schema version for `pisasu/slots.json`.
 pub const SLOTS_SCHEMA_VERSION: u32 = 2;
 /// Current persisted schema version for `images/registry.json`.
-pub const IMAGES_SCHEMA_VERSION: u32 = 2;
+pub const IMAGES_SCHEMA_VERSION: u32 = 3;
 /// Current persisted schema version for `volumes/<id>.json`.
 pub const VOLUME_SCHEMA_VERSION: u32 = 2;
 /// Current persisted schema version for declarative node configuration documents.
@@ -242,6 +242,84 @@ impl SchemaMigrationStep for NodeConfigV1ToV2 {
     }
 }
 
+struct ImagesV2ToV3;
+
+impl SchemaMigrationStep for ImagesV2ToV3 {
+    fn source_version(&self) -> u32 {
+        2
+    }
+    fn target_version(&self) -> u32 {
+        3
+    }
+    fn description(&self) -> &'static str {
+        "preserve optional v3 per-entry layer_digests and last_used_unix_ms GC metadata"
+    }
+    fn upgrade(&self, doc: &mut Value) -> Result<(), String> {
+        let restored_gc = take_forward_extension(doc, "entry_gc_metadata");
+        let obj = doc
+            .as_object_mut()
+            .ok_or_else(|| "images document must be a JSON object".to_owned())?;
+        if let Some(Value::Object(gc_map)) = restored_gc
+            && let Some(Value::Array(entries)) = obj.get_mut("images")
+        {
+            for entry in entries {
+                if let Some(entry_obj) = entry.as_object_mut()
+                    && let Some(img_ref) = entry_obj.get("image_ref").and_then(Value::as_str)
+                    && let Some(Value::Object(meta)) = gc_map.get(img_ref)
+                {
+                    for (k, v) in meta {
+                        let allowed = (k == "layer_digests" && v.is_array())
+                            || (k == "last_used_unix_ms" && v.is_u64());
+                        if allowed {
+                            entry_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn downgrade(&self, doc: &mut Value) -> Result<(), String> {
+        let obj = doc
+            .as_object_mut()
+            .ok_or_else(|| "images document must be a JSON object".to_owned())?;
+        let mut gc_map = serde_json::Map::new();
+        if let Some(Value::Array(entries)) = obj.get_mut("images") {
+            for entry in entries {
+                if let Some(entry_obj) = entry.as_object_mut() {
+                    let layers = entry_obj.remove("layer_digests");
+                    let last_used = entry_obj.remove("last_used_unix_ms");
+                    let has_non_default = layers
+                        .as_ref()
+                        .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                        || last_used
+                            .as_ref()
+                            .is_some_and(|v| v.as_u64().is_some_and(|n| n > 0));
+                    if has_non_default
+                        && let Some(img_ref) = entry_obj
+                            .get("image_ref")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    {
+                        let mut meta = serde_json::Map::new();
+                        if let Some(v) = layers {
+                            meta.insert("layer_digests".to_owned(), v);
+                        }
+                        if let Some(v) = last_used {
+                            meta.insert("last_used_unix_ms".to_owned(), v);
+                        }
+                        gc_map.insert(img_ref, Value::Object(meta));
+                    }
+                }
+            }
+        }
+        if !gc_map.is_empty() {
+            stash_forward_extension(doc, "entry_gc_metadata", Value::Object(gc_map))?;
+        }
+        Ok(())
+    }
+}
+
 /// Returns the bidirectional migration registry for `pisasu/slots.json`.
 #[must_use]
 pub fn slots_registry() -> MigrationRegistry {
@@ -251,7 +329,9 @@ pub fn slots_registry() -> MigrationRegistry {
 /// Returns the bidirectional migration registry for `images/registry.json`.
 #[must_use]
 pub fn images_registry() -> MigrationRegistry {
-    MigrationRegistry::new("images", IMAGES_SCHEMA_VERSION).register(Box::new(ImagesV1ToV2))
+    MigrationRegistry::new("images", IMAGES_SCHEMA_VERSION)
+        .register(Box::new(ImagesV1ToV2))
+        .register(Box::new(ImagesV2ToV3))
 }
 
 /// Returns the bidirectional migration registry for `volumes/<id>.json`.
@@ -324,7 +404,9 @@ pub fn validate_all_state_registries() -> Result<(), SagaError> {
                     "size_bytes": 2048,
                     "pulled_unix_ms": 200,
                     "signature_verified": true,
-                    "verified_signer": "ci@ibitus.internal"
+                    "verified_signer": "ci@ibitus.internal",
+                    "layer_digests": [format!("sha256:{}", "c".repeat(64))],
+                    "last_used_unix_ms": 250
                 }
             ]
         }),

@@ -177,6 +177,7 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
                         destination: "/leak".to_owned(),
                         read_only: true,
                         virtio_fs_dax: false,
+                        ..Default::default()
                     }],
                     limits: Some(ResourceLimits {
                         memory_max_bytes: 32 * 1024 * 1024,
@@ -857,6 +858,7 @@ async fn ocad_rejects_duplicate_alloc_reloads_on_restart_and_isolates_debug_and_
             destination: "/data".to_owned(),
             read_only: true,
             virtio_fs_dax: false,
+            ..Default::default()
         }],
         workload_spiffe_id: Some(SpiffeId {
             trust_domain: "ibitus.internal".to_owned(),
@@ -1353,6 +1355,10 @@ fn tier1_trampoline_denies_writes_outside_rw_paths_via_landlock_and_default_deny
         env: std::collections::BTreeMap::new(),
         landlock_tcp_bind_ports: Vec::new(),
         landlock_tcp_connect_ports: Vec::new(),
+        overlay_lower_dirs: Vec::new(),
+        overlay_upper_dir: None,
+        overlay_work_dir: None,
+        root_readonly: true,
         command: vec![
             touch_copy.display().to_string(),
             denied.display().to_string(),
@@ -1386,4 +1392,325 @@ fn tier1_trampoline_denies_writes_outside_rw_paths_via_landlock_and_default_deny
         "Landlock must block creating '{}'",
         denied.display()
     );
+}
+
+#[tokio::test]
+async fn cri_streaming_exec_logs_attach_portforward_and_stats_e2e() {
+    use quatiara::v0::{
+        AttachCotisInput, ExecCotisInput, ExecCotisOpen, GetCotisStatsRequest,
+        ListCotisStatsRequest, PortForwardCotisInput, PortForwardCotisOpen, StreamCotisLogsRequest,
+        attach_cotis_input, exec_cotis_input, exec_cotis_output, port_forward_cotis_input,
+        port_forward_cotis_output,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempdir().unwrap();
+    let probe_bin = dir.path().join("ibitus-cotis-probe");
+    fs::write(&probe_bin, b"#!/usr/bin/env\n").ok();
+    let real_probe = PathBuf::from(env!("CARGO_BIN_EXE_ibitus-cotis-probe"));
+    let _ = fs::remove_file(&probe_bin);
+    fs::copy(&real_probe, &probe_bin).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&probe_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cg_root = dir.path().join("cg");
+    fs::create_dir_all(cg_root.join("workloads")).unwrap();
+
+    let ocad_bin = PathBuf::from(env!("CARGO_BIN_EXE_ocad"));
+    let rt = Arc::new(
+        OcadRuntime::new(
+            dir.path(),
+            &cg_root,
+            ocad_bin,
+            false,
+            Some(dir.path().join("audit.jsonl")),
+            SagaRunner::new(Arc::new(tecus::InMemorySagaStore::new())),
+        )
+        .unwrap(),
+    );
+    let uds = dir.path().join("ocad-cri.sock");
+    let listener = UnixListener::bind(&uds).unwrap();
+    let handle = serve_uds_with_shutdown(listener, Arc::clone(&rt), std::future::pending());
+    let mut client = CotisServiceClient::new(connect_uds(uds).await);
+
+    client
+        .allocate_cotis(AllocateCotisRequest {
+            spec: Some(CotisSpec {
+                cotis_id: "cri-app".to_owned(),
+                tier: CotisTier::Oci as i32,
+                image_ref: "oci://local/cri".to_owned(),
+                command: vec![
+                    probe_bin.display().to_string(),
+                    "--sleep-ms".to_owned(),
+                    "2000".to_owned(),
+                ],
+                trusted_workload: true,
+                limits: Some(ResourceLimits {
+                    memory_max_bytes: 32 * 1024 * 1024,
+                    cpu_quota_micros: 100_000,
+                    cpu_period_micros: 100_000,
+                    pids_max: 16,
+                    io_weight: 100,
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    client
+        .start_cotis(StartCotisRequest {
+            cotis_id: "cri-app".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    // Populate cgroup v2 stat fixture and verify GetCotisStats + ListCotisStats.
+    let cg_dir = rt.workload_cgroup_dir("cri-app");
+    fs::write(cg_dir.join("cpu.stat"), "usage_usec 1200\n").unwrap();
+    fs::write(cg_dir.join("pids.current"), "3\n").unwrap();
+    let st = client
+        .get_cotis_stats(GetCotisStatsRequest {
+            cotis_id: "cri-app".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .stats
+        .unwrap();
+    assert_eq!(st.cotis_id, "cri-app");
+    assert_eq!(st.cpu.unwrap().usage_nanos, 1_200_000);
+    assert_eq!(st.pids_current, 3);
+    assert_eq!(
+        client
+            .list_cotis_stats(ListCotisStatsRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .stats
+            .len(),
+        1
+    );
+
+    // StreamCotisLogs returns exact historical entries from a stopped/idle workload cri.log
+    // (avoiding any race with cri-app's live stdout drainer).
+    client
+        .allocate_cotis(AllocateCotisRequest {
+            spec: Some(CotisSpec {
+                cotis_id: "cri-hist".to_owned(),
+                tier: CotisTier::Oci as i32,
+                image_ref: "oci://local/cri".to_owned(),
+                command: vec![probe_bin.display().to_string()],
+                trusted_workload: true,
+                limits: Some(ResourceLimits {
+                    memory_max_bytes: 32 * 1024 * 1024,
+                    cpu_quota_micros: 100_000,
+                    cpu_period_micros: 100_000,
+                    pids_max: 16,
+                    io_weight: 100,
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    fs::write(
+        dir.path().join("cotes/cri-hist/cri.log"),
+        "{\"ts\":10,\"stream\":1,\"msg_b64\":\"aGVsbG8K\",\"partial\":false}\n\
+         {\"ts\":20,\"stream\":2,\"msg_b64\":\"d2Fybgo=\",\"partial\":false}\n",
+    )
+    .unwrap();
+    let mut logs = client
+        .stream_cotis_logs(StreamCotisLogsRequest {
+            cotis_id: "cri-hist".to_owned(),
+            follow: false,
+            tail_lines: 10,
+            since_unix_ms: 0,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let first_log = logs.message().await.unwrap().unwrap();
+    assert_eq!(first_log.message, b"hello\n");
+    let second_log = logs.message().await.unwrap().unwrap();
+    assert_eq!(second_log.message, b"warn\n");
+    assert!(logs.message().await.unwrap().is_none());
+
+    // ExecCotis executes allowed binary and rejects forbidden shell.
+    let (exec_tx, exec_rx) = tokio::sync::mpsc::channel(8);
+    exec_tx
+        .send(ExecCotisInput {
+            frame: Some(exec_cotis_input::Frame::Open(ExecCotisOpen {
+                cotis_id: "cri-app".to_owned(),
+                command: vec!["/bin/sh".to_owned()],
+                stdout: true,
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .exec_cotis(tokio_stream::wrappers::ReceiverStream::new(exec_rx))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    let (exec_tx, exec_rx) = tokio::sync::mpsc::channel(8);
+    exec_tx
+        .send(ExecCotisInput {
+            frame: Some(exec_cotis_input::Frame::Open(ExecCotisOpen {
+                cotis_id: "cri-app".to_owned(),
+                command: vec![probe_bin.display().to_string(), "--hello".to_owned()],
+                stdout: true,
+                stderr: true,
+                timeout_seconds: 5,
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let mut exec_out = client
+        .exec_cotis(tokio_stream::wrappers::ReceiverStream::new(exec_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut saw_audit = false;
+    let mut saw_exit = false;
+    while let Some(msg) = exec_out.message().await.unwrap() {
+        match msg.frame {
+            Some(exec_cotis_output::Frame::AuditEventId(id)) => {
+                saw_audit = id.starts_with("exec-");
+            }
+            Some(exec_cotis_output::Frame::ExitCode(_)) => saw_exit = true,
+            _ => {}
+        }
+    }
+    assert!(saw_audit && saw_exit);
+
+    // AttachCotis receives live broadcast frame and closes cleanly.
+    let (att_tx, att_rx) = tokio::sync::mpsc::channel(8);
+    att_tx
+        .send(AttachCotisInput {
+            frame: Some(attach_cotis_input::Frame::Open(
+                quatiara::v0::AttachCotisOpen {
+                    cotis_id: "cri-app".to_owned(),
+                    stdout: true,
+                    stderr: true,
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let mut att_out = client
+        .attach_cotis(tokio_stream::wrappers::ReceiverStream::new(att_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let _ = att_out.message().await.unwrap().unwrap(); // audit id
+    let _ = rt
+        .workloads
+        .lock()
+        .unwrap()
+        .get("cri-app")
+        .unwrap()
+        .log_broadcast
+        .send(quatiara::v0::CotisLogEntry {
+            timestamp_unix_ms: 99,
+            stream: quatiara::v0::CotisLogStream::Stdout as i32,
+            message: b"live-attach\n".to_vec(),
+            partial: false,
+        });
+    let live_msg = att_out.message().await.unwrap().unwrap();
+    assert!(matches!(
+        live_msg.frame,
+        Some(quatiara::v0::attach_cotis_output::Frame::Stdout(ref b)) if b == b"live-attach\n"
+    ));
+    let _ = att_tx
+        .send(AttachCotisInput {
+            frame: Some(attach_cotis_input::Frame::Close(true)),
+        })
+        .await;
+
+    // PortForwardCotis echoes bytes against local loopback listener and rejects port 0.
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = echo.accept().await {
+            let mut b = [0u8; 64];
+            if let Ok(n) = s.read(&mut b).await
+                && n > 0
+            {
+                let _ = s.write_all(&b[..n]).await;
+            }
+        }
+    });
+    let (pf_tx, pf_rx) = tokio::sync::mpsc::channel(8);
+    pf_tx
+        .send(PortForwardCotisInput {
+            frame: Some(port_forward_cotis_input::Frame::Open(
+                PortForwardCotisOpen {
+                    cotis_id: "cri-app".to_owned(),
+                    target_port: u32::from(echo_port),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let mut pf_out = client
+        .port_forward_cotis(tokio_stream::wrappers::ReceiverStream::new(pf_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let _ = pf_out.message().await.unwrap().unwrap(); // audit id
+    pf_tx
+        .send(PortForwardCotisInput {
+            frame: Some(port_forward_cotis_input::Frame::Data(b"ping-pf".to_vec())),
+        })
+        .await
+        .unwrap();
+    let echoed = pf_out.message().await.unwrap().unwrap();
+    assert!(matches!(
+        echoed.frame,
+        Some(port_forward_cotis_output::Frame::Data(ref b)) if b == b"ping-pf"
+    ));
+    let _ = pf_tx
+        .send(PortForwardCotisInput {
+            frame: Some(port_forward_cotis_input::Frame::Close(true)),
+        })
+        .await;
+    echo_task.abort();
+
+    let (pf_bad_tx, pf_bad_rx) = tokio::sync::mpsc::channel(4);
+    pf_bad_tx
+        .send(PortForwardCotisInput {
+            frame: Some(port_forward_cotis_input::Frame::Open(
+                PortForwardCotisOpen {
+                    cotis_id: "cri-app".to_owned(),
+                    target_port: 0,
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .port_forward_cotis(tokio_stream::wrappers::ReceiverStream::new(pf_bad_rx))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    client
+        .stop_cotis(StopCotisRequest {
+            cotis_id: "cri-app".to_owned(),
+            grace_seconds: 1,
+        })
+        .await
+        .unwrap();
+    handle.shutdown().await.unwrap();
 }

@@ -114,4 +114,6 @@ pub struct OciPullResult {
     pub signature_verified: bool,
     /// Verified signer identity or static-key fingerprint label.
     pub verified_signer: String,
+    /// Ordered lowercase `sha256:<hex>` layer digests referenced by the manifest.
+    pub layer_digests: Vec<String>,
 }

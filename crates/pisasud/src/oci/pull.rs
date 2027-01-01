@@ -67,6 +67,7 @@ pub async fn pull_oci_distribution_v2(
         .map_err(|e| StateError::PreconditionFailed(format!("invalid OCI manifest JSON: {e}")))?;
 
     let mut blob_digests = Vec::new();
+    let mut layer_digests = Vec::new();
     if let Some(cfg_digest) = manifest_doc
         .pointer("/config/digest")
         .and_then(serde_json::Value::as_str)
@@ -85,6 +86,9 @@ pub async fn pull_oci_distribution_v2(
         }
         for layer in layers {
             if let Some(d) = layer.get("digest").and_then(serde_json::Value::as_str) {
+                validate_prefixed_digest(d)?;
+                let norm = format!("sha256:{}", strip_sha256_prefix(d).to_ascii_lowercase());
+                layer_digests.push(norm);
                 blob_digests.push(d.to_owned());
             }
         }
@@ -126,6 +130,7 @@ pub async fn pull_oci_distribution_v2(
         total_bytes,
         signature_verified,
         verified_signer,
+        layer_digests,
     })
 }
 

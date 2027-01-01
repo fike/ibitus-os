@@ -432,6 +432,39 @@ impl NodeService for OquenadNodeService {
             saga_id: outcome.saga_id.to_string(),
         }))
     }
+
+    async fn get_hardware_inventory(
+        &self,
+        request: Request<quatiara::v0::GetHardwareInventoryRequest>,
+    ) -> Result<Response<quatiara::v0::GetHardwareInventoryResponse>, Status> {
+        self.state
+            .authorize_node(request.extensions(), Action::HardwareRead)?;
+        let root = self.state.telemetry_sysroot.clone();
+        let resp =
+            tokio::task::spawn_blocking(move || crate::hardware::probe_hardware_inventory(&root))
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, "hardware inventory probe task failed");
+                    Status::internal("failed probing hardware inventory")
+                })?;
+        Ok(Response::new(resp))
+    }
+
+    async fn get_topology(
+        &self,
+        request: Request<quatiara::v0::GetTopologyRequest>,
+    ) -> Result<Response<quatiara::v0::GetTopologyResponse>, Status> {
+        self.state
+            .authorize_node(request.extensions(), Action::NodeRead)?;
+        let root = self.state.telemetry_sysroot.clone();
+        let resp = tokio::task::spawn_blocking(move || crate::hardware::probe_numa_topology(&root))
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "NUMA topology probe task failed");
+                Status::internal("failed probing NUMA topology")
+            })?;
+        Ok(Response::new(resp))
+    }
 }
 
 #[derive(Default)]
