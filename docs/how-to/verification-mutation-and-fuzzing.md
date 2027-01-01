@@ -24,7 +24,7 @@ Run the deterministic gate scripts (requires `protoc` and `cmake`; `quatiara` is
 
 Run `cargo-mutants` using `--in-place` (or standard out-of-tree copy) to measure test sensitivity across core modules.
 
-**Verified `v0.2.0` baselines** (line coverage: `quatiara 96.16%`, `boasaba 93.43%`, `ibitus-os 82.71%`): `ocad/src/policy.rs` **`86/86`**, `quatiara` **`161/172`**, `boasaba` **`181/221`**, `tecus` **`123/179`**. The inline per-file counts in the commands below record the historical **`v0.1.0`** baseline runs (`554` core mutants tested, `0` missed across the 4-repo suite):
+**Verified `v0.2.0` baselines** (tag `v0.2.0`, 2026-12-27, commit `829bc2d`; line coverage: `quatiara 96.16%`, `boasaba 93.43%`, `ibitus-os 82.71%`): `ocad/src/policy.rs` **`86/86`**, `quatiara` **`161/172`**, `boasaba` **`181/221`**, `tecus` **`123/179`**. The inline per-file counts in the commands below record the historical **`v0.1.0`** baseline runs (`489` mutants in `ibitus-os`, `554` total across the 4-repo suite, `0` missed):
 
 ```bash
 # Transactional WAL & saga recovery engine (historical v0.1.0: 58 mutants -> 0 missed)

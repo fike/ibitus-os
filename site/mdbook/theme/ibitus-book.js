@@ -246,16 +246,31 @@
   const link = document.createElement("a");
   link.className = "ibitus-home-link";
   link.href = `${rootPrefix}../`;
-  link.setAttribute("aria-label", "Return to IbitusOS landing page");
-  link.setAttribute("title", "Return to IbitusOS landing page");
 
-  const arrow = document.createTextNode("\u2190");
+  const label = document.createElement("span");
+  label.className = "ibitus-home-label";
+
+  const arrow = document.createElement("span");
+  arrow.setAttribute("aria-hidden", "true");
+  arrow.textContent = "\u2190 ";
+
   const full = document.createElement("span");
   full.className = "ibitus-home-full";
-  full.textContent = "IbitusOS";
+  full.textContent = "IbitusOS ";
+
   const tail = document.createTextNode("Home");
-  link.append(arrow, full, tail);
+  label.append(arrow, full, tail);
+  link.append(label);
   rightButtons.prepend(link);
+
+  const menuTitle = document.querySelector(".menu-title");
+  if (menuTitle && menuTitle.textContent.trim() === "IbitusOS Documentation") {
+    const brand = document.createTextNode("IbitusOS");
+    const suffix = document.createElement("span");
+    suffix.className = "ibitus-title-suffix";
+    suffix.textContent = " Documentation";
+    menuTitle.replaceChildren(brand, suffix);
+  }
 })();
 
 (function initDocChartZoomAndThemeSync() {
@@ -263,8 +278,7 @@
   const rawImages = document.querySelectorAll(
     '#mdbook-content main img[src*=".svg"], #content main img[src*=".svg"]',
   );
-  const allSvgImages = Array.from(rawImages);
-  const images = allSvgImages.filter((img) => !img.closest(".img-wrapper"));
+  const images = Array.from(rawImages).filter((img) => !img.closest(".img-wrapper"));
 
   let activeImage = null;
   let dialog = null;
@@ -278,16 +292,28 @@
   }
 
   function syncThemedDiagrams() {
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    const metaContent = meta ? meta.getAttribute("content") : "light dark";
+    const hasExplicitOverride = metaContent === "light" || metaContent === "dark";
     const isDark =
-      html.classList.contains("coal") ||
-      html.classList.contains("navy") ||
-      html.classList.contains("ayu");
-    for (const img of allSvgImages) {
+      metaContent === "dark" ||
+      (!hasExplicitOverride &&
+        (html.classList.contains("coal") ||
+          html.classList.contains("navy") ||
+          html.classList.contains("ayu")));
+    for (let i = images.length - 1; i >= 0; i -= 1) {
+      const img = images[i];
+      if (!img.isConnected) {
+        images.splice(i, 1);
+        continue;
+      }
       const currentAttr = img.getAttribute("src") || "";
       if (!img.dataset.baseSvg) {
         img.dataset.baseSvg = currentAttr.replace(/\.(?:dark|light)\.svg(?=[?#]|$)/, ".svg");
       }
-      const nextSrc = themedVariantUrl(img.dataset.baseSvg, isDark);
+      const nextSrc = hasExplicitOverride
+        ? themedVariantUrl(img.dataset.baseSvg, isDark)
+        : img.dataset.baseSvg;
       if (currentAttr !== nextSrc) {
         img.setAttribute("src", nextSrc);
       }
@@ -300,10 +326,18 @@
 
   syncThemedDiagrams();
   if (typeof MutationObserver === "function") {
-    new MutationObserver(() => syncThemedDiagrams()).observe(html, {
+    const observer = new MutationObserver(() => syncThemedDiagrams());
+    observer.observe(html, {
       attributes: true,
       attributeFilter: ["class"],
     });
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) {
+      observer.observe(meta, {
+        attributes: true,
+        attributeFilter: ["content"],
+      });
+    }
   }
 
   if (images.length === 0) return;

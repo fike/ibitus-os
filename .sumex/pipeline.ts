@@ -87,7 +87,7 @@ export default definePipeline({
     step("test-unit", {
       depends_on: ["check"],
       command: ["cargo", "test", "--workspace", "--lib", "--locked"],
-      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs"],
+      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs", "docs/**/*.md"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       flakiness: { retry_on_fail: true, max_retries: 1 },
       distiller: "cargo",
@@ -96,7 +96,14 @@ export default definePipeline({
     step("test-e2e", {
       depends_on: ["check"],
       command: ["cargo", "test", "--workspace", "--tests", "--locked"],
-      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs", "crates/**/tests/**/*.rs"],
+      inputs: [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/**/Cargo.toml",
+        "crates/**/*.rs",
+        "crates/**/tests/**/*.rs",
+        "docs/**/*.md",
+      ],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
@@ -114,7 +121,7 @@ export default definePipeline({
     step("test-coverage", {
       depends_on: ["test-unit", "test-e2e"],
       command: ["cargo", "llvm-cov", "--workspace", "--summary-only", "--fail-under-lines", "80"],
-      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/*.rs", "crates/**/tests/**/*.rs"],
+      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/*.rs", "crates/**/tests/**/*.rs", "docs/**/*.md"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
