@@ -854,3 +854,385 @@ async fn rejects_tls_client_without_h2_alpn() {
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn expired_svid_reenrolls_via_tpm_ak_and_hot_reloads_oquenad() {
+    use arond::svid::{
+        AcmeEndpoint, AcmeMtlsAuthority, AcmeTlsMaterials, ReenrollAwareAuthority,
+        TpmReenrollAttestation, read_svid_status, verify_tpm_reenroll_attestation,
+    };
+    use arond::tpm::{DEFAULT_ATTESTATION_PCR_MASK, MockTpmDevice, TpmBackend};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use rustls::ServerConfig;
+    use x509_parser::prelude::FromDer as _;
+
+    struct CsrKey(Vec<u8>);
+    impl rcgen::PublicKeyData for CsrKey {
+        fn der_bytes(&self) -> &[u8] {
+            &self.0
+        }
+        fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+            &rcgen::PKCS_ECDSA_P256_SHA256
+        }
+    }
+    struct FailingMtlsAuthority;
+    #[tonic::async_trait]
+    impl SvidAuthority for FailingMtlsAuthority {
+        async fn renew_svid(
+            &self,
+            _csr_der: &[u8],
+            _node_spiffe: &quatiara::spiffe::SpiffeId,
+            _current_cert_pem: Option<&[u8]>,
+        ) -> Result<RenewedSvidBundle, SvidError> {
+            Err(SvidError::Authority(
+                "expired client mTLS cert rejected".to_owned(),
+            ))
+        }
+    }
+
+    let pki = TestPki::new();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let epoch = rcgen::date_time_ymd(1970, 1, 1);
+
+    let sign_server_window = |nb: u64, na: u64, dns: &str, spiffe: &str| {
+        let issuer = Issuer::from_params(&pki.ca_params, &pki.ca_key);
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::new(vec![dns.to_owned()]).unwrap();
+        params.not_before = epoch + std::time::Duration::from_secs(nb);
+        params.not_after = epoch + std::time::Duration::from_secs(na);
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        params
+            .subject_alt_names
+            .push(SanType::URI(spiffe.try_into().unwrap()));
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
+    };
+
+    // Issue a short-lived server SVID that expires in ~2 seconds.
+    let (short_cert, short_key) = sign_server_window(
+        now_secs.saturating_sub(60),
+        now_secs + 2,
+        "localhost",
+        "spiffe://ibitus.internal/system/oquenad",
+    );
+    let (ca_srv_cert, ca_srv_key) = sign_server_window(
+        now_secs.saturating_sub(60),
+        now_secs + 3600,
+        "localhost",
+        "spiffe://ibitus.internal/authority/ca",
+    );
+    let (op_cert, op_key) = pki.issue_client("spiffe://ibitus.internal/role/operator/alice");
+
+    let dir = tempdir().unwrap();
+    let ca_path = dir.path().join("certs/ca.pem");
+    let cert_path = dir.path().join("certs/server.pem");
+    let key_path = dir.path().join("certs/server.key");
+    let status_path = dir.path().join("run/arond-svid-status.json");
+    atomic_write_file_nofollow(&ca_path, &pki.ca_pem, 0o644).unwrap();
+    atomic_write_file_nofollow(&cert_path, &short_cert, 0o644).unwrap();
+    atomic_write_file_nofollow(&key_path, &short_key, 0o600).unwrap();
+
+    let uds_path = dir.path().join("run/oquenad-expired.sock");
+    let wal_path = dir.path().join("tecus/oquenad.jsonl");
+    let args = OquenadArgs::try_parse_from([
+        "oquenad",
+        "--uds",
+        uds_path.to_str().unwrap(),
+        "--ca-cert",
+        ca_path.to_str().unwrap(),
+        "--server-cert",
+        cert_path.to_str().unwrap(),
+        "--server-key",
+        key_path.to_str().unwrap(),
+        "--wal-path",
+        wal_path.to_str().unwrap(),
+    ])
+    .unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_task = tokio::spawn(async move {
+        run_cli_with_shutdown(args, async move {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
+    for _ in 0..80 {
+        if uds_path.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(uds_path.exists());
+
+    let op_tls = build_client_tls(&pki.ca_pem, &op_cert, &op_key);
+    let initial_chan = connect_uds_mtls(uds_path.clone(), op_tls.clone()).await;
+    assert_eq!(
+        NodeServiceClient::new(initial_chan)
+            .get_node_info(GetNodeInfoRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .node_id,
+        "ibitus-node-01"
+    );
+
+    let fetch_leaf = |tls_cfg: Arc<ClientConfig>, path: PathBuf| async move {
+        let connector = TlsConnector::from(tls_cfg);
+        let raw = UnixStream::connect(&path).await?;
+        let sni = ServerName::try_from("localhost").unwrap().to_owned();
+        let tls = connector.connect(sni, raw).await?;
+        Ok::<Vec<u8>, std::io::Error>(
+            tls.get_ref()
+                .1
+                .peer_certificates()
+                .unwrap()
+                .first()
+                .unwrap()
+                .as_ref()
+                .to_vec(),
+        )
+    };
+    let initial_leaf = fetch_leaf(op_tls.clone(), uds_path.clone()).await.unwrap();
+
+    // Wait past leaf notAfter and confirm fresh mTLS handshakes fail closed.
+    tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
+    assert!(
+        fetch_leaf(op_tls.clone(), uds_path.clone()).await.is_err(),
+        "expired oquenad SVID must be rejected by mTLS client"
+    );
+
+    // Start PQ-TLS 1.3 server-auth-only re-enrollment server verifying TPM-AK attestation.
+    let tpm: Arc<dyn TpmBackend> = Arc::new(MockTpmDevice::healthy());
+    let probe_nonce = aws_lc_rs::rand::generate::<[u8; 32]>(&aws_lc_rs::rand::SystemRandom::new())
+        .unwrap()
+        .expose();
+    let expected_ak = tpm
+        .generate_quote(&probe_nonce, DEFAULT_ATTESTATION_PCR_MASK)
+        .unwrap()
+        .ak_key_id;
+    let ca_srv_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&ca_srv_cert)
+        .map(Result::unwrap)
+        .collect();
+    let ca_srv_priv = PrivateKeyDer::from_pem_slice(&ca_srv_key).unwrap();
+    let reenroll_tls = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(ca_srv_certs, ca_srv_priv)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(reenroll_tls));
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    let ca_pem_srv = pki.ca_pem.clone();
+    let ca_key_pem = pki.ca_key.serialize_pem();
+    let ca_params_srv = pki.ca_params.clone();
+    let reenroll_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok((raw, _)) = tcp_listener.accept().await else {
+                break;
+            };
+            let acc = acceptor.clone();
+            let ca_pem_c = ca_pem_srv.clone();
+            let ca_key_c = ca_key_pem.clone();
+            let ca_params_c = ca_params_srv.clone();
+            let ak_pin = expected_ak.clone();
+            tokio::spawn(async move {
+                let mut tls = acc.accept(raw).await.unwrap();
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut total = 0usize;
+                let hdr_end = loop {
+                    let n = tls.read(&mut buf[total..]).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    total += n;
+                    if let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hs = std::str::from_utf8(&buf[..pos]).unwrap();
+                        let cl: usize = hs
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if total >= pos + 4 + cl {
+                            break pos;
+                        }
+                    }
+                };
+                let hs = std::str::from_utf8(&buf[..hdr_end]).unwrap();
+                let mut parts = hs.lines().next().unwrap().split_whitespace();
+                let method = parts.next().unwrap();
+                let path = parts.next().unwrap();
+                if method == "GET" && path == "/acme/directory" {
+                    let body = br#"{"newNonce":"/acme/new-nonce","reenroll":"/acme/reenroll"}"#;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tls.write_all(hdr.as_bytes()).await;
+                    let _ = tls.write_all(body).await;
+                } else if method == "HEAD" && path == "/acme/new-nonce" {
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 204 No Content\r\nReplay-Nonce: e2e-nonce-7\r\nConnection: close\r\n\r\n")
+                        .await;
+                } else if method == "POST" && path == "/acme/reenroll" {
+                    let req: serde_json::Value =
+                        serde_json::from_slice(&buf[hdr_end + 4..total]).unwrap();
+                    let csr_der = STANDARD
+                        .decode(req["csr_der_b64"].as_str().unwrap())
+                        .unwrap();
+                    let proof: TpmReenrollAttestation =
+                        serde_json::from_value(req["tpm_attestation"].clone()).unwrap();
+                    verify_tpm_reenroll_attestation(
+                        &proof,
+                        "e2e-nonce-7",
+                        &csr_der,
+                        DEFAULT_ATTESTATION_PCR_MASK,
+                        Some(&[ak_pin]),
+                    )
+                    .unwrap();
+                    let (_, csr) =
+                        x509_parser::certification_request::X509CertificationRequest::from_der(
+                            &csr_der,
+                        )
+                        .unwrap();
+                    let raw_pub = csr
+                        .certification_request_info
+                        .subject_pki
+                        .subject_public_key
+                        .data
+                        .as_ref()
+                        .to_vec();
+                    let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+                    let t_now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    params.not_before = epoch + std::time::Duration::from_secs(t_now - 10);
+                    params.not_after = epoch + std::time::Duration::from_secs(t_now + 3600);
+                    params.key_usages = vec![
+                        KeyUsagePurpose::DigitalSignature,
+                        KeyUsagePurpose::KeyEncipherment,
+                    ];
+                    params.extended_key_usages = vec![
+                        ExtendedKeyUsagePurpose::ServerAuth,
+                        ExtendedKeyUsagePurpose::ClientAuth,
+                    ];
+                    for ext in csr.requested_extensions().into_iter().flatten() {
+                        if let x509_parser::extensions::ParsedExtension::SubjectAlternativeName(
+                            san,
+                        ) = ext
+                        {
+                            for gn in &san.general_names {
+                                if let x509_parser::extensions::GeneralName::URI(uri) = gn {
+                                    params
+                                        .subject_alt_names
+                                        .push(SanType::URI((*uri).try_into().unwrap()));
+                                }
+                            }
+                        }
+                    }
+                    let ca_kp = KeyPair::from_pem(&ca_key_c).unwrap();
+                    let issuer = Issuer::from_params(&ca_params_c, &ca_kp);
+                    let cert = params.signed_by(&CsrKey(raw_pub), &issuer).unwrap();
+                    let resp_body = serde_json::to_vec(&serde_json::json!({
+                        "cert_pem": cert.pem(),
+                        "ca_pem": String::from_utf8(ca_pem_c).unwrap(),
+                    }))
+                    .unwrap();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = tls.write_all(hdr.as_bytes()).await;
+                    let _ = tls.write_all(&resp_body).await;
+                }
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+
+    let after_expiry = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let spiffe =
+        quatiara::spiffe::SpiffeId::parse("spiffe://ibitus.internal/system/oquenad").unwrap();
+    let reenroll_auth = Arc::new(
+        AcmeMtlsAuthority::new(
+            AcmeEndpoint::parse(&format!("https://localhost:{}/acme", tcp_addr.port())).unwrap(),
+            Some(AcmeTlsMaterials::ServerAuthOnlyPath {
+                ca_path: ca_path.clone(),
+            }),
+        )
+        .unwrap()
+        .with_tpm_reenroll_backend(tpm, DEFAULT_ATTESTATION_PCR_MASK),
+    );
+    let authority = Arc::new(ReenrollAwareAuthority::new(
+        Arc::new(FailingMtlsAuthority),
+        reenroll_auth,
+        Arc::new(FixedClockProbe {
+            now: after_expiry,
+            offset_micros: 0,
+            max_micros: 500_000,
+        }),
+    ));
+    let mut rot_cfg = SvidRotatorConfig::new(spiffe, &cert_path, &key_path, &ca_path, &status_path);
+    rot_cfg.dns_names = vec!["localhost".to_owned()];
+    let rotator = SvidRotator::new(
+        rot_cfg,
+        authority,
+        Arc::new(FixedClockProbe {
+            now: after_expiry,
+            offset_micros: 0,
+            max_micros: 500_000,
+        }),
+    );
+    rotator.maybe_rotate().await.unwrap().unwrap();
+    assert_eq!(read_svid_status(&status_path).unwrap().renewal_error, None);
+
+    // Wait for oquenad's automatic 1s TLS watcher to pick up the recovered SVID.
+    let mut recovered = false;
+    for _ in 0..30 {
+        if let Ok(leaf) = fetch_leaf(op_tls.clone(), uds_path.clone()).await
+            && leaf != initial_leaf
+        {
+            let ch = connect_uds_mtls(uds_path.clone(), op_tls.clone()).await;
+            assert_eq!(
+                NodeServiceClient::new(ch)
+                    .get_node_info(GetNodeInfoRequest {})
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .node_id,
+                "ibitus-node-01"
+            );
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    assert!(
+        recovered,
+        "oquenad must recover and hot-reload after expired SVID re-enrollment"
+    );
+
+    reenroll_task.abort();
+    let _ = stop_tx.send(());
+    srv_task.await.unwrap().unwrap();
+}

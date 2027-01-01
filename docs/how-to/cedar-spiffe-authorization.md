@@ -43,7 +43,8 @@ Even if an Ed25519-signed `SignedPolicyBundle` is hot-swapped via `ibctl node in
 ![IbitusOS Trust Chain, Separate Keyrings and Key Custody Boundaries](../assets/trust-chain-and-key-custody.svg)
 
 - **Manual `SIGHUP` reload (`oquenad`):** Wraps `rustls::server::ResolvesServerCert` in `ReloadableCertResolver`. Sending **`SIGHUP`** re-reads `--server-cert` and `--server-key` and swaps the leaf chain atomically without dropping listeners (`100` consecutive rotations verified with zero failed handshakes).
-- **Automatic X.509-SVID rotation (`arond`, `v0.2.0`):** With `--acme-endpoint`, `--svid-cert`, and `--svid-key`, `arond` renews leaf certificates at `1/3` lifetime remaining, validates the CA chain, writes atomically with rollback on failure, and signals `SIGHUP`.
+- **Automatic X.509-SVID rotation (`arond`, `v0.2.0`):** With `--acme-endpoint`, `--svid-cert`, and `--svid-key`, `arond` renews leaf certificates at `1/3` lifetime remaining, validates the CA chain, writes atomically with rollback on failure, and `oquenad` hot-reloads via its TLS file watcher (or `SIGHUP`).
+- **Offline-expired X.509-SVID recovery (`v0.3.0`, `#163`):** Configure `--acme-reenroll-endpoint` (`unix://` or server-auth PQ-TLS 1.3 `https://` + live TPM-AK `TPM2_Quote`) so nodes offline past leaf `notAfter` recover without disabling `--require-nts` or TPM custody. See [Production PKI Bootstrap & Offline SVID Recovery](pki-bootstrap-and-svid-recovery.md).
 - **Dynamic Policy Bundles (`v0.2.0`):** `ibctl node install-policy --file <PATH>` verifies monotonic `revision` and Ed25519 signatures before swapping active `permit` rules live while keeping `immutable-forbid.cedar` pinned.
 
 ## Authoring Custom Cedar Policies & `SignedPolicyBundle`s

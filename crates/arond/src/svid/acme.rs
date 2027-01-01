@@ -2,6 +2,8 @@
 //! PQ-TLS 1.3 mTLS / UDS ACME renewal client backed by `ibitus_cotis_rt::http1`.
 
 use super::*;
+use crate::svid::reenroll::{TpmReenrollAttestation, build_tpm_reenroll_attestation};
+use crate::tpm::TpmBackend;
 
 /// Parsed endpoint for [`AcmeMtlsAuthority`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +103,18 @@ pub enum AcmeTlsMaterials {
         /// PEM-encoded client mTLS private key bytes.
         key_pem: Zeroizing<Vec<u8>>,
     },
+    /// Server-auth-only PQ-TLS 1.3 pinned CA path for post-expiration TPM-AK re-enrollment.
+    /// Requires attaching a live TPM-AK backend via [`AcmeMtlsAuthority::with_tpm_reenroll_backend`].
+    ServerAuthOnlyPath {
+        /// PEM-encoded trust bundle CA path.
+        ca_path: PathBuf,
+    },
+    /// Inline server-auth-only PQ-TLS 1.3 pinned CA bytes for post-expiration TPM-AK re-enrollment.
+    /// Requires attaching a live TPM-AK backend via [`AcmeMtlsAuthority::with_tpm_reenroll_backend`].
+    ServerAuthOnlyInline {
+        /// PEM-encoded trust bundle CA bytes.
+        ca_pem: Vec<u8>,
+    },
 }
 
 /// Pure-Rust bounded HTTP/1.1 ACME-mTLS authority client over `tokio_rustls::TlsConnector`
@@ -112,6 +126,7 @@ pub struct AcmeMtlsAuthority {
     require_pq: bool,
     timeout: Duration,
     tpm_quote_provider: Option<TpmQuoteHeaderProvider>,
+    tpm_reenroll: Option<(Arc<dyn TpmBackend>, u32)>,
     allowed_uds_peer_uids: Vec<u32>,
 }
 
@@ -144,6 +159,7 @@ impl AcmeMtlsAuthority {
             require_pq: true,
             timeout: DEFAULT_HTTP_TIMEOUT,
             tpm_quote_provider: None,
+            tpm_reenroll: None,
             allowed_uds_peer_uids: default_acme_uds_peer_uids(),
         })
     }
@@ -161,6 +177,7 @@ impl AcmeMtlsAuthority {
             require_pq: true,
             timeout: DEFAULT_HTTP_TIMEOUT,
             tpm_quote_provider: None,
+            tpm_reenroll: None,
             allowed_uds_peer_uids: default_acme_uds_peer_uids(),
         })
     }
@@ -193,6 +210,24 @@ impl AcmeMtlsAuthority {
         self
     }
 
+    /// Attaches a live TPM-AK backend generating a hardware-attested [`TpmReenrollAttestation`]
+    /// bound to the ACME `Replay-Nonce` and CSR DER. Mandatory for `ServerAuthOnly*` HTTPS flows.
+    #[must_use]
+    pub fn with_tpm_reenroll_backend(mut self, tpm: Arc<dyn TpmBackend>, pcr_mask: u32) -> Self {
+        self.tpm_reenroll = Some((tpm, pcr_mask));
+        self
+    }
+
+    fn is_server_auth_only(&self) -> bool {
+        matches!(
+            self.tls,
+            Some(
+                AcmeTlsMaterials::ServerAuthOnlyPath { .. }
+                    | AcmeTlsMaterials::ServerAuthOnlyInline { .. }
+            )
+        )
+    }
+
     pub(super) fn build_client_config(
         &self,
         override_cert_pem: Option<&[u8]>,
@@ -202,7 +237,7 @@ impl AcmeMtlsAuthority {
                 "missing TLS materials for HTTPS ACME authority".to_owned(),
             ));
         };
-        let (ca_pem, cert_pem, key_pem) = match materials {
+        let (ca_pem, client_auth) = match materials {
             AcmeTlsMaterials::Paths {
                 ca_path,
                 cert_path,
@@ -214,13 +249,17 @@ impl AcmeMtlsAuthority {
                     _ => read_regular_bounded(cert_path, MAX_PEM_READ_BYTES)?,
                 };
                 let key = read_private_key_bounded(key_path, MAX_PEM_READ_BYTES)?;
-                (ca, cert, key)
+                (ca, Some((cert, key)))
             }
             AcmeTlsMaterials::Inline {
                 ca_pem,
                 cert_pem,
                 key_pem,
-            } => (ca_pem.clone(), cert_pem.clone(), key_pem.clone()),
+            } => (ca_pem.clone(), Some((cert_pem.clone(), key_pem.clone()))),
+            AcmeTlsMaterials::ServerAuthOnlyPath { ca_path } => {
+                (read_regular_bounded(ca_path, MAX_PEM_READ_BYTES)?, None)
+            }
+            AcmeTlsMaterials::ServerAuthOnlyInline { ca_pem } => (ca_pem.clone(), None),
         };
 
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -247,23 +286,31 @@ impl AcmeMtlsAuthority {
             ));
         }
 
-        let client_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| SvidError::Crypto(format!("parse client SVID cert PEM: {e}")))?;
-        if client_certs.is_empty() {
-            return Err(SvidError::Crypto(
-                "client mTLS cert PEM contains zero certificates".to_owned(),
-            ));
-        }
-        let client_key = PrivateKeyDer::from_pem_slice(&key_pem)
-            .map_err(|e| SvidError::Crypto(format!("parse client SVID key PEM: {e}")))?;
-
-        let cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+        let builder = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&TLS13])
             .map_err(|e| SvidError::Crypto(format!("TLS 1.3 config error: {e}")))?
-            .with_root_certificates(roots)
-            .with_client_auth_cert(client_certs, client_key)
-            .map_err(|e| SvidError::Crypto(format!("configure mTLS client auth: {e}")))?;
+            .with_root_certificates(roots);
+        let cfg = match client_auth {
+            Some((cert_pem, key_pem)) => {
+                let client_certs: Vec<CertificateDer<'static>> =
+                    CertificateDer::pem_slice_iter(&cert_pem)
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| {
+                            SvidError::Crypto(format!("parse client SVID cert PEM: {e}"))
+                        })?;
+                if client_certs.is_empty() {
+                    return Err(SvidError::Crypto(
+                        "client mTLS cert PEM contains zero certificates".to_owned(),
+                    ));
+                }
+                let client_key = PrivateKeyDer::from_pem_slice(&key_pem)
+                    .map_err(|e| SvidError::Crypto(format!("parse client SVID key PEM: {e}")))?;
+                builder
+                    .with_client_auth_cert(client_certs, client_key)
+                    .map_err(|e| SvidError::Crypto(format!("configure mTLS client auth: {e}")))?
+            }
+            None => builder.with_no_client_auth(),
+        };
         Ok(Arc::new(cfg))
     }
 
@@ -395,6 +442,8 @@ pub(super) struct AcmeDirectory {
     new_nonce: Option<String>,
     #[serde(default)]
     renew: Option<String>,
+    #[serde(default)]
+    reenroll: Option<String>,
     #[serde(rename = "newOrder", default)]
     new_order: Option<String>,
 }
@@ -405,6 +454,8 @@ pub(super) struct AcmeRenewRequest<'a> {
     csr_der_b64: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_cert_pem: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tpm_attestation: Option<TpmReenrollAttestation>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -423,6 +474,12 @@ impl SvidAuthority for AcmeMtlsAuthority {
     ) -> Result<RenewedSvidBundle, SvidError> {
         if csr_der.is_empty() {
             return Err(SvidError::Crypto("CSR DER payload is empty".to_owned()));
+        }
+        if self.is_server_auth_only() && self.tpm_reenroll.is_none() {
+            return Err(SvidError::InvalidConfig(
+                "server-auth-only HTTPS re-enrollment requires live TPM-AK attestation backend"
+                    .to_owned(),
+            ));
         }
         let tls_cfg = match &self.endpoint {
             AcmeEndpoint::Https { .. } => Some(self.build_client_config(current_cert_pem)?),
@@ -476,13 +533,24 @@ impl SvidAuthority for AcmeMtlsAuthority {
                 })?
         };
 
-        let renew_target = directory
-            .renew
-            .as_deref()
-            .or(directory.new_order.as_deref())
-            .map(|raw| normalize_endpoint_path(raw, &base))
-            .transpose()?
-            .unwrap_or_else(|| format!("{base}/renew"));
+        let renew_target = if self.is_server_auth_only() {
+            directory
+                .reenroll
+                .as_deref()
+                .or(directory.renew.as_deref())
+                .or(directory.new_order.as_deref())
+                .map(|raw| normalize_endpoint_path(raw, &base))
+                .transpose()?
+                .unwrap_or_else(|| format!("{base}/reenroll"))
+        } else {
+            directory
+                .renew
+                .as_deref()
+                .or(directory.new_order.as_deref())
+                .map(|raw| normalize_endpoint_path(raw, &base))
+                .transpose()?
+                .unwrap_or_else(|| format!("{base}/renew"))
+        };
 
         let spiffe_str = node_spiffe.to_string();
         let current_pem_str = match current_cert_pem {
@@ -491,23 +559,44 @@ impl SvidAuthority for AcmeMtlsAuthority {
             })?),
             None => None,
         };
+        let tpm_attestation = if let Some((tpm, pcr_mask)) = &self.tpm_reenroll {
+            let tpm_bg = Arc::clone(tpm);
+            let mask = *pcr_mask;
+            let nonce_bg = nonce.clone();
+            let csr_bg = csr_der.to_vec();
+            let proof = tokio::task::spawn_blocking(move || {
+                build_tpm_reenroll_attestation(tpm_bg.as_ref(), mask, &nonce_bg, &csr_bg)
+            })
+            .await
+            .map_err(|e| {
+                SvidError::Authority(format!("TPM re-enrollment task join error: {e}"))
+            })??;
+            Some(proof)
+        } else {
+            None
+        };
         let req_payload = AcmeRenewRequest {
             spiffe_id: &spiffe_str,
             csr_der_b64: STANDARD.encode(csr_der),
             current_cert_pem: current_pem_str,
+            tpm_attestation: tpm_attestation.clone(),
         };
         let req_json = serde_json::to_vec(&req_payload)
             .map_err(|e| SvidError::Authority(format!("serialize ACME renew request: {e}")))?;
 
-        let quote_headers = self
-            .tpm_quote_provider
-            .as_ref()
-            .and_then(|provider| provider(&nonce));
         let mut extra_headers_owned: Vec<(&str, String)> = vec![
-            ("Replay-Nonce", nonce),
+            ("Replay-Nonce", nonce.clone()),
             ("X-Ibitus-Spiffe-Id", spiffe_str.clone()),
         ];
-        if let Some((quote_b64, quote_nonce_hex)) = quote_headers {
+        if let Some(proof) = tpm_attestation {
+            extra_headers_owned.push(("X-Ibitus-Tpm-Ak-Key-Id", proof.ak_key_id));
+            extra_headers_owned.push(("X-Ibitus-Tpm-Quote", proof.tpms_attest_b64));
+            extra_headers_owned.push(("X-Ibitus-Nonce", proof.qualifying_data_hex));
+        } else if let Some((quote_b64, quote_nonce_hex)) = self
+            .tpm_quote_provider
+            .as_ref()
+            .and_then(|provider| provider(&nonce))
+        {
             extra_headers_owned.push(("X-Ibitus-Tpm-Quote", quote_b64));
             extra_headers_owned.push(("X-Ibitus-Nonce", quote_nonce_hex));
         }

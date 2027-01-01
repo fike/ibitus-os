@@ -24,10 +24,11 @@ use crate::jwt::KeyCustodyPolicy;
 use crate::service::{AronState, ArondServiceImpl};
 use crate::svid::{
     AcmeEndpoint, AcmeMtlsAuthority, AcmeTlsMaterials, DEFAULT_RENEW_BEFORE_SECS,
-    DEFAULT_SVID_STATUS_PATH, SvidRotator, SvidRotatorConfig, SvidRuntimeStatus,
-    inspect_leaf_validity, read_regular_bounded, write_svid_status,
+    DEFAULT_SVID_STATUS_PATH, ReenrollAwareAuthority, SvidAuthority, SvidRotator,
+    SvidRotatorConfig, SvidRuntimeStatus, inspect_leaf_validity, read_regular_bounded,
+    write_svid_status,
 };
-use crate::tpm::LinuxTpmrmDevice;
+use crate::tpm::{DEFAULT_ATTESTATION_PCR_MASK, LinuxTpmrmDevice, TpmBackend};
 
 const MAX_JWKS_CONNECTIONS: usize = 32;
 const MAX_JWKS_REQUEST_BYTES: usize = 4_096;
@@ -75,6 +76,17 @@ pub struct ArondArgs {
     /// Allowed `SO_PEERCRED` peer UID(s) when `--acme-endpoint` uses `unix://`.
     #[arg(long = "acme-peer-uid")]
     pub acme_peer_uids: Vec<u32>,
+
+    /// Optional post-expiration X.509-SVID re-enrollment endpoint (`unix:///path.sock` with
+    /// `SO_PEERCRED`, or `https://host:port[/base]` using server-auth PQ-TLS 1.3 pinned to
+    /// `--ca-cert` plus a live TPM-AK `TPM2_Quote`).
+    #[arg(long)]
+    pub acme_reenroll_endpoint: Option<String>,
+
+    /// Allowed `SO_PEERCRED` peer UID(s) when `--acme-reenroll-endpoint` uses `unix://`
+    /// (falls back to `--acme-peer-uid` when empty).
+    #[arg(long = "acme-reenroll-peer-uid")]
+    pub acme_reenroll_peer_uids: Vec<u32>,
 
     /// Optional SPIFFE ID requested during automatic X.509-SVID rotation
     /// (defaults to `spiffe://<trust_domain>/system/oquenad`).
@@ -320,6 +332,38 @@ pub async fn run_cli(args: ArondArgs) -> Result<(), String> {
     run_cli_with_shutdown(args, shutdown_signal()).await
 }
 
+fn build_reenroll_authority(
+    endpoint_raw: &str,
+    ca_cert: &std::path::Path,
+    reenroll_peer_uids: &[u32],
+    fallback_peer_uids: &[u32],
+    tpm: Arc<dyn TpmBackend>,
+) -> Result<Arc<dyn SvidAuthority>, String> {
+    let endpoint = AcmeEndpoint::parse(endpoint_raw).map_err(|e| e.to_string())?;
+    let mut auth = match &endpoint {
+        AcmeEndpoint::Https { .. } => AcmeMtlsAuthority::new(
+            endpoint,
+            Some(AcmeTlsMaterials::ServerAuthOnlyPath {
+                ca_path: ca_cert.to_path_buf(),
+            }),
+        )
+        .map_err(|e| e.to_string())?
+        .with_tpm_reenroll_backend(tpm, DEFAULT_ATTESTATION_PCR_MASK),
+        AcmeEndpoint::Unix { .. } => {
+            AcmeMtlsAuthority::new(endpoint, None).map_err(|e| e.to_string())?
+        }
+    };
+    let peer_uids = if reenroll_peer_uids.is_empty() {
+        fallback_peer_uids
+    } else {
+        reenroll_peer_uids
+    };
+    if !peer_uids.is_empty() {
+        auth = auth.with_allowed_uds_peer_uids(peer_uids.to_vec());
+    }
+    Ok(Arc::new(auth))
+}
+
 /// Starts `arond` UDS listener (and optional JWKS HTTP server + SVID rotator) until `shutdown` resolves.
 pub async fn run_cli_with_shutdown<F>(args: ArondArgs, shutdown: F) -> Result<(), String>
 where
@@ -350,7 +394,7 @@ where
     #[cfg(not(any(test, feature = "test-hooks")))]
     let simulated_offset_micros = 0;
 
-    let tpm = Arc::new(
+    let tpm: Arc<dyn TpmBackend> = Arc::new(
         LinuxTpmrmDevice::new(&args.tpmrm)
             .with_ak_blob_path(args.state_dir.join(ibitus_cotis_rt::ARON_AK_BLOB_REL))
             .with_pcr_policy_path(&args.pcr_policy),
@@ -369,7 +413,7 @@ where
         &args.ca_cert,
         &args.state_dir,
         args.spire_endpoint,
-        tpm,
+        Arc::clone(&tpm),
         Arc::clone(&clock),
         custody_policy,
     )?
@@ -390,27 +434,50 @@ where
     };
 
     let mut svid_guard: Option<(oneshot::Sender<()>, JoinHandle<()>)> = None;
-    if let Some(endpoint_raw) = &args.acme_endpoint {
+    if args.acme_endpoint.is_some() || args.acme_reenroll_endpoint.is_some() {
         let cert_path = args.svid_cert.clone().ok_or_else(|| {
-            "--acme-endpoint requires --svid-cert to store rotated SVID certificates".to_owned()
+            "--acme-endpoint/--acme-reenroll-endpoint requires --svid-cert to store rotated SVID certificates".to_owned()
         })?;
         let key_path = args.svid_key.clone().ok_or_else(|| {
-            "--acme-endpoint requires --svid-key to store rotated SVID private keys".to_owned()
+            "--acme-endpoint/--acme-reenroll-endpoint requires --svid-key to store rotated SVID private keys".to_owned()
         })?;
-        let endpoint = AcmeEndpoint::parse(endpoint_raw).map_err(|e| e.to_string())?;
-        let tls = match &endpoint {
-            AcmeEndpoint::Https { .. } => Some(AcmeTlsMaterials::Paths {
-                ca_path: args.ca_cert.clone(),
-                cert_path: cert_path.clone(),
-                key_path: key_path.clone(),
-            }),
-            AcmeEndpoint::Unix { .. } => None,
+        let primary: Option<Arc<dyn SvidAuthority>> = match &args.acme_endpoint {
+            Some(endpoint_raw) => {
+                let endpoint = AcmeEndpoint::parse(endpoint_raw).map_err(|e| e.to_string())?;
+                let tls = match &endpoint {
+                    AcmeEndpoint::Https { .. } => Some(AcmeTlsMaterials::Paths {
+                        ca_path: args.ca_cert.clone(),
+                        cert_path: cert_path.clone(),
+                        key_path: key_path.clone(),
+                    }),
+                    AcmeEndpoint::Unix { .. } => None,
+                };
+                let mut auth = AcmeMtlsAuthority::new(endpoint, tls).map_err(|e| e.to_string())?;
+                if !args.acme_peer_uids.is_empty() {
+                    auth = auth.with_allowed_uds_peer_uids(args.acme_peer_uids.clone());
+                }
+                Some(Arc::new(auth))
+            }
+            None => None,
         };
-        let mut auth = AcmeMtlsAuthority::new(endpoint, tls).map_err(|e| e.to_string())?;
-        if !args.acme_peer_uids.is_empty() {
-            auth = auth.with_allowed_uds_peer_uids(args.acme_peer_uids.clone());
-        }
-        let authority = Arc::new(auth);
+        let reenroll: Option<Arc<dyn SvidAuthority>> = match &args.acme_reenroll_endpoint {
+            Some(endpoint_raw) => Some(build_reenroll_authority(
+                endpoint_raw,
+                &args.ca_cert,
+                &args.acme_reenroll_peer_uids,
+                &args.acme_peer_uids,
+                tpm,
+            )?),
+            None => None,
+        };
+        let authority: Arc<dyn SvidAuthority> = match (primary, reenroll) {
+            (Some(p), Some(r)) => Arc::new(ReenrollAwareAuthority::new(p, r, Arc::clone(&clock))),
+            (Some(p), None) => p,
+            (None, Some(r)) => r,
+            (None, None) => {
+                return Err("missing ACME renewal or re-enrollment authority".to_owned());
+            }
+        };
         for dns in &args.svid_dns_names {
             if dns.is_empty()
                 || dns
@@ -637,6 +704,8 @@ mod tests {
             svid_status_path: dir.path().join("arond-svid-status.json"),
             acme_endpoint: None,
             acme_peer_uids: vec![],
+            acme_reenroll_endpoint: None,
+            acme_reenroll_peer_uids: vec![],
             svid_spiffe_id: None,
             svid_dns_names: vec![],
             svid_ip_sans: vec![],
@@ -774,6 +843,10 @@ mod tests {
             "spiffe://ibitus.internal/node/node-01",
             "--acme-endpoint",
             &format!("unix://{}", acme_sock.display()),
+            "--acme-reenroll-endpoint",
+            &format!("unix://{}", dir.path().join("run/reenroll.sock").display()),
+            "--acme-reenroll-peer-uid",
+            "0",
             "--svid-poll-interval-secs",
             "1",
             "--state-dir",
@@ -791,9 +864,18 @@ mod tests {
             "127.0.0.1",
             "--gateway-peer-cgroup",
             "/system/oquenad",
+            "--acme-reenroll-endpoint",
+            "https://ca.ibitus.internal:8443/acme",
+            "--acme-reenroll-peer-uid",
+            "1000",
         ])
         .unwrap();
         assert_eq!(with_sans.svid_dns_names, vec!["oquenad.ibitus.internal"]);
+        assert_eq!(
+            with_sans.acme_reenroll_endpoint.as_deref(),
+            Some("https://ca.ibitus.internal:8443/acme")
+        );
+        assert_eq!(with_sans.acme_reenroll_peer_uids, vec![1000]);
         assert_eq!(
             with_sans.svid_ip_sans,
             vec!["127.0.0.1".parse::<std::net::IpAddr>().unwrap()]
