@@ -799,3 +799,61 @@ fn resolves_cosign_policy_fail_closed_and_validates_http_urls_and_errors() {
         StateError::Io(_)
     ));
 }
+
+#[test]
+fn canonicalizes_jcs_decodes_der_utf8_and_validates_simple_patterns() {
+    use super::cosign::decode_der_utf8_string;
+
+    // JCS covers nested objects with UTF-16 key ordering, arrays, bools, null, ints, and escapes.
+    let val = serde_json::json!({
+        "z": [true, false, null, 42, "a\"b\\c\n\t\r"],
+        "a": { "b": 1, "a": 2 }
+    });
+    assert_eq!(
+        canonicalize_jcs(&val).unwrap(),
+        r#"{"a":{"a":2,"b":1},"z":[true,false,null,42,"a\"b\\c\n\t\r"]}"#
+    );
+
+    // DER UTF8String: short form, 0x81 long form, 0x82 long form, and strict rejections.
+    let mut long_81 = vec![0x0C, 0x81, 130];
+    long_81.extend(std::iter::repeat_n(b'a', 130));
+    assert_eq!(decode_der_utf8_string(&long_81).unwrap().len(), 130);
+
+    let mut long_82 = vec![0x0C, 0x82, 0x01, 0x04];
+    long_82.extend(std::iter::repeat_n(b'b', 260));
+    assert_eq!(decode_der_utf8_string(&long_82).unwrap().len(), 260);
+
+    assert_eq!(
+        decode_der_utf8_string(&[0x0C, 0x02, b'o', b'k']).unwrap(),
+        "ok"
+    );
+    for bad in [
+        &[0x04, 0x01, b'a'][..],
+        &[0x0C][..],
+        &[0x0C, 0x81][..],
+        &[0x0C, 0x81, 0x7F][..],
+        &[0x0C, 0x82, 0x00][..],
+        &[0x0C, 0x82, 0x00, 0xFF][..],
+        &[0x0C, 0x83, 0x01, 0x00, 0x00][..],
+        &[0x0C, 0x03, b'o', b'k'][..],
+        &[0x0C, 0x02, 0xFF, 0xFE][..],
+    ] {
+        assert!(
+            decode_der_utf8_string(bad).is_err(),
+            "should reject {bad:?}"
+        );
+    }
+
+    // Pattern matching: empty, escaped dot, invalid escapes/tokens, double wildcard.
+    assert!(!matches_simple_pattern("", "a"));
+    assert!(!matches_simple_pattern("a", ""));
+    assert!(matches_simple_pattern(
+        r"^https://a\.b/.*\.sig$",
+        "https://a.b/x.sig"
+    ));
+    assert!(!matches_simple_pattern(r"^a\x$", "ax"));
+    assert!(!matches_simple_pattern("^a.*b.*c$", "abc"));
+    for bad in ["a+b", "a?b", "a[0]b", "a|b", "(ab)", "{1}"] {
+        assert!(!matches_simple_pattern(bad, "ab"), "should reject {bad}");
+    }
+}

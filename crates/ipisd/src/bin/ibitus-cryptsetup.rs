@@ -768,4 +768,300 @@ mod tests {
         fs::write(&big, vec![b'x'; 65]).unwrap();
         assert!(read_secret_file(&big, 64).is_err());
     }
+
+    #[test]
+    fn exercises_full_cli_with_synthetic_luks2_and_loopback_mssim_without_host_tools() {
+        use std::num::NonZeroU32;
+        use std::os::unix::net::UnixListener;
+
+        use aws_lc_rs::digest;
+        use aws_lc_rs::pbkdf2::{self, PBKDF2_HMAC_SHA256};
+        use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use ipisd::luks::{EXPECTED_LUKS2_CIPHER, LUKS2_BINARY_HEADER_LEN, LUKS2_MAGIC};
+        use ipisd::luks2_crypto::{Aes256Xts, af_split_sha256};
+
+        fn synth_header(
+            base_bin: &[u8],
+            magic: &[u8; 6],
+            hdr_offset: u64,
+            json_bytes: &[u8],
+            hdr_size: usize,
+        ) -> Vec<u8> {
+            let mut out = vec![0u8; hdr_size];
+            out[..LUKS2_BINARY_HEADER_LEN].copy_from_slice(base_bin);
+            out[0..6].copy_from_slice(magic);
+            out[16..24].copy_from_slice(&1u64.to_be_bytes());
+            out[104..112].copy_from_slice(&hdr_offset.to_be_bytes());
+            out[LUKS2_BINARY_HEADER_LEN..LUKS2_BINARY_HEADER_LEN + json_bytes.len()]
+                .copy_from_slice(json_bytes);
+            out[448..512].fill(0);
+            let mut ctx = digest::Context::new(&digest::SHA256);
+            ctx.update(&out);
+            out[448..480].copy_from_slice(ctx.finish().as_ref());
+            out
+        }
+
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("synth.luks2");
+        let hdr_size = 16_384u64;
+        let data_offset = 2 * 1024 * 1024u64;
+        let total_size = data_offset + 8_192;
+
+        let rng = SystemRandom::new();
+        let mut master_key = [0u8; 64];
+        let mut ks_salt = [0u8; 32];
+        let mut dig_salt = [0u8; 32];
+        let mut pass0 = [0u8; 32];
+        let mut pass1 = [0u8; 32];
+        rng.fill(&mut master_key).unwrap();
+        rng.fill(&mut ks_salt).unwrap();
+        rng.fill(&mut dig_salt).unwrap();
+        rng.fill(&mut pass0).unwrap();
+        rng.fill(&mut pass1).unwrap();
+        let pass0_hex = hex_encode_lower(&pass0);
+        let pass1_hex = hex_encode_lower(&pass1);
+
+        let iters = NonZeroU32::new(1_000).unwrap();
+        let mut slot_key = [0u8; 64];
+        pbkdf2::derive(
+            PBKDF2_HMAC_SHA256,
+            iters,
+            &ks_salt,
+            pass0_hex.as_bytes(),
+            &mut slot_key,
+        );
+        let mut split = af_split_sha256(&master_key, 8, &rng).unwrap();
+        Aes256Xts::new(&slot_key)
+            .unwrap()
+            .encrypt_sectors(split.as_mut_slice(), 512, 0)
+            .unwrap();
+        let mut digest_out = [0u8; 32];
+        pbkdf2::derive(
+            PBKDF2_HMAC_SHA256,
+            iters,
+            &dig_salt,
+            &master_key,
+            &mut digest_out,
+        );
+
+        let slot0_offset = hdr_size * 2;
+        let meta = serde_json::json!({
+            "keyslots": {
+                "0": {
+                    "type": "luks2",
+                    "key_size": 64,
+                    "af": { "type": "luks1", "stripes": 8, "hash": "sha256" },
+                    "area": {
+                        "type": "raw",
+                        "offset": slot0_offset.to_string(),
+                        "size": "4096",
+                        "encryption": EXPECTED_LUKS2_CIPHER,
+                        "key_size": 64
+                    },
+                    "kdf": {
+                        "type": "pbkdf2",
+                        "hash": "sha256",
+                        "iterations": 1000,
+                        "salt": STANDARD.encode(ks_salt)
+                    }
+                }
+            },
+            "tokens": {},
+            "segments": {
+                "0": {
+                    "type": "crypt",
+                    "offset": data_offset.to_string(),
+                    "size": "dynamic",
+                    "iv_tweak": "0",
+                    "encryption": EXPECTED_LUKS2_CIPHER,
+                    "sector_size": 4096
+                }
+            },
+            "digests": {
+                "0": {
+                    "type": "pbkdf2",
+                    "keyslots": ["0"],
+                    "segments": ["0"],
+                    "hash": "sha256",
+                    "iterations": 1000,
+                    "salt": STANDARD.encode(dig_salt),
+                    "digest": STANDARD.encode(digest_out)
+                }
+            }
+        });
+        let mut base_bin = vec![0u8; LUKS2_BINARY_HEADER_LEN];
+        base_bin[0..6].copy_from_slice(LUKS2_MAGIC);
+        base_bin[6..8].copy_from_slice(&2u16.to_be_bytes());
+        base_bin[8..16].copy_from_slice(&hdr_size.to_be_bytes());
+        base_bin[72..78].copy_from_slice(b"sha256");
+        base_bin[112..120].copy_from_slice(&(data_offset - hdr_size * 2).to_be_bytes());
+        let uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        base_bin[168..168 + uuid.len()].copy_from_slice(uuid.as_bytes());
+        let json_bytes = serde_json::to_vec(&meta).unwrap();
+        let primary = synth_header(&base_bin, LUKS2_MAGIC, 0, &json_bytes, hdr_size as usize);
+        let secondary = synth_header(
+            &base_bin,
+            b"SKUL\xba\xbe",
+            hdr_size,
+            &json_bytes,
+            hdr_size as usize,
+        );
+        let mut container = vec![0u8; total_size as usize];
+        container[..hdr_size as usize].copy_from_slice(&primary);
+        container[hdr_size as usize..(hdr_size * 2) as usize].copy_from_slice(&secondary);
+        container[slot0_offset as usize..slot0_offset as usize + split.len()]
+            .copy_from_slice(split.as_slice());
+        fs::write(&img, &container).unwrap();
+
+        let kf0 = dir.path().join("kf0.hex");
+        let kf1 = dir.path().join("kf1.hex");
+        fs::write(&kf0, pass0_hex.as_bytes()).unwrap();
+        fs::write(&kf1, pass1_hex.as_bytes()).unwrap();
+
+        // 1. cmd_luks_add_key enrolls slot 1 purely in Rust (no host cryptsetup).
+        cmd_luks_add_key(&[
+            s("--batch-mode"),
+            s("--disable-udev"),
+            s("--key-slot"),
+            s("1"),
+            s("--key-file"),
+            kf0.to_str().unwrap().to_owned(),
+            s("--"),
+            img.to_str().unwrap().to_owned(),
+            kf1.to_str().unwrap().to_owned(),
+        ])
+        .unwrap();
+
+        // 2. cmd_open opens via enrolled slot 1 invoking mock-dm-crypt helper.
+        let helper = dir.path().join("mock-dm-crypt");
+        let recorded = dir.path().join("dm-open.args");
+        fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nIFS= read -r _ || true\nexit 0\n",
+                recorded.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        cmd_open(&[
+            s("--type"),
+            s("luks2"),
+            s("--disable-udev"),
+            s("--dm-crypt-bin"),
+            helper.to_str().unwrap().to_owned(),
+            s("--key-file"),
+            kf1.to_str().unwrap().to_owned(),
+            s("--"),
+            img.to_str().unwrap().to_owned(),
+            s("ibitus-state"),
+        ])
+        .unwrap();
+        let args_txt = fs::read_to_string(&recorded).unwrap();
+        assert!(args_txt.contains("create") && args_txt.contains("CRYPT-LUKS2-"));
+
+        // 3. cmd_encrypt_payload encrypts payload sectors using slot 1 passphrase.
+        let plain = dir.path().join("plain.bin");
+        fs::write(&plain, vec![0x33u8; 4096]).unwrap();
+        cmd_encrypt_payload(&[
+            s("--key-file"),
+            kf1.to_str().unwrap().to_owned(),
+            s("--input"),
+            plain.to_str().unwrap().to_owned(),
+            s("--output"),
+            img.to_str().unwrap().to_owned(),
+        ])
+        .unwrap();
+
+        // 4. cmd_seal_tpm2 exercises --swtpm-sock end-to-end against loopback MSSIM mock.
+        let sock = dir.path().join("cli-mock-tpm.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            use ibitus_tpm2_wire::{
+                SWTPM_CMD_SEND_COMMAND, TPM_CC_CREATE, TPM_CC_CREATE_PRIMARY, TPM_CC_FLUSH_CONTEXT,
+                TPM_CC_POLICY_GET_DIGEST, TPM_CC_POLICY_PCR, TPM_CC_START_AUTH_SESSION,
+                TPM_CC_STARTUP, TPM_ST_NO_SESSIONS, TPM_ST_SESSIONS,
+            };
+            let (mut stream, _) = listener.accept().unwrap();
+            loop {
+                let mut hdr = [0u8; 9];
+                if stream.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                assert_eq!(
+                    u32::from_be_bytes(hdr[0..4].try_into().unwrap()),
+                    SWTPM_CMD_SEND_COMMAND
+                );
+                let len = u32::from_be_bytes(hdr[5..9].try_into().unwrap()) as usize;
+                let mut cmd = vec![0u8; len];
+                stream.read_exact(&mut cmd).unwrap();
+                let cc = u32::from_be_bytes(cmd[6..10].try_into().unwrap());
+                let mut resp = Vec::new();
+                match cc {
+                    TPM_CC_STARTUP | TPM_CC_POLICY_PCR | TPM_CC_FLUSH_CONTEXT => {
+                        resp.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+                        resp.extend_from_slice(&10u32.to_be_bytes());
+                        resp.extend_from_slice(&0u32.to_be_bytes());
+                    }
+                    TPM_CC_CREATE_PRIMARY => {
+                        resp.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
+                        resp.extend_from_slice(&14u32.to_be_bytes());
+                        resp.extend_from_slice(&0u32.to_be_bytes());
+                        resp.extend_from_slice(&0x8000_0001u32.to_be_bytes());
+                    }
+                    TPM_CC_START_AUTH_SESSION => {
+                        resp.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+                        resp.extend_from_slice(&14u32.to_be_bytes());
+                        resp.extend_from_slice(&0u32.to_be_bytes());
+                        resp.extend_from_slice(&0x0300_0001u32.to_be_bytes());
+                    }
+                    TPM_CC_POLICY_GET_DIGEST => {
+                        let pol = [0x19u8; 32];
+                        let total = u32::try_from(12 + pol.len()).unwrap();
+                        resp.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+                        resp.extend_from_slice(&total.to_be_bytes());
+                        resp.extend_from_slice(&0u32.to_be_bytes());
+                        resp.extend_from_slice(&(pol.len() as u16).to_be_bytes());
+                        resp.extend_from_slice(&pol);
+                    }
+                    TPM_CC_CREATE => {
+                        let priv_b = b"cli-priv";
+                        let pub_b = b"cli-pub";
+                        let total = u32::try_from(14 + 2 + priv_b.len() + 2 + pub_b.len()).unwrap();
+                        resp.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
+                        resp.extend_from_slice(&total.to_be_bytes());
+                        resp.extend_from_slice(&0u32.to_be_bytes());
+                        resp.extend_from_slice(&0u32.to_be_bytes());
+                        resp.extend_from_slice(&(priv_b.len() as u16).to_be_bytes());
+                        resp.extend_from_slice(priv_b);
+                        resp.extend_from_slice(&(pub_b.len() as u16).to_be_bytes());
+                        resp.extend_from_slice(pub_b);
+                    }
+                    other => panic!("unexpected mock TPM cmd 0x{other:08x}"),
+                }
+                stream
+                    .write_all(&(u32::try_from(resp.len()).unwrap()).to_be_bytes())
+                    .unwrap();
+                stream.write_all(&resp).unwrap();
+                stream.write_all(&0u32.to_be_bytes()).unwrap();
+            }
+        });
+        let sealed_out = dir.path().join("state.sealed");
+        let pcr_hex = hex_encode_lower(&pass0);
+        cmd_seal_tpm2(&[
+            s("--swtpm-sock"),
+            sock.to_str().unwrap().to_owned(),
+            s("--pcr"),
+            format!("7={}", pcr_hex.as_str()),
+            s("--key-file"),
+            kf1.to_str().unwrap().to_owned(),
+            s("--out"),
+            sealed_out.to_str().unwrap().to_owned(),
+        ])
+        .unwrap();
+        assert!(sealed_out.is_file());
+        srv.join().unwrap();
+    }
 }

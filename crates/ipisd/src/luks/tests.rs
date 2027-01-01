@@ -711,3 +711,116 @@ fn cryptsetup_activator_disables_udev_clears_env_bounds_stderr_and_times_out() {
         .unwrap_err();
     assert!(timeout_err.to_string().contains("timed out"));
 }
+
+#[test]
+fn loopback_mssim_unix_transport_seals_pcr_bound_v2_and_validates_inputs() {
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("mock-luks-swtpm.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let srv = std::thread::spawn(move || {
+        use ibitus_tpm2_wire::{
+            SWTPM_CMD_SEND_COMMAND, TPM_CC_CREATE, TPM_CC_POLICY_GET_DIGEST,
+            TPM_CC_START_AUTH_SESSION, TPM_CC_STARTUP,
+        };
+        let (mut stream, _) = listener.accept().unwrap();
+        loop {
+            let mut hdr = [0u8; 9];
+            if stream.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            assert_eq!(
+                u32::from_be_bytes(hdr[0..4].try_into().unwrap()),
+                SWTPM_CMD_SEND_COMMAND
+            );
+            let cmd_len = u32::from_be_bytes(hdr[5..9].try_into().unwrap()) as usize;
+            let mut cmd = vec![0u8; cmd_len];
+            stream.read_exact(&mut cmd).unwrap();
+            let cc = u32::from_be_bytes(cmd[6..10].try_into().unwrap());
+            let mut resp = Vec::new();
+            match cc {
+                TPM_CC_STARTUP | TPM_CC_POLICY_PCR | TPM_CC_FLUSH_CONTEXT => {
+                    resp.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+                    resp.extend_from_slice(&10u32.to_be_bytes());
+                    resp.extend_from_slice(&0u32.to_be_bytes());
+                }
+                TPM_CC_CREATE_PRIMARY => {
+                    resp.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
+                    resp.extend_from_slice(&14u32.to_be_bytes());
+                    resp.extend_from_slice(&0u32.to_be_bytes());
+                    resp.extend_from_slice(&0x8000_0001u32.to_be_bytes());
+                }
+                TPM_CC_START_AUTH_SESSION => {
+                    resp.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+                    resp.extend_from_slice(&14u32.to_be_bytes());
+                    resp.extend_from_slice(&0u32.to_be_bytes());
+                    resp.extend_from_slice(&0x0300_0001u32.to_be_bytes());
+                }
+                TPM_CC_POLICY_GET_DIGEST => {
+                    let pol = [0x42u8; 32];
+                    let total = u32::try_from(12 + pol.len()).unwrap();
+                    resp.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+                    resp.extend_from_slice(&total.to_be_bytes());
+                    resp.extend_from_slice(&0u32.to_be_bytes());
+                    resp.extend_from_slice(&(pol.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&pol);
+                }
+                TPM_CC_CREATE => {
+                    let priv_b = b"mock-priv-blob";
+                    let pub_b = b"mock-pub-blob";
+                    let total = u32::try_from(14 + 2 + priv_b.len() + 2 + pub_b.len()).unwrap();
+                    resp.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
+                    resp.extend_from_slice(&total.to_be_bytes());
+                    resp.extend_from_slice(&0u32.to_be_bytes());
+                    resp.extend_from_slice(&0u32.to_be_bytes()); // parameterSize placeholder
+                    resp.extend_from_slice(&(priv_b.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(priv_b);
+                    resp.extend_from_slice(&(pub_b.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(pub_b);
+                }
+                other => panic!("unexpected mock TPM command 0x{other:08x}"),
+            }
+            stream
+                .write_all(&(u32::try_from(resp.len()).unwrap()).to_be_bytes())
+                .unwrap();
+            stream.write_all(&resp).unwrap();
+            stream.write_all(&0u32.to_be_bytes()).unwrap();
+        }
+    });
+
+    let mut wire = UnixSocketTpmTransport::connect(&sock).unwrap();
+    send_tpm2_startup_clear(&mut wire).unwrap();
+
+    let rng = SystemRandom::new();
+    let secret = aws_lc_rs::rand::generate::<[u8; 32]>(&rng)
+        .unwrap()
+        .expose();
+    let pcr7 = aws_lc_rs::rand::generate::<[u8; 32]>(&rng)
+        .unwrap()
+        .expose();
+    let pcr11 = aws_lc_rs::rand::generate::<[u8; 32]>(&rng)
+        .unwrap()
+        .expose();
+    let pcr12 = aws_lc_rs::rand::generate::<[u8; 32]>(&rng)
+        .unwrap()
+        .expose();
+
+    // Input validation branches before touching wire.
+    assert!(seal_pcr_bound_v2(&mut wire, b"", &[(7, pcr7)]).is_err());
+    assert!(seal_pcr_bound_v2(&mut wire, &[0u8; 129], &[(7, pcr7)]).is_err());
+    assert!(seal_pcr_bound_v2(&mut wire, &secret, &[]).is_err());
+    assert!(seal_pcr_bound_v2(&mut wire, &secret, &[(7, pcr7), (7, pcr7)]).is_err());
+    assert!(seal_pcr_bound_v2(&mut wire, &secret, &[(24, pcr7)]).is_err());
+
+    let sealed =
+        seal_pcr_bound_v2(&mut wire, &secret, &[(12, pcr12), (7, pcr7), (11, pcr11)]).unwrap();
+    let (pcrs, pub_b, priv_b) = decode_sealed_blob_v2(&sealed).unwrap();
+    assert_eq!(pcrs, vec![7, 11, 12]);
+    assert_eq!(pub_b, b"mock-pub-blob");
+    assert_eq!(priv_b, b"mock-priv-blob");
+
+    drop(wire);
+    srv.join().unwrap();
+}
