@@ -110,7 +110,9 @@ impl Aes256Xts {
         })
     }
 
-    /// Encrypts `buf` in-place using `sector_size`-byte sectors starting at `first_sector`.
+    /// Encrypts `buf` in-place using `sector_size`-byte sectors starting at `first_sector`,
+    /// where `first_sector` is a Linux `dm-crypt` `plain64` 512-byte IV sector index
+    /// (advancing by `sector_size / 512` per encryption sector, without `iv_large_sectors`).
     pub fn encrypt_sectors(
         &self,
         buf: &mut [u8],
@@ -120,7 +122,9 @@ impl Aes256Xts {
         self.crypt_sectors(buf, sector_size, first_sector, true)
     }
 
-    /// Decrypts `buf` in-place using `sector_size`-byte sectors starting at `first_sector`.
+    /// Decrypts `buf` in-place using `sector_size`-byte sectors starting at `first_sector`,
+    /// where `first_sector` is a Linux `dm-crypt` `plain64` 512-byte IV sector index
+    /// (advancing by `sector_size / 512` per encryption sector, without `iv_large_sectors`).
     pub fn decrypt_sectors(
         &self,
         buf: &mut [u8],
@@ -150,10 +154,17 @@ impl Aes256Xts {
         let sector_count = buf.len() / sector_size;
         let mut tweaks = Zeroizing::new(vec![0u8; buf.len()]);
 
-        // Populate all sector IV blocks and encrypt them in one batched ECB call.
+        // Populate all sector IV blocks in Linux dm-crypt plain64 512-byte units
+        // (without iv_large_sectors) and encrypt them in one batched ECB call.
+        let iv_step =
+            u64::try_from(sector_size / 512).map_err(|_| "IV step overflow".to_owned())?;
         for s_idx in 0..sector_count {
+            let delta = u64::try_from(s_idx)
+                .map_err(|_| "sector index overflow".to_owned())?
+                .checked_mul(iv_step)
+                .ok_or_else(|| "XTS IV offset overflow".to_owned())?;
             let sec_num = first_sector
-                .checked_add(u64::try_from(s_idx).map_err(|_| "sector index overflow".to_owned())?)
+                .checked_add(delta)
                 .ok_or_else(|| "XTS sector number overflow".to_owned())?;
             let base = s_idx
                 .checked_mul(sector_size)
@@ -1048,8 +1059,8 @@ pub fn encrypt_payload_into_luks2(
         xts.encrypt_sectors(chunk, sector_size, sector_idx)?;
         dst.write_all(chunk)
             .map_err(|e| format!("write encrypted payload: {e}"))?;
-        let sectors = u64::try_from(enc_len / sector_size).unwrap_or(0);
-        sector_idx = sector_idx.saturating_add(sectors);
+        let iv_sectors_512 = u64::try_from(enc_len / 512).unwrap_or(0);
+        sector_idx = sector_idx.saturating_add(iv_sectors_512);
         written = written.saturating_add(u64::try_from(enc_len).unwrap_or(0));
     }
     dst.sync_all()
@@ -1267,6 +1278,24 @@ mod tests {
             .decrypt_sectors(&mut ct, 4096, 0)
             .unwrap();
         assert_eq!(&ct[..payload.len()], payload.as_slice());
+
+        // Regression test: Linux dm-crypt plain64 (without iv_large_sectors) uses
+        // 512-byte IV sector units (0, 8, 16, ...) even when sector_size == 4096.
+        let mut sec1 =
+            raw_after[data_offset as usize + 4_096..data_offset as usize + 8_192].to_vec();
+        Aes256Xts::new(&master_key)
+            .unwrap()
+            .decrypt_sectors(&mut sec1, 4096, 8)
+            .unwrap();
+        assert_eq!(&sec1[..payload.len() - 4_096], &payload[4_096..]);
+
+        let mut wrong =
+            raw_after[data_offset as usize + 4_096..data_offset as usize + 8_192].to_vec();
+        Aes256Xts::new(&master_key)
+            .unwrap()
+            .decrypt_sectors(&mut wrong, 4096, 1)
+            .unwrap();
+        assert_ne!(&wrong[..payload.len() - 4_096], &payload[4_096..]);
 
         // Adding keyslot when remaining keyslot area is too small fails cleanly.
         assert!(add_keyslot_pbkdf2(&img, pass0, pass1, 1).is_err());
