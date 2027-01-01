@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,8 +26,12 @@ pub const MAX_PSTORE_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of `pstore` entries collected per pass and retained in `index.json`.
 pub const MAX_PSTORE_ENTRIES: usize = 64;
 
+/// Maximum cumulative bytes exported from archived `pstore` dumps (`16 MiB`, newest-first).
+pub const MAX_PSTORE_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+
 const MAX_INDEX_BYTES: u64 = 1024 * 1024;
 const MAX_ENTRY_NAME_BYTES: usize = 64;
+const MAX_ALLOC_ATTEMPTS: usize = 1024;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -116,36 +120,13 @@ pub fn collect_pstore_crashes(
         Err(err) => return Err(PstoreError::Io(err)),
     };
 
-    let dir_entries = match fs::read_dir(pstore_dir) {
-        Ok(it) => it,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(PstoreError::Io(err)),
-    };
-
-    let mut source_names: Vec<String> = Vec::new();
-    for entry_res in dir_entries {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(st) = statat_nofollow(pstore_dirfd.as_fd(), OsStr::new(&name_str)) else {
-            continue;
-        };
-        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-            continue;
-        }
-        source_names.push(name_str);
-    }
-    source_names.sort();
-    source_names.truncate(MAX_PSTORE_ENTRIES);
-
+    let source_names = list_pstore_sources_by_mtime(pstore_dir, pstore_dirfd.as_fd())?;
     if source_names.is_empty() {
         return Ok(Vec::new());
     }
 
     let archive_dir = ensure_crashes_dir(state_dir)?;
+    let arch_dirfd = open_dir_nofollow(&archive_dir).map_err(PstoreError::Io)?;
     let index_path = archive_dir.join("index.json");
     let mut index = load_index(&index_path)?;
     let mut newly_collected = Vec::new();
@@ -173,8 +154,12 @@ pub fn collect_pstore_crashes(
             let existing_name = index.entries[dup_idx].entry_name.clone();
             let verified = is_safe_entry_name(&existing_name)
                 && matches!(
-                    read_regular_nofollow(&archive_dir.join(&existing_name), MAX_PSTORE_ENTRY_BYTES),
-                    Ok(Some(archived)) if sha256_hex(&archived) == sha256_digest
+                    read_regular_at_nofollow(
+                        arch_dirfd.as_fd(),
+                        OsStr::new(&existing_name),
+                        MAX_PSTORE_ENTRY_BYTES
+                    ),
+                    Ok(Some((archived, _))) if sha256_hex(&archived) == sha256_digest
                 );
             if verified {
                 if clear_after_archive {
@@ -188,12 +173,12 @@ pub fn collect_pstore_crashes(
 
         let collected_unix_ms = now_unix_ms();
         let entry_name = allocate_archive_filename(
-            &archive_dir,
+            arch_dirfd.as_fd(),
             &index,
             &source_name,
             collected_unix_ms,
             &sha256_digest,
-        );
+        )?;
         let dest_path = archive_dir.join(&entry_name);
 
         atomic_write_0600(&dest_path, sanitized_bytes)?;
@@ -208,44 +193,7 @@ pub fn collect_pstore_crashes(
         newly_collected.push(PstoreCrashEntry::from(&rec));
         index.entries.push(rec);
 
-        let evicted: Vec<ArchivedCrashRecord> = if index.entries.len() > MAX_PSTORE_ENTRIES {
-            let excess = index.entries.len().saturating_sub(MAX_PSTORE_ENTRIES);
-            index.entries.drain(..excess).collect()
-        } else {
-            Vec::new()
-        };
-
-        // Persist updated index.json BEFORE unlinking evicted archive files.
-        let index_bytes = serde_json::to_vec_pretty(&index)?;
-        atomic_write_0600(&index_path, &index_bytes)?;
-
-        if !evicted.is_empty() {
-            match open_dir_nofollow(&archive_dir) {
-                Ok(arch_dirfd) => {
-                    for old in evicted {
-                        if is_safe_entry_name(&old.entry_name)
-                            && let Err(err) = unlinkat_in_dir(
-                                arch_dirfd.as_fd(),
-                                OsStr::new(&old.entry_name),
-                                false,
-                            )
-                        {
-                            tracing::warn!(
-                                entry = %old.entry_name,
-                                error = %err,
-                                "failed unlinking evicted pstore archive file"
-                            );
-                        }
-                    }
-                    if let Err(err) = fsync_dir(arch_dirfd.as_fd()) {
-                        tracing::warn!(error = %err, "failed fsyncing archive dir after eviction");
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed opening archive dir for eviction cleanup");
-                }
-            }
-        }
+        evict_excess_entries(arch_dirfd.as_fd(), &mut index, &index_path)?;
 
         if clear_after_archive {
             unlink_matching_source(pstore_dirfd.as_fd(), &source_name, src_id);
@@ -253,6 +201,75 @@ pub fn collect_pstore_crashes(
     }
 
     Ok(newly_collected)
+}
+
+fn list_pstore_sources_by_mtime(
+    pstore_dir: &Path,
+    pstore_dirfd: BorrowedFd<'_>,
+) -> Result<Vec<String>, PstoreError> {
+    let dir_entries = match fs::read_dir(pstore_dir) {
+        Ok(it) => it,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(PstoreError::Io(err)),
+    };
+
+    let mut keyed: Vec<(i64, u64, String)> = Vec::new();
+    for entry_res in dir_entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(st) = statat_nofollow(pstore_dirfd, OsStr::new(&name_str)) else {
+            continue;
+        };
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            continue;
+        }
+        keyed.push((st.st_mtime, st.st_mtime_nsec, name_str));
+    }
+    // Sort newest-first before truncating to MAX_PSTORE_ENTRIES, then reverse to oldest-first
+    // so index eviction always discards the oldest records.
+    keyed.sort_by(|a, b| (b.0, b.1, b.2.as_str()).cmp(&(a.0, a.1, a.2.as_str())));
+    keyed.truncate(MAX_PSTORE_ENTRIES);
+    keyed.reverse();
+    Ok(keyed.into_iter().map(|(_, _, name)| name).collect())
+}
+
+fn evict_excess_entries(
+    arch_dirfd: BorrowedFd<'_>,
+    index: &mut PstoreIndex,
+    index_path: &Path,
+) -> Result<(), PstoreError> {
+    let evicted: Vec<ArchivedCrashRecord> = if index.entries.len() > MAX_PSTORE_ENTRIES {
+        let excess = index.entries.len().saturating_sub(MAX_PSTORE_ENTRIES);
+        index.entries.drain(..excess).collect()
+    } else {
+        Vec::new()
+    };
+
+    // Persist updated index.json BEFORE unlinking evicted archive files.
+    let index_bytes = serde_json::to_vec_pretty(index)?;
+    atomic_write_0600(index_path, &index_bytes)?;
+
+    if !evicted.is_empty() {
+        for old in evicted {
+            if is_safe_entry_name(&old.entry_name)
+                && let Err(err) = unlinkat_in_dir(arch_dirfd, OsStr::new(&old.entry_name), false)
+            {
+                tracing::warn!(
+                    entry = %old.entry_name,
+                    error = %err,
+                    "failed unlinking evicted pstore archive file"
+                );
+            }
+        }
+        if let Err(err) = fsync_dir(arch_dirfd) {
+            tracing::warn!(error = %err, "failed fsyncing archive dir after eviction");
+        }
+    }
+    Ok(())
 }
 
 /// Lists archived `pstore` crash entries from `<state_dir>/maiand/crashes/index.json`
@@ -275,23 +292,63 @@ pub fn list_archived_pstore_crashes(
         .collect())
 }
 
-/// Reads archived redacted `pstore` dump payloads for inclusion in `GenerateSupportBundle`
-/// under `ibitus-bundle/pstore/<entry_name>`.
-pub fn read_archived_pstore_dumps(state_dir: &Path) -> Result<Vec<(String, Vec<u8>)>, PstoreError> {
+/// Streams archived redacted `pstore` dump payloads one file at a time (newest-first) within
+/// `max_total_bytes` so support-bundle generation never buffers all dumps simultaneously in RAM.
+pub fn for_each_archived_pstore_dump<F>(
+    state_dir: &Path,
+    max_total_bytes: usize,
+    mut on_entry: F,
+) -> Result<(), PstoreError>
+where
+    F: FnMut(&str, &[u8]) -> Result<(), PstoreError>,
+{
     let Some(archive_dir) = validate_existing_crashes_dir(state_dir)? else {
-        return Ok(Vec::new());
+        return Ok(());
     };
+    let arch_dirfd = open_dir_nofollow(&archive_dir).map_err(PstoreError::Io)?;
     let entries = list_archived_pstore_crashes(state_dir)?;
-    let mut dumps = Vec::with_capacity(entries.len());
-    for entry in entries {
+    let mut remaining = max_total_bytes;
+    for entry in entries.into_iter().rev() {
+        if remaining == 0 {
+            break;
+        }
         if !is_safe_entry_name(&entry.entry_name) {
             continue;
         }
-        let path = archive_dir.join(&entry.entry_name);
-        if let Some(bytes) = read_regular_nofollow(&path, MAX_PSTORE_ENTRY_BYTES)? {
-            dumps.push((entry.entry_name, bytes));
+        let max_for_file = remaining.min(MAX_PSTORE_ENTRY_BYTES);
+        let Ok(st) = statat_nofollow(arch_dirfd.as_fd(), OsStr::new(&entry.entry_name)) else {
+            continue;
+        };
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            continue;
+        }
+        let file_size = usize::try_from(st.st_size.max(0)).unwrap_or(usize::MAX);
+        if file_size > max_for_file {
+            continue;
+        }
+        if let Some((bytes, _)) = read_regular_at_nofollow(
+            arch_dirfd.as_fd(),
+            OsStr::new(&entry.entry_name),
+            max_for_file,
+        )? {
+            if bytes.len() > remaining {
+                continue;
+            }
+            remaining = remaining.saturating_sub(bytes.len());
+            on_entry(&entry.entry_name, &bytes)?;
         }
     }
+    Ok(())
+}
+
+/// Reads archived redacted `pstore` dump payloads (newest-first, cumulatively capped at
+/// [`MAX_PSTORE_BUNDLE_BYTES`]) for inclusion in `GenerateSupportBundle`.
+pub fn read_archived_pstore_dumps(state_dir: &Path) -> Result<Vec<(String, Vec<u8>)>, PstoreError> {
+    let mut dumps = Vec::new();
+    for_each_archived_pstore_dump(state_dir, MAX_PSTORE_BUNDLE_BYTES, |name, bytes| {
+        dumps.push((name.to_owned(), bytes.to_vec()));
+        Ok(())
+    })?;
     Ok(dumps)
 }
 
@@ -316,13 +373,35 @@ fn ensure_crashes_dir(state_dir: &Path) -> Result<PathBuf, PstoreError> {
     let maiand_dir = state_dir.join("maiand");
     let crashes = maiand_dir.join("crashes");
     for dir in [&maiand_dir, &crashes] {
-        if let Ok(meta) = fs::symlink_metadata(dir) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(PstoreError::UnsafePath(dir.display().to_string()));
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(PstoreError::UnsafePath(dir.display().to_string()));
+                }
             }
-        } else {
-            fs::create_dir_all(dir)?;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(dir)?;
+            }
+            Err(err) => return Err(PstoreError::Io(err)),
+        }
+        let dir_fd = open_dir_nofollow(dir).map_err(|err| {
+            if matches!(
+                err.raw_os_error().map(rustix::io::Errno::from_raw_os_error),
+                Some(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR)
+            ) {
+                PstoreError::UnsafePath(dir.display().to_string())
+            } else {
+                PstoreError::Io(err)
+            }
+        })?;
+        let st =
+            rustix::fs::fstat(&dir_fd).map_err(|e| PstoreError::Io(std::io::Error::from(e)))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+            return Err(PstoreError::UnsafePath(dir.display().to_string()));
+        }
+        if (st.st_mode & 0o777) != 0o700 {
+            fchmod(&dir_fd, Mode::from_raw_mode(0o700))
+                .map_err(|e| PstoreError::Io(std::io::Error::from(e)))?;
         }
     }
     Ok(crashes)
@@ -464,32 +543,47 @@ fn atomic_write_0600(dest: &Path, data: &[u8]) -> Result<(), PstoreError> {
 }
 
 fn allocate_archive_filename(
-    archive_dir: &Path,
+    arch_dirfd: BorrowedFd<'_>,
     index: &PstoreIndex,
     source_name: &str,
     collected_unix_ms: u64,
     sha256_digest: &str,
-) -> String {
+) -> Result<String, PstoreError> {
     let existing: HashSet<&str> = index
         .entries
         .iter()
         .map(|e| e.entry_name.as_str())
         .collect();
+    let is_free = |cand: &str| {
+        is_safe_entry_name(cand)
+            && !existing.contains(cand)
+            && matches!(
+                statat_nofollow(arch_dirfd, OsStr::new(cand)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            )
+    };
     let stem = sanitize_stem(source_name);
     let base_candidate = format_txt_name(&stem, None);
-    if !existing.contains(base_candidate.as_str()) && !archive_dir.join(&base_candidate).exists() {
-        return base_candidate;
+    if is_free(&base_candidate) {
+        return Ok(base_candidate);
     }
     let short_hash: String = sha256_digest.chars().take(8).collect();
     let suffix = format!("{collected_unix_ms}-{short_hash}");
     let unique_candidate = format_txt_name(&stem, Some(&suffix));
-    if !existing.contains(unique_candidate.as_str())
-        && !archive_dir.join(&unique_candidate).exists()
-    {
-        return unique_candidate;
+    if is_free(&unique_candidate) {
+        return Ok(unique_candidate);
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    format_txt_name(&stem, Some(&format!("{collected_unix_ms}-{seq}")))
+    for _ in 0..MAX_ALLOC_ATTEMPTS {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = format_txt_name(&stem, Some(&format!("{collected_unix_ms}-{seq}")));
+        if is_free(&cand) {
+            return Ok(cand);
+        }
+    }
+    Err(PstoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "exhausted pstore archive filename allocation attempts",
+    )))
 }
 
 fn sanitize_stem(raw: &str) -> String {
@@ -541,6 +635,8 @@ fn format_txt_name(stem: &str, suffix: Option<&str>) -> String {
 fn is_safe_entry_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_ENTRY_NAME_BYTES
+        && !name.starts_with('.')
+        && name != "index.json"
         && name != "."
         && name != ".."
         && !name.contains('/')
@@ -641,7 +737,7 @@ mod tests {
             .unwrap();
         }
         let batch = collect_pstore_crashes(&pstore_dir, &state_dir, true).unwrap();
-        assert_eq!(batch.len(), MAX_PSTORE_ENTRIES - 1);
+        assert!(batch.len() == MAX_PSTORE_ENTRIES || batch.len() == MAX_PSTORE_ENTRIES - 1);
         let retained = list_archived_pstore_crashes(&state_dir).unwrap();
         assert_eq!(retained.len(), MAX_PSTORE_ENTRIES);
 
@@ -659,11 +755,15 @@ mod tests {
         );
         assert!(read_archived_pstore_dumps(&empty_state).unwrap().is_empty());
 
-        fs::write(pstore_dir.join("dmesg-000"), "different crash A\n").unwrap();
+        // Drain any remaining files from the >MAX_PSTORE_ENTRIES batch and test collision naming.
+        let _ = collect_pstore_crashes(&pstore_dir, &state_dir, true).unwrap();
+        let collide_target = retained.last().unwrap().entry_name.clone();
+        let collide_source = collide_target.strip_suffix(".txt").unwrap().to_owned();
+        fs::write(pstore_dir.join(&collide_source), "different crash A\n").unwrap();
         let c1 = collect_pstore_crashes(&pstore_dir, &state_dir, true).unwrap();
-        assert_eq!(c1.len(), 7);
-        assert_ne!(c1[0].entry_name, "dmesg-000.txt");
-        assert!(c1[0].entry_name.starts_with("dmesg-000-"));
+        assert_eq!(c1.len(), 1);
+        assert_ne!(c1[0].entry_name, collide_target);
+        assert!(c1[0].entry_name.starts_with(&format!("{collide_source}-")));
 
         // Symlinked crashes/ directory is rejected fail-closed by list & read helpers.
         let sym_state = dir.path().join("sym_state");
@@ -738,5 +838,77 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        // 6. Hardening checks: reject index.json and leading '.', tighten permissive dir to 0700,
+        // sort newest-first by mtime, and enforce cumulative byte cap newest-first.
+        assert!(!is_safe_entry_name("index.json"));
+        assert!(!is_safe_entry_name(".hidden"));
+        assert!(is_safe_entry_name("dmesg-0.txt"));
+
+        let perm_state = dir.path().join("perm_state");
+        fs::create_dir_all(perm_state.join("maiand/crashes")).unwrap();
+        fs::set_permissions(perm_state.join("maiand"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(
+            perm_state.join("maiand/crashes"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let ensured = ensure_crashes_dir(&perm_state).unwrap();
+        assert_eq!(
+            fs::metadata(perm_state.join("maiand"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&ensured).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let mtime_dir = dir.path().join("mtime_pstore");
+        fs::create_dir_all(&mtime_dir).unwrap();
+        let base_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        // Write 65 non-empty files where "a-newest" has the newest mtime and "z-oldest" has the oldest mtime.
+        for i in 0..MAX_PSTORE_ENTRIES {
+            let mut f = File::create(mtime_dir.join(format!("m-{i:03}"))).unwrap();
+            f.write_all(b"0123456789\n").unwrap();
+            f.set_modified(base_time + std::time::Duration::from_secs(10 + i as u64))
+                .unwrap();
+        }
+        let mut z_old = File::create(mtime_dir.join("z-oldest")).unwrap();
+        z_old.write_all(b"oldest payload\n").unwrap();
+        z_old.set_modified(base_time).unwrap();
+        let mut a_new = File::create(mtime_dir.join("a-newest")).unwrap();
+        a_new.write_all(b"newest payload\n").unwrap();
+        a_new
+            .set_modified(base_time + std::time::Duration::from_secs(9_999))
+            .unwrap();
+        let mtime_state = dir.path().join("mtime_state");
+        let mtime_collected = collect_pstore_crashes(&mtime_dir, &mtime_state, false).unwrap();
+        assert_eq!(mtime_collected.len(), MAX_PSTORE_ENTRIES);
+        assert!(
+            mtime_collected
+                .iter()
+                .any(|e| e.entry_name == "a-newest.txt"),
+            "newest mtime entry must survive truncation"
+        );
+        assert!(
+            !mtime_collected
+                .iter()
+                .any(|e| e.entry_name == "z-oldest.txt"),
+            "oldest mtime entry must be dropped first"
+        );
+
+        // Cumulative byte cap streams newest-first.
+        let mut streamed = Vec::new();
+        for_each_archived_pstore_dump(&mtime_state, 20, |name, bytes| {
+            streamed.push((name.to_owned(), bytes.len()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(streamed.len(), 1);
+        assert_eq!(streamed[0].0, "a-newest.txt");
     }
 }

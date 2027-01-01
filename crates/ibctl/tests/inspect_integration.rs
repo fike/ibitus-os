@@ -262,9 +262,15 @@ async fn ibctl_inspect_hardware_watch_metrics_and_telemetry_config_over_mtls() {
     assert!(hw_json["sampled_unix_ms"].as_u64().unwrap() > 0);
     assert_eq!(hw_json["nvme_devices"][0]["device_path"], "/dev/nvme0n1");
     assert_eq!(hw_json["nvme_devices"][0]["temperature_celsius"], 41);
-    assert_eq!(hw_json["edac_controllers"][0]["controller_name"], "imc0");
+    assert_eq!(
+        hw_json["edac_controllers"][0]["controller_name"],
+        "mc0:imc0"
+    );
     assert_eq!(hw_json["edac_controllers"][0]["corrected_errors"], 1);
-    assert_eq!(hw_json["thermal_zones"][0]["zone_name"], "x86_pkg_temp");
+    assert_eq!(
+        hw_json["thermal_zones"][0]["zone_name"],
+        "thermal_zone0:x86_pkg_temp"
+    );
     assert_eq!(
         hw_json["pstore_entries"][0]["entry_name"],
         "dmesg-ramoops-0.txt"

@@ -530,4 +530,167 @@ async fn openmetrics_enforces_dynamic_cedar_500_on_panic_write_timeout_and_cardi
     );
     let otlp = encode_otlp_bytes(&snap);
     assert!(otlp.len() <= MAX_OTLP_PAYLOAD_BYTES);
+
+    // 7. OpenMetrics 1.0 special float formatting (+Inf, -Inf, NaN).
+    assert_eq!(openmetrics::format_om_f64(f64::INFINITY, 3), "+Inf");
+    assert_eq!(openmetrics::format_om_f64(f64::NEG_INFINITY, 3), "-Inf");
+    assert_eq!(openmetrics::format_om_f64(f64::NAN, 3), "NaN");
+    assert_eq!(openmetrics::format_om_f64(42.5, 3), "42.500");
+
+    // 8. OTLP partial_success logger handles rejections safely without panicking.
+    otlp::log_otlp_partial_success(&ExportMetricsServiceResponse {
+        partial_success: Some(ExportMetricsPartialSuccess {
+            rejected_data_points: 2,
+            error_message: "bad label\nline2".to_owned(),
+        }),
+    });
+}
+
+#[tokio::test]
+async fn openmetrics_hot_reloads_tls_and_otlp_rejects_symlinks_and_cancels_on_shutdown() {
+    let dir = tempdir().unwrap();
+    let pki = TestPki::new();
+    let (srv_cert_1, srv_key_1) = pki.issue_server("spiffe://ibitus.internal/system/maiand");
+    let (srv_cert_2, srv_key_2) = pki.issue_server("spiffe://ibitus.internal/system/maiand");
+    let (aud_cert, aud_key) = pki.issue_client("spiffe://ibitus.internal/role/auditor/alice");
+
+    let ca_path = dir.path().join("ca.pem");
+    let cert_path = dir.path().join("srv.pem");
+    let key_path = dir.path().join("srv.key");
+    fs::write(&ca_path, &pki.ca_pem).unwrap();
+    fs::write(&cert_path, &srv_cert_1).unwrap();
+    fs::write(&key_path, &srv_key_1).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = Arc::new(MaiandConfig {
+        proc_root: dir.path().join("proc"),
+        cgroup_root: dir.path().join("cg"),
+        sys_root: dir.path().join("sys"),
+        state_dir: dir.path().join("state"),
+        telemetry: TelemetryExportConfig {
+            openmetrics_listen: Some(addr),
+            tls_ca_cert: Some(ca_path.clone()),
+            tls_cert: Some(cert_path.clone()),
+            tls_key: Some(key_path.clone()),
+            ..TelemetryExportConfig::default()
+        },
+        ..MaiandConfig::default()
+    });
+    let handle =
+        spawn_openmetrics_https_server(listener, cfg, Instant::now(), None, std::future::pending())
+            .unwrap();
+
+    let fetch_leaf_der = |addr: SocketAddr| {
+        let ca = pki.ca_pem.clone();
+        let cert = aud_cert.clone();
+        let key = aud_key.clone();
+        async move {
+            let tls = build_http_client_tls(&ca, &cert, &key, true);
+            let stream = TlsConnector::from(tls)
+                .connect(
+                    "localhost".try_into().unwrap(),
+                    TcpStream::connect(addr).await.unwrap(),
+                )
+                .await
+                .unwrap();
+            stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .unwrap()
+                .first()
+                .unwrap()
+                .as_ref()
+                .to_vec()
+        }
+    };
+
+    let leaf_1 = fetch_leaf_der(addr).await;
+    // Rotate cert + key on disk atomically with updated contents; wait past 1s reload tick.
+    let expected_leaf_2 = CertificateDer::pem_slice_iter(&srv_cert_2)
+        .next()
+        .unwrap()
+        .unwrap()
+        .as_ref()
+        .to_vec();
+    assert_ne!(leaf_1, expected_leaf_2);
+    let cert_tmp = dir.path().join("srv.pem.tmp");
+    let key_tmp = dir.path().join("srv.key.tmp");
+    fs::write(&cert_tmp, &srv_cert_2).unwrap();
+    fs::write(&key_tmp, &srv_key_2).unwrap();
+    fs::rename(&cert_tmp, &cert_path).unwrap();
+    fs::rename(&key_tmp, &key_path).unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let leaf_2 = fetch_leaf_der(addr).await;
+    assert_eq!(leaf_2, expected_leaf_2);
+
+    // Corrupt key on disk; server must keep serving last known-good cert.
+    fs::write(&key_path, b"not-a-valid-key").unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let leaf_after_bad = fetch_leaf_der(addr).await;
+    assert_eq!(leaf_after_bad, expected_leaf_2);
+    handle.shutdown().await;
+
+    // OTLP rejects symlinked credentials.
+    let real_key = dir.path().join("real-client.key");
+    let link_key = dir.path().join("link-client.key");
+    fs::write(&real_key, &aud_key).unwrap();
+    std::os::unix::fs::symlink(&real_key, &link_key).unwrap();
+    let symlink_cfg = Arc::new(MaiandConfig {
+        proc_root: dir.path().join("proc"),
+        cgroup_root: dir.path().join("cg"),
+        sys_root: dir.path().join("sys"),
+        state_dir: dir.path().join("state"),
+        telemetry: TelemetryExportConfig {
+            otlp_endpoint: Some("https://127.0.0.1:4317".to_owned()),
+            tls_ca_cert: Some(ca_path.clone()),
+            tls_cert: Some(cert_path.clone()),
+            tls_key: Some(link_key),
+            ..TelemetryExportConfig::default()
+        },
+        ..MaiandConfig::default()
+    });
+    assert!(
+        push_otlp_once(&symlink_cfg, Instant::now(), None, None)
+            .await
+            .is_err()
+    );
+
+    // OTLP push loop exits promptly on shutdown even when remote listener stalls indefinitely.
+    let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_addr = stalled_listener.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        if let Ok((_sock, _)) = stalled_listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+    fs::write(&cert_path, &aud_cert).unwrap();
+    fs::write(&key_path, &aud_key).unwrap();
+    let hang_cfg = Arc::new(MaiandConfig {
+        proc_root: dir.path().join("proc"),
+        cgroup_root: dir.path().join("cg"),
+        sys_root: dir.path().join("sys"),
+        state_dir: dir.path().join("state"),
+        telemetry: TelemetryExportConfig {
+            otlp_endpoint: Some(format!("https://{stalled_addr}")),
+            otlp_interval_seconds: 1,
+            tls_ca_cert: Some(ca_path),
+            tls_cert: Some(cert_path),
+            tls_key: Some(key_path),
+            ..TelemetryExportConfig::default()
+        },
+        ..MaiandConfig::default()
+    });
+    let (shut_tx, shut_rx) = oneshot::channel::<()>();
+    let loop_handle = spawn_otlp_push_loop(hang_cfg, Instant::now(), None, async move {
+        let _ = shut_rx.await;
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let _ = shut_tx.send(());
+    tokio::time::timeout(Duration::from_secs(1), loop_handle)
+        .await
+        .expect("OTLP push loop did not cancel promptly on shutdown")
+        .unwrap();
+    accept_task.abort();
 }

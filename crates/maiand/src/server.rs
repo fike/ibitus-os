@@ -3,7 +3,8 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
@@ -11,12 +12,16 @@ use ibitus_cotis_rt::{
     CotisServerHandle, PeerAuthPolicy, bind_secure_uds, grpc_server_builder, parse_socket_mode,
     serve_router_with_shutdown, shutdown_signal,
 };
+use quatiara::spiffe::SpiffeId;
 use quatiara::transport::GatewayEndpoint;
 use quatiara::v0::inspect_service_server::InspectServiceServer;
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
-use crate::metrics::{TelemetryExportConfig, spawn_openmetrics_https_server, spawn_otlp_push_loop};
+use crate::metrics::{
+    OpenMetricsServerHandle, TelemetryExportConfig, spawn_openmetrics_https_server,
+    spawn_otlp_push_loop,
+};
 use crate::service::{MaiandConfig, MaiandServiceImpl, MaiandState};
 
 const MAX_GRPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -200,14 +205,38 @@ pub async fn run_cli(args: MaiandArgs) -> Result<(), String> {
     run_cli_with_shutdown(args, shutdown_signal()).await
 }
 
-/// Starts `maiand` UDS listener (plus optional authenticated OpenMetrics/OTLP exporters) until
-/// `shutdown` resolves.
-pub async fn run_cli_with_shutdown<F>(args: MaiandArgs, shutdown: F) -> Result<(), String>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    let (sock_mode, parent_mode) =
-        parse_socket_mode(&args.socket_mode).map_err(|e| e.to_string())?;
+fn validate_cgroup_arg(flag: &str, path: &str) -> Result<(), String> {
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path.contains('\0')
+        || path.split('/').any(|seg| seg == "..")
+    {
+        return Err(format!("invalid {flag} cgroup v2 path '{path}'"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_args(args: &MaiandArgs) -> Result<(u32, u32), String> {
+    if args.uds.as_os_str().is_empty() {
+        return Err("--uds path must not be empty".to_owned());
+    }
+    let modes = parse_socket_mode(&args.socket_mode).map_err(|e| e.to_string())?;
+    let node_id = args.node_id.trim();
+    if node_id.is_empty() || node_id.len() > 128 || node_id.chars().any(char::is_control) {
+        return Err(format!("invalid --node-id '{}'", args.node_id));
+    }
+    SpiffeId::parse(&format!("spiffe://{}/system/maiand", args.trust_domain))
+        .map_err(|e| format!("invalid --trust-domain '{}': {e}", args.trust_domain))?;
+    for cg in &args.allowed_peer_cgroups {
+        validate_cgroup_arg("--allowed-peer-cgroup", cg)?;
+    }
+    for cg in &args.gateway_peer_cgroups {
+        validate_cgroup_arg("--gateway-peer-cgroup", cg)?;
+    }
+    if let Some(ref spiffe) = args.otlp_expected_spiffe {
+        SpiffeId::parse(spiffe)
+            .map_err(|e| format!("invalid --otlp-expected-spiffe '{spiffe}': {e}"))?;
+    }
     if args.openmetrics_listen.is_some() || args.otlp_endpoint.is_some() {
         if args.tls_ca_cert.is_none() || args.tls_cert.is_none() || args.tls_key.is_none() {
             return Err(
@@ -219,12 +248,69 @@ where
             GatewayEndpoint::parse(ep).map_err(|e| e.to_string())?;
         }
     }
+    Ok(modes)
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
+}
+
+fn cleanup_uds_if_socket(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let ft = meta.file_type();
+        if !ft.is_symlink() && ft.is_socket() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn shutdown_exporters(
+    om_handle: Option<OpenMetricsServerHandle>,
+    otlp_handle: Option<tokio::task::JoinHandle<()>>,
+) {
+    let om_fut = async move {
+        if let Some(h) = om_handle {
+            h.shutdown().await;
+        }
+    };
+    let otlp_fut = async move {
+        if let Some(h) = otlp_handle {
+            let _ = h.await;
+        }
+    };
+    tokio::join!(om_fut, otlp_fut);
+}
+
+async fn wait_and_shutdown_exporters(
+    mut shutdown_rx: watch::Receiver<bool>,
+    om_handle: Option<OpenMetricsServerHandle>,
+    otlp_handle: Option<tokio::task::JoinHandle<()>>,
+) {
+    wait_shutdown(&mut shutdown_rx).await;
+    shutdown_exporters(om_handle, otlp_handle).await;
+}
+
+/// Starts `maiand` UDS listener (plus optional authenticated OpenMetrics/OTLP exporters) until
+/// `shutdown` resolves.
+pub async fn run_cli_with_shutdown<F>(args: MaiandArgs, shutdown: F) -> Result<(), String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (sock_mode, parent_mode) = validate_args(&args)?;
 
     let mut policy = PeerAuthPolicy::from_allowed_or_current(&args.allowed_peer_uids);
     if !args.allowed_peer_cgroups.is_empty() {
         policy = policy.with_cgroup_allowlist(args.allowed_peer_cgroups.clone());
     }
     let listener = bind_secure_uds(&args.uds, sock_mode, parent_mode).map_err(|e| e.to_string())?;
+    let uds_path = args.uds.clone();
 
     // Fail closed: never widen trusted_gateway_uids/cgroups from allowed_peer_uids/cgroups.
     let trusted_gateway_uids = args.gateway_peer_uids;
@@ -258,34 +344,58 @@ where
     });
 
     let state = Arc::new(MaiandState::new(Arc::clone(&cfg)));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let waiter_tx = shutdown_tx.clone();
+    let waiter_task = tokio::spawn(async move {
+        shutdown.await;
+        let _ = waiter_tx.send(true);
+    });
+
     let mut om_handle = None;
-    let (om_shutdown_tx, om_shutdown_rx) = oneshot::channel::<()>();
     if let Some(listen_addr) = cfg.telemetry.openmetrics_listen {
-        let tcp = TcpListener::bind(listen_addr)
-            .await
-            .map_err(|e| format!("bind openmetrics {listen_addr}: {e}"))?;
+        let tcp = match TcpListener::bind(listen_addr).await {
+            Ok(t) => t,
+            Err(e) => {
+                waiter_task.abort();
+                cleanup_uds_if_socket(&uds_path);
+                return Err(format!("bind openmetrics {listen_addr}: {e}"));
+            }
+        };
         let cfg_om = Arc::clone(&cfg);
         let started_at = state.started_at;
         let probe_om = state.nvme_probe();
-        let handle = tokio::task::spawn_blocking(move || {
+        let mut om_shutdown = shutdown_rx.clone();
+        let startup = tokio::task::spawn_blocking(move || {
             spawn_openmetrics_https_server(tcp, cfg_om, started_at, probe_om, async move {
-                let _ = om_shutdown_rx.await;
+                wait_shutdown(&mut om_shutdown).await;
             })
         })
-        .await
-        .map_err(|e| format!("openmetrics startup task join error: {e}"))?
-        .map_err(|e| e.to_string())?;
-        om_handle = Some(handle);
+        .await;
+        match startup {
+            Ok(Ok(handle)) => om_handle = Some(handle),
+            Ok(Err(e)) => {
+                let _ = shutdown_tx.send(true);
+                waiter_task.abort();
+                cleanup_uds_if_socket(&uds_path);
+                return Err(e.to_string());
+            }
+            Err(e) => {
+                let _ = shutdown_tx.send(true);
+                waiter_task.abort();
+                cleanup_uds_if_socket(&uds_path);
+                return Err(format!("openmetrics startup task join error: {e}"));
+            }
+        }
     }
 
-    let (otlp_shutdown_tx, otlp_shutdown_rx) = oneshot::channel::<()>();
+    let mut otlp_shutdown = shutdown_rx.clone();
     let otlp_handle = if cfg.telemetry.otlp_endpoint.is_some() {
         Some(spawn_otlp_push_loop(
             Arc::clone(&cfg),
             state.started_at,
             state.nvme_probe(),
             async move {
-                let _ = otlp_shutdown_rx.await;
+                wait_shutdown(&mut otlp_shutdown).await;
             },
         ))
     } else {
@@ -293,23 +403,46 @@ where
     };
 
     let state_seed = Arc::clone(&state);
-    tokio::task::spawn_blocking(move || state_seed.poll_events_once(true))
-        .await
-        .map_err(|e| format!("initial event poll join error: {e}"))?;
-    let handle = serve_state_with_policy_seeded(listener, state, policy, shutdown);
-    tracing::info!(uds = %args.uds.display(), socket_mode = %args.socket_mode, "maiand ready");
-    println!("maiand: ready (uds={})", args.uds.display());
-    let wait_res = handle.wait().await.map_err(|e| e.to_string());
-
-    let _ = om_shutdown_tx.send(());
-    if let Some(h) = om_handle {
-        h.shutdown().await;
+    let mut poll_shutdown = shutdown_rx.clone();
+    let poll_join = tokio::select! {
+        () = wait_shutdown(&mut poll_shutdown) => {
+            let _ = shutdown_tx.send(true);
+            shutdown_exporters(om_handle, otlp_handle).await;
+            waiter_task.abort();
+            drop(listener);
+            cleanup_uds_if_socket(&uds_path);
+            return Ok(());
+        }
+        res = tokio::task::spawn_blocking(move || state_seed.poll_events_once(true)) => res,
+    };
+    if let Err(e) = poll_join {
+        let _ = shutdown_tx.send(true);
+        shutdown_exporters(om_handle, otlp_handle).await;
+        waiter_task.abort();
+        cleanup_uds_if_socket(&uds_path);
+        return Err(format!("initial event poll join error: {e}"));
     }
-    let _ = otlp_shutdown_tx.send(());
-    if let Some(h) = otlp_handle {
-        let _ = h.await;
-    }
 
+    let exp_shutdown = shutdown_rx.clone();
+    let mut uds_shutdown = shutdown_rx;
+    let handle = serve_state_with_policy_seeded(listener, state, policy, async move {
+        wait_shutdown(&mut uds_shutdown).await;
+    });
+    tracing::info!(uds = %uds_path.display(), socket_mode = %args.socket_mode, "maiand ready");
+    println!("maiand: ready (uds={})", uds_path.display());
+
+    let (wait_res, ()) = tokio::join!(
+        async {
+            let res = handle.wait().await.map_err(|e| e.to_string());
+            let _ = shutdown_tx.send(true);
+            res
+        },
+        wait_and_shutdown_exporters(exp_shutdown, om_handle, otlp_handle),
+    );
+    waiter_task.abort();
+    if wait_res.is_err() {
+        cleanup_uds_if_socket(&uds_path);
+    }
     wait_res
 }
 
@@ -448,8 +581,12 @@ mod tests {
         std::fs::write(&cert_path, srv_cert.pem()).unwrap();
         std::fs::write(&key_path, srv_key.serialize_pem()).unwrap();
 
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let om_addr = probe_listener.local_addr().unwrap();
+        drop(probe_listener);
+
         let mut full_args = test_args(dir.path(), dir.path().join("full/maiand.sock"));
-        full_args.openmetrics_listen = Some("127.0.0.1:0".parse().unwrap());
+        full_args.openmetrics_listen = Some(om_addr);
         full_args.otlp_endpoint = Some("https://127.0.0.1:4317".to_owned());
         full_args.otlp_interval_seconds = 60;
         full_args.tls_ca_cert = Some(ca_path);
@@ -461,9 +598,28 @@ mod tests {
         let cli_task = tokio::spawn(run_cli_with_shutdown(full_args, async move {
             let _ = shut_rx.await;
         }));
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let mut om_alive = false;
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(om_addr).await.is_ok() {
+                om_alive = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            om_alive,
+            "OpenMetrics listener did not stay alive during runtime"
+        );
+        // Confirm listener remains up (not killed right after startup).
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(tokio::net::TcpStream::connect(om_addr).await.is_ok());
+
         let _ = shut_tx.send(());
         cli_task.await.unwrap().unwrap();
+        assert!(
+            tokio::net::TcpStream::connect(om_addr).await.is_err(),
+            "OpenMetrics listener must stop after shutdown"
+        );
 
         let sock = dir.path().join("sec/maiand.sock");
         let listener = bind_secure_uds(&sock, 0o600, 0o700).unwrap();
@@ -502,5 +658,48 @@ mod tests {
             );
         }
         handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn validates_flags_before_bind_and_unlinks_uds_on_startup_failure() {
+        let dir = tempdir().unwrap();
+
+        let bad_dir_uds = dir.path().join("never-created/maiand.sock");
+        let mut bad_spiffe = test_args(dir.path(), bad_dir_uds.clone());
+        bad_spiffe.openmetrics_listen = Some("127.0.0.1:0".parse().unwrap());
+        bad_spiffe.otlp_expected_spiffe = Some("not-a-spiffe-id".to_owned());
+        bad_spiffe.tls_ca_cert = Some(dir.path().join("ca.pem"));
+        bad_spiffe.tls_cert = Some(dir.path().join("cert.pem"));
+        bad_spiffe.tls_key = Some(dir.path().join("key.pem"));
+        assert!(run_cli(bad_spiffe).await.is_err());
+        assert!(!bad_dir_uds.parent().unwrap().exists());
+
+        let mut bad_cg = test_args(dir.path(), bad_dir_uds.clone());
+        bad_cg.allowed_peer_cgroups = vec!["relative/cg".to_owned()];
+        assert!(run_cli(bad_cg).await.is_err());
+        assert!(!bad_dir_uds.parent().unwrap().exists());
+
+        let mut bad_node = test_args(dir.path(), bad_dir_uds.clone());
+        bad_node.node_id = "   ".to_owned();
+        assert!(run_cli(bad_node).await.is_err());
+        assert!(!bad_dir_uds.parent().unwrap().exists());
+
+        let mut bad_td = test_args(dir.path(), bad_dir_uds.clone());
+        bad_td.trust_domain = "bad domain/x".to_owned();
+        assert!(run_cli(bad_td).await.is_err());
+        assert!(!bad_dir_uds.parent().unwrap().exists());
+
+        // Bind a TCP port so OpenMetrics bind fails after bind_secure_uds; verify UDS is unlinked.
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+        let cleanup_uds = dir.path().join("cleanup/maiand.sock");
+        let mut fail_start = test_args(dir.path(), cleanup_uds.clone());
+        fail_start.openmetrics_listen = Some(occupied_addr);
+        fail_start.tls_ca_cert = Some(dir.path().join("missing-ca.pem"));
+        fail_start.tls_cert = Some(dir.path().join("missing-cert.pem"));
+        fail_start.tls_key = Some(dir.path().join("missing-key.pem"));
+        assert!(run_cli(fail_start).await.is_err());
+        assert!(!cleanup_uds.exists());
+        drop(occupied);
     }
 }

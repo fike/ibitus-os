@@ -564,6 +564,9 @@ impl<U: Message + Default> Decoder for ProstOtlpDecoder<U> {
     }
 }
 
+const OTLP_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const OTLP_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Pushes one [`ExportMetricsServiceRequest`] to an OTLP/gRPC collector over mandatory PQ-TLS 1.3
 /// mTLS via [`quatiara::transport::connect_mtls_channel`].
 pub async fn push_otlp_once(
@@ -578,67 +581,11 @@ pub async fn push_otlp_once(
         .as_deref()
         .ok_or_else(|| MetricsError::Otlp("OTLP endpoint is not configured".to_owned()))?;
     let endpoint = GatewayEndpoint::parse(raw_ep).map_err(|e| MetricsError::Otlp(e.to_string()))?;
-
-    let ca_path = cfg
-        .telemetry
-        .tls_ca_cert
-        .clone()
-        .ok_or_else(|| MetricsError::Tls("OTLP push requires --tls-ca-cert".to_owned()))?;
-    let cert_path = cfg
-        .telemetry
-        .tls_cert
-        .clone()
-        .ok_or_else(|| MetricsError::Tls("OTLP push requires --tls-cert".to_owned()))?;
-    let key_path = cfg
-        .telemetry
-        .tls_key
-        .clone()
-        .ok_or_else(|| MetricsError::Tls("OTLP push requires --tls-key".to_owned()))?;
-
-    let expected_spiffe_str = cfg
-        .telemetry
-        .otlp_expected_spiffe
-        .clone()
-        .unwrap_or_else(|| format!("spiffe://{}/system/otel-collector", cfg.trust_domain));
-    let expected_spiffe =
-        SpiffeId::parse(&expected_spiffe_str).map_err(|e| MetricsError::Tls(e.to_string()))?;
-    let client_tls = tokio::task::spawn_blocking(move || -> Result<_, MetricsError> {
-        let materials = MtlsClientMaterials::from_pem_files(&ca_path, &cert_path, &key_path)
-            .map_err(|e| MetricsError::Tls(e.to_string()))?;
-        build_mtls_client_config(&materials, &expected_spiffe)
-            .map_err(|e| MetricsError::Tls(e.to_string()))
-    })
-    .await
-    .map_err(|e| MetricsError::Tls(format!("OTLP TLS task join error: {e}")))??;
-
-    let channel = connect_mtls_channel(
-        &endpoint,
-        client_tls,
-        sni_override,
-        TransportTimeouts::default(),
-    )
-    .await
-    .map_err(|e| MetricsError::Otlp(e.to_string()))?;
-
+    let (ca_path, cert_path, key_path, expected_spiffe) = extract_otlp_tls_params(cfg)?;
+    let client_tls = load_otlp_client_tls(ca_path, cert_path, key_path, expected_spiffe).await?;
     let snap = collect_metrics_snapshot(cfg, started_at, nvme_probe);
     let req_msg = encode_otlp_request(&snap);
-
-    let mut grpc = tonic::client::Grpc::new(channel);
-    grpc.ready()
-        .await
-        .map_err(|e| MetricsError::Otlp(format!("OTLP channel not ready: {e}")))?;
-    let path = tonic::codegen::http::uri::PathAndQuery::from_static(
-        "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
-    );
-    let resp = grpc
-        .unary(
-            tonic::Request::new(req_msg),
-            path,
-            ProstOtlpCodec::<ExportMetricsServiceRequest, ExportMetricsServiceResponse>::default(),
-        )
-        .await
-        .map_err(|e| MetricsError::Otlp(e.to_string()))?;
-    Ok(resp.into_inner())
+    send_otlp_request(&endpoint, client_tls, sni_override, req_msg).await
 }
 
 pub(super) async fn push_otlp_once_arc(
@@ -653,7 +600,22 @@ pub(super) async fn push_otlp_once_arc(
         .as_deref()
         .ok_or_else(|| MetricsError::Otlp("OTLP endpoint is not configured".to_owned()))?;
     let endpoint = GatewayEndpoint::parse(raw_ep).map_err(|e| MetricsError::Otlp(e.to_string()))?;
+    let (ca_path, cert_path, key_path, expected_spiffe) = extract_otlp_tls_params(&cfg)?;
+    let client_tls = load_otlp_client_tls(ca_path, cert_path, key_path, expected_spiffe).await?;
 
+    let req_msg = tokio::task::spawn_blocking(move || {
+        let snap = collect_metrics_snapshot(&cfg, started_at, nvme_probe.as_deref());
+        encode_otlp_request(&snap)
+    })
+    .await
+    .map_err(|e| MetricsError::Otlp(format!("OTLP snapshot task join error: {e}")))?;
+
+    send_otlp_request(&endpoint, client_tls, sni_override.as_deref(), req_msg).await
+}
+
+fn extract_otlp_tls_params(
+    cfg: &MaiandConfig,
+) -> Result<(PathBuf, PathBuf, PathBuf, SpiffeId), MetricsError> {
     let ca_path = cfg
         .telemetry
         .tls_ca_cert
@@ -669,7 +631,6 @@ pub(super) async fn push_otlp_once_arc(
         .tls_key
         .clone()
         .ok_or_else(|| MetricsError::Tls("OTLP push requires --tls-key".to_owned()))?;
-
     let expected_spiffe_str = cfg
         .telemetry
         .otlp_expected_spiffe
@@ -677,47 +638,77 @@ pub(super) async fn push_otlp_once_arc(
         .unwrap_or_else(|| format!("spiffe://{}/system/otel-collector", cfg.trust_domain));
     let expected_spiffe =
         SpiffeId::parse(&expected_spiffe_str).map_err(|e| MetricsError::Tls(e.to_string()))?;
-    let client_tls = tokio::task::spawn_blocking(move || -> Result<_, MetricsError> {
-        let materials = MtlsClientMaterials::from_pem_files(&ca_path, &cert_path, &key_path)
-            .map_err(|e| MetricsError::Tls(e.to_string()))?;
+    Ok((ca_path, cert_path, key_path, expected_spiffe))
+}
+
+async fn load_otlp_client_tls(
+    ca_path: PathBuf,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    expected_spiffe: SpiffeId,
+) -> Result<Arc<rustls::ClientConfig>, MetricsError> {
+    tokio::task::spawn_blocking(move || -> Result<_, MetricsError> {
+        let ca_pem = server::read_bounded_pem(&ca_path, "OTLP CA cert")?;
+        let cert_pem = server::read_bounded_pem(&cert_path, "OTLP client cert")?;
+        let mut key_pem = server::read_bounded_secret_pem(&key_path, "OTLP client key")?;
+        let materials = MtlsClientMaterials::new(ca_pem, cert_pem, std::mem::take(&mut *key_pem));
         build_mtls_client_config(&materials, &expected_spiffe)
             .map_err(|e| MetricsError::Tls(e.to_string()))
     })
     .await
-    .map_err(|e| MetricsError::Tls(format!("OTLP TLS task join error: {e}")))??;
+    .map_err(|e| MetricsError::Tls(format!("OTLP TLS task join error: {e}")))?
+}
 
+async fn send_otlp_request(
+    endpoint: &GatewayEndpoint,
+    client_tls: Arc<rustls::ClientConfig>,
+    sni_override: Option<&str>,
+    req_msg: ExportMetricsServiceRequest,
+) -> Result<ExportMetricsServiceResponse, MetricsError> {
     let channel = connect_mtls_channel(
-        &endpoint,
+        endpoint,
         client_tls,
-        sni_override.as_deref(),
+        sni_override,
         TransportTimeouts::default(),
     )
     .await
     .map_err(|e| MetricsError::Otlp(e.to_string()))?;
 
-    let req_msg = tokio::task::spawn_blocking(move || {
-        let snap = collect_metrics_snapshot(&cfg, started_at, nvme_probe.as_deref());
-        encode_otlp_request(&snap)
-    })
-    .await
-    .map_err(|e| MetricsError::Otlp(format!("OTLP snapshot task join error: {e}")))?;
-
     let mut grpc = tonic::client::Grpc::new(channel);
-    grpc.ready()
+    tokio::time::timeout(OTLP_READY_TIMEOUT, grpc.ready())
         .await
+        .map_err(|_| MetricsError::Otlp("OTLP channel readiness timed out".to_owned()))?
         .map_err(|e| MetricsError::Otlp(format!("OTLP channel not ready: {e}")))?;
     let path = tonic::codegen::http::uri::PathAndQuery::from_static(
         "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
     );
-    let resp = grpc
-        .unary(
+    let resp = tokio::time::timeout(
+        OTLP_RPC_TIMEOUT,
+        grpc.unary(
             tonic::Request::new(req_msg),
             path,
             ProstOtlpCodec::<ExportMetricsServiceRequest, ExportMetricsServiceResponse>::default(),
-        )
-        .await
-        .map_err(|e| MetricsError::Otlp(e.to_string()))?;
-    Ok(resp.into_inner())
+        ),
+    )
+    .await
+    .map_err(|_| MetricsError::Otlp("OTLP Export RPC timed out".to_owned()))?
+    .map_err(|e| MetricsError::Otlp(e.to_string()))?
+    .into_inner();
+    log_otlp_partial_success(&resp);
+    Ok(resp)
+}
+
+pub(super) fn log_otlp_partial_success(resp: &ExportMetricsServiceResponse) {
+    if let Some(ps) = resp.partial_success.as_ref()
+        && (ps.rejected_data_points > 0 || !ps.error_message.is_empty())
+    {
+        let sanitized = truncate_utf8(&sanitize_single_line(&ps.error_message), 256);
+        tracing::warn!(
+            rejected_data_points = ps.rejected_data_points,
+            error_message = %sanitized,
+            "OTLP collector reported partial rejection"
+        );
+    }
 }
 
 /// Spawns a background periodic OTLP/gRPC PQ-TLS 1.3 mTLS push loop until `shutdown` resolves.
@@ -734,12 +725,18 @@ where
     tokio::spawn(async move {
         tokio::pin!(shutdown);
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
                 _ = ticker.tick() => {
-                    if let Err(err) = push_otlp_once_arc(Arc::clone(&cfg), started_at, nvme_probe.clone(), None).await {
-                        tracing::warn!(error = %err, "OTLP metrics push failed");
+                    tokio::select! {
+                        _ = &mut shutdown => break,
+                        res = push_otlp_once_arc(Arc::clone(&cfg), started_at, nvme_probe.clone(), None) => {
+                            if let Err(err) = res {
+                                tracing::warn!(error = %err, "OTLP metrics push failed");
+                            }
+                        }
                     }
                 }
             }

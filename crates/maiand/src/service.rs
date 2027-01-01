@@ -2,6 +2,7 @@
 //! gRPC `InspectService` implementation backed by live procfs, cgroup v2, `/dev/kmsg`,
 //! `pstore`, sysfs hardware probes, `EventHub`, and OpenMetrics/OTLP exporters (`maiand`).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,15 +15,15 @@ use quatiara::v0::{
     GenerateSupportBundleRequest, GetCgroupStatsRequest, GetCgroupStatsResponse,
     GetHardwareHealthRequest, GetHardwareHealthResponse, GetTelemetryExportConfigRequest,
     GetTelemetryExportConfigResponse, ListProcessesRequest, ListProcessesResponse, LogEntry,
-    LsmEvent, NodeEvent, PacketFrame, StartPacketCaptureRequest, StreamKernelLogsRequest,
-    StreamLsmEventsRequest, TelemetryFormat, WatchEventsRequest,
+    LsmEvent, NodeEvent, NodeEventKind, PacketFrame, StartPacketCaptureRequest,
+    StreamKernelLogsRequest, StreamLsmEventsRequest, TelemetryFormat, WatchEventsRequest,
 };
 use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
-use crate::bundle::{CHUNK_SIZE_BYTES, UstarArchiveBuilder, sanitize_text, sha256_prefix};
+use crate::bundle::{UstarStreamWriter, generate_bundle_id, sanitize_text};
 use crate::events::{EventHub, EventPoller, MAX_WATCH_RING_EVENTS};
 use crate::hardware::{NvmeProbe, collect_hardware_health};
 use crate::kmsg::{
@@ -34,11 +35,17 @@ use crate::metrics::{
     collect_metrics_snapshot, encode_openmetrics, encode_otlp_bytes,
 };
 use crate::procfs::{InspectIoError, list_processes, read_cgroup_stats};
-use crate::pstore::read_archived_pstore_dumps;
+use crate::pstore::{
+    MAX_PSTORE_BUNDLE_BYTES, for_each_archived_pstore_dump, list_archived_pstore_crashes,
+};
 
 /// Maximum concurrent `StreamKernelLogs(follow=true)` and `WatchEvents(follow=true)` sessions
 /// permitted by `maiand`.
 pub const MAX_CONCURRENT_FOLLOW_STREAMS: usize = 16;
+/// Maximum concurrent `WatchEvents(follow=false)` snapshot streams permitted by `maiand`.
+pub const MAX_CONCURRENT_SNAPSHOT_STREAMS: usize = 32;
+/// Maximum concurrent `GenerateSupportBundle` streaming builds permitted by `maiand`.
+pub const MAX_CONCURRENT_SUPPORT_BUNDLES: usize = 4;
 
 const DEFAULT_SVID_WARNING_WINDOW_MS: u64 = 3_600_000;
 const DEFAULT_NTPD_MAX_STALENESS_SECS: u64 = 120;
@@ -143,6 +150,10 @@ pub struct MaiandState {
     pub poller: Arc<EventPoller>,
     /// Shared semaphore capping concurrent follow streams.
     pub follow_slots: Arc<Semaphore>,
+    /// Shared semaphore capping concurrent `WatchEvents(follow=false)` snapshot streams.
+    pub watch_snapshot_slots: Arc<Semaphore>,
+    /// Shared semaphore capping concurrent `GenerateSupportBundle` builds.
+    pub bundle_slots: Arc<Semaphore>,
     /// Daemon start instant used for uptime metrics.
     pub started_at: Instant,
     /// Optional pluggable NVMe SMART probe.
@@ -164,6 +175,8 @@ impl MaiandState {
             events: Arc::new(EventHub::new()),
             poller: Arc::new(EventPoller::new()),
             follow_slots: Arc::new(Semaphore::new(max_follow_streams)),
+            watch_snapshot_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SNAPSHOT_STREAMS)),
+            bundle_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SUPPORT_BUNDLES)),
             started_at: Instant::now(),
             nvme_probe: None,
         }
@@ -421,6 +434,14 @@ impl InspectService for MaiandServiceImpl {
                 req.cotis_id
             )));
         }
+        let bundle_permit = Arc::clone(&self.state.bundle_slots)
+            .try_acquire_owned()
+            .map_err(|_| {
+                Status::resource_exhausted(format!(
+                    "concurrent support bundle limit ({MAX_CONCURRENT_SUPPORT_BUNDLES}) reached"
+                ))
+            })?;
+        let bundle_id = generate_bundle_id().map_err(Status::internal)?;
         // Fail closed: redact unless a trusted gateway peer explicitly granted `InspectExportUnsanitized`.
         let sanitize = req.sanitize_secrets || !allow_unsanitized;
         let state = Arc::clone(&self.state);
@@ -428,15 +449,24 @@ impl InspectService for MaiandServiceImpl {
         let cotis_id = req.cotis_id;
         let host_wide = cotis_id.is_empty();
 
-        let (bundle_id, tar_bytes) = tokio::task::spawn_blocking(move || {
+        let (tx, rx) = mpsc::channel(16);
+        let tx_err = tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = bundle_permit;
             if host_wide {
                 state.poll_events_once(false);
             }
-            let processes = list_processes(&cfg.proc_root, &cotis_id).map_err(map_io_err)?;
+            let processes = match list_processes(&cfg.proc_root, &cotis_id) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = tx_err.blocking_send(Err(map_io_err(err)));
+                    return;
+                }
+            };
             let lsm_events =
                 read_audit_events_with_redaction(&cfg.audit_log_path, &cotis_id, false, sanitize);
 
-            let proc_json = serde_json::to_string_pretty(&SerializableProcesses {
+            let proc_json = match serde_json::to_string_pretty(&SerializableProcesses {
                 count: processes.len(),
                 items: processes
                     .iter()
@@ -449,8 +479,13 @@ impl InspectService for MaiandServiceImpl {
                         open_fds: p.open_fds,
                     })
                     .collect(),
-            })
-            .map_err(|e| Status::internal(e.to_string()))?;
+            }) {
+                Ok(j) => j,
+                Err(err) => {
+                    let _ = tx_err.blocking_send(Err(Status::internal(err.to_string())));
+                    return;
+                }
+            };
 
             let lsm_text: String = lsm_events
                 .iter()
@@ -468,16 +503,18 @@ impl InspectService for MaiandServiceImpl {
                 (proc_json, lsm_text)
             };
 
-            let mut archive = UstarArchiveBuilder::new();
-            archive
-                .add_file("ibitus-bundle/processes.json", proc_out.as_bytes())
-                .map_err(Status::internal)?;
-            archive
-                .add_file("ibitus-bundle/lsm-audit.log", lsm_out.as_bytes())
-                .map_err(Status::internal)?;
+            let mut writer = UstarStreamWriter::new(tx, bundle_id);
+            if let Err(err) = writer.add_file("ibitus-bundle/processes.json", proc_out.as_bytes()) {
+                let _ = tx_err.blocking_send(Err(Status::internal(err)));
+                return;
+            }
+            if let Err(err) = writer.add_file("ibitus-bundle/lsm-audit.log", lsm_out.as_bytes()) {
+                let _ = tx_err.blocking_send(Err(Status::internal(err)));
+                return;
+            }
 
             // Host-wide kernel ring buffer and pstore crash dumps are omitted from Cotis-scoped bundles.
-            if host_wide {
+            if host_wide && !writer.is_closed() {
                 let kmsg_lines = read_kmsg_tail(&cfg.kmsg_path, 200).unwrap_or_default();
                 let kmsg_text: String = kmsg_lines
                     .iter()
@@ -488,66 +525,45 @@ impl InspectService for MaiandServiceImpl {
                 } else {
                     kmsg_text
                 };
-                archive
-                    .add_file("ibitus-bundle/kernel-kmsg.log", kmsg_out.as_bytes())
-                    .map_err(Status::internal)?;
-
-                let pstore_dumps = read_archived_pstore_dumps(&cfg.state_dir).unwrap_or_default();
-                for (entry_name, raw_dump) in pstore_dumps {
-                    let archive_path = format!("ibitus-bundle/pstore/{entry_name}");
-                    let dump_payload = if sanitize {
-                        sanitize_text(&String::from_utf8_lossy(&raw_dump)).into_bytes()
-                    } else {
-                        raw_dump
-                    };
-                    if let Err(err) = archive.add_file(&archive_path, &dump_payload) {
-                        tracing::warn!(
-                            entry = %archive_path,
-                            error = %err,
-                            "skipping pstore entry that exceeds support bundle archive limits"
-                        );
-                        break;
-                    }
-                }
-            }
-            let tar_bytes = archive.finish();
-            let bundle_id = format!("bundle-{}", sha256_prefix(&tar_bytes));
-            Ok::<_, Status>((bundle_id, tar_bytes))
-        })
-        .await
-        .map_err(|e| Status::internal(format!("bundle builder task failed: {e}")))??;
-
-        let (tx, rx) = mpsc::channel(16);
-        tokio::spawn(async move {
-            let mut offset = 0usize;
-            if tar_bytes.is_empty() {
-                let _ = tx
-                    .send(Ok(BundleChunk {
-                        bundle_id,
-                        offset: 0,
-                        data: Vec::new(),
-                        eof: true,
-                    }))
-                    .await;
-                return;
-            }
-            for chunk in tar_bytes.chunks(CHUNK_SIZE_BYTES) {
-                let next_offset = offset.saturating_add(chunk.len());
-                let eof = next_offset >= tar_bytes.len();
-                if tx
-                    .send(Ok(BundleChunk {
-                        bundle_id: bundle_id.clone(),
-                        offset: u64::try_from(offset).unwrap_or(u64::MAX),
-                        data: chunk.to_vec(),
-                        eof,
-                    }))
-                    .await
-                    .is_err()
+                if let Err(err) =
+                    writer.add_file("ibitus-bundle/kernel-kmsg.log", kmsg_out.as_bytes())
                 {
+                    let _ = tx_err.blocking_send(Err(Status::internal(err)));
                     return;
                 }
-                offset = next_offset;
+
+                let pstore_budget = writer.remaining_file_budget().min(MAX_PSTORE_BUNDLE_BYTES);
+                let mut capped = false;
+                if let Err(err) =
+                    for_each_archived_pstore_dump(&cfg.state_dir, pstore_budget, |name, raw| {
+                        if capped || writer.is_closed() {
+                            return Ok(());
+                        }
+                        let archive_path = format!("ibitus-bundle/pstore/{name}");
+                        let dump_payload = if sanitize {
+                            sanitize_text(&String::from_utf8_lossy(raw)).into_bytes()
+                        } else {
+                            raw.to_vec()
+                        };
+                        if let Err(err) = writer.add_file(&archive_path, &dump_payload) {
+                            tracing::warn!(
+                                entry = %archive_path,
+                                error = %err,
+                                "skipping pstore entry that exceeds support bundle archive limits"
+                            );
+                            capped = true;
+                        }
+                        Ok(())
+                    })
+                {
+                    tracing::warn!(
+                        state_dir = %cfg.state_dir.display(),
+                        error = %err,
+                        "failed streaming archived pstore crash dumps into support bundle"
+                    );
+                }
             }
+            writer.finish();
         });
 
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
@@ -565,22 +581,27 @@ impl InspectService for MaiandServiceImpl {
             )));
         }
 
-        let follow_permit = if req.follow {
-            Some(
-                Arc::clone(&self.state.follow_slots)
-                    .try_acquire_owned()
-                    .map_err(|_| {
-                        Status::resource_exhausted(format!(
-                            "concurrent follow stream limit ({MAX_CONCURRENT_FOLLOW_STREAMS}) reached"
-                        ))
-                    })?,
-            )
+        let stream_permit = if req.follow {
+            Arc::clone(&self.state.follow_slots)
+                .try_acquire_owned()
+                .map_err(|_| {
+                    Status::resource_exhausted(format!(
+                        "concurrent follow stream limit ({MAX_CONCURRENT_FOLLOW_STREAMS}) reached"
+                    ))
+                })?
         } else {
-            None
+            Arc::clone(&self.state.watch_snapshot_slots)
+                .try_acquire_owned()
+                .map_err(|_| {
+                    Status::resource_exhausted(format!(
+                        "concurrent snapshot stream limit ({MAX_CONCURRENT_SNAPSHOT_STREAMS}) reached"
+                    ))
+                })?
         };
 
+        let force_poll = req.follow;
         let state = Arc::clone(&self.state);
-        tokio::task::spawn_blocking(move || state.poll_events_once(true))
+        tokio::task::spawn_blocking(move || state.poll_events_once(force_poll))
             .await
             .map_err(|e| Status::internal(format!("watch_events poll failed: {e}")))?;
 
@@ -602,7 +623,7 @@ impl InspectService for MaiandServiceImpl {
         let follow = req.follow;
         let bg_state = Arc::clone(&self.state);
         tokio::spawn(async move {
-            let _permit = follow_permit;
+            let _permit = stream_permit;
             let mut last_sent_seq = 0u64;
             for ev in initial {
                 last_sent_seq = last_sent_seq.max(ev.sequence);
@@ -637,7 +658,16 @@ impl InspectService for MaiandServiceImpl {
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                tracing::warn!(skipped, "WatchEvents subscriber lagged behind EventHub");
+                                let dropped_total = bg_state.events.record_dropped(skipped);
+                                tracing::warn!(
+                                    skipped,
+                                    dropped_total,
+                                    "WatchEvents subscriber lagged behind EventHub"
+                                );
+                                let lag_ev = lag_gap_event(last_sent_seq, skipped, dropped_total);
+                                if tx.send(Ok(lag_ev)).await.is_err() {
+                                    return;
+                                }
                             }
                             Err(broadcast::error::RecvError::Closed) => return,
                         }
@@ -656,11 +686,31 @@ impl InspectService for MaiandServiceImpl {
         let state = Arc::clone(&self.state);
         let resp = tokio::task::spawn_blocking(move || {
             state.poll_events_once(false);
-            collect_hardware_health(
-                &state.cfg.sys_root,
-                &state.cfg.state_dir,
-                state.nvme_probe().as_deref(),
-            )
+            let mut resp = if let Some(snap) = state.poller.last_hardware_snapshot() {
+                GetHardwareHealthResponse {
+                    nvme_devices: snap.nvme_devices,
+                    edac_controllers: snap.edac_controllers,
+                    thermal_zones: snap.thermal_zones,
+                    pstore_entries: Vec::new(),
+                    sampled_unix_ms: now_unix_ms(),
+                }
+            } else {
+                collect_hardware_health(
+                    &state.cfg.sys_root,
+                    &state.cfg.state_dir,
+                    state.nvme_probe().as_deref(),
+                )
+            };
+            resp.pstore_entries = list_archived_pstore_crashes(&state.cfg.state_dir)
+                .unwrap_or_else(|err| {
+                    tracing::warn!(
+                        state_dir = %state.cfg.state_dir.display(),
+                        error = %err,
+                        "failed listing archived pstore crashes"
+                    );
+                    Vec::new()
+                });
+            resp
         })
         .await
         .map_err(|e| Status::internal(format!("get_hardware_health task failed: {e}")))?;
@@ -721,6 +771,22 @@ impl InspectService for MaiandServiceImpl {
             payload,
             sampled_unix_ms,
         }))
+    }
+}
+
+fn lag_gap_event(last_sent_seq: u64, skipped: u64, dropped_total: u64) -> NodeEvent {
+    let mut attributes = HashMap::with_capacity(3);
+    attributes.insert("event_type".to_owned(), "lag_gap".to_owned());
+    attributes.insert("skipped_events".to_owned(), skipped.to_string());
+    attributes.insert("dropped_total".to_owned(), dropped_total.to_string());
+    NodeEvent {
+        sequence: last_sent_seq,
+        timestamp_unix_ms: now_unix_ms(),
+        kind: NodeEventKind::Unspecified as i32,
+        severity: "warn".to_owned(),
+        cotis_id: "maiand".to_owned(),
+        summary: format!("WatchEvents subscriber lagged; skipped {skipped} events"),
+        attributes,
     }
 }
 
@@ -1028,5 +1094,128 @@ mod tests {
                 "authorized unsanitized bundle missing expected raw field: {label}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn enforces_snapshot_and_bundle_caps_emits_lag_gap_and_refreshes_pstore() {
+        let dir = tempdir().unwrap();
+        let pstore_dir = dir.path().join("pstore");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&pstore_dir).unwrap();
+        std::fs::create_dir_all(dir.path().join("proc")).unwrap();
+        let cfg = Arc::new(MaiandConfig {
+            proc_root: dir.path().join("proc"),
+            cgroup_root: dir.path().join("cg"),
+            sys_root: dir.path().join("sys"),
+            pstore_dir: pstore_dir.clone(),
+            state_dir: state_dir.clone(),
+            clear_pstore_after_archive: false,
+            kmsg_path: dir.path().join("kmsg"),
+            audit_log_path: dir.path().join("audit.jsonl"),
+            slots_path: dir.path().join("slots.json"),
+            svid_status_path: dir.path().join("svid.json"),
+            ntpd_status_path: dir.path().join("ntpd.json"),
+            ..MaiandConfig::default()
+        });
+        let svc = MaiandServiceImpl::new(cfg);
+
+        // 1. Snapshot WatchEvents(follow=false) enforces MAX_CONCURRENT_SNAPSHOT_STREAMS.
+        let mut snap_permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_SNAPSHOT_STREAMS {
+            snap_permits.push(
+                Arc::clone(&svc.state().watch_snapshot_slots)
+                    .try_acquire_owned()
+                    .unwrap(),
+            );
+        }
+        let err = svc
+            .watch_events(Request::new(WatchEventsRequest {
+                kinds: vec![],
+                cotis_id: String::new(),
+                follow: false,
+                tail_events: 1,
+            }))
+            .await
+            .err()
+            .expect("snapshot cap should reject");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        drop(snap_permits);
+
+        // 2. GenerateSupportBundle enforces MAX_CONCURRENT_SUPPORT_BUNDLES.
+        let mut bundle_permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_SUPPORT_BUNDLES {
+            bundle_permits.push(
+                Arc::clone(&svc.state().bundle_slots)
+                    .try_acquire_owned()
+                    .unwrap(),
+            );
+        }
+        let err = svc
+            .generate_support_bundle(Request::new(GenerateSupportBundleRequest {
+                cotis_id: String::new(),
+                sanitize_secrets: true,
+            }))
+            .await
+            .err()
+            .expect("bundle cap should reject");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        drop(bundle_permits);
+
+        // 3. RecvError::Lagged emits unfiltered lag_gap event and increments dropped_events().
+        let mut follow_stream = svc
+            .watch_events(Request::new(WatchEventsRequest {
+                kinds: vec![NodeEventKind::SlotChange as i32],
+                cotis_id: "only-this".to_owned(),
+                follow: true,
+                tail_events: 0,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let before_dropped = svc.state().events.dropped_events();
+        for i in 0..(MAX_WATCH_RING_EVENTS + 200) {
+            svc.state().events.emit(
+                NodeEventKind::CedarDenial,
+                "info",
+                "other",
+                format!("burst-{i}"),
+                HashMap::new(),
+                None,
+            );
+        }
+        let lag_ev = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = tokio_stream::StreamExt::next(&mut follow_stream)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if ev.attributes.get("event_type").map(String::as_str) == Some("lag_gap") {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(lag_ev.kind, NodeEventKind::Unspecified as i32);
+        assert_eq!(lag_ev.severity, "warn");
+        assert_eq!(lag_ev.cotis_id, "maiand");
+        assert!(svc.state().events.dropped_events() > before_dropped);
+        drop(follow_stream);
+
+        // 4. get_hardware_health refreshes pstore_entries even when cached snapshot is reused.
+        let hw_before = svc
+            .get_hardware_health(Request::new(GetHardwareHealthRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(hw_before.pstore_entries.is_empty());
+        std::fs::write(pstore_dir.join("dmesg-ramoops-0"), b"oops\n").unwrap();
+        crate::pstore::collect_pstore_crashes(&pstore_dir, &state_dir, false).unwrap();
+        let hw_after = svc
+            .get_hardware_health(Request::new(GetHardwareHealthRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(hw_after.pstore_entries.len(), 1);
     }
 }
