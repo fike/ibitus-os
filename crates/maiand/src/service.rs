@@ -962,29 +962,29 @@ mod tests {
         }
 
         let planted = [
-            pem_body.as_str(),
-            bearer_secret.as_str(),
-            jwt_secret.as_str(),
-            password_secret.as_str(),
-            api_key_secret.as_str(),
+            ("pem_body", pem_body.as_str()),
+            ("bearer", bearer_secret.as_str()),
+            ("jwt", jwt_secret.as_str()),
+            ("password", password_secret.as_str()),
+            ("api_key", api_key_secret.as_str()),
         ];
 
         // 1. Default sanitized request strips all planted secrets.
         let tar_default = collect_tar(&svc, true, false, None).await;
         assert!(tar_default.contains("ibitus-bundle/processes.json"));
-        for secret in planted {
+        for (label, value) in planted {
             assert!(
-                !tar_default.contains(secret),
-                "default support bundle leaked secret: {secret}"
+                !tar_default.contains(value),
+                "default support bundle leaked secret field: {label}"
             );
         }
 
         // 2. Untrusted/missing peer passing x-ibitus-allow-unsanitized fails closed.
         let tar_no_creds = collect_tar(&svc, false, true, None).await;
-        for secret in planted {
+        for (label, value) in planted {
             assert!(
-                !tar_no_creds.contains(secret),
-                "unauthenticated unsanitized request leaked secret: {secret}"
+                !tar_no_creds.contains(value),
+                "unauthenticated unsanitized request leaked secret field: {label}"
             );
         }
         let wrong_peer = PeerCredentials {
@@ -994,10 +994,10 @@ mod tests {
             cgroup_path: Some("/system/oquenad".to_owned()),
         };
         let tar_wrong_uid = collect_tar(&svc, false, true, Some(wrong_peer)).await;
-        for secret in planted {
+        for (label, value) in planted {
             assert!(
-                !tar_wrong_uid.contains(secret),
-                "wrong-UID unsanitized request leaked secret: {secret}"
+                !tar_wrong_uid.contains(value),
+                "wrong-UID unsanitized request leaked secret field: {label}"
             );
         }
         let wrong_cgroup = PeerCredentials {
@@ -1007,10 +1007,10 @@ mod tests {
             cgroup_path: Some("/workloads/evil".to_owned()),
         };
         let tar_wrong_cg = collect_tar(&svc, false, true, Some(wrong_cgroup)).await;
-        for secret in planted {
+        for (label, value) in planted {
             assert!(
-                !tar_wrong_cg.contains(secret),
-                "wrong-cgroup unsanitized request leaked secret: {secret}"
+                !tar_wrong_cg.contains(value),
+                "wrong-cgroup unsanitized request leaked secret field: {label}"
             );
         }
 
@@ -1022,10 +1022,10 @@ mod tests {
             cgroup_path: Some("/system/oquenad".to_owned()),
         };
         let tar_unsanitized = collect_tar(&svc, false, true, Some(trusted_peer)).await;
-        for secret in planted {
+        for (label, value) in planted {
             assert!(
-                tar_unsanitized.contains(secret),
-                "authorized unsanitized bundle missing expected raw content: {secret}"
+                tar_unsanitized.contains(value),
+                "authorized unsanitized bundle missing expected raw field: {label}"
             );
         }
     }
