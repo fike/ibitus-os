@@ -93,8 +93,9 @@ pub enum ContextSubcommand {
         /// Context name (`[a-zA-Z0-9._-]{1,64}`).
         name: String,
         /// Target `oquenad` endpoint (`unix:///abs/path` or `https://host:port`).
+        /// Required when creating a new context; omitted values preserve the existing endpoint.
         #[arg(long)]
-        endpoint: String,
+        endpoint: Option<String>,
         /// Optional SPIFFE trust domain for this context.
         #[arg(long)]
         trust_domain: Option<String>,
@@ -545,6 +546,31 @@ pub fn parse_nodes_list(raw: &str) -> Result<Vec<String>, IbctlError> {
     Ok(nodes)
 }
 
+fn absolutize_context_path(path: PathBuf) -> Result<PathBuf, IbctlError> {
+    if path.as_os_str().is_empty() {
+        return Ok(path);
+    }
+    let abs = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return Ok(canon);
+    }
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
 /// Executes `ibctl context {set,use,delete,list,show}` locally without dialing `oquenad`.
 pub fn exec_context(
     contexts_path_override: Option<&Path>,
@@ -564,16 +590,38 @@ pub fn exec_context(
             set_active,
         } => {
             validate_context_name(&name)?;
+            let mut file = read_contexts_file(&path)?.unwrap_or_default();
+            let existing = file.contexts.get(&name).cloned();
+            let endpoint = endpoint
+                .or_else(|| existing.as_ref().map(|e| e.endpoint.clone()))
+                .ok_or_else(|| {
+                    IbctlError::InvalidArgument(format!(
+                        "--endpoint is required when creating new context '{name}'"
+                    ))
+                })?;
+            let ca_cert = match ca_cert {
+                Some(p) => Some(absolutize_context_path(p)?),
+                None => existing.as_ref().and_then(|e| e.ca_cert.clone()),
+            };
+            let client_cert = match client_cert {
+                Some(p) => Some(absolutize_context_path(p)?),
+                None => existing.as_ref().and_then(|e| e.client_cert.clone()),
+            };
+            let client_key = match client_key {
+                Some(p) => Some(absolutize_context_path(p)?),
+                None => existing.as_ref().and_then(|e| e.client_key.clone()),
+            };
             let ctx = NodeContext {
                 endpoint,
-                trust_domain,
+                trust_domain: trust_domain
+                    .or_else(|| existing.as_ref().and_then(|e| e.trust_domain.clone())),
                 ca_cert,
                 client_cert,
                 client_key,
-                server_name,
+                server_name: server_name
+                    .or_else(|| existing.as_ref().and_then(|e| e.server_name.clone())),
             };
             validate_node_context(&name, &ctx)?;
-            let mut file = read_contexts_file(&path)?.unwrap_or_default();
             file.contexts.insert(name.clone(), ctx.clone());
             if set_active {
                 file.active_context = Some(name.clone());
@@ -847,7 +895,7 @@ mod tests {
             OutputFormat::Json,
             ContextSubcommand::Set {
                 name: "node-a".to_owned(),
-                endpoint: "https://127.0.0.1:7443".to_owned(),
+                endpoint: Some("https://127.0.0.1:7443".to_owned()),
                 trust_domain: Some("prod.internal".to_owned()),
                 ca_cert: Some(PathBuf::from("/etc/ibitus/ca.pem")),
                 client_cert: Some(PathBuf::from("/etc/ibitus/cli.pem")),
@@ -869,7 +917,7 @@ mod tests {
             OutputFormat::Json,
             ContextSubcommand::Set {
                 name: "node-b".to_owned(),
-                endpoint: "unix:///tmp/node-b.sock".to_owned(),
+                endpoint: Some("unix:///tmp/node-b.sock".to_owned()),
                 trust_domain: None,
                 ca_cert: None,
                 client_cert: None,
@@ -905,6 +953,57 @@ mod tests {
         )
         .unwrap();
         assert!(del_json["active_context"].is_null());
+
+        // New context without --endpoint fails cleanly.
+        assert!(
+            exec_context(
+                Some(&ctx_path),
+                OutputFormat::Json,
+                ContextSubcommand::Set {
+                    name: "missing-ep".to_owned(),
+                    endpoint: None,
+                    trust_domain: None,
+                    ca_cert: None,
+                    client_cert: None,
+                    client_key: None,
+                    server_name: None,
+                    set_active: false,
+                },
+            )
+            .is_err()
+        );
+
+        // Updating an existing context preserves omitted fields and absolutizes relative PEM paths.
+        exec_context(
+            Some(&ctx_path),
+            OutputFormat::Json,
+            ContextSubcommand::Set {
+                name: "node-a".to_owned(),
+                endpoint: None,
+                trust_domain: None,
+                ca_cert: Some(PathBuf::from("./rel/ca.pem")),
+                client_cert: None,
+                client_key: None,
+                server_name: Some("updated-sni.internal".to_owned()),
+                set_active: false,
+            },
+        )
+        .unwrap();
+        let merged = read_contexts_file(&ctx_path).unwrap().unwrap();
+        let node_a = merged.contexts.get("node-a").unwrap();
+        assert_eq!(node_a.endpoint, "https://127.0.0.1:7443");
+        assert_eq!(node_a.trust_domain.as_deref(), Some("prod.internal"));
+        assert_eq!(
+            node_a.client_cert,
+            Some(PathBuf::from("/etc/ibitus/cli.pem"))
+        );
+        assert_eq!(
+            node_a.client_key,
+            Some(PathBuf::from("/etc/ibitus/cli.key"))
+        );
+        assert_eq!(node_a.server_name.as_deref(), Some("updated-sni.internal"));
+        assert!(node_a.ca_cert.as_ref().unwrap().is_absolute());
+        assert_eq!(merged.active_context, None);
 
         // Symlink refusal on read and write.
         let sym = dir.path().join("sym-contexts.toml");

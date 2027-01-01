@@ -13,6 +13,10 @@ async fn main() -> ExitCode {
             let _ = err.print();
             ExitCode::from(2)
         }
+        Err(ibctl::IbctlError::DebugSessionExited(code)) => {
+            eprintln!("ibctl error: debug session exited with code {code}");
+            ExitCode::from(u8::try_from(code).ok().filter(|&c| c != 0).unwrap_or(1))
+        }
         Err(err) => {
             eprintln!(
                 "ibctl error: {}",

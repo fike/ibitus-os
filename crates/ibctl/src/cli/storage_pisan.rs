@@ -153,7 +153,7 @@ pub(super) async fn exec_storage(
                 )
             })
         }
-        StorageSubcommand::DeleteVolume { name } => {
+        StorageSubcommand::DeleteVolume { name, yes: _ } => {
             let r = client.delete_volume(name.clone()).await?;
             let view = serde_json::json!({ "volume_id": name, "deleted": r.deleted });
             format_output(out, &view, || {
@@ -246,7 +246,7 @@ pub(super) async fn exec_storage(
                 )
             })
         }
-        StorageSubcommand::PruneImages { all } => {
+        StorageSubcommand::PruneImages { all, yes: _ } => {
             let r = client.prune_images(!all).await?;
             let view = serde_json::json!({
                 "removed_count": r.removed_count,
@@ -1069,7 +1069,10 @@ mod tests {
         let pruned_tbl = exec_storage(
             &client,
             OutputFormat::Table,
-            StorageSubcommand::PruneImages { all: true },
+            StorageSubcommand::PruneImages {
+                all: true,
+                yes: true,
+            },
         )
         .await
         .unwrap();
@@ -1080,6 +1083,7 @@ mod tests {
             OutputFormat::Table,
             StorageSubcommand::DeleteVolume {
                 name: "unit-vol".to_owned(),
+                yes: true,
             },
         )
         .await

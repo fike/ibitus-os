@@ -8,10 +8,11 @@ use std::time::Duration;
 use quatiara::spiffe::SpiffeId as ValidatedSpiffeId;
 use quatiara::v0::{
     CotisRecord, CotisSpec, CotisTier, DebugSessionInput, DebugSessionOpen, DebugSessionOutput,
-    DiskCacheMode, PrivateMount, ResourceLimits, SpiffeId, debug_session_input,
+    DebugSessionResize, DiskCacheMode, PrivateMount, ResourceLimits, SpiffeId, debug_session_input,
     debug_session_output,
 };
 use quatiara::validation::validate_debug_ttl_seconds;
+use rustix::termios::{self, OptionalActions, Termios};
 
 use super::CotisSubcommand;
 use crate::client::IbitusClient;
@@ -120,7 +121,46 @@ pub(super) fn validate_debug_session_open(
     })
 }
 
-fn spawn_blocking_stdin_forwarder(tx: tokio::sync::mpsc::Sender<DebugSessionInput>) {
+struct RawTerminalGuard(Termios);
+
+impl Drop for RawTerminalGuard {
+    fn drop(&mut self) {
+        let _ = termios::tcsetattr(std::io::stdin(), OptionalActions::Now, &self.0);
+    }
+}
+
+fn detect_terminal_size() -> Option<(u32, u32)> {
+    let ws = if termios::isatty(std::io::stdin()) {
+        termios::tcgetwinsize(std::io::stdin()).ok()
+    } else if termios::isatty(std::io::stdout()) {
+        termios::tcgetwinsize(std::io::stdout()).ok()
+    } else {
+        None
+    }?;
+    if ws.ws_col == 0 || ws.ws_row == 0 {
+        return None;
+    }
+    Some((
+        u32::from(ws.ws_col).clamp(1, MAX_DEBUG_DIM),
+        u32::from(ws.ws_row).clamp(1, MAX_DEBUG_DIM),
+    ))
+}
+
+fn enter_raw_mode_if_tty() -> Option<RawTerminalGuard> {
+    if !termios::isatty(std::io::stdin()) {
+        return None;
+    }
+    let orig = termios::tcgetattr(std::io::stdin()).ok()?;
+    let mut raw = orig.clone();
+    raw.make_raw();
+    termios::tcsetattr(std::io::stdin(), OptionalActions::Now, &raw).ok()?;
+    Some(RawTerminalGuard(orig))
+}
+
+fn spawn_blocking_stdin_forwarder(
+    tx: tokio::sync::mpsc::Sender<DebugSessionInput>,
+    send_close_on_eof: bool,
+) {
     let _ = std::thread::Builder::new()
         .name("ibctl-debug-stdin".to_owned())
         .spawn(move || {
@@ -128,7 +168,15 @@ fn spawn_blocking_stdin_forwarder(tx: tokio::sync::mpsc::Sender<DebugSessionInpu
             let mut buf = vec![0u8; 4096];
             loop {
                 match stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => {
+                        if send_close_on_eof {
+                            let _ = tx.blocking_send(DebugSessionInput {
+                                frame: Some(debug_session_input::Frame::Close(true)),
+                            });
+                        }
+                        break;
+                    }
+                    Err(_) => break,
                     Ok(n) => {
                         if tx
                             .blocking_send(DebugSessionInput {
@@ -142,6 +190,17 @@ fn spawn_blocking_stdin_forwarder(tx: tokio::sync::mpsc::Sender<DebugSessionInpu
                 }
             }
         });
+}
+
+fn resolve_debug_dims(cols: Option<u32>, rows: Option<u32>) -> (Option<u32>, Option<u32>) {
+    if cols.is_some() && rows.is_some() {
+        return (cols, rows);
+    }
+    let detected = detect_terminal_size();
+    (
+        cols.or_else(|| detected.map(|(c, _)| c)),
+        rows.or_else(|| detected.map(|(_, r)| r)),
+    )
 }
 
 pub(super) async fn exec_cotis_to_writer(
@@ -158,14 +217,20 @@ pub(super) async fn exec_cotis_to_writer(
             cols,
             rows,
         } => {
+            let (cols, rows) = resolve_debug_dims(cols, rows);
             let open = validate_debug_session_open(id, ttl, cols, rows)?;
-            let code =
-                run_debug_session_interactive(client, out, open, writer, stream_timeout_secs, None)
-                    .await?;
+            let code = run_debug_session_interactive_with_stderr(
+                client,
+                out,
+                open,
+                writer,
+                &mut std::io::stderr(),
+                stream_timeout_secs,
+                None,
+            )
+            .await?;
             if code != 0 {
-                return Err(IbctlError::Io(std::io::Error::other(format!(
-                    "debug session exited with code {code}"
-                ))));
+                return Err(IbctlError::DebugSessionExited(code));
             }
             Ok(())
         }
@@ -178,18 +243,24 @@ pub(super) async fn exec_cotis_to_writer(
             cols,
             rows,
         } => {
+            let (cols, rows) = resolve_debug_dims(cols, rows);
             let _ = validate_debug_session_open("placeholder".to_owned(), ttl, cols, rows)?;
             let r = client
                 .attach_debug_cotis(target, image, ttl, ebpf_profiles)
                 .await?;
             let open = validate_debug_session_open(r.debug_cotis_id, ttl, cols, rows)?;
-            let code =
-                run_debug_session_interactive(client, out, open, writer, stream_timeout_secs, None)
-                    .await?;
+            let code = run_debug_session_interactive_with_stderr(
+                client,
+                out,
+                open,
+                writer,
+                &mut std::io::stderr(),
+                stream_timeout_secs,
+                None,
+            )
+            .await?;
             if code != 0 {
-                return Err(IbctlError::Io(std::io::Error::other(format!(
-                    "debug session exited with code {code}"
-                ))));
+                return Err(IbctlError::DebugSessionExited(code));
             }
             Ok(())
         }
@@ -202,12 +273,37 @@ pub(super) async fn exec_cotis_to_writer(
 }
 
 /// Runs `OpenDebugSession` streaming `scripted_stdin` (or `std::io::stdin()` when `None`)
-/// into `DebugSessionInput` frames and writing decoded output frames to `writer`.
+/// into `DebugSessionInput` frames, writing stdout frames to `writer` and remote stderr
+/// frames (in `table` mode) to `std::io::stderr()`.
 pub async fn run_debug_session_interactive(
     client: &IbitusClient,
     out: OutputFormat,
     open: DebugSessionOpen,
     writer: &mut (dyn Write + Send),
+    stream_timeout_secs: u64,
+    scripted_stdin: Option<Vec<u8>>,
+) -> Result<i32, IbctlError> {
+    run_debug_session_interactive_with_stderr(
+        client,
+        out,
+        open,
+        writer,
+        &mut std::io::stderr(),
+        stream_timeout_secs,
+        scripted_stdin,
+    )
+    .await
+}
+
+/// Runs `OpenDebugSession` with explicit `stdout_writer` and `stderr_writer` sinks, RAII raw
+/// `termios` mode + `Ctrl+C` passthrough on TTYs, `SIGWINCH` resize events, explicit `Close(true)`
+/// shutdown frames, and non-zero timeout error reporting.
+pub async fn run_debug_session_interactive_with_stderr(
+    client: &IbitusClient,
+    out: OutputFormat,
+    open: DebugSessionOpen,
+    stdout_writer: &mut (dyn Write + Send),
+    stderr_writer: &mut (dyn Write + Send),
     stream_timeout_secs: u64,
     scripted_stdin: Option<Vec<u8>>,
 ) -> Result<i32, IbctlError> {
@@ -220,7 +316,8 @@ pub async fn run_debug_session_interactive(
     .map_err(|_| IbctlError::InvalidArgument("debug session input channel closed".to_owned()))?;
 
     let mut stream = client.open_debug_session(rx).await?;
-    if let Some(bytes) = scripted_stdin {
+    let mut _raw_guard: Option<RawTerminalGuard> = None;
+    let is_interactive_tty = if let Some(bytes) = scripted_stdin {
         if !bytes.is_empty() {
             let _ = tx
                 .send(DebugSessionInput {
@@ -228,18 +325,54 @@ pub async fn run_debug_session_interactive(
                 })
                 .await;
         }
-        drop(tx);
+        false
     } else {
-        spawn_blocking_stdin_forwarder(tx);
-    }
+        _raw_guard = enter_raw_mode_if_tty();
+        let is_tty = _raw_guard.is_some();
+        spawn_blocking_stdin_forwarder(tx.clone(), is_tty);
+        is_tty
+    };
+
+    let mut sigwinch = if is_interactive_tty {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok()
+    } else {
+        None
+    };
 
     let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(effective_secs));
     let mut exit_code: i32 = 0;
+    let mut timed_out = false;
 
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = async {
+                if is_interactive_tty {
+                    std::future::pending::<()>().await;
+                } else {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            } => {
+                let _ = tx.send(DebugSessionInput {
+                    frame: Some(debug_session_input::Frame::Close(true)),
+                }).await;
                 break;
+            }
+            sig = async {
+                match sigwinch.as_mut() {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending::<Option<()>>().await,
+                }
+            } => {
+                if sig.is_some()
+                    && let Some((cols, rows)) = detect_terminal_size()
+                {
+                    let _ = tx.send(DebugSessionInput {
+                        frame: Some(debug_session_input::Frame::Resize(DebugSessionResize {
+                            cols,
+                            rows,
+                        })),
+                    }).await;
+                }
             }
             res = async {
                 match deadline {
@@ -249,19 +382,27 @@ pub async fn run_debug_session_interactive(
             } => {
                 match res {
                     Ok(Ok(Some(msg))) => {
-                        if let Some(code) = write_debug_output_frame(out, &msg, writer)? {
+                        if let Some(code) = write_debug_output_frame(out, &msg, stdout_writer, stderr_writer)? {
                             exit_code = code;
                         }
-                        writer.flush()?;
+                        stdout_writer.flush()?;
                     }
                     Ok(Ok(None)) => break,
                     Ok(Err(status)) if status.code() == tonic::Code::DeadlineExceeded => {
+                        timed_out = true;
+                        let _ = tx.send(DebugSessionInput {
+                            frame: Some(debug_session_input::Frame::Close(true)),
+                        }).await;
                         break;
                     }
                     Ok(Err(status)) => {
                         return Err(crate::client::ClientError::from(status).into());
                     }
                     Err(_elapsed) => {
+                        timed_out = true;
+                        let _ = tx.send(DebugSessionInput {
+                            frame: Some(debug_session_input::Frame::Close(true)),
+                        }).await;
                         break;
                     }
                 }
@@ -269,14 +410,19 @@ pub async fn run_debug_session_interactive(
         }
     }
 
-    writer.flush()?;
+    stdout_writer.flush()?;
+    stderr_writer.flush()?;
+    if timed_out {
+        return Err(IbctlError::DebugSessionTimedOut(effective_secs));
+    }
     Ok(exit_code)
 }
 
 fn write_debug_output_frame(
     out: OutputFormat,
     msg: &DebugSessionOutput,
-    writer: &mut (dyn Write + Send),
+    stdout_writer: &mut (dyn Write + Send),
+    stderr_writer: &mut (dyn Write + Send),
 ) -> Result<Option<i32>, IbctlError> {
     let mut seen_exit = None;
     match msg.frame.as_ref() {
@@ -286,10 +432,10 @@ fn write_debug_output_frame(
                     "type": "audit_event_id",
                     "audit_event_id": id,
                 }))?;
-                writeln!(writer, "{line}")?;
+                writeln!(stdout_writer, "{line}")?;
             }
             OutputFormat::Table => {
-                writeln!(writer, "[audit_event_id: {}]", sanitize_cell(id))?;
+                writeln!(stdout_writer, "[audit_event_id: {}]", sanitize_cell(id))?;
             }
         },
         Some(debug_session_output::Frame::Stdout(bytes)) => {
@@ -300,10 +446,10 @@ fn write_debug_output_frame(
                         "type": "stdout",
                         "data": text,
                     }))?;
-                    writeln!(writer, "{line}")?;
+                    writeln!(stdout_writer, "{line}")?;
                 }
                 OutputFormat::Table => {
-                    writer.write_all(bytes)?;
+                    stdout_writer.write_all(bytes)?;
                 }
             }
         }
@@ -315,10 +461,11 @@ fn write_debug_output_frame(
                         "type": "stderr",
                         "data": text,
                     }))?;
-                    writeln!(writer, "{line}")?;
+                    writeln!(stdout_writer, "{line}")?;
                 }
                 OutputFormat::Table => {
-                    writer.write_all(bytes)?;
+                    stderr_writer.write_all(bytes)?;
+                    stderr_writer.flush()?;
                 }
             }
         }
@@ -330,10 +477,10 @@ fn write_debug_output_frame(
                         "type": "exit_code",
                         "exit_code": code,
                     }))?;
-                    writeln!(writer, "{line}")?;
+                    writeln!(stdout_writer, "{line}")?;
                 }
                 OutputFormat::Table => {
-                    writeln!(writer, "[exit_code: {code}]")?;
+                    writeln!(stdout_writer, "[exit_code: {code}]")?;
                 }
             }
         }
@@ -446,7 +593,7 @@ pub(super) async fn exec_cotis(
             let r = client.thaw_cotis(id).await?.cotis.unwrap_or_default();
             format_cotis_record(out, &r)
         }
-        CotisSubcommand::Free { id } => {
+        CotisSubcommand::Free { id, yes: _ } => {
             let r = client.free_cotis(id.clone()).await?;
             let view = serde_json::json!({ "cotis_id": id, "removed": r.removed });
             format_output(out, &view, || {
@@ -697,5 +844,37 @@ mod tests {
         assert!(validate_debug_session_open("dbg-1".to_owned(), 60, Some(0), None).is_err());
         assert!(validate_debug_session_open("dbg-1".to_owned(), 60, None, Some(0)).is_err());
         assert!(validate_debug_session_open("dbg-1".to_owned(), 60, Some(1001), None).is_err());
+
+        // Remote Stderr frames route to stderr_writer in Table mode, never stdout_writer.
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let stderr_frame = DebugSessionOutput {
+            frame: Some(debug_session_output::Frame::Stderr(b"boom\n".to_vec())),
+        };
+        let exit = write_debug_output_frame(
+            OutputFormat::Table,
+            &stderr_frame,
+            &mut out_buf,
+            &mut err_buf,
+        )
+        .unwrap();
+        assert_eq!(exit, None);
+        assert!(out_buf.is_empty());
+        assert_eq!(err_buf, b"boom\n");
+
+        // In Json mode, Stderr frames stay on stdout_writer as structured NDJSON.
+        let mut json_out = Vec::new();
+        let mut json_err = Vec::new();
+        write_debug_output_frame(
+            OutputFormat::Json,
+            &stderr_frame,
+            &mut json_out,
+            &mut json_err,
+        )
+        .unwrap();
+        assert!(json_err.is_empty());
+        let parsed: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(parsed["type"], "stderr");
+        assert_eq!(parsed["data"], "boom\n");
     }
 }
