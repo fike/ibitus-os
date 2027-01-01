@@ -702,3 +702,167 @@ async fn pisand_dhcpv4_slaac_and_multi_interface_dns_reconcile_and_cancel() {
     srv_task.abort();
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn pisand_datacenter_bond_vlan_vrf_bridge_and_sysctl_e2e() {
+    use pisand::datacenter::{
+        BondConfig, BondMode, BondXmitHashPolicy, BridgeConfig, DatacenterLinkKind,
+        DatacenterLinkSpec, VrfConfig, apply_datacenter_link, load_datacenter_links,
+    };
+    use pisand::sysctl::{
+        PERMANENTLY_DENIED_SECURITY_SYSCTLS, SysctlError, SysctlKey, SysctlValue,
+        apply_sysctl_to_root, apply_sysctls_to_root,
+    };
+
+    let dir = tempdir().unwrap();
+    let sys_net = dir.path().join("sys_net");
+    for (name, idx) in [("eth0", "2"), ("eth1", "3")] {
+        let d = sys_net.join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("ifindex"), format!("{idx}\n")).unwrap();
+    }
+
+    let rec_nl = Arc::new(RecordingNetlinkDriver::default());
+    let mut state = PisanState::new(dir.path(), rec_nl.clone()).unwrap();
+    state.sys_net_root = sys_net;
+
+    // 1. Create 802.3ad bond0 enslaving eth0 + eth1 (must bring slaves down first).
+    let bond0 = apply_datacenter_link(
+        &state,
+        &DatacenterLinkSpec {
+            name: "bond0".to_owned(),
+            mtu: 9000,
+            admin_up: true,
+            kind: DatacenterLinkKind::Bond(BondConfig {
+                mode: BondMode::Ieee8023ad,
+                miimon_ms: 100,
+                xmit_hash_policy: BondXmitHashPolicy::Layer34,
+                lacp_rate_fast: true,
+                min_links: 1,
+            }),
+            slaves: vec!["eth0".to_owned(), "eth1".to_owned()],
+            master: None,
+            cidrs: vec![],
+        },
+    )
+    .unwrap();
+    assert_eq!(bond0.kind, "bond");
+    assert_eq!(bond0.mtu, 9000);
+
+    // 2. Create VLAN bond0.100 on top of bond0.
+    let vlan_ifindex = rec_nl
+        .create_vlan_link(bond0.ifindex, 100, "bond0.100")
+        .unwrap();
+    assert_eq!(
+        rec_nl
+            .get_link_details("bond0.100")
+            .unwrap()
+            .unwrap()
+            .parent_ifindex,
+        Some(bond0.ifindex)
+    );
+
+    // 3. Create VRF vrf-prod (table=100) enslaving bond0.100, and VLAN-filtering bridge br0.
+    let vrf = apply_datacenter_link(
+        &state,
+        &DatacenterLinkSpec {
+            name: "vrf-prod".to_owned(),
+            mtu: 0,
+            admin_up: true,
+            kind: DatacenterLinkKind::Vrf(VrfConfig { table_id: 100 }),
+            slaves: vec!["bond0.100".to_owned()],
+            master: None,
+            cidrs: vec![("10.100.0.1".parse().unwrap(), 24)],
+        },
+    )
+    .unwrap();
+    let br0 = apply_datacenter_link(
+        &state,
+        &DatacenterLinkSpec {
+            name: "br0".to_owned(),
+            mtu: 1500,
+            admin_up: true,
+            kind: DatacenterLinkKind::Bridge(BridgeConfig {
+                stp_enabled: false,
+                vlan_filtering: true,
+            }),
+            slaves: vec![],
+            master: Some("vrf-prod".to_owned()),
+            cidrs: vec![],
+        },
+    )
+    .unwrap();
+
+    let enslavements = rec_nl.enslavements.lock().unwrap().clone();
+    assert_eq!(
+        enslavements,
+        vec![
+            (2, bond0.ifindex, true),
+            (3, bond0.ifindex, true),
+            (vlan_ifindex, vrf.ifindex, false),
+            (br0.ifindex, vrf.ifindex, false),
+        ]
+    );
+    assert_eq!(
+        fs::metadata(dir.path().join("pisan/datacenter.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let persisted = load_datacenter_links(dir.path()).unwrap();
+    assert_eq!(persisted.len(), 3);
+    assert!(persisted.iter().any(|l| l.name == "bond0"));
+    assert!(persisted.iter().any(|l| l.name == "vrf-prod"));
+    assert!(persisted.iter().any(|l| l.name == "br0"));
+
+    rec_nl.delete_link(br0.ifindex).unwrap();
+    assert_eq!(rec_nl.get_link_info("br0").unwrap(), None);
+    assert_eq!(*rec_nl.deleted_links.lock().unwrap(), vec![br0.ifindex]);
+
+    // 4. Typed sysctl application and permanent security-key denial.
+    let sysroot = dir.path().join("sysroot");
+    let ip_fwd = sysroot.join("proc/sys/net/ipv4/ip_forward");
+    let rp_filter = sysroot.join("proc/sys/net/ipv4/conf/all/rp_filter");
+    let br_nf = sysroot.join("proc/sys/net/bridge/bridge-nf-call-iptables");
+    for p in [&ip_fwd, &rp_filter, &br_nf] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "0\n").unwrap();
+    }
+    for denied in PERMANENTLY_DENIED_SECURITY_SYSCTLS {
+        let err = apply_sysctls_to_root(
+            &sysroot,
+            &[
+                ("net.ipv4.ip_forward".to_owned(), "1".to_owned()),
+                ((*denied).to_owned(), "0".to_owned()),
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(err, SysctlError::SecurityDenied(_)));
+        assert_eq!(fs::read_to_string(&ip_fwd).unwrap(), "0\n");
+    }
+    apply_sysctls_to_root(
+        &sysroot,
+        &[
+            ("net.ipv4.ip_forward".to_owned(), "1".to_owned()),
+            ("net.ipv4.conf.all.rp_filter".to_owned(), "1".to_owned()),
+            (
+                "net.bridge.bridge-nf-call-iptables".to_owned(),
+                "1".to_owned(),
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&ip_fwd).unwrap(), "1\n");
+    assert_eq!(fs::read_to_string(&rp_filter).unwrap(), "1\n");
+    assert_eq!(fs::read_to_string(&br_nf).unwrap(), "1\n");
+    assert!(
+        apply_sysctl_to_root(
+            &sysroot,
+            SysctlKey::NetBridgeNfCallIptables,
+            SysctlValue::U64(1)
+        )
+        .is_err()
+    );
+}
