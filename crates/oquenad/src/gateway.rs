@@ -673,6 +673,26 @@ impl CotisService for OquenadCotisService {
             RequestContext::none(),
         )?;
 
+        if !spec.parent_cotis_id.is_empty() {
+            authz_cotis(
+                &self.state,
+                request.extensions(),
+                Action::CotisManage,
+                &spec.parent_cotis_id,
+                RequestContext::none(),
+            )?;
+            let parent = spec.parent_cotis_id.as_str();
+            let valid_parent = parent.len() <= 64
+                && parent.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                });
+            if !valid_parent || parent == spec.cotis_id.trim() {
+                return Err(Status::invalid_argument(format!(
+                    "invalid parent_cotis_id '{parent}'"
+                )));
+            }
+        }
+
         if spec.image_ref.is_empty()
             || spec.image_ref.len() > 1_024
             || spec
@@ -1708,5 +1728,53 @@ mod tests {
                 .code(),
             tonic::Code::InvalidArgument
         );
+
+        // Nested Cotis parent authorization & validation on gateway.
+        for bad_parent in ["oquenad", "ocad", "/", "init.scope", "workloads", "../root"] {
+            assert_eq!(
+                cotis
+                    .allocate_cotis(mk_req(
+                        AllocateCotisRequest {
+                            spec: Some(quatiara::v0::CotisSpec {
+                                cotis_id: "child-01".to_owned(),
+                                parent_cotis_id: bad_parent.to_owned(),
+                                tier: quatiara::v0::CotisTier::Oci as i32,
+                                image_ref: "oci://local/app".to_owned(),
+                                trusted_workload: true,
+                                ..Default::default()
+                            }),
+                        },
+                        "/role/operator/alice",
+                    ))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied,
+                "parent '{bad_parent}' must be denied"
+            );
+        }
+        for bad_parent in ["child-01", "UPPER_BAD", "bad!parent"] {
+            assert_eq!(
+                cotis
+                    .allocate_cotis(mk_req(
+                        AllocateCotisRequest {
+                            spec: Some(quatiara::v0::CotisSpec {
+                                cotis_id: "child-01".to_owned(),
+                                parent_cotis_id: bad_parent.to_owned(),
+                                tier: quatiara::v0::CotisTier::Oci as i32,
+                                image_ref: "oci://local/app".to_owned(),
+                                trusted_workload: true,
+                                ..Default::default()
+                            }),
+                        },
+                        "/role/operator/alice",
+                    ))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::InvalidArgument,
+                "parent '{bad_parent}' must be rejected"
+            );
+        }
     }
 }

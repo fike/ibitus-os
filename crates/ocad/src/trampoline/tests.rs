@@ -29,6 +29,7 @@ fn valid_config() -> TrampolineConfig {
         overlay_upper_dir: None,
         overlay_work_dir: None,
         root_readonly: true,
+        parent_sandbox_pid: None,
         command: vec!["/usr/libexec/ibitus/ibitus-cotis-probe".to_owned()],
     }
 }
@@ -794,4 +795,21 @@ fn plans_proc_hardening_drops_nonroot_caps_and_rejects_bad_configs_and_unprivile
             "got: {err2}"
         );
     }
+
+    // parent_sandbox_pid defaults to None, round-trips cleanly, and rejects bogus PIDs fail-closed.
+    let mut raw_json: serde_json::Value = serde_json::to_value(valid_config()).unwrap();
+    raw_json
+        .as_object_mut()
+        .unwrap()
+        .remove("parent_sandbox_pid");
+    let decoded_default =
+        parse_trampoline_config_json(&serde_json::to_vec(&raw_json).unwrap()).unwrap();
+    assert_eq!(decoded_default.parent_sandbox_pid, None);
+
+    let mut with_parent = valid_config();
+    with_parent.parent_sandbox_pid = Some(42);
+    let decoded_parent =
+        parse_trampoline_config_json(&serde_json::to_vec(&with_parent).unwrap()).unwrap();
+    assert_eq!(decoded_parent.parent_sandbox_pid, Some(42));
+    assert!(super::stage::join_parent_pod_namespaces(u32::MAX).is_err());
 }

@@ -158,17 +158,55 @@ pub(super) fn run_trampoline_stage1_from_bytes(raw: &[u8]) -> Result<(), String>
 
     let outer_uid = getuid().as_raw();
     let outer_gid = getgid().as_raw();
-    unshare_tier1_namespaces(cfg.use_user_namespace)?;
+    if let Some(parent_pid) = cfg.parent_sandbox_pid {
+        join_parent_pod_namespaces(parent_pid)?;
+        unshare_tier1_namespaces_with_shared_pod(cfg.use_user_namespace, true)?;
+    } else {
+        unshare_tier1_namespaces(cfg.use_user_namespace)?;
+    }
     finish_trampoline_stage1(raw, &cfg, outer_uid, outer_gid)
 }
 
+pub(super) fn join_parent_pod_namespaces(parent_pid: u32) -> Result<(), String> {
+    use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
+    use std::os::fd::AsFd as _;
+
+    let targets = [
+        (
+            format!("/proc/{parent_pid}/ns/net"),
+            LinkNameSpaceType::Network,
+        ),
+        (
+            format!("/proc/{parent_pid}/ns/ipc"),
+            LinkNameSpaceType::InterProcessCommunication,
+        ),
+    ];
+    for (path, ns_type) in targets {
+        let fd = rustix::fs::open(
+            path.as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("open parent namespace '{path}': {e}"))?;
+        move_into_link_name_space(fd.as_fd(), Some(ns_type))
+            .map_err(|e| format!("join parent namespace '{path}': {e}"))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn unshare_tier1_namespaces(use_user_namespace: bool) -> Result<(), String> {
-    let mut flags = UnshareFlags::NEWPID
-        | UnshareFlags::NEWNET
-        | UnshareFlags::NEWCGROUP
-        | UnshareFlags::NEWIPC
-        | UnshareFlags::NEWUTS
-        | UnshareFlags::NEWNS;
+    unshare_tier1_namespaces_with_shared_pod(use_user_namespace, false)
+}
+
+pub(crate) fn unshare_tier1_namespaces_with_shared_pod(
+    use_user_namespace: bool,
+    share_pod_net_ipc: bool,
+) -> Result<(), String> {
+    let mut flags =
+        UnshareFlags::NEWPID | UnshareFlags::NEWCGROUP | UnshareFlags::NEWUTS | UnshareFlags::NEWNS;
+    if !share_pod_net_ipc {
+        flags |= UnshareFlags::NEWNET | UnshareFlags::NEWIPC;
+    }
     if use_user_namespace {
         flags |= UnshareFlags::NEWUSER;
     }

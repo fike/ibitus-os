@@ -25,8 +25,7 @@ use tecus::{RecoveryReport, SagaError, SagaRunner, SagaStep};
 use tracing::warn;
 
 use crate::policy::{
-    SYSTEM_COTIS_NAMES, TrustAttestationPolicy, validate_cotis_spec_with_policy,
-    validate_resource_limits,
+    TrustAttestationPolicy, validate_cotis_spec_with_policy, validate_resource_limits,
 };
 use crate::trampoline::{TrampolineBindMount, TrampolineConfig};
 
@@ -312,7 +311,7 @@ impl Drop for DrainerSlotGuard {
     }
 }
 
-fn write_cgroup_control(
+pub(crate) fn write_cgroup_control(
     cg_dir: &Path,
     file_name: &str,
     content: &[u8],
@@ -347,23 +346,7 @@ fn reconcile_orphan_workloads(cgroup_root: &Path) {
     let Ok(wl_fd) = open_dir_nofollow(&workloads_dir) else {
         return;
     };
-    let Ok(names) = read_dir_names(wl_fd.as_fd()) else {
-        return;
-    };
-    for name in names {
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        // SR-10: Never kill `ocad` itself (or any reserved System Cotis leaf) under workloads/.
-        if SYSTEM_COTIS_NAMES.contains(&name_str) {
-            continue;
-        }
-        if openat_dir_nofollow(wl_fd.as_fd(), &name).is_err() {
-            continue;
-        }
-        let child_dir = workloads_dir.join(&name);
-        let _ = write_cgroup_control(&child_dir, "cgroup.kill", b"1\n", false, false);
-    }
+    crate::nested::reconcile_nested_orphans_in_dir(wl_fd.as_fd(), &workloads_dir, 0);
 }
 
 fn read_meta_json_bounded(child_fd: &OwnedFd, dir_name: &str) -> Option<Vec<u8>> {
@@ -411,16 +394,16 @@ fn load_persisted_workloads(
     cotes_dir: &Path,
     cgroup_root: &Path,
     isolate_namespaces: bool,
-) -> HashMap<String, ManagedWorkload> {
+) -> (HashMap<String, ManagedWorkload>, HashMap<String, String>) {
     reconcile_orphan_workloads(cgroup_root);
 
     let mut restored = HashMap::new();
     let Ok(cotes_fd) = open_dir_nofollow(cotes_dir) else {
-        return restored;
+        return (restored, HashMap::new());
     };
     let Ok(entries) = read_dir_names(cotes_fd.as_fd()) else {
         warn!("skipping unreadable cotes directory while reloading Cotis metadata");
-        return restored;
+        return (restored, HashMap::new());
     };
     for name in entries {
         let Ok(child_fd) = openat_dir_nofollow(cotes_fd.as_fd(), &name) else {
@@ -458,7 +441,8 @@ fn load_persisted_workloads(
         }
         restored.insert(dir_name, workload);
     }
-    restored
+    let parent_map = crate::nested::build_parent_map_validated(&mut restored);
+    (restored, parent_map)
 }
 
 /// Shared runtime registry managed by `ocad`.
@@ -481,6 +465,8 @@ pub struct OcadRuntime {
     pub saga_runner: SagaRunner,
     /// Synchronized workload map.
     pub workloads: Arc<Mutex<HashMap<String, ManagedWorkload>>>,
+    /// Strictly leaf lock mapping nested `cotis_id -> parent_cotis_id` for cgroup path resolution.
+    parent_map: Arc<Mutex<HashMap<String, String>>>,
     /// Ephemeral debug sessions indexed by `debug_cotis_id`.
     pub debug_sessions: Arc<Mutex<HashMap<String, DebugSession>>>,
     /// Tokio reaper task handles for active debug sessions (aborted on early revocation).
@@ -529,7 +515,8 @@ impl OcadRuntime {
         let cotes_dir = state_dir.join("cotes");
         fs::create_dir_all(&cotes_dir).map_err(|e| e.to_string())?;
         sweep_stale_debug_roots(&state_dir);
-        let restored = load_persisted_workloads(&cotes_dir, &cgroup_root, isolate_namespaces);
+        let (restored, parent_map) =
+            load_persisted_workloads(&cotes_dir, &cgroup_root, isolate_namespaces);
         Ok(Self {
             state_dir,
             cgroup_root,
@@ -540,6 +527,7 @@ impl OcadRuntime {
             audit_log_path,
             saga_runner,
             workloads: Arc::new(Mutex::new(restored)),
+            parent_map: Arc::new(Mutex::new(parent_map)),
             debug_sessions: Arc::new(Mutex::new(HashMap::new())),
             debug_reapers: Arc::new(Mutex::new(HashMap::new())),
             active_debug_cancels: Arc::new(Mutex::new(HashMap::new())),
@@ -578,10 +566,45 @@ impl OcadRuntime {
         }
     }
 
-    /// Returns the cgroup directory for workload `cotis_id` (`<cgroup_root>/workloads/<id>`).
+    /// Registers a `cotis_id -> parent_cotis_id` edge in the leaf cgroup path index.
+    pub fn register_parent_link(&self, cotis_id: &str, parent_cotis_id: &str) {
+        if parent_cotis_id.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.parent_map.lock() {
+            map.insert(cotis_id.to_owned(), parent_cotis_id.to_owned());
+        }
+    }
+
+    /// Removes `cotis_id` from the leaf cgroup path index (call after deleting its cgroup dir).
+    pub fn unregister_parent_link(&self, cotis_id: &str) {
+        if let Ok(mut map) = self.parent_map.lock() {
+            map.remove(cotis_id);
+        }
+    }
+
+    /// Returns the cgroup directory for workload `cotis_id` (`<cgroup_root>/workloads/<chain...>`).
     #[must_use]
     pub fn workload_cgroup_dir(&self, cotis_id: &str) -> PathBuf {
-        self.cgroup_root.join("workloads").join(cotis_id)
+        let chain = self
+            .parent_map
+            .lock()
+            .map(|map| crate::nested::resolve_cgroup_chain(&map, cotis_id))
+            .unwrap_or_else(|_| vec![cotis_id.to_owned()]);
+        chain
+            .into_iter()
+            .fold(self.cgroup_root.join("workloads"), |acc, seg| acc.join(seg))
+    }
+
+    /// Returns the relative cgroup v2 path for `cotis_id` (`"/workloads/<chain...>"`).
+    #[must_use]
+    pub fn workload_cgroup_rel_path(&self, cotis_id: &str) -> String {
+        let chain = self
+            .parent_map
+            .lock()
+            .map(|map| crate::nested::resolve_cgroup_chain(&map, cotis_id))
+            .unwrap_or_else(|_| vec![cotis_id.to_owned()]);
+        format!("/workloads/{}", chain.join("/"))
     }
 
     /// Atomically kills all processes inside `<cgroup_root>/workloads/<cotis_id>` via `cgroup.kill`
@@ -711,33 +734,24 @@ impl OcadRuntime {
             .recover_incomplete_report(&registry, &mut ctx)
     }
 
-    /// Provisions or updates `memory.max`, `pids.max`, `cpu.max`, and `io.weight` fail-closed.
-    pub fn apply_cgroup_limits(
+    fn apply_cgroup_limits_for_dir(
         &self,
-        cotis_id: &str,
+        dir: &Path,
         limits: &ResourceLimits,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<(), String> {
         validate_resource_limits(limits).map_err(|e| e.to_string())?;
-        let workloads_parent = self.cgroup_root.join("workloads");
-        if !workloads_parent.exists() {
-            return Err(format!(
-                "cgroup workloads hierarchy missing at '{}'",
-                workloads_parent.display()
-            ));
-        }
-        let dir = self.workload_cgroup_dir(cotis_id);
-        fs::create_dir_all(&dir)
+        fs::create_dir_all(dir)
             .map_err(|e| format!("create workload cgroup '{}': {e}", dir.display()))?;
         let allow_create = self.cgroup_root != Path::new("/sys/fs/cgroup");
         write_cgroup_control(
-            &dir,
+            dir,
             "memory.max",
             format!("{}\n", limits.memory_max_bytes).as_bytes(),
             allow_create,
             true,
         )?;
         write_cgroup_control(
-            &dir,
+            dir,
             "pids.max",
             format!("{}\n", limits.pids_max).as_bytes(),
             allow_create,
@@ -745,7 +759,7 @@ impl OcadRuntime {
         )?;
         if limits.cpu_quota_micros > 0 && limits.cpu_period_micros > 0 {
             write_cgroup_control(
-                &dir,
+                dir,
                 "cpu.max",
                 format!("{} {}\n", limits.cpu_quota_micros, limits.cpu_period_micros).as_bytes(),
                 allow_create,
@@ -754,7 +768,7 @@ impl OcadRuntime {
         }
         if limits.io_weight > 0 {
             match write_cgroup_control(
-                &dir,
+                dir,
                 "io.weight",
                 format!("default {}\n", limits.io_weight).as_bytes(),
                 allow_create,
@@ -765,6 +779,24 @@ impl OcadRuntime {
                 Err(msg) => return Err(msg),
             }
         }
+        Ok(())
+    }
+
+    /// Provisions or updates `memory.max`, `pids.max`, `cpu.max`, and `io.weight` fail-closed.
+    pub fn apply_cgroup_limits(
+        &self,
+        cotis_id: &str,
+        limits: &ResourceLimits,
+    ) -> Result<PathBuf, String> {
+        let workloads_parent = self.cgroup_root.join("workloads");
+        if !workloads_parent.exists() {
+            return Err(format!(
+                "cgroup workloads hierarchy missing at '{}'",
+                workloads_parent.display()
+            ));
+        }
+        let dir = self.workload_cgroup_dir(cotis_id);
+        self.apply_cgroup_limits_for_dir(&dir, limits)?;
         Ok(dir)
     }
 
@@ -822,15 +854,51 @@ impl OcadRuntime {
             .limits
             .as_ref()
             .ok_or_else(|| "missing ResourceLimits for Tier 1 workload".to_owned())?;
+        let (ancestors, has_children, parent_pid) = {
+            let map = self
+                .workloads
+                .lock()
+                .map_err(|e| format!("workloads lock poisoned: {e}"))?;
+            let mut ancs = Vec::new();
+            let mut cur = spec.parent_cotis_id.as_str();
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(spec.cotis_id.as_str());
+            while !cur.is_empty() && seen.insert(cur) {
+                let Some(entry) = map.get(cur) else {
+                    break;
+                };
+                if let Some(lim) = entry.spec.limits {
+                    ancs.push((cur.to_owned(), lim));
+                }
+                cur = entry.spec.parent_cotis_id.as_str();
+            }
+            ancs.reverse();
+            let has_kids = !crate::nested::direct_children_in_map(&map, &spec.cotis_id).is_empty();
+            let p_pid = if spec.parent_cotis_id.is_empty() {
+                None
+            } else {
+                map.get(&spec.parent_cotis_id).and_then(|p| p.pid)
+            };
+            (ancs, has_kids, p_pid)
+        };
+        for (anc_id, anc_limits) in &ancestors {
+            let anc_cg = self.apply_cgroup_limits(anc_id, anc_limits)?;
+            crate::nested::delegate_cgroup_subtree(&self.cgroup_root, &anc_cg)?;
+        }
         let cg_dir = self.apply_cgroup_limits(&spec.cotis_id, limits)?;
+        let target_cg_dir = if has_children {
+            crate::nested::delegate_cgroup_subtree(&self.cgroup_root, &cg_dir)?;
+            let scope_dir = cg_dir.join(crate::nested::SANDBOX_SCOPE_NAME);
+            fs::create_dir_all(&scope_dir)
+                .map_err(|e| format!("create sandbox scope '{}': {e}", scope_dir.display()))?;
+            scope_dir
+        } else {
+            cg_dir.clone()
+        };
 
         let cleanup_cg = |rt: &Self, id: &str, dir: &Path| {
             rt.kill_workload_cgroup(id);
-            if rt.cgroup_root != Path::new("/sys/fs/cgroup") {
-                let _ = fs::remove_dir_all(dir);
-            } else {
-                let _ = fs::remove_dir(dir);
-            }
+            crate::nested::remove_cgroup_leaf_dir(&rt.cgroup_root, dir);
         };
 
         let cotis_dir = self.state_dir.join("cotes").join(&spec.cotis_id);
@@ -875,14 +943,14 @@ impl OcadRuntime {
             spec,
             65534,
             65534,
-            &format!("/workloads/{}", spec.cotis_id),
+            &self.workload_cgroup_rel_path(&spec.cotis_id),
             true,
         ) {
             let _ = crate::trampoline::oci_spec::write_oci_bundle_config(&cotis_dir, &oci_spec);
         }
 
         let cfg = TrampolineConfig {
-            cgroup_dir: Some(cg_dir.clone()),
+            cgroup_dir: Some(target_cg_dir),
             rootfs_dir: Some(cotis_dir.join("rootfs")),
             isolate_namespaces: self.isolate_namespaces,
             use_user_namespace: false,
@@ -909,6 +977,11 @@ impl OcadRuntime {
             overlay_upper_dir,
             overlay_work_dir,
             root_readonly: true,
+            parent_sandbox_pid: if self.isolate_namespaces {
+                parent_pid
+            } else {
+                None
+            },
             command: spec.command.clone(),
         };
         let cfg_bytes = match serde_json::to_vec(&cfg) {
@@ -1103,6 +1176,10 @@ impl OcadRuntime {
             let _ = tokio::task::spawn_blocking(move || ch.wait()).await;
         }
         self.join_log_drainer_async(cotis_id).await;
+        crate::nested::remove_cgroup_leaf_dir(
+            &self.cgroup_root,
+            &self.workload_cgroup_dir(cotis_id),
+        );
         Ok(())
     }
 
@@ -1142,7 +1219,7 @@ impl OcadRuntime {
         let dir = self.state_dir.join("cotes").join(cotis_id);
         let _ = fs::remove_dir_all(dir);
         let cg = self.workload_cgroup_dir(cotis_id);
-        let _ = fs::remove_dir(cg);
+        crate::nested::remove_cgroup_leaf_dir(&self.cgroup_root, &cg);
     }
 }
 
@@ -1430,7 +1507,7 @@ mod tests {
             vec![b'x'; MAX_COTIS_META_BYTES + 1],
         )
         .unwrap();
-        let loaded = load_persisted_workloads(&cotes, &cg_root, false);
+        let (loaded, _) = load_persisted_workloads(&cotes, &cg_root, false);
         assert!(loaded.is_empty());
 
         // Cancelable dual log drainer flushes buffered bytes and joins even while writer remains open.

@@ -1359,6 +1359,7 @@ fn tier1_trampoline_denies_writes_outside_rw_paths_via_landlock_and_default_deny
         overlay_upper_dir: None,
         overlay_work_dir: None,
         root_readonly: true,
+        parent_sandbox_pid: None,
         command: vec![
             touch_copy.display().to_string(),
             denied.display().to_string(),

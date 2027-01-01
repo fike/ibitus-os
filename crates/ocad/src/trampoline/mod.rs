@@ -160,6 +160,9 @@ pub struct TrampolineConfig {
     /// Whether the pivoted container rootfs is remounted read-only (`true` by default).
     #[serde(default = "default_root_readonly")]
     pub root_readonly: bool,
+    /// Optional parent sandbox PID whose `net` and `ipc` namespaces are joined for nested Cotes.
+    #[serde(default)]
+    pub parent_sandbox_pid: Option<u32>,
     /// Validated executable path + arguments.
     pub command: Vec<String>,
 }
