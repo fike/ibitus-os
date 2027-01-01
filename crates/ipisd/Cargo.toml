@@ -21,7 +21,11 @@ path = "src/bin/ibitus-cryptsetup.rs"
 aws-lc-rs.workspace = true
 base64.workspace = true
 ibitus-tpm2-wire.workspace = true
+landlock.workspace = true
+libc.workspace = true
+nix = { workspace = true, features = ["signal"] }
 rustix.workspace = true
+seccompiler.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

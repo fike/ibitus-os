@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cni;
 pub mod dhcp;
 pub mod dns;
 pub mod netlink;

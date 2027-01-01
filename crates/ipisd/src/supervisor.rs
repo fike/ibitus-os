@@ -2,11 +2,12 @@
 //! Bounded synchronous supervision loop for System Cotes (`ipisd`, ADR-0003).
 
 use std::collections::{HashMap, VecDeque};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, kill_process, wait};
+use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal, wait};
 use thiserror::Error;
 
 use crate::cgroup::{CgroupError, CgroupV2Manager};
@@ -130,6 +131,12 @@ pub trait ProcessDriver {
     /// Returns monotonic elapsed milliseconds since driver initialization.
     fn now_ms(&self) -> u64;
 
+    /// Exposes `(pid, pidfd)` handles for live children so an `epoll` loop can observe exits
+    /// without polling or PID-reuse races.
+    fn active_pidfds(&self) -> Vec<(u32, BorrowedFd<'_>)> {
+        Vec::new()
+    }
+
     /// Non-blocking readiness check verifying `path` exists as a socket or regular file.
     fn path_ready(&self, path: &Path) -> bool {
         rustix::fs::lstat(path).is_ok_and(|st| {
@@ -174,6 +181,7 @@ pub fn build_spawn_command(
 /// Production synchronous process driver built on `std::process` and `rustix::process`.
 pub struct RustixProcessDriver {
     children: HashMap<u32, Child>,
+    pidfds: HashMap<u32, OwnedFd>,
     reaped_exits: HashMap<u32, i32>,
     epoch: Instant,
     cotis_exec_bin: Option<PathBuf>,
@@ -186,6 +194,7 @@ impl Default for RustixProcessDriver {
     fn default() -> Self {
         Self {
             children: HashMap::new(),
+            pidfds: HashMap::new(),
             reaped_exits: HashMap::new(),
             epoch: Instant::now(),
             cotis_exec_bin: None,
@@ -203,6 +212,7 @@ impl RustixProcessDriver {
     pub fn new_with_cgroup_root(cgroup_root: impl Into<PathBuf>) -> Self {
         Self {
             children: HashMap::new(),
+            pidfds: HashMap::new(),
             reaped_exits: HashMap::new(),
             epoch: Instant::now(),
             cotis_exec_bin: std::env::current_exe().ok(),
@@ -218,6 +228,17 @@ impl RustixProcessDriver {
             direct_for_test: true,
             ..Self::default()
         }
+    }
+
+    fn send_signal(&self, pid: u32, signal: Signal) -> Result<(), String> {
+        if let Some(pfd) = self.pidfds.get(&pid) {
+            return pidfd_send_signal(pfd, signal).map_err(|e| e.to_string());
+        }
+        let raw = i32::try_from(pid).map_err(|_| "pid out of i32 range".to_owned())?;
+        let Some(rustix_pid) = Pid::from_raw(raw) else {
+            return Err("invalid pid 0".to_owned());
+        };
+        kill_process(rustix_pid, signal).map_err(|e| e.to_string())
     }
 }
 
@@ -264,20 +285,30 @@ impl ProcessDriver for RustixProcessDriver {
             .map_err(|e| e.to_string())?;
         let pid = child.id();
         self.reaped_exits.remove(&pid);
+        self.pidfds.remove(&pid);
+        if let Ok(raw_pid) = i32::try_from(pid)
+            && let Some(rustix_pid) = Pid::from_raw(raw_pid)
+            && let Ok(pfd) = pidfd_open(rustix_pid, PidfdFlags::NONBLOCK)
+        {
+            self.pidfds.insert(pid, pfd);
+        }
         self.children.insert(pid, child);
         Ok(pid)
     }
 
     fn poll_exit(&mut self, pid: u32) -> Result<Option<i32>, String> {
         if let Some(code) = self.reaped_exits.remove(&pid) {
+            self.pidfds.remove(&pid);
             return Ok(Some(code));
         }
         let Some(child) = self.children.get_mut(&pid) else {
+            self.pidfds.remove(&pid);
             return Ok(Some(-1));
         };
         match child.try_wait().map_err(|e| e.to_string())? {
             Some(status) => {
                 self.children.remove(&pid);
+                self.pidfds.remove(&pid);
                 Ok(Some(status.code().unwrap_or(-1)))
             }
             None => Ok(None),
@@ -294,6 +325,7 @@ impl ProcessDriver for RustixProcessDriver {
                     if let Ok(u32_pid) = u32::try_from(raw_pid)
                         && self.children.remove(&u32_pid).is_some()
                     {
+                        self.pidfds.remove(&u32_pid);
                         let code = status
                             .exit_status()
                             .or_else(|| {
@@ -314,19 +346,18 @@ impl ProcessDriver for RustixProcessDriver {
     }
 
     fn terminate(&mut self, pid: u32) -> Result<(), String> {
-        let raw = i32::try_from(pid).map_err(|_| "pid out of i32 range".to_owned())?;
-        let Some(rustix_pid) = Pid::from_raw(raw) else {
-            return Err("invalid pid 0".to_owned());
-        };
-        kill_process(rustix_pid, Signal::TERM).map_err(|e| e.to_string())
+        self.send_signal(pid, Signal::TERM)
     }
 
     fn force_kill(&mut self, pid: u32) -> Result<(), String> {
-        let raw = i32::try_from(pid).map_err(|_| "pid out of i32 range".to_owned())?;
-        let Some(rustix_pid) = Pid::from_raw(raw) else {
-            return Err("invalid pid 0".to_owned());
-        };
-        kill_process(rustix_pid, Signal::KILL).map_err(|e| e.to_string())
+        self.send_signal(pid, Signal::KILL)
+    }
+
+    fn active_pidfds(&self) -> Vec<(u32, BorrowedFd<'_>)> {
+        self.pidfds
+            .iter()
+            .map(|(&pid, fd)| (pid, fd.as_fd()))
+            .collect()
     }
 
     fn sleep_ms(&mut self, ms: u64) {
@@ -728,6 +759,45 @@ impl<D: ProcessDriver> Supervisor<D> {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// Returns milliseconds until the next timer-driven supervisor action is due, or `None`
+    /// when every System Cotis is healthy with no pending restarts, dependencies, or orphan reaps.
+    #[must_use]
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        let now = self.driver.now_ms();
+        let mut best: Option<u64> = (!self.pending_reap.is_empty()).then_some(50);
+        let update_min = |slot: &mut Option<u64>, candidate: u64| {
+            *slot = Some(slot.map_or(candidate, |cur| cur.min(candidate)));
+        };
+
+        for cotis in &self.cotes {
+            if cotis.circuit_open {
+                continue;
+            }
+            if let Some(due) = cotis.next_restart_at_ms {
+                update_min(&mut best, due.saturating_sub(now));
+            } else if cotis.pending_deps {
+                let ready_timeout_ms = if cotis.spec.ready_timeout_ms == 0 {
+                    DEFAULT_READY_TIMEOUT_MS
+                } else {
+                    cotis.spec.ready_timeout_ms
+                };
+                let wait_start = cotis.dep_wait_started_at_ms.unwrap_or(now);
+                let remaining = ready_timeout_ms.saturating_sub(now.saturating_sub(wait_start));
+                update_min(&mut best, remaining.min(100));
+            } else if cotis.pid.is_some()
+                && cotis.consecutive_failures > 0
+                && let Some(started) = cotis.started_at_ms
+            {
+                let remaining = self
+                    .config
+                    .healthy_reset_ms
+                    .saturating_sub(now.saturating_sub(started));
+                update_min(&mut best, remaining);
+            }
+        }
+        best
     }
 
     /// Returns restart count observed for `cotis_name`.
@@ -1286,7 +1356,38 @@ mod tests {
         assert_eq!(sup.active_pid("sleeper"), None);
         assert!(sup.pending_reap.is_empty());
         assert!(sup.driver().children.is_empty());
+        assert!(sup.driver().pidfds.is_empty());
         assert!(sup.driver().reaped_exits.is_empty());
+    }
+
+    #[test]
+    fn computes_event_driven_next_deadline_and_cleans_pidfds() {
+        let dir = tempdir().unwrap();
+        let cg = CgroupV2Manager::new(dir.path());
+        cg.init_root_leaf("init.scope", 1).unwrap();
+
+        let mut driver = MockDriver::default();
+        driver.crashed_names.insert("oquenad".to_owned());
+        let mut sup = Supervisor::new(driver, cg, sample_specs(), SupervisorConfig::default());
+        sup.start_all().unwrap();
+        assert_eq!(sup.next_deadline_ms(), None);
+
+        // Exit schedules 50ms backoff deadline.
+        sup.tick().unwrap();
+        assert_eq!(sup.next_deadline_ms(), Some(50));
+        sup.driver_mut().advance_ms(20);
+        assert_eq!(sup.next_deadline_ms(), Some(30));
+
+        // Restart transitions to healthy_reset_ms deadline until consecutive_failures clears.
+        sup.driver_mut().crashed_names.remove("oquenad");
+        sup.driver_mut().advance_ms(30);
+        sup.tick().unwrap();
+        assert_eq!(sup.next_deadline_ms(), Some(DEFAULT_HEALTHY_RESET_MS));
+
+        sup.driver_mut().advance_ms(DEFAULT_HEALTHY_RESET_MS);
+        sup.tick().unwrap();
+        assert_eq!(sup.next_deadline_ms(), None);
+        sup.shutdown_all().unwrap();
     }
 
     #[test]

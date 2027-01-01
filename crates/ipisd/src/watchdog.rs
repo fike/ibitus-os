@@ -189,6 +189,19 @@ impl<W: WatchdogDevice> WatchdogFeeder<W> {
         &self.status
     }
 
+    /// Returns the duration until the next watchdog pet is due, or `None` when disarmed.
+    #[must_use]
+    pub fn next_pet_in(&self, now: Instant) -> Option<Duration> {
+        if self.status.disarmed {
+            return None;
+        }
+        let Some(prev) = self.last_pet_instant else {
+            return Some(Duration::ZERO);
+        };
+        let elapsed = now.saturating_duration_since(prev);
+        Some(self.interval.saturating_sub(elapsed))
+    }
+
     /// Pets the watchdog immediately when never pet before or once `interval` has elapsed.
     /// Returns `Ok(true)` if a pet was performed, `Ok(false)` if not yet due.
     pub fn pet_if_due(&mut self, now: Instant, unix_ms: u64) -> io::Result<bool> {
@@ -351,8 +364,17 @@ mod tests {
         };
         let mut feeder = WatchdogFeeder::new(mock, status_path.clone(), Duration::from_secs(5));
         let t0 = Instant::now();
+        assert_eq!(feeder.next_pet_in(t0), Some(Duration::ZERO));
 
         assert!(feeder.pet_if_due(t0, 1_750_000_000_000).unwrap());
+        assert_eq!(
+            feeder.next_pet_in(t0 + Duration::from_secs(2)),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            feeder.next_pet_in(t0 + Duration::from_secs(6)),
+            Some(Duration::ZERO)
+        );
         assert!(
             !feeder
                 .pet_if_due(t0 + Duration::from_secs(4), 1_750_000_004_000)
@@ -403,6 +425,7 @@ mod tests {
         feeder.disarm_for_shutdown().unwrap();
         assert_eq!(feeder.device.disarms, 1);
         assert!(feeder.status().disarmed);
+        assert_eq!(feeder.next_pet_in(t0 + Duration::from_secs(20)), None);
         assert!(
             !feeder
                 .pet_if_due(t0 + Duration::from_secs(20), 1_750_000_020_000)
