@@ -301,6 +301,7 @@ impl CotisService for OcadServiceImpl {
                     let _ = ch.kill();
                     let _ = ch.wait();
                 }
+                self.runtime.join_log_drainer_blocking(&self.spec.cotis_id);
                 let _ = std::fs::remove_dir(self.runtime.workload_cgroup_dir(&self.spec.cotis_id));
                 Ok(())
             }
@@ -349,6 +350,7 @@ impl CotisService for OcadServiceImpl {
                 rt.kill_workload_cgroup(&cid);
                 let _ = child.kill();
                 let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+                rt.join_log_drainer_async(&cid).await;
                 return;
             }
             let pid = child.id();
@@ -360,6 +362,7 @@ impl CotisService for OcadServiceImpl {
                     rt.kill_workload_cgroup(&cid);
                     let _ = child.kill();
                     let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+                    rt.join_log_drainer_async(&cid).await;
                     let _ = tx.send(Err(Status::internal("workloads lock poisoned")));
                     return;
                 };
@@ -384,6 +387,7 @@ impl CotisService for OcadServiceImpl {
                     rt.kill_workload_cgroup(&cid);
                     let _ = orphan.kill();
                     let _ = tokio::task::spawn_blocking(move || orphan.wait()).await;
+                    rt.join_log_drainer_async(&cid).await;
                     let _ = tx.send(Err(Status::not_found(format!("unknown Cotis '{cid}'"))));
                 }
             }
@@ -512,24 +516,26 @@ impl CotisService for OcadServiceImpl {
         request: Request<FreeCotisRequest>,
     ) -> Result<Response<FreeCotisResponse>, Status> {
         let cotis_id = request.into_inner().cotis_id;
-        let mut map = self
-            .runtime
-            .workloads
-            .lock()
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let entry = map
-            .get_mut(&cotis_id)
-            .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
-        OcadRuntime::refresh_liveness(entry);
-        ensure_not_transitioning(entry, &cotis_id)?;
-        if matches!(entry.state, CotisState::Running | CotisState::Frozen) {
-            return Err(Status::failed_precondition(format!(
-                "cannot free active Cotis '{cotis_id}'; call StopCotis first"
-            )));
+        {
+            let mut map = self
+                .runtime
+                .workloads
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let entry = map
+                .get_mut(&cotis_id)
+                .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
+            OcadRuntime::refresh_liveness(entry);
+            ensure_not_transitioning(entry, &cotis_id)?;
+            if matches!(entry.state, CotisState::Running | CotisState::Frozen) {
+                return Err(Status::failed_precondition(format!(
+                    "cannot free active Cotis '{cotis_id}'; call StopCotis first"
+                )));
+            }
+            map.remove(&cotis_id);
         }
-        map.remove(&cotis_id);
-        drop(map);
         self.runtime.revoke_debug_sessions_for(&cotis_id);
+        self.runtime.join_log_drainer_async(&cotis_id).await;
         self.runtime.cleanup_disk_artifacts(&cotis_id);
         Ok(Response::new(FreeCotisResponse { removed: true }))
     }
@@ -725,6 +731,20 @@ impl CotisService for OcadServiceImpl {
         if let Err(err) =
             validate_debug_request(&req.target_cotis_id, &req.debug_image_ref, req.ttl_seconds)
         {
+            record_debug_audit(
+                self.runtime.audit_log_path.as_deref(),
+                &req.target_cotis_id,
+                caller_spiffe.as_deref(),
+                "AttachDebugCotis",
+                false,
+                &err.to_string(),
+            );
+            return Err(Status::invalid_argument(err.to_string()));
+        }
+        if let Err(err) = crate::debug_session::resolve_debug_entrypoint_with_policy(
+            &req.debug_image_ref,
+            self.runtime.isolate_namespaces,
+        ) {
             record_debug_audit(
                 self.runtime.audit_log_path.as_deref(),
                 &req.target_cotis_id,

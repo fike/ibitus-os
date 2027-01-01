@@ -2,6 +2,7 @@
 //! Command-line flag parser, `--cotis-exec` privilege dropper, and PID 1 entry runner for `ipisd`.
 
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -84,7 +85,52 @@ fn resolve_default_manifest_path(primary: &Path, fallback: &Path) -> PathBuf {
     }
 }
 
-fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<CliConfig, String> {
+const IPISD_HELP_TEXT: &str = "\
+ipisd — Minimalist synchronous PID 1 supervisor for IbitusOS
+
+Usage:
+  ipisd [OPTIONS]
+  ipisd --cotis-exec [--cgroup-procs <PATH>] [--uid <N>] [--gid <N>] [--sup-gid <N>]... [--cap <NAME>]... -- <EXEC> [ARGS...]
+
+Options:
+      --manifest <PATH>           TOML SystemManifest path (default: /usr/lib/ibitus/system-cotes.toml)
+      --esp-device <DEV>          EFI System Partition device (default: /dev/vda1)
+      --state-device <DEV>        State block device (default: /dev/vda6)
+      --allow-ephemeral-state     Allow tmpfs fallback when --state-device is absent
+      --day0-seed <PATH>          Signed Day-0 seed path
+      --day0-anchors <PATH>       Day-0 Ed25519 trust anchor keyring path
+      --watchdog-device <PATH>    Hardware watchdog device (default: /dev/watchdog)
+      --require-watchdog          Fail closed if hardware watchdog cannot be opened
+      --require-luks2             Require TPM2-sealed LUKS2 state unlock
+      --luks-sealed-blob <PATH>   TPM2-sealed LUKS2 key blob path
+      --pisasud-uid <UID>         Authorized pisasud UID for power requests
+      --dry-run, --validate-manifest
+                                  Validate manifest without requiring PID 1
+  -h, --help                      Print this help message and exit
+  -V, --version                   Print version information and exit
+";
+
+const IPISD_VERSION_TEXT: &str = concat!("ipisd ", env!("CARGO_PKG_VERSION"), "\n");
+
+enum CliAction {
+    Run(Box<CliConfig>),
+    Help,
+    Version,
+}
+
+fn write_stdout_ignore_broken_pipe(text: &str) -> Result<(), String> {
+    let mut stdout = std::io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(format!("stdout write error: {err}")),
+    }
+}
+
+fn parse_cli_action(args: &[String], primary: &Path, fallback: &Path) -> Result<CliAction, String> {
     let mut manifest_path: Option<PathBuf> = None;
     let mut esp_device = PathBuf::from(DEFAULT_ESP_DEVICE);
     let mut state_device = PathBuf::from(DEFAULT_STATE_DEVICE);
@@ -101,6 +147,8 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--help" | "-h" => return Ok(CliAction::Help),
+            "--version" | "-V" => return Ok(CliAction::Version),
             "--dry-run" | "--validate-manifest" => dry_run = true,
             "--allow-ephemeral-state" => allow_ephemeral_state = true,
             "--require-watchdog" => require_watchdog = true,
@@ -160,7 +208,7 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
         }
     }
 
-    Ok(CliConfig {
+    Ok(CliAction::Run(Box::new(CliConfig {
         manifest_path: manifest_path
             .unwrap_or_else(|| resolve_default_manifest_path(primary, fallback)),
         esp_device,
@@ -174,21 +222,34 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
         pisasud_uid,
         dry_run,
         allow_ephemeral_state,
-    })
+    })))
+}
+
+#[cfg(test)]
+fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<CliConfig, String> {
+    match parse_cli_action(args, primary, fallback)? {
+        CliAction::Run(cfg) => Ok(*cfg),
+        CliAction::Help => Err("unexpected --help".to_owned()),
+        CliAction::Version => Err("unexpected --version".to_owned()),
+    }
 }
 
 /// Executes `ipisd` from command-line arguments (`--manifest`, `--state-device`,
-/// `--allow-ephemeral-state`, `--dry-run`, `--cotis-exec`).
+/// `--allow-ephemeral-state`, `--dry-run`, `--cotis-exec`, `-h`/`--help`, `-V`/`--version`).
 pub fn run_from_args(args: &[String]) -> Result<(), String> {
     if args.get(1).map(String::as_str) == Some("--cotis-exec") {
         return run_cotis_exec_args(args.get(2..).unwrap_or(&[]));
     }
 
-    let cfg = parse_cli_args(
+    let cfg = match parse_cli_action(
         args,
         Path::new(DEFAULT_MANIFEST_PRIMARY),
         Path::new(DEFAULT_MANIFEST_FALLBACK),
-    )?;
+    )? {
+        CliAction::Help => return write_stdout_ignore_broken_pipe(IPISD_HELP_TEXT),
+        CliAction::Version => return write_stdout_ignore_broken_pipe(IPISD_VERSION_TEXT),
+        CliAction::Run(cfg) => *cfg,
+    };
 
     let raw = fs::read_to_string(&cfg.manifest_path).map_err(|e| {
         format!(
@@ -199,11 +260,10 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     let manifest = SystemManifest::from_toml_str(&raw).map_err(|e| e.to_string())?;
 
     if cfg.dry_run {
-        println!(
-            "ipisd manifest valid: {} System Cotes configured",
+        return write_stdout_ignore_broken_pipe(&format!(
+            "ipisd manifest valid: {} System Cotes configured\n",
             manifest.cotes.len()
-        );
-        return Ok(());
+        ));
     }
 
     if !is_pid_one() {
@@ -932,6 +992,29 @@ pids_max = 64
 
         let bad_flag = run_from_args(&[s("ipisd"), s("--bogus")]).unwrap_err();
         assert!(bad_flag.contains("unknown flag"));
+
+        assert!(matches!(
+            parse_cli_action(&[s("ipisd"), s("--help")], Path::new("/a"), Path::new("/b")),
+            Ok(CliAction::Help)
+        ));
+        assert!(matches!(
+            parse_cli_action(&[s("ipisd"), s("-h")], Path::new("/a"), Path::new("/b")),
+            Ok(CliAction::Help)
+        ));
+        assert!(matches!(
+            parse_cli_action(
+                &[s("ipisd"), s("--version")],
+                Path::new("/a"),
+                Path::new("/b")
+            ),
+            Ok(CliAction::Version)
+        ));
+        assert!(matches!(
+            parse_cli_action(&[s("ipisd"), s("-V")], Path::new("/a"), Path::new("/b")),
+            Ok(CliAction::Version)
+        ));
+        assert!(run_from_args(&[s("ipisd"), s("--help")]).is_ok());
+        assert!(run_from_args(&[s("ipisd"), s("--version")]).is_ok());
 
         let missing_dev = run_from_args(&[s("ipisd"), s("--state-device")]).unwrap_err();
         assert!(missing_dev.contains("requires a block device path"));

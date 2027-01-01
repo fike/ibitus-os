@@ -49,7 +49,7 @@ use crate::policy::{
 };
 use crate::runtime::OcadRuntime;
 use crate::trampoline::{
-    ExecValidationPolicy, audit_cloexec_fds_in, build_tier1_seccomp_filter,
+    ExecValidationPolicy, audit_cloexec_fds_in, build_debug_seccomp_filter,
     drop_privileges_to_uid_gid, ensure_clean_preisolation_env,
     open_and_validate_workload_exec_with_policy, setup_isolated_debug_rootfs_and_pivot,
     unshare_tier1_namespaces,
@@ -189,9 +189,13 @@ pub(super) fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option
     }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
         .ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.file_type().is_file() {
+        return None;
+    }
     let mut buf = Vec::new();
     let limit = u64::try_from(max_bytes).unwrap_or(16_384);
     file.take(limit).read_to_end(&mut buf).ok()?;

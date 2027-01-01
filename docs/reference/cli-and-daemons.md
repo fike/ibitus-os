@@ -129,13 +129,14 @@ Compartmentalized API gateway enforcing mandatory TLS 1.3 PQ-mTLS (`aws-lc-rs`),
 
 ## 3. `ipisd` — Minimalist Synchronous PID 1 Supervisor
 
-Runs synchronously on `rustix` (`#![forbid(unsafe_code)]`) with **zero async runtimes, TLS libraries, or Protobuf parsers** and a bounded 256-event ring buffer (`MAX_EVENTS = 256`). Its minimal flag parser does **not** implement `--help`, `-h`, or `--version` (unknown flags exit with an error).
+Runs synchronously on `rustix` (`#![forbid(unsafe_code)]`) with **zero async runtimes, TLS libraries, or Protobuf parsers** and a bounded 256-event ring buffer (`MAX_EVENTS = 256`). Its minimal static flag parser handles `-h`/`--help` and `-V`/`--version` with `EPIPE`-safe stdout output (while keeping `--cotis-exec` forwarded verbatim).
 
 ### Flags (`crates/ipisd/src/cli.rs`)
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--manifest <PATH>` | `/usr/lib/ibitus/system-cotes.toml` (fallback `/etc/ibitus/system-cotes.toml`) | TOML `SystemManifest` defining supervised System Cotes |
+| `--esp-device <DEV>` | `/dev/vda1` | EFI System Partition block device |
 | `--state-device <DEV>` | `/dev/vda6` | Block device mounted read-write as `ext4` (`NOSUID\|NODEV`) on `/var/lib/ibitus` |
 | `--allow-ephemeral-state` | `false` | Allows `tmpfs` fallback at `/var/lib/ibitus` when `--state-device` is absent (lab/VM only) |
 | `--day0-seed <PATH>` / `--day0-anchors <PATH>` | `/boot/efi/EFI/ibitus/day0-seed.json` / `/usr/lib/ibitus/certs/day0-signers.json` | Signed Day-0 bootstrap seed and Ed25519 anchor keyring |
@@ -143,6 +144,7 @@ Runs synchronously on `rustix` (`#![forbid(unsafe_code)]`) with **zero async run
 | `--require-luks2` / `--luks-sealed-blob <PATH>` | `false` / `/boot/efi/EFI/ibitus/state-luks.sealed` | Enforces TPM2-sealed LUKS2 unlock before mounting `/var/lib/ibitus` |
 | `--pisasud-uid <UID>` *(v0.2.0)* | *(from manifest)* | Authorizes explicit `pisasud` UID for `/run/ibitus/power.request` alongside `0` and manifest `oquenad`/`pisasud` |
 | `--dry-run`, `--validate-manifest` | `false` | Validates zero-shell paths, caps, and limits, then exits without requiring PID 1 |
+| `-h`, `--help`, `-V`, `--version` | — | Prints static usage or `ipisd <version>` to stdout (`EPIPE`-safe) and exits `0` |
 | `--cotis-exec [--cgroup-procs <PATH>] [--uid <N>] [--gid <N>] [--sup-gid <N>]... [--cap <NAME>]... -- <EXEC> [ARGS...]` | *(internal submode)* | Drops bounding/ambient caps against the **12-cap allowlist** (reading `/proc/sys/kernel/cap_last_cap` bounded to `63`), joins cgroup when set, transitions UID/GID/groups with `PR_SET_KEEPCAPS`, sets `PR_SET_NO_NEW_PRIVS`, and `exec`s the System Cotis |
 
 ### `system-cotes.toml` Schema (`schema_version = 1`)

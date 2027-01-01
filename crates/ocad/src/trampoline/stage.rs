@@ -130,8 +130,25 @@ pub(super) fn run_trampoline_stage1_from_bytes(raw: &[u8]) -> Result<(), String>
     let cfg = parse_trampoline_config_json(raw)?;
 
     if let Some(cg_dir) = &cfg.cgroup_dir {
+        let dir_fd = ibitus_cotis_rt::dirfs::open_dir_nofollow(cg_dir)
+            .map_err(|e| format!("attach cgroup fail-closed '{}': {e}", cg_dir.display()))?;
+        let mut flags = OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        if !cfg.isolate_namespaces {
+            flags |= OFlags::CREATE;
+        }
         let procs = cg_dir.join("cgroup.procs");
-        fs::write(&procs, format!("{}\n", std::process::id()))
+        let fd = rustix::fs::openat(&dir_fd, "cgroup.procs", flags, Mode::from_raw_mode(0o644))
+            .map_err(|e| format!("attach cgroup fail-closed '{}': {e}", procs.display()))?;
+        let st = fstat(&fd).map_err(|e| format!("fstat cgroup '{}': {e}", procs.display()))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(format!(
+                "attach cgroup fail-closed '{}': not a regular file",
+                procs.display()
+            ));
+        }
+        use std::io::Write as _;
+        std::fs::File::from(fd)
+            .write_all(format!("{}\n", std::process::id()).as_bytes())
             .map_err(|e| format!("attach cgroup fail-closed '{}': {e}", procs.display()))?;
     }
 

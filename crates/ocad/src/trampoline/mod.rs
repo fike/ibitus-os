@@ -56,7 +56,7 @@ pub use privs::{
     ExecValidationPolicy, audit_cloexec_fds_in, open_and_validate_workload_exec,
     open_and_validate_workload_exec_with_policy,
 };
-pub use seccomp::{blocked_tier1_syscalls, build_tier1_seccomp_filter};
+pub use seccomp::{blocked_tier1_syscalls, build_debug_seccomp_filter, build_tier1_seccomp_filter};
 pub(crate) use stage::{ensure_clean_preisolation_env, unshare_tier1_namespaces};
 pub use stage::{run_trampoline_main, run_trampoline_stage2_main};
 

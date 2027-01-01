@@ -183,7 +183,7 @@ pub(super) fn execute_debug_exec_stage2(parsed: &DebugExecArgs) -> Result<(), St
 
     drop_privileges_to_uid_gid(parsed.uid, parsed.gid, false, parsed.isolate_namespaces)?;
     set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
-    let bpf = build_tier1_seccomp_filter()?;
+    let bpf = build_debug_seccomp_filter()?;
     seccompiler::apply_filter(&bpf).map_err(|e| format!("apply seccomp filter: {e}"))?;
 
     if parsed.isolate_namespaces {
@@ -214,18 +214,34 @@ pub fn run_debug_exec_trampoline_main(args: &[String]) -> Result<(), String> {
     let parsed = parse_debug_exec_args(args)?;
 
     if let Some(cg_dir) = &parsed.cgroup_dir {
+        let dir_fd = ibitus_cotis_rt::dirfs::open_dir_nofollow(cg_dir).map_err(|e| {
+            format!(
+                "attach debug child cgroup fail-closed '{}': {e}",
+                cg_dir.display()
+            )
+        })?;
         let procs = cg_dir.join("cgroup.procs");
-        let mut f = OpenOptions::new()
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&procs)
-            .map_err(|e| {
-                format!(
-                    "attach debug child cgroup fail-closed '{}': {e}",
-                    procs.display()
-                )
-            })?;
-        f.write_all(format!("{}\n", std::process::id()).as_bytes())
+        let fd = rustix::fs::openat(
+            &dir_fd,
+            "cgroup.procs",
+            OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|e| {
+            format!(
+                "attach debug child cgroup fail-closed '{}': {e}",
+                procs.display()
+            )
+        })?;
+        let st = fstat(&fd).map_err(|e| format!("fstat debug child cgroup: {e}"))?;
+        if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
+            return Err(format!(
+                "attach debug child cgroup fail-closed '{}': not a regular file",
+                procs.display()
+            ));
+        }
+        File::from(fd)
+            .write_all(format!("{}\n", std::process::id()).as_bytes())
             .map_err(|e| format!("write debug child cgroup '{}': {e}", procs.display()))?;
     }
 

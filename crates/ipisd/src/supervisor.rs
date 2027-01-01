@@ -119,6 +119,11 @@ pub trait ProcessDriver {
     /// Requests graceful termination (`SIGTERM`) of `pid`.
     fn terminate(&mut self, pid: u32) -> Result<(), String>;
 
+    /// Forces immediate termination (`SIGKILL`) of `pid`.
+    fn force_kill(&mut self, pid: u32) -> Result<(), String> {
+        self.terminate(pid)
+    }
+
     /// Advances time or sleeps between synchronous supervisor ticks.
     fn sleep_ms(&mut self, ms: u64);
 
@@ -231,7 +236,9 @@ impl ProcessDriver for RustixProcessDriver {
             let cgroup_procs = self
                 .cgroup_root
                 .as_ref()
-                .map(|root| root.join("system").join(&spec.name).join("cgroup.procs"));
+                .map(|root| crate::cgroup::cotis_cgroup_procs_path(root, &spec.name))
+                .transpose()
+                .map_err(|e| e.to_string())?;
             build_spawn_command(spec, &self_exe, cgroup_procs.as_deref())
         };
         #[cfg(not(test))]
@@ -243,7 +250,9 @@ impl ProcessDriver for RustixProcessDriver {
             let cgroup_procs = self
                 .cgroup_root
                 .as_ref()
-                .map(|root| root.join("system").join(&spec.name).join("cgroup.procs"));
+                .map(|root| crate::cgroup::cotis_cgroup_procs_path(root, &spec.name))
+                .transpose()
+                .map_err(|e| e.to_string())?;
             build_spawn_command(spec, &self_exe, cgroup_procs.as_deref())
         };
 
@@ -312,6 +321,14 @@ impl ProcessDriver for RustixProcessDriver {
         kill_process(rustix_pid, Signal::TERM).map_err(|e| e.to_string())
     }
 
+    fn force_kill(&mut self, pid: u32) -> Result<(), String> {
+        let raw = i32::try_from(pid).map_err(|_| "pid out of i32 range".to_owned())?;
+        let Some(rustix_pid) = Pid::from_raw(raw) else {
+            return Err("invalid pid 0".to_owned());
+        };
+        kill_process(rustix_pid, Signal::KILL).map_err(|e| e.to_string())
+    }
+
     fn sleep_ms(&mut self, ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
@@ -334,6 +351,11 @@ struct ManagedCotis {
     dep_wait_started_at_ms: Option<u64>,
 }
 
+const MAX_PENDING_REAP: usize = 64;
+const ATTACH_FAIL_TERM_GRACE_MS: u64 = 100;
+const ATTACH_FAIL_KILL_REAP_MS: u64 = 50;
+const ATTACH_FAIL_POLL_MS: u64 = 10;
+
 /// Bounded synchronous System Cotis supervisor (`ipisd`).
 pub struct Supervisor<D: ProcessDriver> {
     driver: D,
@@ -341,6 +363,7 @@ pub struct Supervisor<D: ProcessDriver> {
     config: SupervisorConfig,
     cotes: Vec<ManagedCotis>,
     events: VecDeque<CotisEvent>,
+    pending_reap: VecDeque<u32>,
     next_seq: u64,
 }
 
@@ -372,6 +395,7 @@ impl<D: ProcessDriver> Supervisor<D> {
             config,
             cotes,
             events: VecDeque::with_capacity(MAX_EVENTS),
+            pending_reap: VecDeque::new(),
             next_seq: 0,
         }
     }
@@ -423,6 +447,7 @@ impl<D: ProcessDriver> Supervisor<D> {
     /// remain supervised.
     pub fn tick(&mut self) -> Result<(), SupervisorError> {
         let _ = self.driver.reap_orphans();
+        self.drain_pending_reap();
         let now = self.driver.now_ms();
 
         for idx in 0..self.cotes.len() {
@@ -534,10 +559,9 @@ impl<D: ProcessDriver> Supervisor<D> {
             }
         };
         if let Err(err) = self.cgroup.attach_pid(&spec.name, pid) {
-            let _ = self.driver.terminate(pid);
-            let _ = self.driver.reap_orphans();
-            let _ = self.driver.poll_exit(pid);
-            self.record_failure(idx, now, None);
+            self.cleanup_unattached_pid(pid);
+            let fail_now = self.driver.now_ms();
+            self.record_failure(idx, fail_now, None);
             return Err(SupervisorError::Cgroup(err));
         }
         if let Some(cotis) = self.cotes.get_mut(idx) {
@@ -550,6 +574,61 @@ impl<D: ProcessDriver> Supervisor<D> {
         }
         self.push_event(&spec.name, EventKind::Started { pid });
         Ok(())
+    }
+
+    fn cleanup_unattached_pid(&mut self, pid: u32) {
+        let _ = self.driver.terminate(pid);
+        let term_deadline = self
+            .driver
+            .now_ms()
+            .saturating_add(ATTACH_FAIL_TERM_GRACE_MS);
+        loop {
+            let _ = self.driver.reap_orphans();
+            if matches!(self.driver.poll_exit(pid), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+            if self.driver.now_ms() >= term_deadline {
+                break;
+            }
+            self.driver.sleep_ms(ATTACH_FAIL_POLL_MS);
+        }
+
+        let _ = self.driver.force_kill(pid);
+        let kill_deadline = self
+            .driver
+            .now_ms()
+            .saturating_add(ATTACH_FAIL_KILL_REAP_MS);
+        loop {
+            let _ = self.driver.reap_orphans();
+            if matches!(self.driver.poll_exit(pid), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+            if self.driver.now_ms() >= kill_deadline {
+                break;
+            }
+            self.driver.sleep_ms(ATTACH_FAIL_POLL_MS);
+        }
+
+        self.drain_pending_reap();
+        if self.pending_reap.len() >= MAX_PENDING_REAP
+            && let Some(evicted) = self.pending_reap.pop_front()
+        {
+            eprintln!("ipisd supervisor warning: pending_reap full; evicting pid {evicted}");
+        }
+        self.pending_reap.push_back(pid);
+    }
+
+    fn drain_pending_reap(&mut self) {
+        let count = self.pending_reap.len();
+        for _ in 0..count {
+            let Some(pid) = self.pending_reap.pop_front() else {
+                break;
+            };
+            if matches!(self.driver.poll_exit(pid), Ok(None)) {
+                let _ = self.driver.force_kill(pid);
+                self.pending_reap.push_back(pid);
+            }
+        }
     }
 
     fn record_failure(&mut self, idx: usize, now: u64, exit_code: Option<i32>) {
@@ -633,6 +712,7 @@ impl<D: ProcessDriver> Supervisor<D> {
         let drain_deadline = self.driver.now_ms().saturating_add(500);
         loop {
             let _ = self.driver.reap_orphans();
+            self.drain_pending_reap();
             let any_populated = self.cotes.iter().any(|c| {
                 self.cgroup
                     .is_cotis_populated(&c.spec.name)
@@ -734,7 +814,11 @@ mod tests {
         next_pid: u32,
         crashed_names: HashSet<String>,
         fail_spawn_names: HashSet<String>,
+        ignore_term_names: HashSet<String>,
+        stuck_reap_names: HashSet<String>,
+        exited_pids: HashSet<u32>,
         terminated_pids: Vec<u32>,
+        killed_pids: Vec<u32>,
         pid_to_name: HashMap<u32, String>,
         ready_paths: HashSet<PathBuf>,
         sleep_calls: u64,
@@ -747,7 +831,11 @@ mod tests {
                 next_pid: 100,
                 crashed_names: HashSet::new(),
                 fail_spawn_names: HashSet::new(),
+                ignore_term_names: HashSet::new(),
+                stuck_reap_names: HashSet::new(),
+                exited_pids: HashSet::new(),
                 terminated_pids: Vec::new(),
+                killed_pids: Vec::new(),
                 pid_to_name: HashMap::new(),
                 ready_paths: HashSet::new(),
                 sleep_calls: 0,
@@ -774,6 +862,10 @@ mod tests {
         }
 
         fn poll_exit(&mut self, pid: u32) -> Result<Option<i32>, String> {
+            if self.exited_pids.remove(&pid) {
+                self.pid_to_name.remove(&pid);
+                return Ok(Some(0));
+            }
             if let Some(name) = self.pid_to_name.get(&pid)
                 && self.crashed_names.contains(name)
             {
@@ -789,7 +881,25 @@ mod tests {
 
         fn terminate(&mut self, pid: u32) -> Result<(), String> {
             self.terminated_pids.push(pid);
-            self.pid_to_name.remove(&pid);
+            let ignores_term = self
+                .pid_to_name
+                .get(&pid)
+                .is_some_and(|n| self.ignore_term_names.contains(n));
+            if !ignores_term {
+                self.exited_pids.insert(pid);
+            }
+            Ok(())
+        }
+
+        fn force_kill(&mut self, pid: u32) -> Result<(), String> {
+            self.killed_pids.push(pid);
+            let stuck = self
+                .pid_to_name
+                .get(&pid)
+                .is_some_and(|n| self.stuck_reap_names.contains(n));
+            if !stuck {
+                self.exited_pids.insert(pid);
+            }
             Ok(())
         }
 
@@ -1093,6 +1203,90 @@ mod tests {
         assert_eq!(sup2.active_pid("arond"), None);
         assert!(sup2.active_pid("oquenad").is_some());
         assert_eq!(sup2.driver().terminated_pids, vec![101]);
+        assert!(sup2.driver().killed_pids.is_empty());
+        assert!(sup2.pending_reap.is_empty());
+
+        // SR-14: SIGTERM ignored -> SIGKILL escalation -> reaped cleanly.
+        let kill_dir = tempdir().unwrap();
+        let kill_cg = CgroupV2Manager::new(kill_dir.path());
+        kill_cg.init_root_leaf("init.scope", 1).unwrap();
+        std::fs::create_dir_all(kill_dir.path().join("system/arond/cgroup.procs")).unwrap();
+        let mut kill_drv = MockDriver::default();
+        kill_drv.ignore_term_names.insert("arond".to_owned());
+        let mut sup3 = Supervisor::new(
+            kill_drv,
+            kill_cg,
+            sample_specs(),
+            SupervisorConfig::default(),
+        );
+        sup3.start_all().unwrap();
+        assert_eq!(sup3.driver().terminated_pids, vec![101]);
+        assert_eq!(sup3.driver().killed_pids, vec![101]);
+        assert!(sup3.pending_reap.is_empty());
+
+        // SR-14: Stuck past SIGKILL window -> retained in pending_reap -> reaped on next tick().
+        let stuck_dir = tempdir().unwrap();
+        let stuck_cg = CgroupV2Manager::new(stuck_dir.path());
+        stuck_cg.init_root_leaf("init.scope", 1).unwrap();
+        std::fs::create_dir_all(stuck_dir.path().join("system/arond/cgroup.procs")).unwrap();
+        let mut stuck_drv = MockDriver::default();
+        stuck_drv.ignore_term_names.insert("arond".to_owned());
+        stuck_drv.stuck_reap_names.insert("arond".to_owned());
+        let mut sup4 = Supervisor::new(
+            stuck_drv,
+            stuck_cg,
+            sample_specs(),
+            SupervisorConfig::default(),
+        );
+        sup4.start_all().unwrap();
+        assert_eq!(
+            sup4.pending_reap.iter().copied().collect::<Vec<_>>(),
+            vec![101]
+        );
+        sup4.driver_mut().stuck_reap_names.clear();
+        sup4.tick().unwrap();
+        assert_eq!(sup4.driver().killed_pids, vec![101, 101]);
+        sup4.tick().unwrap();
+        assert!(sup4.pending_reap.is_empty());
+    }
+
+    #[test]
+    fn rustix_driver_kills_and_reaps_child_when_attach_pid_fails() {
+        let _sub_guard = crate::SUBPROCESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempdir().unwrap();
+        let cg = CgroupV2Manager::new(dir.path());
+        cg.init_root_leaf("init.scope", 1).unwrap();
+        std::fs::create_dir_all(dir.path().join("system/sleeper/cgroup.procs")).unwrap();
+
+        let specs = vec![SystemCotisSpec {
+            name: "sleeper".to_owned(),
+            exec_path: "/bin/sleep".to_owned(),
+            args: vec!["30".to_owned()],
+            memory_max_bytes: 16_777_216,
+            pids_max: 16,
+            restart_on_failure: false,
+            uid: None,
+            gid: None,
+            supplementary_gids: vec![],
+            capabilities: vec![],
+            after: vec![],
+            ready_path: None,
+            ready_timeout_ms: 0,
+        }];
+
+        let mut sup = Supervisor::new(
+            RustixProcessDriver::new_direct_for_test(),
+            cg,
+            specs,
+            SupervisorConfig::default(),
+        );
+        sup.start_all().unwrap();
+        assert_eq!(sup.active_pid("sleeper"), None);
+        assert!(sup.pending_reap.is_empty());
+        assert!(sup.driver().children.is_empty());
+        assert!(sup.driver().reaped_exits.is_empty());
     }
 
     #[test]

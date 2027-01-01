@@ -2,30 +2,45 @@
 //! Cotis process supervision, cgroup v2 resource controls, and ephemeral debug TTL registry (`ocad`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ibitus_cotis_rt::dirfs::{
+    fsync_dir, open_dir_nofollow, openat_dir_nofollow, read_dir_names, statat_nofollow,
+    unlinkat_in_dir,
+};
 use quatiara::v0::{CotisRecord, CotisSpec, CotisState, PrivateMount, ResourceLimits, SpiffeId};
-use rustix::fs::{Mode, OFlags, open};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::{
+    FileType, Mode, OFlags, fchmod, fcntl_getfl, fcntl_setfl, fstat, openat, renameat,
+};
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use tecus::{RecoveryReport, SagaError, SagaRunner, SagaStep};
 use tracing::warn;
 
 use crate::policy::{
-    TrustAttestationPolicy, validate_cotis_spec_with_policy, validate_resource_limits,
+    SYSTEM_COTIS_NAMES, TrustAttestationPolicy, validate_cotis_spec_with_policy,
+    validate_resource_limits,
 };
 use crate::trampoline::{TrampolineBindMount, TrampolineConfig};
 
 /// Maximum size of a workload `output.log` before single-generation rotation to `output.log.1`.
 pub const MAX_WORKLOAD_LOG_BYTES: u64 = 1024 * 1024;
+
+/// Maximum persisted workload `meta.json` size accepted on reload (`SR-15`).
+pub const MAX_COTIS_META_BYTES: usize = 256 * 1024;
+
+/// Maximum concurrent Tier 1 workload log-drainer OS threads (`SR-15`).
+pub const MAX_LOG_DRAINER_THREADS: usize = 64;
 
 /// Hard upper bound for `StopCotis` `SIGTERM` grace waits, strictly below `ibitus-cotis-rt`'s
 /// 60s gRPC server timeout so RPCs never race cancellation before reaping finishes.
@@ -266,26 +281,121 @@ impl PersistedCotisMeta {
     }
 }
 
-fn reconcile_orphan_workloads(cgroup_root: &Path) {
-    let workloads_dir = cgroup_root.join("workloads");
-    let Ok(entries) = fs::read_dir(&workloads_dir) else {
-        return;
-    };
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() {
-            continue;
-        }
-        let kill_file = entry.path().join("cgroup.kill");
-        if kill_file.exists() {
-            let _ = fs::write(&kill_file, "1\n");
+struct LogDrainerHandle {
+    cancel_write: Option<std::io::PipeWriter>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LogDrainerHandle {
+    fn cancel_and_join(mut self) {
+        drop(self.cancel_write.take());
+        if let Some(jh) = self.join_handle.take() {
+            let _ = jh.join();
         }
     }
+}
+
+struct DrainerSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for DrainerSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn write_cgroup_control(
+    cg_dir: &Path,
+    file_name: &str,
+    content: &[u8],
+    allow_create: bool,
+    truncate: bool,
+) -> Result<(), String> {
+    let dir_fd = open_dir_nofollow(cg_dir)
+        .map_err(|e| format!("open cgroup dir '{}': {e}", cg_dir.display()))?;
+    let mut flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    if truncate {
+        flags |= OFlags::TRUNC;
+    }
+    if allow_create {
+        flags |= OFlags::CREATE;
+    }
+    let fd = openat(&dir_fd, file_name, flags, Mode::from_raw_mode(0o644))
+        .map_err(|e| format!("open cgroup '{file_name}' in '{}': {e}", cg_dir.display()))?;
+    let st = fstat(&fd).map_err(|e| format!("fstat cgroup '{file_name}': {e}"))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(format!(
+            "cgroup target '{file_name}' in '{}' is not a regular file",
+            cg_dir.display()
+        ));
+    }
+    File::from(fd)
+        .write_all(content)
+        .map_err(|e| format!("write cgroup '{file_name}' in '{}': {e}", cg_dir.display()))
+}
+
+fn reconcile_orphan_workloads(cgroup_root: &Path) {
+    let workloads_dir = cgroup_root.join("workloads");
+    let Ok(wl_fd) = open_dir_nofollow(&workloads_dir) else {
+        return;
+    };
+    let Ok(names) = read_dir_names(wl_fd.as_fd()) else {
+        return;
+    };
+    for name in names {
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        // SR-10: Never kill `ocad` itself (or any reserved System Cotis leaf) under workloads/.
+        if SYSTEM_COTIS_NAMES.contains(&name_str) {
+            continue;
+        }
+        if openat_dir_nofollow(wl_fd.as_fd(), &name).is_err() {
+            continue;
+        }
+        let child_dir = workloads_dir.join(&name);
+        let _ = write_cgroup_control(&child_dir, "cgroup.kill", b"1\n", false, false);
+    }
+}
+
+fn read_meta_json_bounded(child_fd: &OwnedFd, dir_name: &str) -> Option<Vec<u8>> {
+    let fd = match openat(
+        child_fd,
+        "meta.json",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return None,
+        Err(err) => {
+            warn!(cotis_id = %dir_name, error = %err, "ignoring unsafe/unreadable Cotis meta.json");
+            return None;
+        }
+    };
+    let Ok(st) = fstat(&fd) else {
+        return None;
+    };
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        warn!(cotis_id = %dir_name, "ignoring non-regular Cotis meta.json");
+        return None;
+    }
+    let limit_u64 = u64::try_from(MAX_COTIS_META_BYTES).unwrap_or(u64::MAX);
+    if st.st_size < 0 || u64::try_from(st.st_size).unwrap_or(u64::MAX) > limit_u64 {
+        warn!(cotis_id = %dir_name, "ignoring oversized Cotis meta.json");
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if let Err(err) = File::from(fd)
+        .take(limit_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        warn!(cotis_id = %dir_name, error = %err, "ignoring unreadable Cotis meta.json");
+        return None;
+    }
+    if bytes.len() > MAX_COTIS_META_BYTES {
+        warn!(cotis_id = %dir_name, "ignoring oversized Cotis meta.json");
+        return None;
+    }
+    Some(bytes)
 }
 
 fn load_persisted_workloads(
@@ -296,31 +406,22 @@ fn load_persisted_workloads(
     reconcile_orphan_workloads(cgroup_root);
 
     let mut restored = HashMap::new();
-    let Ok(entries) = fs::read_dir(cotes_dir) else {
+    let Ok(cotes_fd) = open_dir_nofollow(cotes_dir) else {
         return restored;
     };
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            warn!("skipping unreadable entry while reloading Cotis metadata");
+    let Ok(entries) = read_dir_names(cotes_fd.as_fd()) else {
+        warn!("skipping unreadable cotes directory while reloading Cotis metadata");
+        return restored;
+    };
+    for name in entries {
+        let Ok(child_fd) = openat_dir_nofollow(cotes_fd.as_fd(), &name) else {
             continue;
         };
-        let Ok(ft) = entry.file_type() else {
+        let Some(dir_name) = name.to_str().map(str::to_owned) else {
             continue;
         };
-        if !ft.is_dir() {
+        let Some(bytes) = read_meta_json_bounded(&child_fd, &dir_name) else {
             continue;
-        }
-        let Some(dir_name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let meta_path = entry.path().join("meta.json");
-        let bytes = match fs::read(&meta_path) {
-            Ok(b) => b,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => {
-                warn!(cotis_id = %dir_name, error = %err, "ignoring unreadable Cotis meta.json");
-                continue;
-            }
         };
         let meta: PersistedCotisMeta = match serde_json::from_slice(&bytes) {
             Ok(m) => m,
@@ -377,6 +478,31 @@ pub struct OcadRuntime {
     pub debug_reapers: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     /// Live cancellation channels for currently attached `OpenDebugSession` streams.
     pub active_debug_cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+    log_drainers: Arc<Mutex<HashMap<String, LogDrainerHandle>>>,
+    active_log_drainers: Arc<AtomicUsize>,
+}
+
+impl Drop for OcadRuntime {
+    fn drop(&mut self) {
+        if let Ok(mut reapers) = self.debug_reapers.lock() {
+            for (_, handle) in reapers.drain() {
+                handle.abort();
+            }
+        }
+        if let Ok(mut cancels) = self.active_debug_cancels.lock() {
+            for (_, tx) in cancels.drain() {
+                let _ = tx.send(true);
+            }
+        }
+        let handles: Vec<LogDrainerHandle> = self
+            .log_drainers
+            .lock()
+            .map(|mut map| map.drain().map(|(_, h)| h).collect())
+            .unwrap_or_default();
+        for h in handles {
+            h.cancel_and_join();
+        }
+    }
 }
 
 impl OcadRuntime {
@@ -408,6 +534,8 @@ impl OcadRuntime {
             debug_sessions: Arc::new(Mutex::new(HashMap::new())),
             debug_reapers: Arc::new(Mutex::new(HashMap::new())),
             active_debug_cancels: Arc::new(Mutex::new(HashMap::new())),
+            log_drainers: Arc::new(Mutex::new(HashMap::new())),
+            active_log_drainers: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -450,9 +578,48 @@ impl OcadRuntime {
     /// Atomically kills all processes inside `<cgroup_root>/workloads/<cotis_id>` via `cgroup.kill`
     /// when the control file exists.
     pub fn kill_workload_cgroup(&self, cotis_id: &str) {
-        let kill_file = self.workload_cgroup_dir(cotis_id).join("cgroup.kill");
-        if kill_file.exists() {
-            let _ = fs::write(&kill_file, "1\n");
+        let dir = self.workload_cgroup_dir(cotis_id);
+        let _ = write_cgroup_control(&dir, "cgroup.kill", b"1\n", false, false);
+    }
+
+    /// Cancels and joins the log-drainer thread associated with `cotis_id`, if any (blocking).
+    pub fn join_log_drainer_blocking(&self, cotis_id: &str) {
+        let handle = self
+            .log_drainers
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(cotis_id));
+        if let Some(h) = handle {
+            h.cancel_and_join();
+        }
+    }
+
+    /// Cancels and joins the log-drainer thread associated with `cotis_id` off Tokio workers.
+    pub async fn join_log_drainer_async(&self, cotis_id: &str) {
+        let handle = self
+            .log_drainers
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(cotis_id));
+        if let Some(h) = handle {
+            let _ = tokio::task::spawn_blocking(move || h.cancel_and_join()).await;
+        }
+    }
+
+    /// Cancels and joins all active workload log-drainer threads off Tokio workers on shutdown.
+    pub async fn join_all_log_drainers_async(&self) {
+        let handles: Vec<LogDrainerHandle> = self
+            .log_drainers
+            .lock()
+            .map(|mut map| map.drain().map(|(_, h)| h).collect())
+            .unwrap_or_default();
+        if !handles.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for h in handles {
+                    h.cancel_and_join();
+                }
+            })
+            .await;
         }
     }
 
@@ -552,69 +719,90 @@ impl OcadRuntime {
         let dir = self.workload_cgroup_dir(cotis_id);
         fs::create_dir_all(&dir)
             .map_err(|e| format!("create workload cgroup '{}': {e}", dir.display()))?;
-        fs::write(
-            dir.join("memory.max"),
-            format!("{}\n", limits.memory_max_bytes),
-        )
-        .map_err(|e| format!("write memory.max '{}': {e}", dir.display()))?;
-        fs::write(dir.join("pids.max"), format!("{}\n", limits.pids_max))
-            .map_err(|e| format!("write pids.max '{}': {e}", dir.display()))?;
+        let allow_create = self.cgroup_root != Path::new("/sys/fs/cgroup");
+        write_cgroup_control(
+            &dir,
+            "memory.max",
+            format!("{}\n", limits.memory_max_bytes).as_bytes(),
+            allow_create,
+            true,
+        )?;
+        write_cgroup_control(
+            &dir,
+            "pids.max",
+            format!("{}\n", limits.pids_max).as_bytes(),
+            allow_create,
+            true,
+        )?;
         if limits.cpu_quota_micros > 0 && limits.cpu_period_micros > 0 {
-            fs::write(
-                dir.join("cpu.max"),
-                format!("{} {}\n", limits.cpu_quota_micros, limits.cpu_period_micros),
-            )
-            .map_err(|e| format!("write cpu.max '{}': {e}", dir.display()))?;
+            write_cgroup_control(
+                &dir,
+                "cpu.max",
+                format!("{} {}\n", limits.cpu_quota_micros, limits.cpu_period_micros).as_bytes(),
+                allow_create,
+                true,
+            )?;
         }
         if limits.io_weight > 0 {
-            match fs::write(
-                dir.join("io.weight"),
-                format!("default {}\n", limits.io_weight),
+            match write_cgroup_control(
+                &dir,
+                "io.weight",
+                format!("default {}\n", limits.io_weight).as_bytes(),
+                allow_create,
+                true,
             ) {
                 Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::Unsupported => {}
-                Err(err) => return Err(format!("write io.weight '{}': {err}", dir.display())),
+                Err(msg) if msg.contains("Operation not supported") => {}
+                Err(msg) => return Err(msg),
             }
         }
         Ok(dir)
     }
 
-    /// Atomically persists workload metadata under `<state_dir>/cotes/<id>/meta.json`.
+    /// Atomically persists workload metadata under `<state_dir>/cotes/<id>/meta.json` anchored
+    /// to a `dirfd` opened with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`.
     pub fn persist_meta(&self, spec: &CotisSpec, created_unix_ms: u64) -> Result<(), String> {
         let dir = self.state_dir.join("cotes").join(&spec.cotis_id);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dir_fd = open_dir_nofollow(&dir).map_err(|e| e.to_string())?;
+        match statat_nofollow(dir_fd.as_fd(), OsStr::new("meta.json")) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
+                return Err(format!(
+                    "refusing symlink or non-regular target '{}'",
+                    dir.join("meta.json").display()
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.to_string()),
+        }
         let meta = PersistedCotisMeta::from_spec(spec, created_unix_ms);
         let bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
-        let final_path = dir.join("meta.json");
         let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = dir.join(format!("meta.json.tmp.{}.{seq}", std::process::id()));
+        let tmp_name = OsString::from(format!("meta.json.tmp.{}.{seq}", std::process::id()));
+        let tmp_fd = openat(
+            &dir_fd,
+            &tmp_name,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o640),
+        )
+        .map_err(|e| e.to_string())?;
         let write_res = (|| -> Result<(), String> {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o640)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&tmp_path)
-                .map_err(|e| e.to_string())?;
+            fchmod(&tmp_fd, Mode::from_raw_mode(0o640)).map_err(|e| e.to_string())?;
+            let mut file = File::from(tmp_fd);
             file.write_all(&bytes).map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
             Ok(())
         })();
         if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = unlinkat_in_dir(dir_fd.as_fd(), &tmp_name, false);
             return Err(err);
         }
-        if let Err(err) = fs::rename(&tmp_path, &final_path) {
-            let _ = fs::remove_file(&tmp_path);
+        if let Err(err) = renameat(&dir_fd, &tmp_name, &dir_fd, "meta.json") {
+            let _ = unlinkat_in_dir(dir_fd.as_fd(), &tmp_name, false);
             return Err(err.to_string());
         }
-        let dir_fd = open(
-            &dir,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())?;
-        File::from(dir_fd).sync_all().map_err(|e| e.to_string())?;
+        fsync_dir(dir_fd.as_fd()).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -688,6 +876,28 @@ impl OcadRuntime {
             }
         };
 
+        self.join_log_drainer_blocking(&spec.cotis_id);
+        let (cancel_read, cancel_write) = match std::io::pipe() {
+            Ok(pair) => pair,
+            Err(err) => {
+                cleanup_cg(self, &spec.cotis_id, &cg_dir);
+                return Err(format!("create log cancel pipe: {err}"));
+            }
+        };
+        if self
+            .active_log_drainers
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_LOG_DRAINER_THREADS).then_some(n.saturating_add(1))
+            })
+            .is_err()
+        {
+            cleanup_cg(self, &spec.cotis_id, &cg_dir);
+            return Err(format!(
+                "maximum workload log drainer threads ({MAX_LOG_DRAINER_THREADS}) reached"
+            ));
+        }
+        let slot_guard = DrainerSlotGuard(Arc::clone(&self.active_log_drainers));
+
         let mut cmd = Command::new(&self.trampoline_bin);
         cmd.arg("--cotis-trampoline")
             .arg("--config-stdin")
@@ -700,6 +910,7 @@ impl OcadRuntime {
         let mut child = match cmd.spawn() {
             Ok(ch) => ch,
             Err(err) => {
+                drop(slot_guard);
                 cleanup_cg(self, &spec.cotis_id, &cg_dir);
                 return Err(format!("spawn tier1 workload: {err}"));
             }
@@ -708,15 +919,47 @@ impl OcadRuntime {
         drop(cmd);
 
         let log_path = cotis_dir.join("output.log");
-        std::thread::spawn(move || {
-            drain_bounded_log(log_reader, &log_path, MAX_WORKLOAD_LOG_BYTES);
-        });
+        let join_handle = match std::thread::Builder::new()
+            .name(format!("ocad-log-{}", spec.cotis_id))
+            .spawn(move || {
+                let _slot = slot_guard;
+                drain_bounded_log_cancelable(
+                    log_reader,
+                    cancel_read,
+                    &log_path,
+                    MAX_WORKLOAD_LOG_BYTES,
+                );
+            }) {
+            Ok(jh) => jh,
+            Err(err) => {
+                self.kill_workload_cgroup(&spec.cotis_id);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_dir(&cg_dir);
+                return Err(format!("spawn workload log drainer: {err}"));
+            }
+        };
+        let drainer = LogDrainerHandle {
+            cancel_write: Some(cancel_write),
+            join_handle: Some(join_handle),
+        };
+        if let Ok(mut map) = self.log_drainers.lock() {
+            map.insert(spec.cotis_id.clone(), drainer);
+        } else {
+            drainer.cancel_and_join();
+            self.kill_workload_cgroup(&spec.cotis_id);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir(&cg_dir);
+            return Err("log_drainers lock poisoned".to_owned());
+        }
 
         if let Some(mut stdin_pipe) = child.stdin.take() {
             if let Err(err) = stdin_pipe.write_all(&cfg_bytes) {
                 self.kill_workload_cgroup(&spec.cotis_id);
                 let _ = child.kill();
                 let _ = child.wait();
+                self.join_log_drainer_blocking(&spec.cotis_id);
                 let _ = fs::remove_dir(&cg_dir);
                 return Err(format!("write trampoline config to stdin: {err}"));
             }
@@ -724,6 +967,7 @@ impl OcadRuntime {
             self.kill_workload_cgroup(&spec.cotis_id);
             let _ = child.kill();
             let _ = child.wait();
+            self.join_log_drainer_blocking(&spec.cotis_id);
             let _ = fs::remove_dir(&cg_dir);
             return Err("missing piped stdin on tier1 trampoline child".to_owned());
         }
@@ -738,12 +982,10 @@ impl OcadRuntime {
         pidfd: Option<&OwnedFd>,
         frozen: bool,
     ) -> Result<(), String> {
-        let freeze_path = self.workload_cgroup_dir(cotis_id).join("cgroup.freeze");
-        if freeze_path.exists() {
-            let val = if frozen { "1\n" } else { "0\n" };
-            if fs::write(&freeze_path, val).is_ok() {
-                return Ok(());
-            }
+        let cg_dir = self.workload_cgroup_dir(cotis_id);
+        let val = if frozen { b"1\n" } else { b"0\n" };
+        if write_cgroup_control(&cg_dir, "cgroup.freeze", val, false, false).is_ok() {
+            return Ok(());
         }
         let sig = if frozen { Signal::STOP } else { Signal::CONT };
         if let Some(fd) = pidfd {
@@ -801,6 +1043,7 @@ impl OcadRuntime {
             let _ = ch.kill();
             let _ = tokio::task::spawn_blocking(move || ch.wait()).await;
         }
+        self.join_log_drainer_async(cotis_id).await;
         Ok(())
     }
 
@@ -852,6 +1095,48 @@ pub fn open_pidfd(pid: u32) -> Option<OwnedFd> {
     pidfd_open(p, PidfdFlags::NONBLOCK).ok()
 }
 
+fn open_rotated_log_file(log_path: &Path, truncate: bool) -> Option<File> {
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!truncate)
+        .truncate(truncate)
+        .mode(0o640)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(log_path)
+        .ok()
+}
+
+fn write_rotated_log_chunk(
+    log_path: &Path,
+    backup_path: &Path,
+    max_bytes: u64,
+    file: &mut File,
+    cur_len: &mut u64,
+    mut remaining: &[u8],
+) -> bool {
+    while !remaining.is_empty() {
+        if *cur_len >= max_bytes {
+            let _ = fs::rename(log_path, backup_path);
+            let Some(next) = open_rotated_log_file(log_path, true) else {
+                return false;
+            };
+            *file = next;
+            *cur_len = 0;
+        }
+        let avail_u64 = max_bytes.saturating_sub(*cur_len);
+        let avail = usize::try_from(avail_u64).unwrap_or(remaining.len()).max(1);
+        let take = remaining.len().min(avail);
+        let chunk = remaining.get(..take).unwrap_or(&[]);
+        if file.write_all(chunk).is_err() {
+            return false;
+        }
+        *cur_len = cur_len.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
+        remaining = remaining.get(take..).unwrap_or(&[]);
+    }
+    true
+}
+
 /// Copies bytes from `reader` into `log_path`, rotating once to `<log_path>.1` so each file stays
 /// `<= max_bytes` (total disk usage `<= 2 * max_bytes`).
 pub fn drain_bounded_log(mut reader: impl Read, log_path: &Path, max_bytes: u64) {
@@ -859,24 +1144,10 @@ pub fn drain_bounded_log(mut reader: impl Read, log_path: &Path, max_bytes: u64)
         return;
     }
     let backup_path = log_path.with_extension("log.1");
-    let open_log = |truncate: bool| {
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(!truncate)
-            .truncate(truncate)
-            .mode(0o640)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(log_path)
-            .ok()
-    };
-
     let mut cur_len = fs::metadata(log_path).map(|m| m.len()).unwrap_or(0);
-    let mut file = match open_log(false) {
-        Some(f) => f,
-        None => return,
+    let Some(mut file) = open_rotated_log_file(log_path, false) else {
+        return;
     };
-
     let mut buf = [0u8; 4096];
     loop {
         let n = match reader.read(&mut buf) {
@@ -885,26 +1156,88 @@ pub fn drain_bounded_log(mut reader: impl Read, log_path: &Path, max_bytes: u64)
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        let mut remaining = buf.get(..n).unwrap_or(&[]);
-        while !remaining.is_empty() {
-            if cur_len >= max_bytes {
-                drop(file);
-                let _ = fs::rename(log_path, &backup_path);
-                file = match open_log(true) {
-                    Some(f) => f,
-                    None => return,
-                };
-                cur_len = 0;
+        if !write_rotated_log_chunk(
+            log_path,
+            &backup_path,
+            max_bytes,
+            &mut file,
+            &mut cur_len,
+            buf.get(..n).unwrap_or(&[]),
+        ) {
+            return;
+        }
+    }
+    let _ = file.sync_data();
+}
+
+/// Cancelable pipe log drainer polling `log_reader` and `cancel_read`; drains any buffered bytes
+/// from `log_reader` before returning on cancel so trailing output is never dropped (`SR-15`).
+fn drain_bounded_log_cancelable(
+    mut log_reader: std::io::PipeReader,
+    cancel_read: std::io::PipeReader,
+    log_path: &Path,
+    max_bytes: u64,
+) {
+    if max_bytes == 0 {
+        return;
+    }
+    if let Ok(flags) = fcntl_getfl(log_reader.as_fd()) {
+        let _ = fcntl_setfl(log_reader.as_fd(), flags | OFlags::NONBLOCK);
+    }
+    let backup_path = log_path.with_extension("log.1");
+    let mut cur_len = fs::metadata(log_path).map(|m| m.len()).unwrap_or(0);
+    let Some(mut file) = open_rotated_log_file(log_path, false) else {
+        return;
+    };
+    let mut buf = [0u8; 4096];
+    let drain_available = |reader: &mut std::io::PipeReader,
+                           file: &mut File,
+                           cur_len: &mut u64,
+                           buf: &mut [u8; 4096]|
+     -> Option<bool> {
+        loop {
+            match reader.read(buf) {
+                Ok(0) => return Some(true),
+                Ok(n) => {
+                    if !write_rotated_log_chunk(
+                        log_path,
+                        &backup_path,
+                        max_bytes,
+                        file,
+                        cur_len,
+                        buf.get(..n).unwrap_or(&[]),
+                    ) {
+                        return None;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => return Some(false),
+                Err(_) => return Some(true),
             }
-            let avail_u64 = max_bytes.saturating_sub(cur_len);
-            let avail = usize::try_from(avail_u64).unwrap_or(remaining.len()).max(1);
-            let take = remaining.len().min(avail);
-            let chunk = remaining.get(..take).unwrap_or(&[]);
-            if file.write_all(chunk).is_err() {
-                return;
+        }
+    };
+
+    loop {
+        let mut fds = [
+            PollFd::new(&log_reader, PollFlags::IN),
+            PollFd::new(&cancel_read, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => break,
+        }
+        let log_revents = fds[0].revents();
+        let cancel_revents = fds[1].revents();
+        if !log_revents.is_empty() {
+            match drain_available(&mut log_reader, &mut file, &mut cur_len, &mut buf) {
+                Some(true) | None => break,
+                Some(false) => {}
             }
-            cur_len = cur_len.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
-            remaining = remaining.get(take..).unwrap_or(&[]);
+        }
+        if !cancel_revents.is_empty() {
+            let _ = drain_available(&mut log_reader, &mut file, &mut cur_len, &mut buf);
+            break;
         }
     }
     let _ = file.sync_data();
@@ -1060,5 +1393,76 @@ mod tests {
         assert_eq!(report.recovered, vec![saga_id]);
         assert!(report.failed.is_empty());
         assert!(!orphan_dir.exists());
+    }
+
+    #[test]
+    fn skips_ocad_during_orphan_sweep_hardens_meta_and_joins_cancelable_log_drainer() {
+        let dir = tempdir().unwrap();
+        let cg_root = dir.path().join("cg");
+        let wl_ocad = cg_root.join("workloads/ocad");
+        let wl_orphan = cg_root.join("workloads/orphan-1");
+        fs::create_dir_all(&wl_ocad).unwrap();
+        fs::create_dir_all(&wl_orphan).unwrap();
+        fs::write(wl_ocad.join("cgroup.kill"), "0\n").unwrap();
+        fs::write(wl_orphan.join("cgroup.kill"), "0\n").unwrap();
+
+        reconcile_orphan_workloads(&cg_root);
+        assert_eq!(
+            fs::read_to_string(wl_ocad.join("cgroup.kill")).unwrap(),
+            "0\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wl_orphan.join("cgroup.kill")).unwrap(),
+            "1\n"
+        );
+
+        // Symlink refusal on cgroup write.
+        let sym_cg = cg_root.join("workloads/sym-app");
+        fs::create_dir_all(&sym_cg).unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, sym_cg.join("memory.max")).unwrap();
+        assert!(write_cgroup_control(&sym_cg, "memory.max", b"99\n", true, true).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+
+        // Reject symlink, FIFO, and oversized meta.json on reload.
+        let cotes = dir.path().join("cotes");
+        for name in ["sym-meta", "fifo-meta", "big-meta"] {
+            fs::create_dir_all(cotes.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(&victim, cotes.join("sym-meta/meta.json")).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            cotes.join("fifo-meta/meta.json"),
+            FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        fs::write(
+            cotes.join("big-meta/meta.json"),
+            vec![b'x'; MAX_COTIS_META_BYTES + 1],
+        )
+        .unwrap();
+        let loaded = load_persisted_workloads(&cotes, &cg_root, false);
+        assert!(loaded.is_empty());
+
+        // Cancelable log drainer flushes buffered bytes and joins even while writer remains open.
+        let (log_r, mut log_w) = std::io::pipe().unwrap();
+        let (cancel_r, cancel_w) = std::io::pipe().unwrap();
+        let log_out = dir.path().join("cancel-test.log");
+        let log_out_t = log_out.clone();
+        let jh = std::thread::spawn(move || {
+            drain_bounded_log_cancelable(log_r, cancel_r, &log_out_t, 4096);
+        });
+        log_w.write_all(b"trailing-bytes").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let h = LogDrainerHandle {
+            cancel_write: Some(cancel_w),
+            join_handle: Some(jh),
+        };
+        h.cancel_and_join();
+        drop(log_w);
+        assert_eq!(fs::read_to_string(&log_out).unwrap(), "trailing-bytes");
     }
 }
