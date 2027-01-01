@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! End-to-end `tecus` WAL backend crash-recovery tests against live `pisand` and `pisasud` UDS servers.
 
 use std::collections::HashMap;
@@ -23,9 +22,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tonic::transport::Endpoint;
 use tower::service_fn;
 
-async fn connect_uds(path: std::path::PathBuf) -> tonic::transport::Channel {
-    Endpoint::from_shared("http://localhost")
-        .unwrap()
+async fn connect_uds(
+    path: std::path::PathBuf,
+) -> Result<tonic::transport::Channel, Box<dyn std::error::Error + Send + Sync>> {
+    let channel = Endpoint::from_shared("http://localhost")?
         .connect_with_connector(service_fn(move |_| {
             let p = path.clone();
             async move {
@@ -33,8 +33,8 @@ async fn connect_uds(path: std::path::PathBuf) -> tonic::transport::Channel {
                 Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(s))
             }
         }))
-        .await
-        .unwrap()
+        .await?;
+    Ok(channel)
 }
 
 #[tokio::test]
@@ -62,7 +62,7 @@ async fn recovers_crashed_backend_steps_against_live_pisand_and_pisasud_and_repo
         std::future::pending(),
     );
 
-    let mut st_client = StorageServiceClient::new(connect_uds(pisasu_uds.clone()).await);
+    let mut st_client = StorageServiceClient::new(connect_uds(pisasu_uds.clone()).await.unwrap());
     st_client
         .create_volume(CreateVolumeRequest {
             volume_id: "orphan-vol".to_owned(),
@@ -130,7 +130,7 @@ async fn recovers_crashed_backend_steps_against_live_pisand_and_pisasud_and_repo
     );
     // Pre-seed wg0 with peer_added so MockWireGuardDriver knows wg0 and recovery removes it.
     let mut pisan_client = quatiara::v0::pisan_service_client::PisanServiceClient::new(
-        connect_uds(pisan_uds.clone()).await,
+        connect_uds(pisan_uds.clone()).await.unwrap(),
     );
     pisan_client
         .configure_wire_guard_peer(quatiara::v0::ConfigureWireGuardPeerRequest {
