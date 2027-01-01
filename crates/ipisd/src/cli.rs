@@ -28,7 +28,8 @@ use crate::bootstrap::{
     prepare_cotis_runtime_ownership,
 };
 use crate::confinement::{
-    LandlockOutcome, apply_cotis_landlock, apply_cotis_seccomp, derive_cotis_landlock_profile,
+    LandlockOutcome, apply_cotis_landlock, apply_cotis_seccomp_for_cotis,
+    derive_cotis_landlock_profile,
 };
 use crate::day0::{
     DEFAULT_DAY0_BOOTSTRAP_PATH, DEFAULT_DAY0_CONSUMED_MARKER_PATH, DEFAULT_DAY0_STATUS_PATH,
@@ -1119,7 +1120,7 @@ fn run_cotis_exec_args(args: &[String]) -> Result<(), String> {
             );
         }
     }
-    apply_cotis_seccomp(cfg.desired_caps)?;
+    apply_cotis_seccomp_for_cotis(&landlock_profile.cotis_name, cfg.desired_caps)?;
 
     let fd_path = format!("/proc/self/fd/{}", exec_fd.as_raw_fd());
     let mut cmd = Command::new(fd_path);

@@ -146,6 +146,23 @@ pub fn blocked_cotis_syscalls(desired_caps: CapabilitySet) -> Vec<i64> {
     syscalls
 }
 
+/// Returns the list of Linux syscall numbers denied with `EPERM` for the named System Cotis with
+/// `desired_caps`.
+///
+/// For `"arond"` specifically, `SYS_adjtimex` is omitted from the seccomp denylist so its
+/// read-only clock readiness probe (`adjtimex(modes = 0)`) succeeds while the kernel still
+/// enforces `CAP_SYS_TIME` for any clock modification. `SYS_clock_adjtime`, `SYS_clock_settime`,
+/// and `SYS_settimeofday` remain blocked with `EPERM`, and all other unprivileged Cotes retain
+/// the full [`blocked_cotis_syscalls`] denylist.
+#[must_use]
+pub fn blocked_cotis_syscalls_for_cotis(cotis_name: &str, desired_caps: CapabilitySet) -> Vec<i64> {
+    let mut syscalls = blocked_cotis_syscalls(desired_caps);
+    if cotis_name == "arond" {
+        syscalls.retain(|&nr| nr != libc::SYS_adjtimex);
+    }
+    syscalls
+}
+
 fn build_x32_reject_prefix(eperm: u32) -> [sock_filter; 3] {
     const BPF_LD_W_ABS: u16 = 0x20;
     const BPF_JMP_JGE_K: u16 = 0x35;
@@ -173,14 +190,12 @@ fn build_x32_reject_prefix(eperm: u32) -> [sock_filter; 3] {
     ]
 }
 
-/// Compiles the baseline System Cotis `seccomp-BPF` filter rejecting x32 ABI syscalls and
-/// [`blocked_cotis_syscalls`] with `EPERM`.
-pub fn build_cotis_seccomp_filter(desired_caps: CapabilitySet) -> Result<BpfProgram, String> {
+fn compile_cotis_seccomp_filter(blocked_syscalls: Vec<i64>) -> Result<BpfProgram, String> {
     let arch = TargetArch::try_from(std::env::consts::ARCH)
         .map_err(|e| format!("unsupported seccomp arch '{}': {e}", std::env::consts::ARCH))?;
     let eperm = u32::try_from(libc::EPERM).unwrap_or(1);
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
-    for nr in blocked_cotis_syscalls(desired_caps) {
+    for nr in blocked_syscalls {
         rules.insert(nr, Vec::new());
     }
     let filter = SeccompFilter::new(
@@ -205,9 +220,33 @@ pub fn build_cotis_seccomp_filter(desired_caps: CapabilitySet) -> Result<BpfProg
     Ok(program)
 }
 
+/// Compiles the baseline System Cotis `seccomp-BPF` filter rejecting x32 ABI syscalls and
+/// [`blocked_cotis_syscalls`] with `EPERM`.
+pub fn build_cotis_seccomp_filter(desired_caps: CapabilitySet) -> Result<BpfProgram, String> {
+    compile_cotis_seccomp_filter(blocked_cotis_syscalls(desired_caps))
+}
+
+/// Compiles the `seccomp-BPF` filter for the named System Cotis, rejecting x32 ABI syscalls and
+/// [`blocked_cotis_syscalls_for_cotis`] with `EPERM`.
+pub fn build_cotis_seccomp_filter_for_cotis(
+    cotis_name: &str,
+    desired_caps: CapabilitySet,
+) -> Result<BpfProgram, String> {
+    compile_cotis_seccomp_filter(blocked_cotis_syscalls_for_cotis(cotis_name, desired_caps))
+}
+
 /// Installs the compiled System Cotis `seccomp-BPF` filter on the current thread.
 pub fn apply_cotis_seccomp(desired_caps: CapabilitySet) -> Result<(), String> {
     let program = build_cotis_seccomp_filter(desired_caps)?;
+    apply_filter(&program).map_err(|e| format!("apply cotis seccomp filter: {e}"))
+}
+
+/// Installs the compiled `seccomp-BPF` filter for the named System Cotis on the current thread.
+pub fn apply_cotis_seccomp_for_cotis(
+    cotis_name: &str,
+    desired_caps: CapabilitySet,
+) -> Result<(), String> {
+    let program = build_cotis_seccomp_filter_for_cotis(cotis_name, desired_caps)?;
     apply_filter(&program).map_err(|e| format!("apply cotis seccomp filter: {e}"))
 }
 
@@ -301,7 +340,13 @@ pub fn derive_cotis_landlock_profile(
             }
         }
         "arond" => {
-            for p in ["/run/ibitus/arond", "/var/lib/ibitus/aron", "/dev/tpmrm0"] {
+            for p in [
+                "/run/ibitus/arond",
+                "/run/ibitus/ntpd-rs",
+                "/run/ibitus/ntp-daemon",
+                "/var/lib/ibitus/aron",
+                "/dev/tpmrm0",
+            ] {
                 push_unique(&mut rw_paths, PathBuf::from(p));
             }
         }
@@ -448,6 +493,22 @@ mod tests {
         let prog = build_cotis_seccomp_filter(CapabilitySet::empty()).unwrap();
         assert!(prog.len() > 3);
         assert!(prog.len() < MAX_BPF_INSNS);
+
+        let arond_blocked = blocked_cotis_syscalls_for_cotis("arond", CapabilitySet::empty());
+        assert!(!arond_blocked.contains(&libc::SYS_adjtimex));
+        assert!(arond_blocked.contains(&libc::SYS_clock_adjtime));
+        assert!(arond_blocked.contains(&libc::SYS_clock_settime));
+        assert!(arond_blocked.contains(&libc::SYS_settimeofday));
+        assert!(arond_blocked.contains(&libc::SYS_mount));
+        assert!(arond_blocked.contains(&libc::SYS_io_uring_setup));
+
+        let oquenad_blocked = blocked_cotis_syscalls_for_cotis("oquenad", CapabilitySet::empty());
+        assert!(oquenad_blocked.contains(&libc::SYS_adjtimex));
+
+        let arond_prog =
+            build_cotis_seccomp_filter_for_cotis("arond", CapabilitySet::empty()).unwrap();
+        assert!(arond_prog.len() > 3);
+        assert!(arond_prog.len() < MAX_BPF_INSNS);
     }
 
     #[test]
@@ -497,6 +558,22 @@ mod tests {
             CapabilitySet::empty(),
             &[],
             &[],
+        );
+        assert!(arond.rw_paths.contains(&PathBuf::from("/run/ibitus/arond")));
+        assert!(
+            arond
+                .rw_paths
+                .contains(&PathBuf::from("/run/ibitus/ntpd-rs"))
+        );
+        assert!(
+            arond
+                .rw_paths
+                .contains(&PathBuf::from("/run/ibitus/ntp-daemon"))
+        );
+        assert!(
+            arond
+                .rw_paths
+                .contains(&PathBuf::from("/var/lib/ibitus/aron"))
         );
         assert!(arond.rw_paths.contains(&PathBuf::from("/dev/tpmrm0")));
         assert!(!arond.rw_paths.contains(&PathBuf::from("/run/ibitus/power")));
