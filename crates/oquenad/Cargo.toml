@@ -21,6 +21,7 @@ ibitus-cotis-rt = { workspace = true }
 libc.workspace = true
 prost.workspace = true
 quatiara = { workspace = true, features = ["policy"] }
+rcgen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
@@ -44,7 +45,6 @@ maiand = { path = "../maiand" }
 ocad = { path = "../ocad" }
 pisand = { path = "../pisand" }
 pisasud = { path = "../pisasud" }
-rcgen.workspace = true
 tempfile.workspace = true
 
 [lints]

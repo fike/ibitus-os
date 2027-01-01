@@ -169,11 +169,11 @@ pub fn parse_pcr_read_digest_for_indices(
     parse_pcr_read_digest_checked(resp, expected_indices.len(), Some(expected_bitmap))
 }
 
-fn parse_pcr_read_digest_checked(
+fn parse_pcr_read_raw_checked(
     resp: &[u8],
     expected_count: usize,
     expected_bitmap: Option<[u8; 3]>,
-) -> Result<[u8; 32], TpmWireError> {
+) -> Result<Vec<[u8; 32]>, TpmWireError> {
     parse_tpm_header(resp, TPM_ST_NO_SESSIONS)?;
     let mut pos = 14usize;
     let sel_count =
@@ -252,7 +252,7 @@ fn parse_pcr_read_digest_checked(
     pos = pos
         .checked_add(4)
         .ok_or_else(|| TpmWireError::MalformedResponse("pcrValues offset overflow".to_owned()))?;
-    let mut ctx = digest::Context::new(&digest::SHA256);
+    let mut values = Vec::with_capacity(digest_count);
     for _ in 0..digest_count {
         let d_len = usize::from(read_u16_be(resp, pos, "pcrDigest.size")?);
         if d_len != 32 {
@@ -264,7 +264,10 @@ fn parse_pcr_read_digest_checked(
             .checked_add(2)
             .ok_or_else(|| TpmWireError::MalformedResponse("pcrDigest size overflow".to_owned()))?;
         let d_bytes = read_slice(resp, pos, d_len, "pcrDigest.buffer")?;
-        ctx.update(d_bytes);
+        let arr: [u8; 32] = d_bytes.try_into().map_err(|_| {
+            TpmWireError::MalformedResponse("unexpected SHA-256 digest length".to_owned())
+        })?;
+        values.push(arr);
         pos = pos.checked_add(d_len).ok_or_else(|| {
             TpmWireError::MalformedResponse("pcrDigest advance overflow".to_owned())
         })?;
@@ -275,10 +278,51 @@ fn parse_pcr_read_digest_checked(
             resp.len().saturating_sub(pos)
         )));
     }
+    Ok(values)
+}
+
+fn parse_pcr_read_digest_checked(
+    resp: &[u8],
+    expected_count: usize,
+    expected_bitmap: Option<[u8; 3]>,
+) -> Result<[u8; 32], TpmWireError> {
+    let values = parse_pcr_read_raw_checked(resp, expected_count, expected_bitmap)?;
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    for v in &values {
+        ctx.update(v);
+    }
     ctx.finish()
         .as_ref()
         .try_into()
         .map_err(|_| TpmWireError::MalformedResponse("unexpected SHA-256 digest length".to_owned()))
+}
+
+/// Parses a `TPM2_PCR_Read` response into sorted `(pcr_index, sha256_digest)` pairs after
+/// verifying the echoed `pcrSelectionOut` matches `expected_indices` and there are no trailing bytes.
+pub fn parse_pcr_read_values_for_indices(
+    resp: &[u8],
+    expected_indices: &[u8],
+) -> Result<Vec<(u8, [u8; 32])>, TpmWireError> {
+    let canonical = canonical_pcr_indices(expected_indices)?;
+    let expected_bitmap = crate::encode_pcr_selection(&canonical)?;
+    let raw = parse_pcr_read_raw_checked(resp, canonical.len(), Some(expected_bitmap))?;
+    Ok(canonical.into_iter().zip(raw).collect())
+}
+
+/// Reads the live SHA-256 values of `pcr_indices` from `transport`, returning sorted `(idx, digest)` pairs.
+pub fn read_pcr_values(
+    transport: &mut dyn crate::TpmWireTransport,
+    pcr_indices: &[u8],
+) -> Result<Vec<(u8, [u8; 32])>, TpmWireError> {
+    let canonical = canonical_pcr_indices(pcr_indices)?;
+    if canonical.is_empty() {
+        return Err(TpmWireError::InvalidInput(
+            "at least one PCR index is required".to_owned(),
+        ));
+    }
+    let cmd = build_pcr_read_cmd(&canonical)?;
+    let resp = transport.transact(&cmd)?;
+    parse_pcr_read_values_for_indices(&resp, &canonical)
 }
 
 /// Encodes an unsalted, unbound `TPM2_StartAuthSession` command (`TPM_SE_TRIAL` or `TPM_SE_POLICY`).

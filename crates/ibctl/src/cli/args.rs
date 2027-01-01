@@ -234,17 +234,7 @@ pub enum TopCommand {
     #[command(
         after_help = "Examples:\n  ibctl apply --file ./node-config.toml --diff --dry-run\n  ibctl apply --file ./node-config.toml"
     )]
-    Apply {
-        /// Path to TOML or JSON NodeConfig manifest file.
-        #[arg(long)]
-        file: PathBuf,
-        /// Show computed configuration diff alongside apply result.
-        #[arg(long, default_value_t = false)]
-        diff: bool,
-        /// Validate and compute drifts without mutating node state.
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-    },
+    Apply(Box<ApplyArgs>),
     /// Compare a TOML or JSON NodeConfig manifest against live node state (NodeService.DiffNodeConfig).
     Diff {
         /// Path to TOML or JSON NodeConfig manifest file.
@@ -264,6 +254,26 @@ pub enum TopCommand {
         #[arg(value_enum)]
         shell: ShellKind,
     },
+}
+
+/// Arguments for top-level `ibctl apply` (boxed to keep `TopCommand` <= 64 bytes).
+#[derive(Debug, Clone, Args)]
+pub struct ApplyArgs {
+    /// Path to TOML or JSON NodeConfig manifest file.
+    #[arg(long)]
+    pub file: PathBuf,
+    /// Show computed configuration diff alongside apply result.
+    #[arg(long, default_value_t = false)]
+    pub diff: bool,
+    /// Validate and compute drifts without mutating node state.
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
+    /// Pin ephemeral Day-0 Maintenance Mode TLS certificate SHA-256 hex fingerprint.
+    #[arg(long)]
+    pub maintenance_fingerprint: Option<String>,
+    /// Pin TPM 2.0 Endorsement Key SHA-256 fingerprint embedded in Maintenance Mode URI SAN.
+    #[arg(long, requires = "maintenance_fingerprint")]
+    pub tpm_ek_fingerprint: Option<String>,
 }
 
 /// Arguments shared by ibctl node reset and top-level ibctl reset.

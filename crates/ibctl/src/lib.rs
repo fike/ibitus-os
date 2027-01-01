@@ -13,6 +13,7 @@ pub mod doctor;
 pub mod error;
 pub mod format;
 pub(crate) mod fsutil;
+pub mod maintenance;
 
 pub use cli::{IbctlCli, OutputFormat, execute_cli, execute_cli_to_writer, run_from_args};
 pub use client::{

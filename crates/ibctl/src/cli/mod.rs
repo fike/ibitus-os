@@ -185,7 +185,7 @@ fn command_supports_fanout(cmd: &TopCommand) -> bool {
         TopCommand::Context(_)
             | TopCommand::Completions { .. }
             | TopCommand::Reset(_)
-            | TopCommand::Apply { .. }
+            | TopCommand::Apply(_)
             | TopCommand::Diff { .. }
     ) && !matches!(
         cmd,
@@ -276,14 +276,14 @@ fn command_is_mutating(cmd: &TopCommand) -> bool {
                 | CotisSubcommand::Hotplug { .. }
                 | CotisSubcommand::Debug { .. }
         ),
-        TopCommand::Reset(_) | TopCommand::Apply { dry_run: false, .. } => true,
+        TopCommand::Reset(_) => true,
+        TopCommand::Apply(a) => !a.dry_run,
         TopCommand::Aron(_)
         | TopCommand::Inspect(_)
         | TopCommand::Diff { .. }
         | TopCommand::Doctor(_)
         | TopCommand::Context(_)
-        | TopCommand::Completions { .. }
-        | TopCommand::Apply { dry_run: true, .. } => false,
+        | TopCommand::Completions { .. } => false,
     }
 }
 
@@ -586,11 +586,7 @@ async fn execute_single_node_buffered(
             Ok(rendered.trim_end_matches('\n').to_owned())
         }
         TopCommand::Reset(r) => node::exec_node(client, opts, NodeSubcommand::Reset(r)).await,
-        TopCommand::Apply {
-            file,
-            diff,
-            dry_run,
-        } => node::exec_apply(client, opts, &file, diff, dry_run).await,
+        TopCommand::Apply(a) => node::exec_apply(client, opts, &a.file, a.diff, a.dry_run).await,
         TopCommand::Diff { file } => node::exec_diff(client, opts, &file).await,
         TopCommand::Doctor(_) | TopCommand::Context(_) | TopCommand::Completions { .. } => {
             Err(IbctlError::InvalidArgument(
@@ -969,6 +965,33 @@ pub async fn execute_cli_to_writer(
         return doctor::write_doctor_report(opts, &remote, writer);
     }
 
+    if let TopCommand::Apply(ref a) = cli.command
+        && let Some(ref cert_fp) = a.maintenance_fingerprint
+    {
+        let raw_endpoint = cli
+            .endpoint
+            .clone()
+            .or_else(|| std::env::var("IBITUS_ENDPOINT").ok())
+            .ok_or_else(|| {
+                IbctlError::InvalidArgument(
+                    "--maintenance-fingerprint requires --endpoint (or IBITUS_ENDPOINT)".to_owned(),
+                )
+            })?;
+        let target =
+            EndpointTarget::parse(&raw_endpoint).map_err(crate::client::ClientError::from)?;
+        let tls = crate::maintenance::build_maintenance_client_config(
+            cert_fp,
+            a.tpm_ek_fingerprint.as_deref(),
+        )?;
+        let timeouts = transport_timeouts_for_rpc_secs(rpc_secs);
+        let client =
+            IbitusClient::connect(&target, tls, cli.server_name.as_deref(), timeouts).await?;
+        let rendered = node::exec_apply(&client, opts, &a.file, a.diff, a.dry_run).await?;
+        writeln!(writer, "{rendered}")?;
+        writer.flush()?;
+        return Ok(());
+    }
+
     let conn = resolve_single_connection(&cli)?;
     let client = connect_for_resolved(&conn, rpc_secs).await?;
     let stdout_is_tty = rustix::termios::isatty(std::io::stdout());
@@ -1012,12 +1035,8 @@ pub async fn execute_cli_to_writer(
             let rendered = node::exec_node(&client, opts, NodeSubcommand::Reset(r)).await?;
             writeln!(writer, "{rendered}")?;
         }
-        TopCommand::Apply {
-            file,
-            diff,
-            dry_run,
-        } => {
-            let rendered = node::exec_apply(&client, opts, &file, diff, dry_run).await?;
+        TopCommand::Apply(a) => {
+            let rendered = node::exec_apply(&client, opts, &a.file, a.diff, a.dry_run).await?;
             writeln!(writer, "{rendered}")?;
         }
         TopCommand::Diff { file } => {

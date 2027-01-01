@@ -10,6 +10,9 @@ pub mod auth;
 pub mod backend;
 pub mod cli;
 pub mod gateway;
+pub mod maintenance;
+#[cfg(test)]
+mod maintenance_tests;
 pub mod node_config;
 pub mod reset;
 pub mod server;
