@@ -44,46 +44,12 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
 
-      - name: Run workspace unit and integration tests
-        run: cargo test --workspace --locked
-
-      - name: Build static-pie System Cotes and host CLI
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-        run: |
-          cargo build --release --locked --target x86_64-unknown-linux-musl \
-            -p ipisd -p oquenad -p pisasud -p arond -p pisand -p ocad -p maiand
-          cargo build --release --locked -p ibctl
-
-      - name: Smoke-test ibctl CLI
-        run: ./target/release/ibctl --help > /dev/null
-
-      - name: Package deterministic release archive
+      - name: Run strict verification and release readiness gates
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+.*$ ]]; then
-            echo "Invalid release tag: $RELEASE_TAG" >&2
-            exit 1
-          fi
-          STAGE_NAME="ibitus-os-${RELEASE_TAG}-x86_64-linux"
-          mkdir -p "dist/${STAGE_NAME}"
-          cp \
-            target/x86_64-unknown-linux-musl/release/ipisd \
-            target/x86_64-unknown-linux-musl/release/oquenad \
-            target/x86_64-unknown-linux-musl/release/pisasud \
-            target/x86_64-unknown-linux-musl/release/arond \
-            target/x86_64-unknown-linux-musl/release/pisand \
-            target/x86_64-unknown-linux-musl/release/ocad \
-            target/x86_64-unknown-linux-musl/release/ibitus-cotis-probe \
-            target/x86_64-unknown-linux-musl/release/maiand \
-            target/release/ibctl \
-            LICENSE NOTICE README.md \
-            "dist/${STAGE_NAME}/"
-          tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-            -C dist -czf "dist/${STAGE_NAME}.tar.gz" "${STAGE_NAME}"
-          rm -rf "dist/${STAGE_NAME}"
-          ls -lh dist/
+          ./scripts/verify.sh --strict --skip-uirapia
+          ./scripts/release-check.sh --tag "$RELEASE_TAG" --skip-verify
 
       - name: Install Uirapia v0.3.0 (SHA-256 verified)
         env:
@@ -92,7 +58,7 @@ jobs:
           UIRAPIA_SHA256: e60a0bbd7da4a48c29eedc23ff01322ca7c924ca0690ff7ef6714e5f2f7a2c86
         run: |
           archive="uirapia-${UIRAPIA_VERSION}-${UIRAPIA_TARGET}.tar.gz"
-          curl -fsSL "https://github.com/fike/uirapia/releases/download/${UIRAPIA_VERSION}/${archive}" \
+          curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/fike/uirapia/releases/download/${UIRAPIA_VERSION}/${archive}" \
             -o "${RUNNER_TEMP}/${archive}"
           echo "${UIRAPIA_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
           tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}"
@@ -100,17 +66,12 @@ jobs:
           install -m 0755 "${RUNNER_TEMP}/uirapia-${UIRAPIA_VERSION}-${UIRAPIA_TARGET}/uirapia" "${RUNNER_TEMP}/bin/uirapia"
           echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
 
-      - name: Generate CycloneDX 1.6 SBOM with VEX
+      - name: Build, package deterministic release archive & CycloneDX 1.6 SBOM
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+.*$ ]]; then
-            echo "Invalid release tag: $RELEASE_TAG" >&2
-            exit 1
-          fi
           uirapia advisories sync .
-          uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json \
-            --output "dist/ibitus-os-${RELEASE_TAG}.cdx.json"
+          ./scripts/package-release.sh --tag "$RELEASE_TAG" --out dist --offline
           ls -lh dist/
 
       - name: Upload release archive artifact
@@ -147,7 +108,7 @@ jobs:
         shell: bash
         run: |
           cd artifacts
-          sha256sum ibitus-os-* > SHA256SUMS.txt
+          LC_ALL=C sha256sum ibitus-os-* | LC_ALL=C sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Attest SLSA build provenance

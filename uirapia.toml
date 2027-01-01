@@ -6,7 +6,7 @@ fail_on = "medium"
 max_file_bytes = 4194304
 git_history = "auto"
 max_history_commits = 500
-exclude = ["target", "fuzz/target", "ebpf/raicus/target", "mutants.out", "mutants.out.old", ".site-dist"]
+exclude = ["target", "fuzz/target", "ebpf/raicus/target", "mutants.out", "mutants.out.old", ".site-dist", "dist"]
 
 [advisories]
 require_fresh = false

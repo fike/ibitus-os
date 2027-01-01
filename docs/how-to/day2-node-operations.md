@@ -241,4 +241,16 @@ ibctl cotis debug --target <WORKLOAD_ID> --image local://diag --ttl 300 --intera
 ibctl cotis debug-session --id <DEBUG_COTIS_ID> --ttl 300
 ```
 
+### Zero-SSH < 5 Minute Incident Triage Runbook
+
+When a production node alerts without SSH, execute this fixed sequence from an operator workstation:
+
+| Time | Command | Goal / Exit Signal |
+| :--- | :--- | :--- |
+| `0:00` | `ibctl doctor` | Confirm PQ-mTLS, node health, NTS clock, `arond` SVID, LUKS2 state, A/B slot, and System Cotes (`exit 0` = all 7 green; pinpoint failing gate immediately). |
+| `0:30` | `ibctl inspect hardware` | Check NVMe SMART wear/critical warnings, EDAC ECC errors, thermal sensors, and archived `pstore` crash dumps. |
+| `1:00` | `ibctl inspect watch --tail 100` | Identify recent restarts, Cedar denials, `SlotChange`, `SvidExpiryWarning`, or clock-skew events. |
+| `2:00` | `ibctl inspect bundle --out incident.tar` | Capture a `0600` redacted POSIX `ustar` archive (`<= 32 MiB`) safe to attach to incident tickets (private keys, JWTs, Bearer tokens, and secret key-value fields are stripped fail-closed unless an authorized gateway peer passes `x-ibitus-allow-unsanitized: true`). |
+| `3:00` | `ibctl cotis debug --target <ID> --ttl 300 --interactive` | Attach an isolated ephemeral Debug Cotis to inspect a single failing **Workload Cotis** (never host root or System Cotes), or trigger `ibctl pisasu` rollback / `ibctl node reset` if node-wide recovery is required. |
+
 See [CLI, PID 1 & All 6 System Cotes](../reference/cli-and-daemons.md) for every flag and default value.

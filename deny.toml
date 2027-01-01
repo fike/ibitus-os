@@ -33,10 +33,6 @@ allow = [
     "OpenSSL",
     "Unlicense",
 ]
-exceptions = [
-    # Fuzzing-only harness dependency (`fuzz/Cargo.toml`); never compiled into release crates.
-    { allow = ["NCSA"], crate = "libfuzzer-sys" },
-]
 
 [bans]
 multiple-versions = "warn"
