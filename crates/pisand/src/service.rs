@@ -27,6 +27,7 @@ use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, openat, renameat};
 use serde::{Deserialize, Serialize};
 use tonic::{Request, Response, Status};
 
+use crate::cni::CniRuntimePaths;
 use crate::dhcp::{
     DEFAULT_DHCP_INITIAL_TIMEOUT, DhcpManager, DhcpStartConfig, DhcpTransport, UdpDhcpTransport,
     read_interface_mac,
@@ -82,6 +83,8 @@ pub struct PisanState {
     pub proc_net_dev: PathBuf,
     /// `/sys/fs/bpf` path (overridable in unit tests).
     pub bpf_root: PathBuf,
+    /// Managed CNI and kubelet runtime path policy (`#21`).
+    pub cni_paths: CniRuntimePaths,
     /// Path to `asoium` runtime socket if running.
     pub asoium_uds: PathBuf,
     /// Netlink route driver (live Linux socket or test mock).
@@ -127,12 +130,14 @@ impl PisanState {
         ensure_private_pisan_dir(&state_dir.join("pisan"))?;
         let dhcp_manager = Arc::new(DhcpManager::new(&state_dir));
         let slaac_manager = Arc::new(SlaacManager::new(&state_dir)?);
+        let cni_paths = CniRuntimePaths::from_state_dir(&state_dir);
         let default_policy = PeerAuthPolicy::allow_current_uid();
         Ok(Self {
             state_dir,
             sys_net_root: PathBuf::from("/sys/class/net"),
             proc_net_dev: PathBuf::from("/proc/net/dev"),
             bpf_root: PathBuf::from("/sys/fs/bpf"),
+            cni_paths,
             asoium_uds: PathBuf::from("/run/ibitus/asoium.sock"),
             netlink,
             wg_driver: Arc::new(LinuxWireGuardDriver),

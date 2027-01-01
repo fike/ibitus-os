@@ -8,6 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use nix::sys::signal::SigSet;
 use rustix::fs::{FileType, Mode, OFlags, fstat, open};
 use rustix::io::Errno;
 use rustix::process::{Gid, Uid, geteuid, getpid, setsid};
@@ -21,27 +22,34 @@ use rustix::thread::{
 
 use crate::bootstrap::{
     EfivarMountOutcome, EspMountOutcome, LuksMountOptions, MountRecoverySpec, PowerAction,
-    StateMountOutcome, apply_sysctls_to_root, check_power_request_owned, ensure_runtime_dirs,
-    execute_host_power_action_with_recovery, execute_mounts, is_pid_one, mount_efivarfs_readonly,
-    mount_esp_partition, mount_state_partition_with_luks, prepare_cotis_runtime_ownership,
+    StateMountOutcome, apply_sysctls_to_root, check_power_request_owned, disable_ctrl_alt_del,
+    ensure_runtime_dirs, execute_host_power_action_with_recovery, execute_mounts, is_pid_one,
+    mount_efivarfs_readonly, mount_esp_partition, mount_state_partition_with_luks,
+    prepare_cotis_runtime_ownership,
+};
+use crate::confinement::{
+    LandlockOutcome, apply_cotis_landlock, apply_cotis_seccomp, derive_cotis_landlock_profile,
 };
 use crate::day0::{
     DEFAULT_DAY0_BOOTSTRAP_PATH, DEFAULT_DAY0_CONSUMED_MARKER_PATH, DEFAULT_DAY0_STATUS_PATH,
     DEFAULT_DAY0_TRUST_ANCHORS_PATH, DEFAULT_EFI_DAY0_SEED_PATH, DEFAULT_SMBIOS_OEM_DIR,
     discover_and_verify_day0_seed_with_replay_guard, now_unix_ms,
 };
+use crate::event_loop::{Pid1EventLoop, SignalAction, compute_next_timer};
 use crate::luks::{DEFAULT_LUKS_SEALED_BLOB_PATH, DEFAULT_STATE_MAPPER_NAME};
 use crate::manifest::validate_exec_path;
 use crate::reset::{
     DEFAULT_RESET_REQUEST_PATH, HostResetConfig, check_reset_request_owned,
     execute_privileged_reset,
 };
+use crate::runtime_mounts::provision_cni_kubelet_runtime_mounts;
 use crate::watchdog::{
     DEFAULT_WATCHDOG_DEVICE, DEFAULT_WATCHDOG_PET_INTERVAL_MS, DEFAULT_WATCHDOG_STATUS_PATH,
     LinuxWatchdog, WatchdogFeeder, write_unavailable_watchdog_status,
 };
 use crate::{
-    BootPlan, CgroupV2Manager, RustixProcessDriver, Supervisor, SupervisorConfig, SystemManifest,
+    BootPlan, CgroupV2Manager, ProcessDriver, RustixProcessDriver, Supervisor, SupervisorConfig,
+    SystemManifest,
 };
 
 const DEFAULT_MANIFEST_PRIMARY: &str = "/usr/lib/ibitus/system-cotes.toml";
@@ -74,6 +82,8 @@ struct CotisExecConfig {
     gid: Option<u32>,
     supplementary_gids: Vec<u32>,
     desired_caps: CapabilitySet,
+    landlock_ro: Vec<PathBuf>,
+    landlock_rw: Vec<PathBuf>,
     command: Vec<String>,
 }
 
@@ -270,6 +280,11 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
         return Err("ipisd must run as PID 1 unless --dry-run is specified".to_owned());
     }
 
+    match disable_ctrl_alt_del() {
+        Ok(()) => println!("ipisd: ctrl-alt-del disabled"),
+        Err(err) => eprintln!("ipisd warning: {err}"),
+    }
+
     let boot_plan = BootPlan::default();
     execute_mounts(&boot_plan).map_err(|e| e.to_string())?;
     println!("ipisd: mounts ready");
@@ -358,6 +373,13 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     }
 
     ensure_runtime_dirs(Path::new("/run"), state_path).map_err(|e| e.to_string())?;
+    if let Err(err) =
+        provision_cni_kubelet_runtime_mounts(Path::new("/run"), state_path, Path::new("/"))
+    {
+        eprintln!("ipisd warning: cni/kubelet runtime mounts failed: {err}");
+    } else {
+        println!("ipisd: cni/kubelet runtime mounts ready");
+    }
     let consumed_marker = (state_outcome != StateMountOutcome::Skipped)
         .then_some(Path::new(DEFAULT_DAY0_CONSUMED_MARKER_PATH));
     let day0_status = discover_and_verify_day0_seed_with_replay_guard(
@@ -436,6 +458,9 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     let host_reset_cfg =
         HostResetConfig::with_defaults(cfg.state_device.clone(), cfg.luks_sealed_blob.clone());
 
+    let watch_dirs = collect_event_watch_dirs(&manifest.cotes);
+    let mut event_loop = Pid1EventLoop::new(&watch_dirs)?;
+
     let cote_count = manifest.cotes.len();
     let mut supervisor = Supervisor::new(
         RustixProcessDriver::new_with_cgroup_root("/sys/fs/cgroup"),
@@ -450,6 +475,7 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     let power_request_pisasud_path = Path::new("/run/ibitus/power-pisasud/power.request");
     let power_request_path = Path::new("/run/ibitus/power.request");
     let reset_request_path = Path::new(DEFAULT_RESET_REQUEST_PATH);
+    let mut pending_signal_action: Option<PowerAction> = None;
     loop {
         if let Some(reset_req) = check_reset_request_owned(reset_request_path, &oquenad_power_uids)
         {
@@ -472,27 +498,12 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
                     }
                 }
             };
-            if let Some(ref mut feeder) = watchdog
-                && let Err(err) = feeder.disarm_for_shutdown()
-            {
-                eprintln!("ipisd warning: watchdog magic-close failed: {err}");
-            }
-            if let Err(err) = execute_host_power_action_with_recovery(action, &recovery_mounts) {
-                eprintln!("ipisd error: host power action after reset failed ({err})");
-                if let Some(ref mut feeder) = watchdog
-                    && let Err(rearm_err) =
-                        feeder.rearm_after_failed_shutdown(std::time::Instant::now(), now_unix_ms())
-                {
-                    eprintln!("ipisd warning: watchdog re-arm failed: {rearm_err}");
-                }
-                let _ = supervisor.start_all();
-            }
-        } else if let Some(action) =
-            check_power_request_owned(power_request_dir_path, &oquenad_power_uids)
-                .or_else(|| {
-                    check_power_request_owned(power_request_pisasud_path, &pisasud_power_uids)
-                })
-                .or_else(|| check_power_request_owned(power_request_path, &legacy_power_uids))
+            finish_host_power_action(action, &mut watchdog, &mut supervisor, &recovery_mounts);
+        } else if let Some(action) = pending_signal_action
+            .take()
+            .or_else(|| check_power_request_owned(power_request_dir_path, &oquenad_power_uids))
+            .or_else(|| check_power_request_owned(power_request_pisasud_path, &pisasud_power_uids))
+            .or_else(|| check_power_request_owned(power_request_path, &legacy_power_uids))
         {
             let label = match action {
                 PowerAction::Reboot => "reboot",
@@ -504,21 +515,7 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
             if let Err(err) = supervisor.shutdown_all() {
                 eprintln!("ipisd warning: shutdown_all error: {err}");
             }
-            if let Some(ref mut feeder) = watchdog
-                && let Err(err) = feeder.disarm_for_shutdown()
-            {
-                eprintln!("ipisd warning: watchdog magic-close failed: {err}");
-            }
-            if let Err(err) = execute_host_power_action_with_recovery(action, &recovery_mounts) {
-                eprintln!("ipisd error: host {label} failed ({err}); restarting System Cotes");
-                if let Some(ref mut feeder) = watchdog
-                    && let Err(rearm_err) =
-                        feeder.rearm_after_failed_shutdown(std::time::Instant::now(), now_unix_ms())
-                {
-                    eprintln!("ipisd warning: watchdog re-arm failed: {rearm_err}");
-                }
-                let _ = supervisor.start_all();
-            }
+            finish_host_power_action(action, &mut watchdog, &mut supervisor, &recovery_mounts);
         }
         if let Some(ref mut feeder) = watchdog
             && let Err(err) = feeder.pet_if_due(std::time::Instant::now(), now_unix_ms())
@@ -528,7 +525,69 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
         if let Err(err) = supervisor.tick() {
             eprintln!("ipisd supervisor tick warning: {err}");
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let next_timer = compute_next_timer(
+            supervisor.next_deadline_ms(),
+            watchdog
+                .as_ref()
+                .and_then(|feeder| feeder.next_pet_in(std::time::Instant::now())),
+        );
+        let active_pidfds = supervisor.driver().active_pidfds();
+        match event_loop.wait(&active_pidfds, next_timer) {
+            Ok(outcome) => {
+                pending_signal_action = match outcome.signal_action {
+                    Some(SignalAction::Reboot) => Some(PowerAction::Reboot),
+                    Some(SignalAction::PowerOff) => Some(PowerAction::PowerOff),
+                    Some(SignalAction::ReapChildren) | None => None,
+                };
+            }
+            Err(err) => {
+                eprintln!("ipisd warning: event loop wait failed: {err}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn collect_event_watch_dirs(cotes: &[crate::SystemCotisSpec]) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/run/ibitus"),
+        PathBuf::from("/run/ibitus/power"),
+        PathBuf::from("/run/ibitus/power-pisasud"),
+    ];
+    for spec in cotes {
+        if let Some(ref ready_path) = spec.ready_path
+            && let Some(parent) = Path::new(ready_path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let p = parent.to_path_buf();
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+fn finish_host_power_action<D: ProcessDriver>(
+    action: PowerAction,
+    watchdog: &mut Option<WatchdogFeeder<LinuxWatchdog>>,
+    supervisor: &mut Supervisor<D>,
+    recovery_mounts: &[MountRecoverySpec],
+) {
+    if let Some(feeder) = watchdog.as_mut()
+        && let Err(err) = feeder.disarm_for_shutdown()
+    {
+        eprintln!("ipisd warning: watchdog magic-close failed: {err}");
+    }
+    if let Err(err) = execute_host_power_action_with_recovery(action, recovery_mounts) {
+        eprintln!("ipisd error: host power action failed ({err}); restarting System Cotes");
+        if let Some(feeder) = watchdog.as_mut()
+            && let Err(rearm_err) =
+                feeder.rearm_after_failed_shutdown(std::time::Instant::now(), now_unix_ms())
+        {
+            eprintln!("ipisd warning: watchdog re-arm failed: {rearm_err}");
+        }
+        let _ = supervisor.start_all();
     }
 }
 
@@ -577,6 +636,8 @@ fn parse_cotis_exec_args(args: &[String]) -> Result<CotisExecConfig, String> {
     let mut gid = None;
     let mut supplementary_gids = Vec::new();
     let mut desired_caps = CapabilitySet::empty();
+    let mut landlock_ro = Vec::new();
+    let mut landlock_rw = Vec::new();
     let mut idx = 0usize;
 
     while let Some(arg) = args.get(idx) {
@@ -625,6 +686,28 @@ fn parse_cotis_exec_args(args: &[String]) -> Result<CotisExecConfig, String> {
                 let raw = args.get(idx).ok_or("--cap requires a capability name")?;
                 desired_caps |= capability_from_name(raw)?;
             }
+            "--landlock-ro" => {
+                idx = idx.saturating_add(1);
+                let raw = args
+                    .get(idx)
+                    .ok_or("--landlock-ro requires an absolute path")?;
+                let path = PathBuf::from(raw);
+                if !path.is_absolute() {
+                    return Err(format!("invalid --landlock-ro '{raw}': must be absolute"));
+                }
+                landlock_ro.push(path);
+            }
+            "--landlock-rw" => {
+                idx = idx.saturating_add(1);
+                let raw = args
+                    .get(idx)
+                    .ok_or("--landlock-rw requires an absolute path")?;
+                let path = PathBuf::from(raw);
+                if !path.is_absolute() {
+                    return Err(format!("invalid --landlock-rw '{raw}': must be absolute"));
+                }
+                landlock_rw.push(path);
+            }
             "--" => {
                 idx = idx.saturating_add(1);
                 break;
@@ -646,6 +729,8 @@ fn parse_cotis_exec_args(args: &[String]) -> Result<CotisExecConfig, String> {
         gid,
         supplementary_gids,
         desired_caps,
+        landlock_ro,
+        landlock_rw,
         command,
     })
 }
@@ -714,6 +799,11 @@ fn run_cotis_exec_args(args: &[String]) -> Result<(), String> {
         return Err("missing System Cotis executable after '--'".to_owned());
     };
     let rest = cfg.command.get(1..).unwrap_or(&[]);
+
+    // Ensure children never inherit PID 1's blocked signalfd signal mask.
+    SigSet::empty()
+        .thread_set_mask()
+        .map_err(|e| format!("unblock signal mask: {e}"))?;
 
     if let Err(err) = setsid()
         && err != Errno::PERM
@@ -802,6 +892,25 @@ fn run_cotis_exec_args(args: &[String]) -> Result<(), String> {
     }
 
     set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
+
+    let landlock_profile = derive_cotis_landlock_profile(
+        exec_path,
+        rest,
+        cfg.cgroup_procs.as_deref(),
+        cfg.desired_caps,
+        &cfg.landlock_ro,
+        &cfg.landlock_rw,
+    );
+    match apply_cotis_landlock(&landlock_profile)? {
+        LandlockOutcome::FullyEnforced | LandlockOutcome::PartiallyEnforced => {}
+        LandlockOutcome::NotEnforced => {
+            eprintln!(
+                "ipisd warning: Landlock not enforced for '{}'",
+                landlock_profile.cotis_name
+            );
+        }
+    }
+    apply_cotis_seccomp(cfg.desired_caps)?;
 
     let fd_path = format!("/proc/self/fd/{}", exec_fd.as_raw_fd());
     let mut cmd = Command::new(fd_path);
@@ -1106,6 +1215,10 @@ pids_max = 64
             vec![s("--sup-gid"), s("abc")],
             vec![s("--cap")],
             vec![s("--cap"), s("CAP_SYS_PTRACE")],
+            vec![s("--landlock-ro")],
+            vec![s("--landlock-ro"), s("relative/path")],
+            vec![s("--landlock-rw")],
+            vec![s("--landlock-rw"), s("relative/path")],
             vec![s("--"), s("//bin/sh")],
         ] {
             assert!(

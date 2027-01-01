@@ -145,6 +145,15 @@ impl Default for BootPlan {
                     options: Some("nsdelegate"),
                 },
                 MountSpec {
+                    source: "bpf",
+                    target: "/sys/fs/bpf",
+                    fstype: "bpf",
+                    no_suid: true,
+                    no_dev: true,
+                    no_exec: true,
+                    options: Some("mode=0700"),
+                },
+                MountSpec {
                     source: "tmpfs",
                     target: "/run",
                     fstype: "tmpfs",
@@ -191,6 +200,9 @@ pub enum BootError {
         /// OS error.
         source: std::io::Error,
     },
+    /// Failed to update kernel reboot control (e.g. disabling Ctrl-Alt-Del).
+    #[error("reboot control failed: {0}")]
+    RebootControl(String),
 }
 
 /// Converts a dotted sysctl key (e.g. `kernel.io_uring_disabled`) to its relative path under `proc_sys_root`.
@@ -238,6 +250,11 @@ pub fn apply_sysctls_to_root(proc_sys_root: &Path, plan: &SysctlPlan) -> Result<
 #[must_use]
 pub fn is_pid_one() -> bool {
     rustix::process::getpid().is_init()
+}
+
+/// Disables immediate kernel reboot on Ctrl-Alt-Del so `SIGINT` is delivered to PID 1 instead.
+pub fn disable_ctrl_alt_del() -> Result<(), BootError> {
+    reboot(RebootCommand::CadOff).map_err(|err| BootError::RebootControl(err.to_string()))
 }
 
 /// Executes kernel and tmpfs mounts declared in `plan` using safe `rustix::mount`.
@@ -989,6 +1006,24 @@ pub fn prepare_cotis_runtime_ownership(
                 if pisan_dir.exists() {
                     do_chown(&pisan_dir, u, g, Some(0o0700))?;
                 }
+                let netns_dir = run_root.join("netns");
+                if netns_dir.exists() {
+                    do_chown(&netns_dir, u, ipc_gid, Some(0o0755))?;
+                }
+                let run_cni_net_d = run_ibitus.join("cni/net.d");
+                if run_cni_net_d.exists() {
+                    do_chown(&run_cni_net_d, u, ipc_gid, Some(0o0750))?;
+                }
+                if state_root.exists() {
+                    let state_cni_net_d = state_root.join("cni/net.d");
+                    if state_cni_net_d.exists() {
+                        do_chown(&state_cni_net_d, u, ipc_gid, Some(0o0750))?;
+                    }
+                    let state_cni_bin = state_root.join("cni/bin");
+                    if state_cni_bin.exists() {
+                        do_chown(&state_cni_bin, 0, ipc_gid, Some(0o0755))?;
+                    }
+                }
             }
             "maiand" => {
                 let kmsg = dev_root.join("kmsg");
@@ -1217,6 +1252,14 @@ mod tests {
         let plan = BootPlan::default();
         assert!(plan.mounts.iter().any(|m| {
             m.target == "/sys/fs/cgroup" && m.fstype == "cgroup2" && m.options == Some("nsdelegate")
+        }));
+        assert!(plan.mounts.iter().any(|m| {
+            m.target == "/sys/fs/bpf"
+                && m.fstype == "bpf"
+                && m.no_suid
+                && m.no_dev
+                && m.no_exec
+                && m.options == Some("mode=0700")
         }));
         assert!(
             plan.mounts

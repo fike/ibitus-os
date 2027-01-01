@@ -117,3 +117,84 @@ fn binary_supports_help_version_and_closed_stdout_pipe() {
         assert!(out.stderr.is_empty());
     }
 }
+
+#[test]
+fn cotis_exec_enforces_seccomp_no_new_privs_unblocked_signals_and_landlock() {
+    let ipisd_bin = env!("CARGO_BIN_EXE_ipisd");
+    let bin_dir = tempdir().unwrap();
+    let cat_bin = ["/usr/bin/cat", "/bin/cat"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists());
+    let touch_bin = ["/usr/bin/touch", "/bin/touch"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists());
+
+    if let Some(cat) = cat_bin {
+        // Copy resolved binary so ipisd's strict O_NOFOLLOW + non-writable check passes
+        // even on distros where /usr/bin/cat is a multicall symlink.
+        let cat_copy = bin_dir.path().join("cat");
+        fs::copy(fs::canonicalize(cat).unwrap(), &cat_copy).unwrap();
+        fs::set_permissions(&cat_copy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = Command::new(ipisd_bin)
+            .arg("--cotis-exec")
+            .arg("--")
+            .arg(&cat_copy)
+            .arg("/proc/self/status")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let status = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            status.contains("NoNewPrivs:\t1"),
+            "missing NoNewPrivs=1 in status:\n{status}"
+        );
+        assert!(
+            status.contains("Seccomp:\t2"),
+            "missing Seccomp=2 (BPF) in status:\n{status}"
+        );
+        assert!(
+            status.contains("SigBlk:\t0000000000000000"),
+            "child inherited blocked signals:\n{status}"
+        );
+        if let Some(rss_line) = status.lines().find(|l| l.starts_with("VmRSS:")) {
+            let kb: u64 = rss_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+            assert!(kb < 8_192, "expected RSS < 8 MiB, got {kb} kB");
+        }
+    }
+
+    if let Some(touch) = touch_bin {
+        let touch_copy = bin_dir.path().join("touch");
+        fs::copy(fs::canonicalize(touch).unwrap(), &touch_copy).unwrap();
+        fs::set_permissions(&touch_copy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ro_dir = tempdir().unwrap();
+        let denied = ro_dir.path().join("should-not-exist");
+        let out = Command::new(ipisd_bin)
+            .arg("--cotis-exec")
+            .arg("--landlock-ro")
+            .arg(ro_dir.path())
+            .arg("--")
+            .arg(&touch_copy)
+            .arg(&denied)
+            .output()
+            .unwrap();
+        // When kernel enforces Landlock, writing inside --landlock-ro must fail closed.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.contains("Landlock not enforced") {
+            assert!(
+                !out.status.success(),
+                "expected Landlock write denial inside --landlock-ro, stdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(
+                !denied.exists(),
+                "file must not be created under --landlock-ro"
+            );
+        }
+    }
+}
