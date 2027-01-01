@@ -19,7 +19,7 @@ use crate::error::SagaError;
 /// Current WAL event schema version for safe cross-A/B-upgrade replay.
 pub const SCHEMA_VERSION: u32 = 1;
 /// Default WAL event count threshold triggering automatic compaction on append.
-pub const DEFAULT_AUTO_COMPACT_EVENTS: usize = 1024;
+pub const DEFAULT_AUTO_COMPACT_EVENTS: usize = 4096;
 /// Default number of newest terminal sagas preserved during WAL compaction.
 pub const DEFAULT_MAX_TERMINAL_SAGAS: usize = 256;
 
@@ -324,7 +324,9 @@ fn apply_event(records: &mut HashMap<SagaId, SagaRecord>, entry: &SagaEvent) {
             if let Some(pos) = rec.in_flight_compensations.iter().rposition(|s| s == step) {
                 rec.in_flight_compensations.remove(pos);
             }
-            rec.state = SagaState::Failed;
+            // Keep the saga in Compensating until an explicit Finished event so crash
+            // recovery still compensates earlier steps and compaction cannot evict it.
+            rec.state = SagaState::Compensating;
             rec.last_error = Some(format!("compensate {step}: {error}"));
         }
         SagaEventKind::Finished { final_state } => {
@@ -433,6 +435,7 @@ struct WalCache {
     events: Vec<SagaEvent>,
     records: HashMap<SagaId, SagaRecord>,
     file_sig: Option<FileSig>,
+    next_compact_at: usize,
 }
 
 fn file_sig(meta: &fs::Metadata) -> FileSig {
@@ -480,7 +483,7 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), SagaError> {
     };
     let fd = open(
         parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
@@ -490,7 +493,7 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), SagaError> {
 
 pub(crate) fn open_secure_file(path: &Path, flags: OFlags) -> Result<File, SagaError> {
     let mode = Mode::from_raw_mode(0o600);
-    let fd = open(path, flags | OFlags::NOFOLLOW, mode)
+    let fd = open(path, flags | OFlags::NOFOLLOW | OFlags::CLOEXEC, mode)
         .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
     let _ = fchmod(&fd, mode);
     Ok(File::from(fd))
@@ -567,6 +570,7 @@ impl JsonlSagaStore {
                 events,
                 records,
                 file_sig: sig,
+                next_compact_at: 0,
             }),
             auto_compact_events: DEFAULT_AUTO_COMPACT_EVENTS,
             max_terminal_sagas: DEFAULT_MAX_TERMINAL_SAGAS,
@@ -599,11 +603,18 @@ impl JsonlSagaStore {
     }
 
     fn refresh_cache_locked(&self, cache: &mut WalCache) -> Result<(), SagaError> {
-        let cur_sig = fs::metadata(&self.path).ok().map(|m| file_sig(&m));
+        let mut cur_sig = fs::metadata(&self.path).ok().map(|m| file_sig(&m));
         if cur_sig.is_some() && cur_sig == cache.file_sig {
             return Ok(());
         }
-        let (events, _) = scan_wal_file(&self.path)?;
+        let (events, torn_offset) = scan_wal_file(&self.path)?;
+        if let Some(truncate_offset) = torn_offset {
+            let wal_file = open_secure_file(&self.path, OFlags::RDWR)?;
+            wal_file.set_len(truncate_offset)?;
+            wal_file.sync_all()?;
+            drop(wal_file);
+            cur_sig = fs::metadata(&self.path).ok().map(|m| file_sig(&m));
+        }
         cache.records = reconstruct_records(&events);
         cache.events = events;
         cache.file_sig = cur_sig;
@@ -618,6 +629,7 @@ impl JsonlSagaStore {
         let before = cache.events.len();
         let compacted = compact_events(&cache.events, max_terminal_sagas);
         if compacted.len() >= before {
+            cache.next_compact_at = cache.events.len().saturating_add(self.auto_compact_events);
             return Ok(0);
         }
 
@@ -630,16 +642,22 @@ impl JsonlSagaStore {
             ));
             PathBuf::from(raw)
         };
-        let mut tmp_file =
-            open_secure_file(&tmp_path, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)?;
-        for ev in &compacted {
-            let line = encode_frame(ev)?;
-            tmp_file.write_all(line.as_bytes())?;
+        let write_res = (|| -> Result<(), SagaError> {
+            let mut tmp_file =
+                open_secure_file(&tmp_path, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)?;
+            for ev in &compacted {
+                let line = encode_frame(ev)?;
+                tmp_file.write_all(line.as_bytes())?;
+            }
+            tmp_file.sync_all()?;
+            drop(tmp_file);
+            fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
-        tmp_file.sync_all()?;
-        drop(tmp_file);
-
-        fs::rename(&tmp_path, &self.path)?;
         sync_parent_dir(&self.path)?;
 
         let sig = fs::metadata(&self.path).ok().map(|m| file_sig(&m));
@@ -647,6 +665,7 @@ impl JsonlSagaStore {
         cache.records = reconstruct_records(&compacted);
         cache.events = compacted;
         cache.file_sig = sig;
+        cache.next_compact_at = cache.events.len().saturating_add(self.auto_compact_events);
         Ok(dropped)
     }
 }
@@ -672,7 +691,8 @@ impl SagaStore for JsonlSagaStore {
         cache.events.push(event);
         cache.file_sig = sig;
 
-        if self.auto_compact_events > 0 && cache.events.len() > self.auto_compact_events {
+        let threshold = self.auto_compact_events.max(cache.next_compact_at);
+        if self.auto_compact_events > 0 && cache.events.len() > threshold {
             let _ = self.compact_locked(&mut cache, self.max_terminal_sagas)?;
         }
         Ok(())

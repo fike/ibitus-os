@@ -10,7 +10,8 @@ use rustix::io::Errno;
 use rustix::net::netlink::SocketAddrNetlink;
 use rustix::net::sockopt::{Timeout, set_socket_timeout};
 use rustix::net::{
-    AddressFamily, RecvFlags, SendFlags, SocketAddrAny, SocketType, bind, recvfrom, send, socket,
+    AddressFamily, RecvFlags, SendFlags, SocketAddrAny, SocketFlags, SocketType, bind, recvfrom,
+    send, socket_with,
 };
 use thiserror::Error;
 
@@ -600,8 +601,13 @@ impl NetlinkDriver for RecordingNetlinkDriver {
 
 fn open_route_socket() -> Result<rustix::fd::OwnedFd, NetlinkError> {
     // Per `rustix::net::netlink` docs (1.1+), `None` selects `NETLINK_ROUTE` (protocol 0).
-    let fd = socket(AddressFamily::NETLINK, SocketType::RAW, None)
-        .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+    let fd = socket_with(
+        AddressFamily::NETLINK,
+        SocketType::RAW,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| NetlinkError::Socket(e.to_string()))?;
     set_socket_timeout(&fd, Timeout::Recv, Some(NETLINK_RECV_TIMEOUT))
         .map_err(|e| NetlinkError::Socket(e.to_string()))?;
     bind(&fd, &SocketAddrNetlink::new(0, 0)).map_err(|e| NetlinkError::Socket(e.to_string()))?;

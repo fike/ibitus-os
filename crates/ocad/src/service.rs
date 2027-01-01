@@ -46,20 +46,38 @@ impl OcadServiceImpl {
     pub fn new(runtime: Arc<OcadRuntime>) -> Self {
         Self { runtime }
     }
+}
 
-    fn clear_starting(&self, cotis_id: &str) {
-        if let Ok(mut map) = self.runtime.workloads.lock()
-            && let Some(entry) = map.get_mut(cotis_id)
-        {
-            entry.starting = false;
+/// RAII guard clearing `entry.starting = false` if a supervised lifecycle task exits early
+/// or panics before explicitly completing its state transition.
+struct TransitionGuard {
+    runtime: Arc<OcadRuntime>,
+    cotis_id: String,
+    armed: bool,
+}
+
+impl TransitionGuard {
+    fn new(runtime: Arc<OcadRuntime>, cotis_id: String) -> Self {
+        Self {
+            runtime,
+            cotis_id,
+            armed: true,
         }
     }
 
-    fn rollback_failed_allocation(&self, cotis_id: &str) {
-        if let Ok(mut map) = self.runtime.workloads.lock() {
-            map.remove(cotis_id);
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TransitionGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut map) = self.runtime.workloads.lock()
+            && let Some(entry) = map.get_mut(&self.cotis_id)
+        {
+            entry.starting = false;
         }
-        self.runtime.cleanup_disk_artifacts(cotis_id);
     }
 }
 
@@ -171,39 +189,65 @@ impl CotisService for OcadServiceImpl {
             }
         }
 
-        let rt_step = Arc::clone(&self.runtime);
-        let spec_step = spec.clone();
-        let saga_res = self
-            .runtime
-            .saga_runner
-            .execute_blocking(move |runner| {
-                let step = PersistMetaStep {
-                    runtime: rt_step,
-                    spec: spec_step,
-                    created_unix_ms: created,
+        let rt = Arc::clone(&self.runtime);
+        let cid = cotis_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<quatiara::v0::CotisRecord, Status>>();
+        tokio::spawn(async move {
+            let mut guard = TransitionGuard::new(Arc::clone(&rt), cid.clone());
+            let rt_step = Arc::clone(&rt);
+            let spec_step = spec.clone();
+            let saga_res = rt
+                .saga_runner
+                .execute_blocking(move |runner| {
+                    let step = PersistMetaStep {
+                        runtime: rt_step,
+                        spec: spec_step,
+                        created_unix_ms: created,
+                    };
+                    let mut ctx = ();
+                    runner.execute("allocate_cotis", &[&step], &mut ctx)
+                })
+                .await;
+            if let Err(err) = saga_res {
+                guard.disarm();
+                if let Ok(mut map) = rt.workloads.lock() {
+                    map.remove(&cid);
+                }
+                rt.cleanup_disk_artifacts(&cid);
+                let _ = tx.send(Err(Status::internal(err.to_string())));
+                return;
+            }
+            if tx.is_closed() {
+                guard.disarm();
+                if let Ok(mut map) = rt.workloads.lock() {
+                    map.remove(&cid);
+                }
+                rt.cleanup_disk_artifacts(&cid);
+                return;
+            }
+            let outcome = {
+                let Ok(mut map) = rt.workloads.lock() else {
+                    let _ = tx.send(Err(Status::internal("workloads lock poisoned")));
+                    return;
                 };
-                let mut ctx = ();
-                runner.execute("allocate_cotis", &[&step], &mut ctx)
-            })
-            .await;
-        if let Err(err) = saga_res {
-            self.rollback_failed_allocation(&cotis_id);
-            return Err(Status::internal(err.to_string()));
-        }
+                if let Some(entry) = map.get_mut(&cid) {
+                    entry.starting = false;
+                    guard.disarm();
+                    Ok(entry.to_proto())
+                } else {
+                    guard.disarm();
+                    Err(Status::not_found(format!("unknown Cotis '{cid}'")))
+                }
+            };
+            if outcome.is_err() {
+                rt.cleanup_disk_artifacts(&cid);
+            }
+            let _ = tx.send(outcome);
+        });
 
-        let mut map = self
-            .runtime
-            .workloads
-            .lock()
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let Some(entry) = map.get_mut(&cotis_id) else {
-            drop(map);
-            self.runtime.cleanup_disk_artifacts(&cotis_id);
-            return Err(Status::not_found(format!("unknown Cotis '{cotis_id}'")));
-        };
-        entry.starting = false;
-        let proto = entry.to_proto();
-
+        let proto = rx
+            .await
+            .map_err(|_| Status::internal("allocate_cotis task terminated unexpectedly"))??;
         Ok(Response::new(AllocateCotisResponse { cotis: Some(proto) }))
     }
 
@@ -268,64 +312,87 @@ impl CotisService for OcadServiceImpl {
             }
         }
 
-        let rt_step = Arc::clone(&self.runtime);
-        let spec_step = spec.clone();
-        let spawn_res = self
-            .runtime
-            .saga_runner
-            .execute_blocking(move |runner| {
-                let step = StartTier1Step {
-                    runtime: rt_step,
-                    spec: spec_step,
-                };
-                let mut spawned: Option<std::process::Child> = None;
-                runner
-                    .execute("start_cotis", &[&step], &mut spawned)
-                    .map(|_| spawned)
-            })
-            .await;
-        let child = match spawn_res {
-            Ok(Some(ch)) => ch,
-            Ok(None) => {
-                self.clear_starting(&cotis_id);
-                return Err(Status::internal(
-                    "start_cotis saga produced no child handle",
-                ));
+        let rt = Arc::clone(&self.runtime);
+        let cid = cotis_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<quatiara::v0::CotisRecord, Status>>();
+        tokio::spawn(async move {
+            let mut guard = TransitionGuard::new(Arc::clone(&rt), cid.clone());
+            let rt_step = Arc::clone(&rt);
+            let spec_step = spec.clone();
+            let spawn_res = rt
+                .saga_runner
+                .execute_blocking(move |runner| {
+                    let step = StartTier1Step {
+                        runtime: rt_step,
+                        spec: spec_step,
+                    };
+                    let mut spawned: Option<std::process::Child> = None;
+                    runner
+                        .execute("start_cotis", &[&step], &mut spawned)
+                        .map(|_| spawned)
+                })
+                .await;
+            let mut child = match spawn_res {
+                Ok(Some(ch)) => ch,
+                Ok(None) => {
+                    let _ = tx.send(Err(Status::internal(
+                        "start_cotis saga produced no child handle",
+                    )));
+                    return;
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(Status::internal(err.to_string())));
+                    return;
+                }
+            };
+            if tx.is_closed() {
+                rt.kill_workload_cgroup(&cid);
+                let _ = child.kill();
+                let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+                return;
             }
-            Err(err) => {
-                self.clear_starting(&cotis_id);
-                return Err(Status::internal(err.to_string()));
-            }
-        };
-        let pid = child.id();
-        let pidfd = open_pidfd(pid);
+            let pid = child.id();
+            let pidfd = open_pidfd(pid);
 
-        let res = {
-            let mut map = self
-                .runtime
-                .workloads
-                .lock()
-                .map_err(|e| Status::internal(e.to_string()))?;
-            if let Some(entry) = map.get_mut(&cotis_id) {
-                entry.pid = Some(pid);
-                entry.pidfd = pidfd;
-                entry.child = Some(child);
-                entry.state = CotisState::Running;
-                entry.starting = false;
-                Ok(entry.to_proto())
-            } else {
-                Err(child)
+            let res = {
+                let Ok(mut map) = rt.workloads.lock() else {
+                    drop(guard);
+                    rt.kill_workload_cgroup(&cid);
+                    let _ = child.kill();
+                    let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+                    let _ = tx.send(Err(Status::internal("workloads lock poisoned")));
+                    return;
+                };
+                if let Some(entry) = map.get_mut(&cid) {
+                    entry.pid = Some(pid);
+                    entry.pidfd = pidfd;
+                    entry.child = Some(child);
+                    entry.state = CotisState::Running;
+                    entry.starting = false;
+                    guard.disarm();
+                    Ok(entry.to_proto())
+                } else {
+                    guard.disarm();
+                    Err(child)
+                }
+            };
+            match res {
+                Ok(proto) => {
+                    let _ = tx.send(Ok(proto));
+                }
+                Err(mut orphan) => {
+                    rt.kill_workload_cgroup(&cid);
+                    let _ = orphan.kill();
+                    let _ = tokio::task::spawn_blocking(move || orphan.wait()).await;
+                    let _ = tx.send(Err(Status::not_found(format!("unknown Cotis '{cid}'"))));
+                }
             }
-        };
-        match res {
-            Ok(proto) => Ok(Response::new(StartCotisResponse { cotis: Some(proto) })),
-            Err(mut orphan) => {
-                self.runtime.kill_workload_cgroup(&cotis_id);
-                let _ = orphan.kill();
-                let _ = tokio::task::spawn_blocking(move || orphan.wait()).await;
-                Err(Status::not_found(format!("unknown Cotis '{cotis_id}'")))
-            }
-        }
+        });
+
+        let proto = rx
+            .await
+            .map_err(|_| Status::internal("start_cotis task terminated unexpectedly"))??;
+        Ok(Response::new(StartCotisResponse { cotis: Some(proto) }))
     }
 
     async fn stop_cotis(
@@ -350,30 +417,36 @@ impl CotisService for OcadServiceImpl {
             (entry.pid.take(), entry.pidfd.take(), entry.child.take())
         };
 
-        let stop_res = self
-            .runtime
-            .stop_workload_async(&cotis_id, pid, pidfd, child, grace_seconds)
-            .await;
+        let rt = Arc::clone(&self.runtime);
+        let cid = cotis_id.clone();
+        let stop_task = tokio::spawn(async move {
+            let mut guard = TransitionGuard::new(Arc::clone(&rt), cid.clone());
+            let stop_res = rt
+                .stop_workload_async(&cid, pid, pidfd, child, grace_seconds)
+                .await;
 
-        let mut map = self
-            .runtime
-            .workloads
-            .lock()
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let entry = map
-            .get_mut(&cotis_id)
-            .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
-        entry.starting = false;
-        if let Err(err) = stop_res {
-            return Err(Status::internal(err));
-        }
-        entry.pid = None;
-        entry.pidfd = None;
-        entry.child = None;
-        entry.state = CotisState::Stopped;
-        Ok(Response::new(StopCotisResponse {
-            cotis: Some(entry.to_proto()),
-        }))
+            let Ok(mut map) = rt.workloads.lock() else {
+                return Err(Status::internal("workloads lock poisoned"));
+            };
+            let entry = map
+                .get_mut(&cid)
+                .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cid}'")))?;
+            entry.starting = false;
+            guard.disarm();
+            if let Err(err) = stop_res {
+                return Err(Status::internal(err));
+            }
+            entry.pid = None;
+            entry.pidfd = None;
+            entry.child = None;
+            entry.state = CotisState::Stopped;
+            Ok(entry.to_proto())
+        });
+
+        let proto = stop_task
+            .await
+            .map_err(|e| Status::internal(format!("stop_cotis task join error: {e}")))??;
+        Ok(Response::new(StopCotisResponse { cotis: Some(proto) }))
     }
 
     async fn freeze_cotis(
@@ -553,56 +626,92 @@ impl CotisService for OcadServiceImpl {
             ));
         }
 
-        let mut map = self
-            .runtime
-            .workloads
-            .lock()
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let entry = map
-            .get_mut(&req.cotis_id)
-            .ok_or_else(|| Status::not_found(format!("unknown Cotis '{}'", req.cotis_id)))?;
-        OcadRuntime::refresh_liveness(entry);
-        ensure_not_transitioning(entry, &req.cotis_id)?;
-        let base = entry.spec.limits.unwrap_or_default();
-        let merged = ResourceLimits {
-            memory_max_bytes: if patch.memory_max_bytes > 0 {
-                patch.memory_max_bytes
-            } else {
-                base.memory_max_bytes
-            },
-            cpu_quota_micros: if patch.cpu_quota_micros > 0 {
-                patch.cpu_quota_micros
-            } else {
-                base.cpu_quota_micros
-            },
-            cpu_period_micros: if patch.cpu_period_micros > 0 {
-                patch.cpu_period_micros
-            } else {
-                base.cpu_period_micros
-            },
-            pids_max: if patch.pids_max > 0 {
-                patch.pids_max
-            } else {
-                base.pids_max
-            },
-            io_weight: if patch.io_weight > 0 {
-                patch.io_weight
-            } else {
-                base.io_weight
-            },
+        let (old_limits, updated_spec, created_unix_ms) = {
+            let mut map = self
+                .runtime
+                .workloads
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let entry = map
+                .get_mut(&req.cotis_id)
+                .ok_or_else(|| Status::not_found(format!("unknown Cotis '{}'", req.cotis_id)))?;
+            OcadRuntime::refresh_liveness(entry);
+            ensure_not_transitioning(entry, &req.cotis_id)?;
+            let base = entry.spec.limits.unwrap_or_default();
+            let merged = ResourceLimits {
+                memory_max_bytes: if patch.memory_max_bytes > 0 {
+                    patch.memory_max_bytes
+                } else {
+                    base.memory_max_bytes
+                },
+                cpu_quota_micros: if patch.cpu_quota_micros > 0 {
+                    patch.cpu_quota_micros
+                } else {
+                    base.cpu_quota_micros
+                },
+                cpu_period_micros: if patch.cpu_period_micros > 0 {
+                    patch.cpu_period_micros
+                } else {
+                    base.cpu_period_micros
+                },
+                pids_max: if patch.pids_max > 0 {
+                    patch.pids_max
+                } else {
+                    base.pids_max
+                },
+                io_weight: if patch.io_weight > 0 {
+                    patch.io_weight
+                } else {
+                    base.io_weight
+                },
+            };
+            validate_resource_limits(&merged)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            entry.starting = true;
+            let mut next_spec = entry.spec.clone();
+            next_spec.limits = Some(merged);
+            (base, next_spec, entry.created_unix_ms)
         };
-        validate_resource_limits(&merged).map_err(|e| Status::invalid_argument(e.to_string()))?;
-        self.runtime
-            .apply_cgroup_limits(&req.cotis_id, &merged)
-            .map_err(Status::internal)?;
-        let mut updated_spec = entry.spec.clone();
-        updated_spec.limits = Some(merged);
-        self.runtime
-            .persist_meta(&updated_spec, entry.created_unix_ms)
-            .map_err(Status::internal)?;
-        entry.spec = updated_spec;
+
+        let rt = Arc::clone(&self.runtime);
+        let cid = req.cotis_id;
+        let hotplug_task = tokio::spawn(async move {
+            let mut guard = TransitionGuard::new(Arc::clone(&rt), cid.clone());
+            let rt_io = Arc::clone(&rt);
+            let cid_io = cid.clone();
+            let spec_io = updated_spec.clone();
+            let io_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let Some(ref new_limits) = spec_io.limits else {
+                    return Err("missing merged ResourceLimits".to_owned());
+                };
+                rt_io.apply_cgroup_limits(&cid_io, new_limits)?;
+                if let Err(err) = rt_io.persist_meta(&spec_io, created_unix_ms) {
+                    let _ = rt_io.apply_cgroup_limits(&cid_io, &old_limits);
+                    return Err(err);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| Status::internal(format!("hotplug I/O join error: {e}")))?;
+            io_res.map_err(Status::internal)?;
+
+            let Ok(mut map) = rt.workloads.lock() else {
+                return Err(Status::internal("workloads lock poisoned"));
+            };
+            let entry = map
+                .get_mut(&cid)
+                .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cid}'")))?;
+            entry.spec = updated_spec;
+            entry.starting = false;
+            guard.disarm();
+            Ok(entry.to_proto())
+        });
+
+        let proto = hotplug_task
+            .await
+            .map_err(|e| Status::internal(format!("hotplug_resources task join error: {e}")))??;
         Ok(Response::new(HotplugResourcesResponse {
-            cotis: Some(entry.to_proto()),
+            cotis: Some(proto),
         }))
     }
 

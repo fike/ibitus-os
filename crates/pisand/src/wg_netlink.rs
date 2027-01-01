@@ -16,8 +16,8 @@ use rustix::fs::{Mode, OFlags, fchmod, fstat, open};
 use rustix::net::netlink::SocketAddrNetlink;
 use rustix::net::sockopt::{Timeout, set_socket_timeout};
 use rustix::net::{
-    AddressFamily, Protocol, RecvFlags, SendFlags, SocketAddrAny, SocketType, bind, recvfrom, send,
-    socket,
+    AddressFamily, Protocol, RecvFlags, SendFlags, SocketAddrAny, SocketFlags, SocketType, bind,
+    recvfrom, send, socket_with,
 };
 use ulid::Ulid;
 use zeroize::Zeroizing;
@@ -596,8 +596,13 @@ fn open_genl_socket() -> Result<rustix::fd::OwnedFd, NetlinkError> {
         NetlinkError::Socket("invalid NETLINK_GENERIC protocol constant".to_owned())
     })?;
     let proto = Protocol::from_raw(raw_proto);
-    let fd = socket(AddressFamily::NETLINK, SocketType::RAW, Some(proto))
-        .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+    let fd = socket_with(
+        AddressFamily::NETLINK,
+        SocketType::RAW,
+        SocketFlags::CLOEXEC,
+        Some(proto),
+    )
+    .map_err(|e| NetlinkError::Socket(e.to_string()))?;
     set_socket_timeout(&fd, Timeout::Recv, Some(GENL_RECV_TIMEOUT))
         .map_err(|e| NetlinkError::Socket(e.to_string()))?;
     bind(&fd, &SocketAddrNetlink::new(0, 0)).map_err(|e| NetlinkError::Socket(e.to_string()))?;

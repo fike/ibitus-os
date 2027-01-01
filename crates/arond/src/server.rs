@@ -172,6 +172,9 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let svc = ArondServiceImpl::new(state);
+    // `arond` inspects `PeerCredentials.cgroup_path` in `authorize_mint_caller` and
+    // `authorize_attestation_caller`, so always enable verified peer cgroup lookup.
+    let policy = policy.with_peer_cgroup_lookup(true);
     let router = grpc_server_builder("arond")
         .add_service(AronServiceServer::new(svc).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES));
     serve_router_with_shutdown(listener, policy, router, shutdown)

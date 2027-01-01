@@ -834,6 +834,148 @@ impl PisasuState {
             snapshots_dir: self.snapshots_dir(),
         };
 
+        struct SysextRecoveryStep<'a> {
+            name: &'static str,
+            state: &'a PisasuState,
+        }
+        impl SagaStep<()> for SysextRecoveryStep<'_> {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate_recovered(
+                &self,
+                _ctx: &mut (),
+                persisted_context: Option<&serde_json::Value>,
+            ) -> Result<(), String> {
+                if let Some(sysext_name) = persisted_context
+                    .and_then(|v| v.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    self.state
+                        .cleanup_sysext_for_recovery(sysext_name)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+        }
+        let s_sysext_mount = SysextRecoveryStep {
+            name: "mount_verified_sysext",
+            state: self,
+        };
+        let s_sysext_unmount = SysextRecoveryStep {
+            name: "unmount_sysext",
+            state: self,
+        };
+
+        struct InstallEspUkiRecoveryStep {
+            esp_linux_dir: PathBuf,
+        }
+        impl SagaStep<()> for InstallEspUkiRecoveryStep {
+            fn name(&self) -> &'static str {
+                "install_esp_uki"
+            }
+            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate_recovered(
+                &self,
+                _ctx: &mut (),
+                persisted_context: Option<&serde_json::Value>,
+            ) -> Result<(), String> {
+                let Some(val) = persisted_context else {
+                    return Ok(());
+                };
+                let rec: crate::ota::EspInstallRecord = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid persisted EspInstallRecord: {e}"))?;
+                crate::ota::restore_esp_uki_from_record(&self.esp_linux_dir, &rec)
+                    .map_err(|e| e.to_string())
+            }
+        }
+        let s_install_uki = InstallEspUkiRecoveryStep {
+            esp_linux_dir: self.ota_config.slot_targets.esp_linux_dir.clone(),
+        };
+
+        struct RollbackEspUkiRecoveryStep {
+            esp_linux_dir: PathBuf,
+        }
+        impl SagaStep<()> for RollbackEspUkiRecoveryStep {
+            fn name(&self) -> &'static str {
+                "rollback_esp_uki"
+            }
+            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate_recovered(
+                &self,
+                _ctx: &mut (),
+                persisted_context: Option<&serde_json::Value>,
+            ) -> Result<(), String> {
+                let Some(val) = persisted_context else {
+                    return Ok(());
+                };
+                let rec: RollbackEspRecoveryRecord = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid persisted RollbackEspRecoveryRecord: {e}"))?;
+                for name in &rec.restored_names {
+                    if name.contains('/') || name.contains("..") {
+                        return Err(format!("invalid restored UKI name '{name}'"));
+                    }
+                    let p = self.esp_linux_dir.join(name);
+                    if p.is_file() {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+                crate::ota::restore_esp_uki_backups(&self.esp_linux_dir, &rec.removed_backups)
+                    .map_err(|e| e.to_string())
+            }
+        }
+        let s_rollback_uki = RollbackEspUkiRecoveryStep {
+            esp_linux_dir: self.ota_config.slot_targets.esp_linux_dir.clone(),
+        };
+
+        struct ConfirmEspUkiRecoveryStep {
+            esp_linux_dir: PathBuf,
+        }
+        impl SagaStep<()> for ConfirmEspUkiRecoveryStep {
+            fn name(&self) -> &'static str {
+                "confirm_esp_uki_healthy"
+            }
+            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate_recovered(
+                &self,
+                _ctx: &mut (),
+                persisted_context: Option<&serde_json::Value>,
+            ) -> Result<(), String> {
+                let Some(val) = persisted_context else {
+                    return Ok(());
+                };
+                let transition: crate::ota::ConfirmedUkiTransition =
+                    serde_json::from_value(val.clone())
+                        .map_err(|e| format!("invalid persisted ConfirmedUkiTransition: {e}"))?;
+                crate::ota::revert_confirmed_slot_uki(&self.esp_linux_dir, &transition)
+                    .map_err(|e| e.to_string())
+            }
+        }
+        let s_confirm_uki = ConfirmEspUkiRecoveryStep {
+            esp_linux_dir: self.ota_config.slot_targets.esp_linux_dir.clone(),
+        };
+
         let mut registry: HashMap<&str, &dyn SagaStep<()>> = HashMap::new();
         registry.insert(s_stage.name(), &s_stage);
         registry.insert(s_commit.name(), &s_commit);
@@ -841,10 +983,60 @@ impl PisasuState {
         registry.insert(s_confirm.name(), &s_confirm);
         registry.insert(s_power.name(), &s_power);
         registry.insert(s_snapshot.name(), &s_snapshot);
+        registry.insert(s_sysext_mount.name(), &s_sysext_mount);
+        registry.insert(s_sysext_unmount.name(), &s_sysext_unmount);
+        registry.insert(s_install_uki.name(), &s_install_uki);
+        registry.insert(s_rollback_uki.name(), &s_rollback_uki);
+        registry.insert(s_confirm_uki.name(), &s_confirm_uki);
 
         let mut ctx = ();
         self.saga_runner
             .recover_incomplete_report(&registry, &mut ctx)
+    }
+
+    /// Best-effort teardown used by `tecus` crash recovery for `mount_verified_sysext` and
+    /// `unmount_sysext`: unmounts any active loop/dm-verity/mountpoint, removes leftover sealed
+    /// staging artifacts for `name`, and marks `sysexts.json` unmounted.
+    pub fn cleanup_sysext_for_recovery(&self, name: &str) -> Result<(), StateError> {
+        validate_identifier(name)?;
+        let _guard = self
+            .storage_lock
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?;
+        let canonical_mount = crate::sysext::sysext_mount_path(&self.state_dir, name);
+        let _ = self.sysext_mounter.unmount(name, &canonical_mount);
+
+        let staged_dir = self.state_dir.join("pisasu/sysexts-verified");
+        if let Ok(entries) = fs::read_dir(&staged_dir) {
+            let prefix = format!("{name}.");
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                if fname.to_string_lossy().starts_with(&prefix) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        let reg_path = self.state_dir.join("pisasu/sysexts.json");
+        if reg_path.exists() {
+            let mut list =
+                read_bounded_json::<Vec<crate::sysext::SysextEntry>>(&reg_path).unwrap_or_default();
+            if let Some(entry) = list.iter_mut().find(|e| e.name == name) {
+                if !entry.staged_verity_path.is_empty() {
+                    let _ = fs::remove_file(&entry.staged_verity_path);
+                    entry.staged_verity_path.clear();
+                }
+                if !entry.staged_image_path.is_empty() {
+                    let fallback_verity = format!("{}.verity", entry.staged_image_path);
+                    let _ = fs::remove_file(&fallback_verity);
+                    let _ = fs::remove_file(&entry.staged_image_path);
+                    entry.staged_image_path.clear();
+                }
+                entry.mounted = false;
+                atomic_write_json(&reg_path, &list)?;
+            }
+        }
+        Ok(())
     }
 
     /// Queries real capacity (`statvfs`), LUKS encryption (`mountinfo` + `sysfs`), and genuine TPM-sealed state.
@@ -914,6 +1106,10 @@ impl PisasuState {
                 crate::escrow::MAX_WRAPPING_PEM_BYTES
             )));
         }
+        let _guard = self
+            .storage_lock
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?;
 
         let generated = aws_lc_rs::rand::generate::<[u8; 32]>(&SystemRandom::new())
             .map_err(|_| StateError::Io("CSPRNG failed generating recovery key".to_owned()))?;
@@ -1345,43 +1541,166 @@ impl PisasuState {
     }
 
     /// Prunes image records (retaining images referenced by `<state_dir>/cotes/*/meta.json` when
-    /// `unused_only` is true) and returns `(removed_count, reclaimed_bytes)`.
+    /// `unused_only` is true), unlinks unreferenced OCI blobs in `<state_dir>/images/blobs/sha256/`
+    /// after committing the updated index, and returns `(removed_count, reclaimed_bytes)`.
     pub fn prune_images(&self, unused_only: bool) -> Result<(u32, u64), StateError> {
         let _guard = self
             .storage_lock
             .lock()
             .map_err(|e| StateError::Io(e.to_string()))?;
         let reg_path = self.state_dir.join("images/registry.json");
+        let blobs_sha256_dir = self.state_dir.join("images/blobs/sha256");
         let mut reg = load_image_registry(&reg_path)?;
-        if unused_only {
+        let (kept, removed): (Vec<ImageEntry>, Vec<ImageEntry>) = if unused_only {
             let referenced = collect_referenced_images(&self.state_dir.join("cotes"));
-            let mut kept = Vec::with_capacity(reg.images.len());
-            let mut removed_count = 0u32;
-            let mut reclaimed = 0u64;
-            for entry in reg.images {
-                if referenced.contains(&entry.image_ref) {
-                    kept.push(entry);
-                } else {
-                    removed_count = removed_count.saturating_add(1);
-                    reclaimed = reclaimed.saturating_add(entry.size_bytes);
-                }
-            }
-            if removed_count == 0 {
-                return Ok((0, 0));
-            }
-            reg.images = kept;
-            atomic_write_json(&reg_path, &reg)?;
-            return Ok((removed_count, reclaimed));
+            reg.images
+                .into_iter()
+                .partition(|entry| referenced.contains(&entry.image_ref))
+        } else {
+            (Vec::new(), reg.images)
+        };
+        if removed.is_empty() {
+            return Ok((0, 0));
         }
-        let count = u32::try_from(reg.images.len()).unwrap_or(u32::MAX);
-        let bytes = reg
-            .images
-            .iter()
-            .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-        reg.images.clear();
+
+        let mut live_digests = HashSet::new();
+        for entry in &kept {
+            let (_, digests) = collect_image_blob_digests(&blobs_sha256_dir, entry);
+            live_digests.extend(digests);
+        }
+
+        let mut candidate_digests = HashSet::new();
+        let mut metadata_only_bytes = 0u64;
+        for entry in &removed {
+            let (has_manifest_blob, digests) = collect_image_blob_digests(&blobs_sha256_dir, entry);
+            if has_manifest_blob {
+                candidate_digests.extend(digests);
+            } else {
+                metadata_only_bytes = metadata_only_bytes.saturating_add(entry.size_bytes);
+            }
+        }
+
+        let removed_count = u32::try_from(removed.len()).unwrap_or(u32::MAX);
+        reg.images = kept;
+        // Crash-safe order: persist pruned registry BEFORE unlinking blob files.
         atomic_write_json(&reg_path, &reg)?;
-        Ok((count, bytes))
+
+        let mut unlinked_bytes = 0u64;
+        let mut unlinked_any = false;
+        for hex in candidate_digests.difference(&live_digests) {
+            if validate_verity_hash(hex).is_err() {
+                continue;
+            }
+            let blob_path = blobs_sha256_dir.join(hex);
+            let Ok(meta) = fs::symlink_metadata(&blob_path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            match fs::remove_file(&blob_path) {
+                Ok(()) => {
+                    unlinked_any = true;
+                    unlinked_bytes = unlinked_bytes.saturating_add(meta.len());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StateError::Io(err.to_string())),
+            }
+        }
+        if unlinked_any {
+            let dir_fd = open(
+                &blobs_sha256_dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+            })?;
+            File::from(dir_fd)
+                .sync_all()
+                .map_err(|e| StateError::Io(e.to_string()))?;
+        }
+        Ok((
+            removed_count,
+            unlinked_bytes.saturating_add(metadata_only_bytes),
+        ))
     }
+}
+
+/// Journaled ESP UKI backup metadata used to compensate/recover `rollback_esp_uki`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackEspRecoveryRecord {
+    /// Original ESP filenames backed up and removed during rollback.
+    pub removed_backups: Vec<crate::ota::EspUkiBackupFile>,
+    /// Prior backup filenames restored into `esp_linux_dir` during rollback.
+    pub restored_names: Vec<String>,
+}
+
+const MAX_MANIFEST_BLOB_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+
+fn collect_image_blob_digests(
+    blobs_sha256_dir: &Path,
+    entry: &ImageEntry,
+) -> (bool, HashSet<String>) {
+    let mut digests = HashSet::new();
+    let Some(raw_hex) = entry.digest_sha256.trim().strip_prefix("sha256:") else {
+        return (false, digests);
+    };
+    let manifest_hex = raw_hex.to_ascii_lowercase();
+    if validate_verity_hash(&manifest_hex).is_err() {
+        return (false, digests);
+    }
+    let manifest_path = blobs_sha256_dir.join(&manifest_hex);
+    let Ok(fd) = open(
+        &manifest_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return (false, digests);
+    };
+    let mut file = File::from(fd);
+    let Ok(meta) = file.metadata() else {
+        return (false, digests);
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_MANIFEST_BLOB_SCAN_BYTES {
+        return (false, digests);
+    }
+    let mut buf = Vec::new();
+    if std::io::Read::by_ref(&mut file)
+        .take(MAX_MANIFEST_BLOB_SCAN_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .is_err()
+        || u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_MANIFEST_BLOB_SCAN_BYTES
+    {
+        return (false, digests);
+    }
+    digests.insert(manifest_hex);
+    if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&buf) {
+        let mut add_digest = |d: Option<&str>| {
+            if let Some(hex) = d
+                .and_then(|s| s.trim().strip_prefix("sha256:"))
+                .map(str::to_ascii_lowercase)
+                && validate_verity_hash(&hex).is_ok()
+            {
+                digests.insert(hex);
+            }
+        };
+        add_digest(
+            doc.pointer("/config/digest")
+                .and_then(serde_json::Value::as_str),
+        );
+        if let Some(layers) = doc.get("layers").and_then(serde_json::Value::as_array) {
+            for layer in layers {
+                add_digest(layer.get("digest").and_then(serde_json::Value::as_str));
+            }
+        }
+        if let Some(manifests) = doc.get("manifests").and_then(serde_json::Value::as_array) {
+            for m in manifests {
+                add_digest(m.get("digest").and_then(serde_json::Value::as_str));
+            }
+        }
+    }
+    (true, digests)
 }
 
 fn collect_referenced_images(cotes_dir: &Path) -> HashSet<String> {
@@ -1435,10 +1754,10 @@ fn pull_local_file_image(
     };
     let confined_path = canon_parent.join(file_name);
 
-    // Open with O_NOFOLLOW and inspect/hash on the exact same descriptor (no symlink/TOCTOU race).
+    // Open with O_NOFOLLOW|O_CLOEXEC and inspect/hash on the exact same descriptor (no symlink/TOCTOU race).
     let fd = open(
         &confined_path,
-        OFlags::RDONLY | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| {
@@ -1581,7 +1900,7 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
     let mode = Mode::from_raw_mode(0o600);
     let fd = open(
         &tmp,
-        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         mode,
     )
     .map_err(|e| StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string()))?;
@@ -1599,7 +1918,7 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
     }
     let dir_fd = open(
         parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string()))?;
@@ -2533,5 +2852,178 @@ mod tests {
         assert!(state.unmount_sysext_entry("gpu-det").unwrap());
         assert!(!Path::new(&entry.staged_image_path).exists());
         assert!(!Path::new(&entry.staged_verity_path).exists());
+    }
+
+    #[test]
+    fn prune_images_unlinks_unreferenced_oci_blobs_and_preserves_shared_layers() {
+        let dir = tempdir().unwrap();
+        let state = PisasuState::open(
+            dir.path(),
+            SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+            "0.1.0",
+            &"1".repeat(64),
+        )
+        .unwrap();
+        let blobs = dir.path().join("images/blobs/sha256");
+        fs::create_dir_all(&blobs).unwrap();
+
+        let shared_hex = "1".repeat(64);
+        let unique_hex = "2".repeat(64);
+        let cfg_a_hex = "3".repeat(64);
+        let cfg_b_hex = "4".repeat(64);
+        let manifest_a = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "config": { "digest": format!("sha256:{cfg_a_hex}") },
+            "layers": [{ "digest": format!("sha256:{shared_hex}") }]
+        }))
+        .unwrap();
+        let manifest_b = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "config": { "digest": format!("sha256:{cfg_b_hex}") },
+            "layers": [
+                { "digest": format!("sha256:{shared_hex}") },
+                { "digest": format!("sha256:{unique_hex}") }
+            ]
+        }))
+        .unwrap();
+        let manifest_a_hex = crate::ota::sha256_hex_lower(&manifest_a);
+        let manifest_b_hex = crate::ota::sha256_hex_lower(&manifest_b);
+
+        fs::write(blobs.join(&shared_hex), vec![7u8; 64]).unwrap();
+        fs::write(blobs.join(&unique_hex), vec![8u8; 128]).unwrap();
+        fs::write(blobs.join(&cfg_a_hex), vec![1u8; 16]).unwrap();
+        fs::write(blobs.join(&cfg_b_hex), vec![2u8; 32]).unwrap();
+        fs::write(blobs.join(&manifest_a_hex), &manifest_a).unwrap();
+        fs::write(blobs.join(&manifest_b_hex), &manifest_b).unwrap();
+
+        state
+            .record_pulled_image(ImageEntry {
+                image_ref: "oci://keep/app:1".to_owned(),
+                digest_sha256: format!("sha256:{manifest_a_hex}"),
+                size_bytes: 999,
+                pulled_unix_ms: 1,
+                signature_verified: false,
+                verified_signer: String::new(),
+            })
+            .unwrap();
+        state
+            .record_pulled_image(ImageEntry {
+                image_ref: "oci://drop/app:2".to_owned(),
+                digest_sha256: format!("sha256:{manifest_b_hex}"),
+                size_bytes: 999,
+                pulled_unix_ms: 2,
+                signature_verified: false,
+                verified_signer: String::new(),
+            })
+            .unwrap();
+
+        let cotis_dir = dir.path().join("cotes/keep-01");
+        fs::create_dir_all(&cotis_dir).unwrap();
+        fs::write(
+            cotis_dir.join("meta.json"),
+            serde_json::json!({ "spec": { "image_ref": "oci://keep/app:1" } }).to_string(),
+        )
+        .unwrap();
+
+        let (removed, reclaimed) = state.prune_images(true).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(reclaimed, (manifest_b.len() as u64) + 32 + 128);
+        assert!(blobs.join(&shared_hex).exists());
+        assert!(blobs.join(&manifest_a_hex).exists());
+        assert!(blobs.join(&cfg_a_hex).exists());
+        assert!(!blobs.join(&manifest_b_hex).exists());
+        assert!(!blobs.join(&cfg_b_hex).exists());
+        assert!(!blobs.join(&unique_hex).exists());
+    }
+
+    #[test]
+    fn recovers_incomplete_sysext_mount_and_unmount_sagas() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tecus::{SagaEvent, SagaEventKind, SagaId, SagaStore};
+
+        struct CountingUnmounter(AtomicUsize);
+        impl crate::sysext::SysextMounter for CountingUnmounter {
+            fn mount_erofs_ro(
+                &self,
+                _name: &str,
+                _verified_image: &Path,
+                _verity_root_hash: &str,
+                _mount_path: &Path,
+            ) -> Result<(), StateError> {
+                Ok(())
+            }
+            fn unmount(&self, _name: &str, _mount_path: &Path) -> Result<(), StateError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(InMemorySagaStore::new());
+        let unmounter = Arc::new(CountingUnmounter(AtomicUsize::new(0)));
+        let state = PisasuState::open(
+            dir.path(),
+            SagaRunner::new(store.clone()),
+            "0.1.0",
+            &"1".repeat(64),
+        )
+        .unwrap()
+        .with_sysext_mounter(unmounter.clone());
+
+        let staged_dir = dir.path().join("pisasu/sysexts-verified");
+        fs::create_dir_all(&staged_dir).unwrap();
+        let staged_img = staged_dir.join("gpu-ext.123.erofs");
+        let staged_ver = staged_dir.join("gpu-ext.123.erofs.verity");
+        fs::write(&staged_img, b"img").unwrap();
+        fs::write(&staged_ver, b"ver").unwrap();
+
+        let mount_id = SagaId::from_string("SYSEXT-MOUNT-CRASH");
+        store
+            .append(SagaEvent::new(
+                mount_id.clone(),
+                1,
+                SagaEventKind::Started {
+                    saga_name: "mount_sysext".to_owned(),
+                },
+            ))
+            .unwrap();
+        store
+            .append(SagaEvent::new(
+                mount_id.clone(),
+                2,
+                SagaEventKind::StepStarted {
+                    step: "mount_verified_sysext".to_owned(),
+                    context: Some(serde_json::json!({ "name": "gpu-ext" })),
+                },
+            ))
+            .unwrap();
+
+        let unmount_id = SagaId::from_string("SYSEXT-UNMOUNT-CRASH");
+        store
+            .append(SagaEvent::new(
+                unmount_id.clone(),
+                1,
+                SagaEventKind::Started {
+                    saga_name: "unmount_sysext".to_owned(),
+                },
+            ))
+            .unwrap();
+        store
+            .append(SagaEvent::new(
+                unmount_id.clone(),
+                2,
+                SagaEventKind::StepStarted {
+                    step: "unmount_sysext".to_owned(),
+                    context: Some(serde_json::json!({ "name": "gpu-ext" })),
+                },
+            ))
+            .unwrap();
+
+        let report = state.recover_incomplete_sagas().unwrap();
+        assert_eq!(report.recovered, vec![mount_id, unmount_id]);
+        assert!(report.failed.is_empty());
+        assert_eq!(unmounter.0.load(Ordering::SeqCst), 2);
+        assert!(!staged_img.exists());
+        assert!(!staged_ver.exists());
     }
 }

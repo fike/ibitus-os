@@ -2,7 +2,7 @@
 //! gRPC `PisasuService` and `StorageService` implementations for `pisasud`.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use quatiara::v0::pisasu_service_server::PisasuService;
@@ -99,7 +99,74 @@ where
 
 struct CommitContext {
     snapshot_id: Option<String>,
+    esp_install: Option<crate::ota::EspInstallRecord>,
     prev_slots: Option<SlotState>,
+}
+
+fn pending_commit_backup_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("pisasu/esp-backup/pending-commit.json")
+}
+
+struct InstallEspUkiStep {
+    state: Arc<PisasuState>,
+    expected_saga: String,
+}
+
+impl SagaStep<CommitContext> for InstallEspUkiStep {
+    fn name(&self) -> &'static str {
+        "install_esp_uki"
+    }
+
+    fn execute(&self, ctx: &mut CommitContext) -> Result<(), String> {
+        let target_slot = {
+            let guard = self.state.slots.lock().map_err(|e| e.to_string())?;
+            if guard.staged_slot == 0 {
+                return Err("no staged update pending commit".to_owned());
+            }
+            if guard.staged_saga_id.as_deref() != Some(&self.expected_saga) {
+                return Err(format!("staged saga_id mismatch: '{}'", self.expected_saga));
+            }
+            guard.staged_slot
+        };
+        let staging_dir = self.state.state_dir.join("pisasu/ota-staging");
+        let staged_uki =
+            crate::ota::staged_uki_path(&staging_dir, target_slot).map_err(|e| e.to_string())?;
+        if !staged_uki.exists() {
+            // Allow metadata-only commit tests where no UKI bundle was staged.
+            return Ok(());
+        }
+        let backup_dir = self.state.state_dir.join("pisasu/esp-backup");
+        let rec = crate::ota::install_staged_uki_to_esp(
+            &self.state.ota_config.slot_targets.esp_linux_dir,
+            &staged_uki,
+            target_slot,
+            &backup_dir,
+        )
+        .map_err(|e| e.to_string())?;
+        fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
+        atomic_write_json(&pending_commit_backup_path(&self.state.state_dir), &rec)
+            .map_err(|e| e.to_string())?;
+        ctx.esp_install = Some(rec);
+        Ok(())
+    }
+
+    fn compensate(&self, ctx: &mut CommitContext) -> Result<(), String> {
+        if let Some(rec) = ctx.esp_install.take() {
+            let _ = fs::remove_file(pending_commit_backup_path(&self.state.state_dir));
+            crate::ota::restore_esp_uki_from_record(
+                &self.state.ota_config.slot_targets.esp_linux_dir,
+                &rec,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn context_json(&self, ctx: &CommitContext) -> Option<serde_json::Value> {
+        ctx.esp_install
+            .as_ref()
+            .and_then(|rec| serde_json::to_value(rec).ok())
+    }
 }
 
 struct StageStateSnapshotStep {
@@ -254,28 +321,35 @@ impl PisasuService for PisasudUpdateService {
         &self,
         _request: Request<GetSlotStatusRequest>,
     ) -> Result<Response<GetSlotStatusResponse>, Status> {
-        let guard = self
-            .state
-            .slots
-            .lock()
-            .map_err(|e| Status::internal(e.to_string()))?;
-        let esp_dir = &self.state.ota_config.slot_targets.esp_linux_dir;
-        let slots = guard
-            .slots
-            .iter()
-            .map(|entry| {
-                let mut meta = SlotMetadata::from(entry);
-                if let Some((left, _done)) =
-                    crate::ota::inspect_esp_boot_attempts(esp_dir, entry.slot)
-                {
-                    meta.boot_attempts_remaining = left;
-                }
-                meta
-            })
-            .collect();
+        let snapshot = {
+            let guard = self
+                .state
+                .slots
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            guard.clone()
+        };
+        let esp_dir = self.state.ota_config.slot_targets.esp_linux_dir.clone();
+        let slots = tokio::task::spawn_blocking(move || {
+            snapshot
+                .slots
+                .iter()
+                .map(|entry| {
+                    let mut meta = SlotMetadata::from(entry);
+                    if let Some((left, _done)) =
+                        crate::ota::inspect_esp_boot_attempts(&esp_dir, entry.slot)
+                    {
+                        meta.boot_attempts_remaining = left;
+                    }
+                    meta
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| Status::internal(format!("slot status task join error: {e}")))?;
         Ok(Response::new(GetSlotStatusResponse {
-            active_slot: guard.active_slot,
-            boot_confirmed: guard.boot_confirmed,
+            active_slot: snapshot.active_slot,
+            boot_confirmed: snapshot.boot_confirmed,
             slots,
         }))
     }
@@ -313,11 +387,15 @@ impl PisasuService for PisasudUpdateService {
             .state
             .ota_config
             .trust_anchors_path
-            .as_ref()
+            .clone()
             .ok_or_else(|| {
                 Status::failed_precondition("OTA trust_anchors_path not configured (fail-closed)")
             })?;
-        let anchors = crate::ota::load_ota_trust_anchors(anchors_path).map_err(map_state_err)?;
+        let anchors =
+            tokio::task::spawn_blocking(move || crate::ota::load_ota_trust_anchors(&anchors_path))
+                .await
+                .map_err(|e| Status::internal(format!("OTA anchors task join error: {e}")))?
+                .map_err(map_state_err)?;
         let raw_manifest = crate::ota::fetch_ota_uri_bytes(
             &req.tuf_target,
             self.state.ota_config.allowed_file_root.as_deref(),
@@ -362,6 +440,9 @@ impl PisasuService for PisasudUpdateService {
         .map_err(map_state_err)?;
         let version = signed.manifest.target_version;
         let security_epoch = signed.manifest.security_epoch;
+        let saga_id = tecus::SagaId::new();
+        let saga_str = saga_id.to_string();
+        let saga_str_step = saga_str.clone();
         let st = Arc::clone(&self.state);
         let outcome = self
             .state
@@ -379,29 +460,17 @@ impl PisasuService for PisasudUpdateService {
                         slots.slots[target_idx].security_epoch = security_epoch;
                         slots.staged_slot = slots.slots[target_idx].slot;
                         slots.next_boot_slot = None;
-                        slots.staged_saga_id = None;
+                        slots.staged_saga_id = Some(saga_str_step.clone());
                         Ok(())
                     },
                 };
                 let mut ctx = None;
-                runner.execute("stage_update", &[&step], &mut ctx)
+                runner.execute_with_id(saga_id, "stage_update", &[&step], &mut ctx)
             })
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         if let Some(cause) = outcome.failure_cause {
             return Err(Status::failed_precondition(cause));
-        }
-
-        let saga_str = outcome.saga_id.to_string();
-        {
-            let mut guard = self
-                .state
-                .slots
-                .lock()
-                .map_err(|e| Status::internal(e.to_string()))?;
-            guard.staged_saga_id = Some(saga_str.clone());
-            atomic_write_json(&self.state.slots_path(), &*guard)
-                .map_err(|e| Status::internal(e.to_string()))?;
         }
 
         Ok(Response::new(StageUpdateResponse {
@@ -435,8 +504,10 @@ impl PisasuService for PisasudUpdateService {
             None
         };
         let st_snap = Arc::clone(&self.state);
+        let st_uki = Arc::clone(&self.state);
         let st_slot = Arc::clone(&self.state);
         let expected_snap = expected_saga.clone();
+        let expected_uki = expected_saga.clone();
         let outcome = self
             .state
             .saga_runner
@@ -445,23 +516,32 @@ impl PisasuService for PisasudUpdateService {
                     state: st_snap,
                     expected_saga: expected_snap,
                 };
+                let uki_step = InstallEspUkiStep {
+                    state: st_uki,
+                    expected_saga: expected_uki,
+                };
                 let slot_step = CommitSlotMutationStep {
                     state: st_slot,
                     expected_saga,
                 };
                 let mut ctx = CommitContext {
                     snapshot_id: None,
+                    esp_install: None,
                     prev_slots: None,
                 };
                 if let Some(path) = power_path {
                     let power_step = WritePowerRequestStep { path };
                     runner.execute(
                         "commit_update",
-                        &[&snap_step, &slot_step, &power_step],
+                        &[&snap_step, &uki_step, &slot_step, &power_step],
                         &mut ctx,
                     )
                 } else {
-                    runner.execute("commit_update", &[&snap_step, &slot_step], &mut ctx)
+                    runner.execute(
+                        "commit_update",
+                        &[&snap_step, &uki_step, &slot_step],
+                        &mut ctx,
+                    )
                 }
             })
             .await
@@ -476,6 +556,14 @@ impl PisasuService for PisasudUpdateService {
             .map_err(|e| Status::internal(e.to_string()))?
             .next_boot_slot
             .unwrap_or(0);
+        if let Ok(staged_uki) =
+            crate::ota::staged_uki_path(&self.state.state_dir.join("pisasu/ota-staging"), next_slot)
+        {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_file(staged_uki);
+            })
+            .await;
+        }
 
         Ok(Response::new(CommitUpdateResponse {
             saga_id: outcome.saga_id.to_string(),
@@ -520,58 +608,215 @@ impl PisasuService for PisasudUpdateService {
             })
             .await?;
         }
-        let st = Arc::clone(&self.state);
-        let outcome = self
+        struct RollbackContext {
+            esp_recovery: Option<crate::state::RollbackEspRecoveryRecord>,
+            prev_slots: Option<SlotState>,
+            delete_pending_commit: bool,
+        }
+        struct RollbackEspUkiStep {
+            state: Arc<PisasuState>,
+        }
+        impl SagaStep<RollbackContext> for RollbackEspUkiStep {
+            fn name(&self) -> &'static str {
+                "rollback_esp_uki"
+            }
+            fn execute(&self, ctx: &mut RollbackContext) -> Result<(), String> {
+                let (staged_slot, next_boot_slot, active_slot, target_bootable) = {
+                    let guard = self.state.slots.lock().map_err(|e| e.to_string())?;
+                    let target = opposite_slot(guard.active_slot);
+                    (
+                        guard.staged_slot,
+                        guard.next_boot_slot,
+                        guard.active_slot,
+                        guard.slots[slot_index(target)].bootable,
+                    )
+                };
+                let esp_dir = &self.state.ota_config.slot_targets.esp_linux_dir;
+                let backup_dir = self.state.state_dir.join("pisasu/esp-backup");
+                if staged_slot != 0 {
+                    // Case 1: abort uncommitted staging (remove staged UKI and any stray ESP UKI).
+                    if let Ok(staged_uki) = crate::ota::staged_uki_path(
+                        &self.state.state_dir.join("pisasu/ota-staging"),
+                        staged_slot,
+                    ) {
+                        let _ = fs::remove_file(staged_uki);
+                    }
+                    let removed_backups =
+                        crate::ota::remove_slot_ukis_with_backup(esp_dir, staged_slot, &backup_dir)
+                            .map_err(|e| e.to_string())?;
+                    if !removed_backups.is_empty() {
+                        ctx.esp_recovery = Some(crate::state::RollbackEspRecoveryRecord {
+                            removed_backups,
+                            restored_names: Vec::new(),
+                        });
+                    }
+                    return Ok(());
+                }
+                if let Some(target) = next_boot_slot {
+                    // Case 2: cancel pre-reboot commit: remove committed UKI and restore backup.
+                    let removed_backups =
+                        crate::ota::remove_slot_ukis_with_backup(esp_dir, target, &backup_dir)
+                            .map_err(|e| e.to_string())?;
+                    let pending_path = pending_commit_backup_path(&self.state.state_dir);
+                    let mut restored_names = Vec::new();
+                    if pending_path.is_file()
+                        && let Ok(raw) = fs::read_to_string(&pending_path)
+                        && let Ok(rec) = serde_json::from_str::<crate::ota::EspInstallRecord>(&raw)
+                        && rec.slot == target
+                    {
+                        restored_names = rec
+                            .backups
+                            .iter()
+                            .map(|b| b.original_name.clone())
+                            .collect();
+                        crate::ota::restore_esp_uki_backups(esp_dir, &rec.backups)
+                            .map_err(|e| e.to_string())?;
+                        ctx.delete_pending_commit = true;
+                    }
+                    if !removed_backups.is_empty() || !restored_names.is_empty() {
+                        ctx.esp_recovery = Some(crate::state::RollbackEspRecoveryRecord {
+                            removed_backups,
+                            restored_names,
+                        });
+                    }
+                    return Ok(());
+                }
+                // Case 3: post-reboot rollback removes active slot UKI only if opposite slot has one.
+                let target = opposite_slot(active_slot);
+                if target_bootable && crate::ota::slot_has_uki_in_esp(esp_dir, target) {
+                    let removed_backups =
+                        crate::ota::remove_slot_ukis_with_backup(esp_dir, active_slot, &backup_dir)
+                            .map_err(|e| e.to_string())?;
+                    if !removed_backups.is_empty() {
+                        ctx.esp_recovery = Some(crate::state::RollbackEspRecoveryRecord {
+                            removed_backups,
+                            restored_names: Vec::new(),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            fn compensate(&self, ctx: &mut RollbackContext) -> Result<(), String> {
+                if let Some(rec) = ctx.esp_recovery.take() {
+                    let esp_dir = &self.state.ota_config.slot_targets.esp_linux_dir;
+                    for name in &rec.restored_names {
+                        if !name.contains('/') && !name.contains("..") {
+                            let p = esp_dir.join(name);
+                            if p.is_file() {
+                                let _ = fs::remove_file(&p);
+                            }
+                        }
+                    }
+                    crate::ota::restore_esp_uki_backups(esp_dir, &rec.removed_backups)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+            fn context_json(&self, ctx: &RollbackContext) -> Option<serde_json::Value> {
+                ctx.esp_recovery
+                    .as_ref()
+                    .and_then(|rec| serde_json::to_value(rec).ok())
+            }
+        }
+        struct RollbackSlotStep {
+            state: Arc<PisasuState>,
+            reason: Option<String>,
+        }
+        impl SagaStep<RollbackContext> for RollbackSlotStep {
+            fn name(&self) -> &'static str {
+                "rollback_active_slot"
+            }
+            fn execute(&self, ctx: &mut RollbackContext) -> Result<(), String> {
+                let mut guard = self.state.slots.lock().map_err(|e| e.to_string())?;
+                let snapshot = guard.clone();
+                let mut next = snapshot.clone();
+                next.last_rollback_reason.clone_from(&self.reason);
+                if next.staged_slot != 0 {
+                    // Case 1: abort uncommitted staging without touching active_slot.
+                    let staged_idx = slot_index(next.staged_slot);
+                    next.slots[staged_idx].bootable = false;
+                    next.slots[staged_idx].os_version.clear();
+                    next.slots[staged_idx].verity_root_hash.clear();
+                    next.slots[staged_idx].boot_attempts_remaining = 0;
+                    next.staged_slot = 0;
+                    next.staged_saga_id = None;
+                } else if next.next_boot_slot.is_some() {
+                    // Case 2: cancel pre-reboot committed switch without faking boot_confirmed.
+                    next.next_boot_slot = None;
+                    next.state_snapshot_id = None;
+                    next.rollback_schema_target = None;
+                } else {
+                    // Case 3: post-reboot rollback schedules opposite bootable slot for next boot.
+                    let target_slot = opposite_slot(next.active_slot);
+                    let target_idx = slot_index(target_slot);
+                    if !next.slots[target_idx].bootable {
+                        return Err("previous slot is not bootable".to_owned());
+                    }
+                    next.next_boot_slot = Some(target_slot);
+                    next.boot_confirmed = false;
+                    next.state_snapshot_id = None;
+                    next.rollback_schema_target = None;
+                }
+                atomic_write_json(&self.state.slots_path(), &next).map_err(|e| e.to_string())?;
+                *guard = next;
+                ctx.prev_slots = Some(snapshot);
+                Ok(())
+            }
+            fn compensate(&self, ctx: &mut RollbackContext) -> Result<(), String> {
+                if let Some(prev) = ctx.prev_slots.take() {
+                    let mut guard = self.state.slots.lock().map_err(|e| e.to_string())?;
+                    atomic_write_json(&self.state.slots_path(), &prev)
+                        .map_err(|e| e.to_string())?;
+                    *guard = prev;
+                }
+                Ok(())
+            }
+            fn context_json(&self, ctx: &RollbackContext) -> Option<serde_json::Value> {
+                if let Some(prev) = &ctx.prev_slots {
+                    return serde_json::to_value(prev).ok();
+                }
+                let guard = self.state.slots.lock().ok()?;
+                serde_json::to_value(&*guard).ok()
+            }
+        }
+
+        let st_uki = Arc::clone(&self.state);
+        let st_slot = Arc::clone(&self.state);
+        let (outcome, delete_pending_commit) = self
             .state
             .saga_runner
             .execute_blocking(move |runner| {
-                let step = PersistSlotMutationStep {
-                    name: "rollback_active_slot",
-                    state: st,
-                    mutate: move |slots: &mut SlotState| {
-                        slots.last_rollback_reason.clone_from(&reason);
-                        if slots.staged_slot != 0 {
-                            // Case 1: abort uncommitted staging without touching active_slot.
-                            let staged_idx = slot_index(slots.staged_slot);
-                            slots.slots[staged_idx].bootable = false;
-                            slots.slots[staged_idx].os_version.clear();
-                            slots.slots[staged_idx].verity_root_hash.clear();
-                            slots.slots[staged_idx].boot_attempts_remaining = 0;
-                            slots.staged_slot = 0;
-                            slots.staged_saga_id = None;
-                            return Ok(());
-                        }
-                        if slots.next_boot_slot.is_some() {
-                            // Case 2: cancel pre-reboot committed switch without faking boot_confirmed.
-                            slots.next_boot_slot = None;
-                            slots.state_snapshot_id = None;
-                            slots.rollback_schema_target = None;
-                            return Ok(());
-                        }
-
-                        // Case 3: post-reboot rollback schedules opposite bootable slot for next boot.
-                        let target_slot = opposite_slot(slots.active_slot);
-                        let target_idx = slot_index(target_slot);
-                        if !slots.slots[target_idx].bootable {
-                            return Err("previous slot is not bootable".to_owned());
-                        }
-                        slots.next_boot_slot = Some(target_slot);
-                        slots.boot_confirmed = false;
-                        slots.state_snapshot_id = None;
-                        slots.rollback_schema_target = None;
-                        Ok(())
-                    },
+                let uki_step = RollbackEspUkiStep { state: st_uki };
+                let slot_step = RollbackSlotStep {
+                    state: st_slot,
+                    reason,
                 };
-                let mut ctx = None;
-                runner.execute("rollback_update", &[&step], &mut ctx)
+                let mut ctx = RollbackContext {
+                    esp_recovery: None,
+                    prev_slots: None,
+                    delete_pending_commit: false,
+                };
+                let res = runner.execute("rollback_update", &[&uki_step, &slot_step], &mut ctx)?;
+                Ok::<_, tecus::SagaError>((res, ctx.delete_pending_commit))
             })
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         if let Some(cause) = outcome.failure_cause {
             return Err(Status::failed_precondition(cause));
         }
+        if delete_pending_commit {
+            let pending_path = pending_commit_backup_path(&self.state.state_dir);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_file(pending_path);
+            })
+            .await;
+        }
         if let Some(snap_id) = pending_cancel_snap {
-            self.state.remove_snapshot(&snap_id);
+            let st_rm = Arc::clone(&self.state);
+            let _ = tokio::task::spawn_blocking(move || {
+                st_rm.remove_snapshot(&snap_id);
+            })
+            .await;
         }
         let restored = {
             let guard = self
@@ -597,47 +842,125 @@ impl PisasuService for PisasudUpdateService {
         let notes = (!req.notes.trim().is_empty()).then_some(req.notes);
 
         let _ab_guard = self.state.ab_op_lock.lock().await;
-        let st = Arc::clone(&self.state);
+        struct ConfirmContext {
+            transition: Option<crate::ota::ConfirmedUkiTransition>,
+            prev_slots: Option<SlotState>,
+        }
+        struct ConfirmEspUkiStep {
+            state: Arc<PisasuState>,
+        }
+        impl SagaStep<ConfirmContext> for ConfirmEspUkiStep {
+            fn name(&self) -> &'static str {
+                "confirm_esp_uki_healthy"
+            }
+            fn execute(&self, ctx: &mut ConfirmContext) -> Result<(), String> {
+                let active = self
+                    .state
+                    .slots
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .active_slot;
+                let transition = crate::ota::confirm_slot_uki_healthy_with_transition(
+                    &self.state.ota_config.slot_targets.esp_linux_dir,
+                    active,
+                )
+                .map_err(|e| e.to_string())?;
+                ctx.transition = transition;
+                Ok(())
+            }
+            fn compensate(&self, ctx: &mut ConfirmContext) -> Result<(), String> {
+                if let Some(transition) = ctx.transition.take() {
+                    crate::ota::revert_confirmed_slot_uki(
+                        &self.state.ota_config.slot_targets.esp_linux_dir,
+                        &transition,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+            fn context_json(&self, ctx: &ConfirmContext) -> Option<serde_json::Value> {
+                ctx.transition
+                    .as_ref()
+                    .and_then(|t| serde_json::to_value(t).ok())
+            }
+        }
+        struct ConfirmSlotStep {
+            state: Arc<PisasuState>,
+            notes: Option<String>,
+        }
+        impl SagaStep<ConfirmContext> for ConfirmSlotStep {
+            fn name(&self) -> &'static str {
+                "mark_slot_boot_confirmed"
+            }
+            fn execute(&self, ctx: &mut ConfirmContext) -> Result<(), String> {
+                let mut guard = self.state.slots.lock().map_err(|e| e.to_string())?;
+                let snapshot = guard.clone();
+                let mut next = snapshot.clone();
+                next.boot_confirmed = true;
+                next.next_boot_slot = None;
+                next.last_health_notes.clone_from(&self.notes);
+                let idx = slot_index(next.active_slot);
+                next.slots[idx].boot_attempts_remaining = 3;
+                next.slots[idx].active = true;
+                next.slots[idx].bootable = true;
+                next.min_security_epoch =
+                    next.min_security_epoch.max(next.slots[idx].security_epoch);
+                atomic_write_json(&self.state.slots_path(), &next).map_err(|e| e.to_string())?;
+                *guard = next;
+                ctx.prev_slots = Some(snapshot);
+                Ok(())
+            }
+            fn compensate(&self, ctx: &mut ConfirmContext) -> Result<(), String> {
+                if let Some(prev) = ctx.prev_slots.take() {
+                    let mut guard = self.state.slots.lock().map_err(|e| e.to_string())?;
+                    atomic_write_json(&self.state.slots_path(), &prev)
+                        .map_err(|e| e.to_string())?;
+                    *guard = prev;
+                }
+                Ok(())
+            }
+            fn context_json(&self, ctx: &ConfirmContext) -> Option<serde_json::Value> {
+                if let Some(prev) = &ctx.prev_slots {
+                    return serde_json::to_value(prev).ok();
+                }
+                let guard = self.state.slots.lock().ok()?;
+                serde_json::to_value(&*guard).ok()
+            }
+        }
+
+        let st_uki = Arc::clone(&self.state);
+        let st_slot = Arc::clone(&self.state);
         let outcome = self
             .state
             .saga_runner
             .execute_blocking(move |runner| {
-                let step = PersistSlotMutationStep {
-                    name: "mark_slot_boot_confirmed",
-                    state: st,
-                    mutate: move |slots: &mut SlotState| {
-                        slots.boot_confirmed = true;
-                        slots.next_boot_slot = None;
-                        slots.last_health_notes.clone_from(&notes);
-                        let idx = slot_index(slots.active_slot);
-                        slots.slots[idx].boot_attempts_remaining = 3;
-                        slots.slots[idx].active = true;
-                        slots.slots[idx].bootable = true;
-                        slots.min_security_epoch = slots
-                            .min_security_epoch
-                            .max(slots.slots[idx].security_epoch);
-                        Ok(())
-                    },
+                let uki_step = ConfirmEspUkiStep { state: st_uki };
+                let slot_step = ConfirmSlotStep {
+                    state: st_slot,
+                    notes,
                 };
-                let mut ctx = None;
-                runner.execute("confirm_boot_health", &[&step], &mut ctx)
+                let mut ctx = ConfirmContext {
+                    transition: None,
+                    prev_slots: None,
+                };
+                runner.execute("confirm_boot_health", &[&uki_step, &slot_step], &mut ctx)
             })
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         if let Some(cause) = outcome.failure_cause {
             return Err(Status::failed_precondition(cause));
         }
+        let pending_path = pending_commit_backup_path(&self.state.state_dir);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = fs::remove_file(pending_path);
+        })
+        .await;
         let active = self
             .state
             .slots
             .lock()
             .map_err(|e| Status::internal(e.to_string()))?
             .active_slot;
-        let _ = crate::ota::confirm_slot_uki_healthy(
-            &self.state.ota_config.slot_targets.esp_linux_dir,
-            active,
-        )
-        .map_err(map_state_err)?;
 
         Ok(Response::new(ConfirmBootHealthResponse {
             confirmed_slot: active,
@@ -737,6 +1060,12 @@ impl PisasuService for PisasudUpdateService {
                         }
                         Ok(())
                     }
+                    fn context_json(
+                        &self,
+                        _out: &Option<crate::sysext::SysextEntry>,
+                    ) -> Option<serde_json::Value> {
+                        Some(serde_json::json!({ "name": self.name }))
+                    }
                 }
                 let step = MountSysextStep {
                     state: st_step,
@@ -796,6 +1125,9 @@ impl PisasuService for PisasudUpdateService {
                     }
                     fn compensate(&self, _done: &mut bool) -> Result<(), String> {
                         Ok(())
+                    }
+                    fn context_json(&self, _done: &bool) -> Option<serde_json::Value> {
+                        Some(serde_json::json!({ "name": self.name }))
                     }
                 }
                 let step = UnmountSysextStep {

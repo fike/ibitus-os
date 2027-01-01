@@ -2,7 +2,7 @@
 //! Cotis process supervision, cgroup v2 resource controls, and ephemeral debug TTL registry (`ocad`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use quatiara::v0::{CotisRecord, CotisSpec, CotisState, PrivateMount, ResourceLimits, SpiffeId};
+use rustix::fs::{Mode, OFlags, open};
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use tecus::{RecoveryReport, SagaError, SagaRunner, SagaStep};
@@ -26,7 +27,52 @@ use crate::trampoline::{TrampolineBindMount, TrampolineConfig};
 /// Maximum size of a workload `output.log` before single-generation rotation to `output.log.1`.
 pub const MAX_WORKLOAD_LOG_BYTES: u64 = 1024 * 1024;
 
+/// Hard upper bound for `StopCotis` `SIGTERM` grace waits, strictly below `ibitus-cotis-rt`'s
+/// 60s gRPC server timeout so RPCs never race cancellation before reaping finishes.
+pub const MAX_STOP_GRACE_SECONDS: u32 = 45;
+
 static META_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Propagates `LLVM_PROFILE_FILE` across `.env_clear()` strictly under `#[cfg(coverage)]` so
+/// child test processes write coverage into the shared llvm-cov directory instead of scattering
+/// `.profraw` files under crate roots. No-op in production builds.
+pub(crate) fn preserve_llvm_profile_env(cmd: &mut Command) {
+    #[cfg(coverage)]
+    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile_file);
+    }
+    #[cfg(not(coverage))]
+    let _ = cmd;
+}
+
+fn sweep_stale_debug_roots(state_dir: &Path) {
+    let debug_roots = state_dir.join("debug-roots");
+    let Ok(meta) = fs::symlink_metadata(&debug_roots) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        warn!(path = %debug_roots.display(), "refusing to sweep non-directory debug-roots");
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&debug_roots) else {
+        warn!(path = %debug_roots.display(), "failed reading debug-roots directory for startup sweep");
+        return;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        let remove_res = match entry.file_type() {
+            Ok(ft) if ft.is_dir() && !ft.is_symlink() => fs::remove_dir_all(&path),
+            Ok(_) => fs::remove_file(&path),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = remove_res {
+            warn!(path = %path.display(), error = %err, "failed removing stale debug rootfs entry");
+        }
+    }
+}
 
 /// Runtime bookkeeping for a single allocated Workload Cotis.
 pub struct ManagedWorkload {
@@ -317,6 +363,8 @@ pub struct OcadRuntime {
     pub isolate_namespaces: bool,
     /// Admission verification policy for `CotisSpec.trust_attestation` envelopes.
     pub trust_attestation_policy: TrustAttestationPolicy,
+    /// Upper bound applied to `StopCotis.grace_seconds` (`<= MAX_STOP_GRACE_SECONDS`).
+    pub max_stop_grace: Duration,
     /// Optional audit log JSONL path for denied requests.
     pub audit_log_path: Option<PathBuf>,
     /// Persistent `tecus` saga runner.
@@ -345,6 +393,7 @@ impl OcadRuntime {
         let cgroup_root = cgroup_root.into();
         let cotes_dir = state_dir.join("cotes");
         fs::create_dir_all(&cotes_dir).map_err(|e| e.to_string())?;
+        sweep_stale_debug_roots(&state_dir);
         let restored = load_persisted_workloads(&cotes_dir, &cgroup_root, isolate_namespaces);
         Ok(Self {
             state_dir,
@@ -352,6 +401,7 @@ impl OcadRuntime {
             trampoline_bin,
             isolate_namespaces,
             trust_attestation_policy: TrustAttestationPolicy::AllowUnattestedLocal,
+            max_stop_grace: Duration::from_secs(u64::from(MAX_STOP_GRACE_SECONDS)),
             audit_log_path,
             saga_runner,
             workloads: Arc::new(Mutex::new(restored)),
@@ -365,6 +415,13 @@ impl OcadRuntime {
     #[must_use]
     pub fn with_trust_attestation_policy(mut self, policy: TrustAttestationPolicy) -> Self {
         self.trust_attestation_policy = policy;
+        self
+    }
+
+    /// Overrides the `StopCotis` `SIGTERM` grace cap (clamped to `MAX_STOP_GRACE_SECONDS`).
+    #[must_use]
+    pub fn with_max_stop_grace(mut self, grace: Duration) -> Self {
+        self.max_stop_grace = grace.min(Duration::from_secs(u64::from(MAX_STOP_GRACE_SECONDS)));
         self
     }
 
@@ -551,6 +608,13 @@ impl OcadRuntime {
             let _ = fs::remove_file(&tmp_path);
             return Err(err.to_string());
         }
+        let dir_fd = open(
+            &dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())?;
+        File::from(dir_fd).sync_all().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -631,6 +695,7 @@ impl OcadRuntime {
             .stdin(Stdio::piped())
             .stdout(Stdio::from(log_writer))
             .stderr(Stdio::from(log_writer_err));
+        preserve_llvm_profile_env(&mut cmd);
 
         let mut child = match cmd.spawn() {
             Ok(ch) => ch,
@@ -691,8 +756,8 @@ impl OcadRuntime {
     }
 
     /// Terminates a running/frozen workload gracefully via `SIGTERM` (preferring `pidfd`), waiting
-    /// asynchronously up to `grace_seconds` (capped at 60s), then enforcing `cgroup.kill`,
-    /// `SIGKILL`, and non-blocking child reaping.
+    /// asynchronously up to `min(grace_seconds, self.max_stop_grace)` (always `<= 45s`), then
+    /// enforcing `cgroup.kill`, `SIGKILL`, and non-blocking child reaping.
     pub async fn stop_workload_async(
         &self,
         cotis_id: &str,
@@ -708,7 +773,8 @@ impl OcadRuntime {
         }
         if grace_seconds > 0 && (child.is_some() || pid.is_some()) {
             let now = tokio::time::Instant::now();
-            let grace = Duration::from_secs(u64::from(grace_seconds.min(60)));
+            let requested = Duration::from_secs(u64::from(grace_seconds));
+            let grace = requested.min(self.max_stop_grace);
             let deadline = now.checked_add(grace).unwrap_or(now);
             loop {
                 if let Some(ch) = child.as_mut() {

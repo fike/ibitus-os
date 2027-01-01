@@ -89,11 +89,22 @@ impl SagaRunner {
         steps: &[&dyn SagaStep<C>],
         ctx: &mut C,
     ) -> Result<SagaOutcome, SagaError> {
+        self.execute_with_id(SagaId::new(), saga_name, steps, ctx)
+    }
+
+    /// Executes `steps` in order under a caller-chosen [`SagaId`] so steps can persist the saga
+    /// identifier atomically inside the same WAL transaction.
+    pub fn execute_with_id<C>(
+        &self,
+        saga_id: SagaId,
+        saga_name: &str,
+        steps: &[&dyn SagaStep<C>],
+        ctx: &mut C,
+    ) -> Result<SagaOutcome, SagaError> {
         if steps.is_empty() {
             return Err(SagaError::EmptySteps(saga_name.to_owned()));
         }
 
-        let saga_id = SagaId::new();
         let mut seq = 1u64;
         self.store.append(SagaEvent::new(
             saga_id.clone(),
@@ -1010,5 +1021,185 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.state, SagaState::Completed);
+    }
+
+    #[test]
+    fn heals_torn_tail_during_refresh_cache_before_append() {
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("live-torn.jsonl");
+        let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
+        let sid = SagaId::from_string("LIVE-TORN-1");
+        store
+            .append(SagaEvent::new(
+                sid.clone(),
+                1,
+                SagaEventKind::Started {
+                    saga_name: "ota".to_owned(),
+                },
+            ))
+            .unwrap();
+
+        // Inject a torn trailing frame while the store handle stays open.
+        {
+            let mut raw = OpenOptions::new().append(true).open(&wal).unwrap();
+            raw.write_all(b"{\"schema_version\":1,\"crc32c\":123,\"payload\":\"partial")
+                .unwrap();
+        }
+
+        store
+            .append(SagaEvent::new(
+                sid.clone(),
+                2,
+                SagaEventKind::Finished {
+                    final_state: SagaState::Completed,
+                },
+            ))
+            .unwrap();
+
+        let reopened = JsonlSagaStore::open(&wal).unwrap();
+        let rec = reopened.get_record(&sid).unwrap().unwrap();
+        assert_eq!(rec.state, SagaState::Completed);
+        assert_eq!(rec.last_seq, 2);
+    }
+
+    #[test]
+    fn compensate_failed_without_finished_remains_recoverable_and_uncompactable() {
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("comp-fail-crash.jsonl");
+        let store = Arc::new(
+            JsonlSagaStore::open(&wal)
+                .unwrap()
+                .with_compaction_policy(0, 0),
+        );
+        let sid = SagaId::from_string("SAGA-COMP-CRASH");
+        for (seq, ev) in [
+            (
+                1,
+                SagaEventKind::Started {
+                    saga_name: "ab_update".to_owned(),
+                },
+            ),
+            (
+                2,
+                SagaEventKind::StepSucceeded {
+                    step: "step_1".to_owned(),
+                    context: None,
+                },
+            ),
+            (
+                3,
+                SagaEventKind::StepSucceeded {
+                    step: "step_2".to_owned(),
+                    context: None,
+                },
+            ),
+            (
+                4,
+                SagaEventKind::StepFailed {
+                    step: "step_3".to_owned(),
+                    error: "boom".to_owned(),
+                },
+            ),
+            (
+                5,
+                SagaEventKind::CompensateStarted {
+                    step: "step_2".to_owned(),
+                },
+            ),
+            (
+                6,
+                SagaEventKind::CompensateFailed {
+                    step: "step_2".to_owned(),
+                    error: "transient".to_owned(),
+                },
+            ),
+        ] {
+            store.append(SagaEvent::new(sid.clone(), seq, ev)).unwrap();
+        }
+
+        let runner = SagaRunner::new(store.clone());
+        assert_eq!(
+            runner.get_record(&sid).unwrap().unwrap().state,
+            SagaState::Compensating
+        );
+        // Must not be evicted while still Compensating.
+        assert_eq!(runner.compact(0).unwrap(), 0);
+        assert_eq!(store.load_events().unwrap().len(), 6);
+
+        let s1 = NamedStep("step_1");
+        let s2 = NamedStep("step_2");
+        let mut reg: HashMap<&str, &dyn SagaStep<TestCtx>> = HashMap::new();
+        reg.insert("step_1", &s1);
+        reg.insert("step_2", &s2);
+        let mut ctx = TestCtx::default();
+        let report = runner.recover_incomplete_report(&reg, &mut ctx).unwrap();
+        assert_eq!(report.recovered, vec![sid.clone()]);
+        assert_eq!(ctx.log, vec!["undo:step_2", "undo:step_1"]);
+        assert_eq!(
+            runner.get_record(&sid).unwrap().unwrap().state,
+            SagaState::Compensated
+        );
+    }
+
+    #[test]
+    fn auto_compaction_does_not_thrash_above_max_terminal_sagas_and_cleans_tmp_on_error() {
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("auto-compact.jsonl");
+        let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
+        let runner = SagaRunner::new(store.clone());
+        const {
+            assert!(
+                crate::store::DEFAULT_AUTO_COMPACT_EVENTS
+                    > crate::store::DEFAULT_MAX_TERMINAL_SAGAS * 5
+            );
+        }
+        let s1 = NamedStep("s1");
+        let s2 = NamedStep("s2");
+        let mut ctx = TestCtx::default();
+        for _ in 0..270 {
+            let out = runner.execute("job", &[&s1, &s2], &mut ctx).unwrap();
+            assert_eq!(out.final_state, SagaState::Completed);
+        }
+        // Verify compaction kept entries without leaving any stray `.compact.*.tmp` files.
+        let tmp_count = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".compact."))
+            .count();
+        assert_eq!(tmp_count, 0);
+        // Active sagas dominate: calling compact(0) with an oversized active saga advances next_compact_at.
+        let active_id = SagaId::from_string("BIG-ACTIVE");
+        let active_wal = dir.path().join("active-big.jsonl");
+        let active_store = Arc::new(
+            JsonlSagaStore::open(&active_wal)
+                .unwrap()
+                .with_compaction_policy(4, 1),
+        );
+        for seq in 1..=10u64 {
+            active_store
+                .append(SagaEvent::new(
+                    active_id.clone(),
+                    seq,
+                    SagaEventKind::StepSucceeded {
+                        step: format!("step_{seq}"),
+                        context: None,
+                    },
+                ))
+                .unwrap();
+        }
+        assert_eq!(active_store.load_events().unwrap().len(), 10);
+        let active_tmp_count = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".compact."))
+            .count();
+        assert_eq!(active_tmp_count, 0);
+
+        // Execute with caller-chosen ID matches outcome.saga_id.
+        let chosen = SagaId::from_string("CHOSEN-ID-1");
+        let out = runner
+            .execute_with_id(chosen.clone(), "chosen", &[&s1], &mut ctx)
+            .unwrap();
+        assert_eq!(out.saga_id, chosen);
     }
 }
