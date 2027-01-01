@@ -275,7 +275,7 @@ pub(crate) fn remove_regular_file_and_fsync_parent(path: &Path) -> Result<(), St
 }
 
 pub(super) fn validate_snapshot_relative_path(rel: &str) -> Result<(), StateError> {
-    if rel == "images/registry.json" {
+    if rel == "images/registry.json" || rel == "oquenad/node-config.json" {
         return Ok(());
     }
     if let Some(rest) = rel.strip_prefix("volumes/")

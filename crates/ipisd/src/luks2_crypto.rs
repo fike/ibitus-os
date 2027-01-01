@@ -32,18 +32,17 @@ pub(crate) const XTS_KEY_BYTES: usize = 64;
 pub(crate) const KEYSLOT_SECTOR_BYTES: usize = 512;
 pub(crate) const DEFAULT_AF_STRIPES: usize = 4_000;
 pub(crate) const MIN_PBKDF2_ITERATIONS: u32 = 1_000;
-pub(crate) const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+pub(crate) const MAX_PBKDF2_ITERATIONS: u32 = 50_000_000;
 const MAX_AF_STRIPES: usize = 16_384;
 const MAX_KEYSLOT_AREA_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 pub(crate) const LUKS2_CSUM_OFFSET: usize = 448;
 pub(crate) const LUKS2_CSUM_END: usize = 480;
 pub(crate) const LUKS2_CSUM_ZERO_END: usize = 512;
-const LUKS2_SALT_OFFSET: usize = 408;
-const LUKS2_SALT_END: usize = 440;
+const LUKS2_SALT_OFFSET: usize = 104;
+const LUKS2_SALT_END: usize = 168;
 const LUKS2_SEQID_OFFSET: usize = 16;
-const LUKS2_HDR_OFFSET_FIELD: usize = 104;
-const LUKS2_KEYSLOTS_SIZE_FIELD: usize = 112;
+const LUKS2_HDR_OFFSET_FIELD: usize = 256;
 const MAX_LUKS2_KEYSLOTS: u32 = 32;
 
 /// Decrypted LUKS2 volume key and segment geometry recovered from a valid keyslot.
@@ -836,8 +835,13 @@ pub fn add_keyslot_pbkdf2(
         .ok_or_else(|| "AF split length overflow".to_owned())?;
     // Align reserved area size to 4096 bytes (matching cryptsetup defaults).
     let area_size = align_up_4096(u64::try_from(split_len).unwrap_or(0))?;
-    let keyslots_size_limit =
-        read_u64_be(&parsed.bin_hdr, LUKS2_KEYSLOTS_SIZE_FIELD).unwrap_or(recovered.data_offset);
+    let keyslots_size_limit = parse_json_u64(
+        parsed
+            .meta
+            .get("config")
+            .and_then(|c| c.get("keyslots_size")),
+    )
+    .unwrap_or(recovered.data_offset);
     let effective_limit = recovered.data_offset.min(
         hdr_size
             .saturating_mul(2)
@@ -932,7 +936,7 @@ pub fn add_keyslot_pbkdf2(
         .ok_or_else(|| "LUKS2 seqid overflow".to_owned())?;
 
     // Preserve secondary header salt when present; otherwise generate a distinct CSPRNG salt.
-    let mut secondary_salt = [0u8; 32];
+    let mut secondary_salt = [0u8; 64];
     let mut has_secondary_salt = false;
     if file.seek(SeekFrom::Start(hdr_size)).is_ok() {
         let mut sec_bin = vec![0u8; LUKS2_BINARY_HEADER_LEN];
@@ -1215,6 +1219,10 @@ mod tests {
                     "salt": STANDARD.encode(dig_salt),
                     "digest": STANDARD.encode(digest_out)
                 }
+            },
+            "config": {
+                "json_size": "12288",
+                "keyslots_size": (data_offset - hdr_size * 2).to_string()
             }
         });
         let mut base_bin = vec![0u8; LUKS2_BINARY_HEADER_LEN];
@@ -1223,8 +1231,6 @@ mod tests {
         base_bin[8..16].copy_from_slice(&hdr_size.to_be_bytes());
         base_bin[16..24].copy_from_slice(&1u64.to_be_bytes());
         base_bin[72..78].copy_from_slice(b"sha256");
-        base_bin[LUKS2_KEYSLOTS_SIZE_FIELD..LUKS2_KEYSLOTS_SIZE_FIELD + 8]
-            .copy_from_slice(&(data_offset - hdr_size * 2).to_be_bytes());
         let uuid = "11111111-2222-4333-8444-555555555555";
         base_bin[168..168 + uuid.len()].copy_from_slice(uuid.as_bytes());
         let json_bytes = serde_json::to_vec(&meta).unwrap();

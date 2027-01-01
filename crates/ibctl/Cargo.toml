@@ -32,9 +32,11 @@ ocad = { path = "../ocad" }
 oquenad = { workspace = true, features = ["synthetic-telemetry"] }
 pisand = { path = "../pisand" }
 pisasud = { path = "../pisasud" }
+prost.workspace = true
 rcgen.workspace = true
 tecus.workspace = true
 tempfile.workspace = true
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true

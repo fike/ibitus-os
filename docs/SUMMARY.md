@@ -11,7 +11,8 @@
 
 # How-To Guides
 
-- [Day-2 Node Operations (v0.2.0)](how-to/day2-node-operations.md)
+- [Day-2 Node Operations (v0.3.0)](how-to/day2-node-operations.md)
+- [Day-0, A/B Rollback, LUKS2 DR & ResetNode Runbooks](how-to/day0-dr-and-reset-runbooks.md)
 - [PQ-mTLS & Cedar Default-Deny Authorization](how-to/cedar-spiffe-authorization.md)
 - [Production PKI Bootstrap & Offline SVID Recovery](how-to/pki-bootstrap-and-svid-recovery.md)
 - [Reproducible UKI, EROFS & dm-verity Images](how-to/reproducible-uki-erofs-images.md)
