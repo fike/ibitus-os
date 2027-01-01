@@ -51,7 +51,7 @@ fn main() {
                 std::process::exit(1);
             };
             println!(
-                "ibitus-cotis-probe: pid={pid} uid={uid} gid={gid} no_new_privs={no_new_privs} seccomp={seccomp} seccomp_filters={seccomp_filters} cap_eff={cap_eff} unshare_blocked={unshare_blocked} env_sentinel={sentinel} ignore_sigterm=true ready"
+                "ibitus-cotis-probe: pid={pid} no_new_privs={no_new_privs} seccomp={seccomp} seccomp_filters={seccomp_filters} cap_eff={cap_eff} unshare_blocked={unshare_blocked} env_sentinel={sentinel} ignore_sigterm=true ready"
             );
             let _ = io::stdout().flush();
             loop {
