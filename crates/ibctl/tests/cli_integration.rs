@@ -767,9 +767,16 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     assert_eq!(imgs.as_array().unwrap().len(), 1);
 
     let pruned: serde_json::Value = serde_json::from_str(
-        &run(&["--output", "json", "storage", "prune-images", "--all"])
-            .await
-            .unwrap(),
+        &run(&[
+            "--output",
+            "json",
+            "storage",
+            "prune-images",
+            "--all",
+            "--yes",
+        ])
+        .await
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(pruned["removed_count"], 1);
@@ -783,6 +790,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
             "delete-volume",
             "--name",
             "cli-vol",
+            "--yes",
         ])
         .await
         .unwrap(),
@@ -1293,7 +1301,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     assert_eq!(stopped["state"], "STOPPED");
 
     let freed: serde_json::Value = serde_json::from_str(
-        &run(&["--output", "json", "cotis", "free", "--id", "c1"])
+        &run(&["--output", "json", "cotis", "free", "--id", "c1", "--yes"])
             .await
             .unwrap(),
     )
@@ -1339,7 +1347,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     assert_eq!(committed["next_boot_slot"], "B");
 
     let rolled: serde_json::Value = serde_json::from_str(
-        &run(&["--output", "json", "pisasu", "rollback"])
+        &run(&["--output", "json", "pisasu", "rollback", "--yes"])
             .await
             .unwrap(),
     )
@@ -1347,13 +1355,17 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     assert_eq!(rolled["rolled_back"], true);
     assert_eq!(rolled["restored_slot"], "A");
 
-    let rebooted: serde_json::Value =
-        serde_json::from_str(&run(&["--output", "json", "node", "reboot"]).await.unwrap()).unwrap();
+    let rebooted: serde_json::Value = serde_json::from_str(
+        &run(&["--output", "json", "node", "reboot", "--yes"])
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(rebooted["accepted"], true);
     assert!(!rebooted["saga_id"].as_str().unwrap().is_empty());
 
     let shut: serde_json::Value = serde_json::from_str(
-        &run(&["--output", "json", "node", "shutdown"])
+        &run(&["--output", "json", "node", "shutdown", "--yes"])
             .await
             .unwrap(),
     )

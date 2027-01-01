@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust shell completion script generator (`bash`, `zsh`, `fish`) walking `IbctlCli::command()`.
 
+use std::any::TypeId;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
-use clap::{Arg, Command, ValueEnum};
+use clap::{Arg, Command, ValueEnum, ValueHint};
 
 /// Supported shell completion targets for `ibctl completions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -22,6 +24,7 @@ struct OptSpec {
     long: Option<String>,
     short: Option<char>,
     takes_value: bool,
+    is_path: bool,
     possible_values: Vec<String>,
     help: String,
 }
@@ -92,10 +95,19 @@ fn possible_value_names(arg: &Arg) -> Vec<String> {
 }
 
 fn opt_spec_from_arg(arg: &Arg) -> OptSpec {
+    let is_path = arg.get_value_parser().type_id() == TypeId::of::<PathBuf>()
+        || matches!(
+            arg.get_value_hint(),
+            ValueHint::AnyPath
+                | ValueHint::FilePath
+                | ValueHint::DirPath
+                | ValueHint::ExecutablePath
+        );
     OptSpec {
         long: arg.get_long().map(str::to_owned),
         short: arg.get_short(),
         takes_value: arg.get_action().takes_values(),
+        is_path,
         possible_values: possible_value_names(arg),
         help: arg.get_help().map_or_else(String::new, ToString::to_string),
     }
@@ -285,6 +297,27 @@ fn render_bash(root: &CmdNode) -> String {
             }
         }
     }
+    let mut path_flags = BTreeSet::new();
+    for node in &nodes {
+        for opt in &node.options {
+            if opt.takes_value && opt.possible_values.is_empty() && opt.is_path {
+                if let Some(ref l) = opt.long {
+                    path_flags.insert(format!("--{l}"));
+                }
+                if let Some(s) = opt.short {
+                    path_flags.insert(format!("-{s}"));
+                }
+            }
+        }
+    }
+    if !path_flags.is_empty() {
+        let joined: Vec<&str> = path_flags.iter().map(String::as_str).collect();
+        let _ = writeln!(
+            out,
+            "        {}) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;",
+            joined.join("|")
+        );
+    }
     let _ = writeln!(out, "    esac");
     let _ = writeln!(out);
 
@@ -325,9 +358,30 @@ fn render_bash(root: &CmdNode) -> String {
         let _ = writeln!(out, "            fi");
         let _ = writeln!(out, "            ;;");
     }
+    let mut path_flags = BTreeSet::new();
+    for node in &nodes {
+        for opt in &node.options {
+            if opt.takes_value && opt.possible_values.is_empty() && opt.is_path {
+                if let Some(ref l) = opt.long {
+                    path_flags.insert(format!("--{l}"));
+                }
+                if let Some(s) = opt.short {
+                    path_flags.insert(format!("-{s}"));
+                }
+            }
+        }
+    }
+    if !path_flags.is_empty() {
+        let joined: Vec<&str> = path_flags.iter().map(String::as_str).collect();
+        let _ = writeln!(
+            out,
+            "        {}) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;",
+            joined.join("|")
+        );
+    }
     let _ = writeln!(out, "    esac");
     let _ = writeln!(out, "}}");
-    let _ = writeln!(out, "complete -F _{bin} {bin}");
+    let _ = writeln!(out, "complete -o default -F _{bin} {bin}");
     out
 }
 
@@ -355,10 +409,12 @@ fn render_zsh(root: &CmdNode) -> String {
         for opt in &node.options {
             let desc = sanitize_zsh_desc(&opt.help);
             let value_spec = if opt.takes_value {
-                if opt.possible_values.is_empty() {
-                    ":value: ".to_owned()
-                } else {
+                if !opt.possible_values.is_empty() {
                     format!(":value:({})", opt.possible_values.join(" "))
+                } else if opt.is_path {
+                    ":file:_files".to_owned()
+                } else {
+                    ":value: ".to_owned()
                 }
             } else {
                 String::new()
@@ -396,6 +452,27 @@ fn render_zsh(root: &CmdNode) -> String {
             }
             let _ = writeln!(out, "            esac");
             let _ = writeln!(out, "            ;;");
+            let mut path_flags = BTreeSet::new();
+            for node in &nodes {
+                for opt in &node.options {
+                    if opt.takes_value && opt.possible_values.is_empty() && opt.is_path {
+                        if let Some(ref l) = opt.long {
+                            path_flags.insert(format!("--{l}"));
+                        }
+                        if let Some(s) = opt.short {
+                            path_flags.insert(format!("-{s}"));
+                        }
+                    }
+                }
+            }
+            if !path_flags.is_empty() {
+                let joined: Vec<&str> = path_flags.iter().map(String::as_str).collect();
+                let _ = writeln!(
+                    out,
+                    "        {}) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;",
+                    joined.join("|")
+                );
+            }
             let _ = writeln!(out, "    esac");
         } else if let Some(pos) = node.positionals.first() {
             if !pos.possible_values.is_empty() {
@@ -416,7 +493,11 @@ fn render_zsh(root: &CmdNode) -> String {
     }
 
     let root_fn = zsh_fn_name(&root.path);
-    let _ = writeln!(out, "{root_fn} \"$@\"");
+    let _ = writeln!(out, "if [ \"$funcstack[1]\" = \"{root_fn}\" ]; then");
+    let _ = writeln!(out, "    {root_fn} \"$@\"");
+    let _ = writeln!(out, "else");
+    let _ = writeln!(out, "    compdef {root_fn} {bin}");
+    let _ = writeln!(out, "fi");
     out
 }
 
@@ -507,8 +588,10 @@ fn render_fish(root: &CmdNode) -> String {
             if opt.takes_value {
                 if !opt.possible_values.is_empty() {
                     let _ = write!(line, " -r -f -a '{}'", opt.possible_values.join(" "));
+                } else if opt.is_path {
+                    let _ = write!(line, " -r -F");
                 } else {
-                    let _ = write!(line, " -r");
+                    let _ = write!(line, " -r -f");
                 }
             }
             let desc = sanitize_shell_single_quoted(&opt.help);
@@ -533,7 +616,11 @@ mod tests {
         let cmd = IbctlCli::command();
 
         let bash = generate_completions(&cmd, ShellKind::Bash);
-        assert!(bash.contains("complete -F _ibctl ibctl"));
+        assert!(bash.contains("complete -o default -F _ibctl ibctl"));
+        assert!(bash.contains("compgen -f -- \"$cur\""));
+        for flag in ["--file", "--ca-cert", "--out"] {
+            assert!(bash.contains(flag), "bash completion missing {flag}");
+        }
         assert!(bash.contains("install-policy"));
         assert!(bash.contains("debug-session"));
         assert!(bash.contains("doctor"));
@@ -543,8 +630,22 @@ mod tests {
         assert!(bash.contains("--contexts-file"));
         assert!(bash.contains("bash zsh fish"));
 
+        let mut bash_check = std::process::Command::new("bash")
+            .arg("-n")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(bash_check.stdin.as_mut().unwrap(), bash.as_bytes()).unwrap();
+        assert!(bash_check.wait().unwrap().success());
+
         let zsh = generate_completions(&cmd, ShellKind::Zsh);
         assert!(zsh.contains("#compdef ibctl"));
+        assert!(zsh.contains("if [ \"$funcstack[1]\" = \"_ibctl\" ]; then"));
+        assert!(zsh.contains("compdef _ibctl ibctl"));
+        assert!(zsh.contains("--file["));
+        assert!(zsh.contains(":file:_files"));
+        assert!(zsh.contains("--ca-cert["));
+        assert!(zsh.contains("--out["));
         assert!(zsh.contains("_ibctl_node"));
         assert!(zsh.contains("_ibctl_cotis"));
         assert!(zsh.contains("install-policy"));
@@ -554,6 +655,9 @@ mod tests {
 
         let fish = generate_completions(&cmd, ShellKind::Fish);
         assert!(fish.contains("complete -c ibctl -e"));
+        assert!(fish.contains("-l file -r -F"));
+        assert!(fish.contains("-l ca-cert -r -F"));
+        assert!(fish.contains("-l out -r -F"));
         assert!(fish.contains("install-policy"));
         assert!(fish.contains("debug-session"));
         assert!(fish.contains("doctor"));

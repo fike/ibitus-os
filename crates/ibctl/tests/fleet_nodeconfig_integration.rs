@@ -130,7 +130,7 @@ fn now_unix_secs() -> u64 {
 fn ibctl_completions_binary_emits_bash_zsh_fish_cleanly() {
     let bin = env!("CARGO_BIN_EXE_ibctl");
     for (shell, marker) in [
-        ("bash", "complete -F _ibctl ibctl"),
+        ("bash", "complete -o default -F _ibctl ibctl"),
         ("zsh", "#compdef ibctl"),
         ("fish", "complete -c ibctl -e"),
     ] {
@@ -847,12 +847,40 @@ expires_unix_ms = {expires_ms}
     .unwrap();
     assert_eq!(apply_dry["applied"], false);
     assert_eq!(apply_dry["dry_run"], true);
+    assert!(apply_dry.get("diff_drifts").is_none());
+    assert!(apply_dry.get("pre_diff_drifts").is_none());
     assert_eq!(
         fs::read_to_string(sysroot.join("proc/sys/net/core/somaxconn"))
             .unwrap()
             .trim(),
         "128"
     );
+
+    // 2b. `ibctl apply --file ... --diff --dry-run` in default table mode prints PRE-APPLY DIFF!
+    let apply_dry_tbl = execute_cli(
+        IbctlCli::try_parse_from([
+            "ibctl",
+            "--endpoint",
+            &ep,
+            "--ca-cert",
+            pki.ca_path.to_str().unwrap(),
+            "--client-cert",
+            pki.cert_path.to_str().unwrap(),
+            "--client-key",
+            pki.key_path.to_str().unwrap(),
+            "apply",
+            "--file",
+            manifest_toml.to_str().unwrap(),
+            "--diff",
+            "--dry-run",
+        ])
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(apply_dry_tbl.contains("PRE-APPLY DIFF (in_sync=false)"));
+    assert!(apply_dry_tbl.contains("somaxconn"));
+    assert!(apply_dry_tbl.contains("APPLIED"));
 
     // 3. Real `ibctl apply --file ... --diff` reconciles sysctl, volume, and policy bundle.
     let apply_ok: serde_json::Value = serde_json::from_str(
@@ -881,6 +909,7 @@ expires_unix_ms = {expires_ms}
     )
     .unwrap();
     assert_eq!(apply_ok["applied"], true);
+    assert!(apply_ok.get("diff_drifts").is_none());
     assert!(!apply_ok["saga_id"].as_str().unwrap().is_empty());
     assert_eq!(
         fs::read_to_string(sysroot.join("proc/sys/net/core/somaxconn"))
@@ -1256,6 +1285,29 @@ async fn interactive_debug_session_streams_commands_and_audit_events() {
         String::from_utf8_lossy(&bin_int_out.stderr)
     );
     assert!(String::from_utf8_lossy(&bin_int_out.stdout).contains("audit_event_id"));
+
+    // 4. Stream timeout on OpenDebugSession returns typed DebugSessionTimedOut (non-zero), not Ok(0).
+    let mut to_out = SharedWriter::default();
+    let mut to_err = SharedWriter::default();
+    let to_res = ibctl::cli::run_debug_session_interactive_with_stderr(
+        &client,
+        OutputFormat::Table,
+        DebugSessionOpen {
+            debug_cotis_id,
+            ttl_seconds: 60,
+            cols: 80,
+            rows: 24,
+        },
+        &mut to_out,
+        &mut to_err,
+        0,
+        Some(Vec::new()),
+    )
+    .await;
+    assert!(matches!(
+        to_res,
+        Err(ibctl::IbctlError::DebugSessionTimedOut(0))
+    ));
 
     h_gw.shutdown().await.unwrap();
     h_oca.shutdown().await.unwrap();

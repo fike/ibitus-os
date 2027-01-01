@@ -383,7 +383,7 @@ pub(super) fn load_policy_bundle_manifest(path: &Path) -> Result<SignedPolicyBun
     convert_policy_bundle_input(input)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq, Eq)]
 struct DriftItemView {
     field_path: String,
     current_value: String,
@@ -451,31 +451,33 @@ pub(super) async fn exec_apply(
 ) -> Result<String, IbctlError> {
     let desired = load_node_config_manifest(file)?;
     let pre_diff = if show_diff {
-        Some(client.diff_node_config(desired.clone()).await?)
+        let diff_resp = client.diff_node_config(desired.clone()).await?;
+        let pre_views = to_drift_views(diff_resp.drifts);
+        Some((diff_resp.in_sync, pre_views))
     } else {
         None
     };
     let r = client.apply_node_config(desired, dry_run).await?;
     let drifts = to_drift_views(r.drifts);
-    let view = if let Some(ref diff_resp) = pre_diff {
-        let diff_views: Vec<DriftItemView> = diff_resp
-            .drifts
-            .iter()
-            .map(|d| DriftItemView {
-                field_path: d.field_path.clone(),
-                current_value: d.current_value.clone(),
-                desired_value: d.desired_value.clone(),
-                action: d.action.clone(),
+    let view = if let Some((in_sync, ref pre_views)) = pre_diff {
+        if pre_views == &drifts {
+            serde_json::json!({
+                "in_sync": in_sync,
+                "applied": r.applied,
+                "dry_run": dry_run,
+                "saga_id": r.saga_id,
+                "drifts": drifts,
             })
-            .collect();
-        serde_json::json!({
-            "in_sync": diff_resp.in_sync,
-            "diff_drifts": diff_views,
-            "applied": r.applied,
-            "dry_run": dry_run,
-            "saga_id": r.saga_id,
-            "drifts": drifts,
-        })
+        } else {
+            serde_json::json!({
+                "in_sync": in_sync,
+                "pre_diff_drifts": pre_views,
+                "applied": r.applied,
+                "dry_run": dry_run,
+                "saga_id": r.saga_id,
+                "drifts": drifts,
+            })
+        }
     } else {
         serde_json::json!({
             "applied": r.applied,
@@ -498,7 +500,22 @@ pub(super) async fn exec_apply(
                 drifts.len().to_string(),
             ]],
         );
-        if drifts.is_empty() {
+        if let Some((in_sync, ref pre_views)) = pre_diff {
+            let pre_body = if pre_views.is_empty() {
+                render_table(
+                    &["IN_SYNC", "DRIFTS"],
+                    &[vec![in_sync.to_string(), "0".to_owned()]],
+                )
+            } else {
+                render_drift_table(pre_views)
+            };
+            let post_section = if !drifts.is_empty() && &drifts != pre_views {
+                format!("\n{}", render_drift_table(&drifts))
+            } else {
+                String::new()
+            };
+            format!("PRE-APPLY DIFF (in_sync={in_sync})\n{pre_body}\n\n{summary}{post_section}")
+        } else if drifts.is_empty() {
             summary
         } else {
             format!("{summary}\n{}", render_drift_table(&drifts))
@@ -721,7 +738,11 @@ pub(super) async fn exec_node(
                 )
             })
         }
-        NodeSubcommand::Reboot { reason, force } => {
+        NodeSubcommand::Reboot {
+            reason,
+            force,
+            yes: _,
+        } => {
             let r = client.reboot(reason, force).await?;
             let view = serde_json::json!({
                 "accepted": r.accepted,
@@ -734,7 +755,11 @@ pub(super) async fn exec_node(
                 )
             })
         }
-        NodeSubcommand::Shutdown { reason, force } => {
+        NodeSubcommand::Shutdown {
+            reason,
+            force,
+            yes: _,
+        } => {
             let r = client.shutdown(reason, force).await?;
             let view = serde_json::json!({
                 "accepted": r.accepted,
@@ -915,7 +940,7 @@ pub(super) async fn exec_pisasu(
                 )
             })
         }
-        PisasuSubcommand::Rollback { reason } => {
+        PisasuSubcommand::Rollback { reason, yes: _ } => {
             let r = client.rollback_update(reason).await?;
             let slot = format_slot_id(r.restored_slot);
             let view = serde_json::json!({

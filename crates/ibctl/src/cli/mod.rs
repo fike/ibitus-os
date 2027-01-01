@@ -28,7 +28,7 @@ use crate::doctor;
 use crate::error::IbctlError;
 pub use crate::format::OutputFormat;
 use crate::format::sanitize_cell;
-pub use cotis::run_debug_session_interactive;
+pub use cotis::{run_debug_session_interactive, run_debug_session_interactive_with_stderr};
 
 /// Default per-RPC timeout in seconds for unary and snapshot operations.
 pub const DEFAULT_UNARY_TIMEOUT_SECS: u64 = 30;
@@ -249,10 +249,22 @@ pub enum TopCommand {
 #[derive(Debug, Clone, Args)]
 pub struct NodeResetArgs {
     /// Cryptographically wipe LUKS2 headers and `/var/lib/ibitus` state directories.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
     pub wipe_state: bool,
     /// Overwrite and remove TPM-sealed blobs, Factotum keys, and gateway keys.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
     pub clear_tpm_seal: bool,
     /// Write Maintenance Mode marker and reboot instead of powering off.
     #[arg(long, default_value_t = false)]
@@ -292,6 +304,9 @@ pub enum NodeSubcommand {
         /// Force reboot even if workloads are active.
         #[arg(long, default_value_t = false)]
         force: bool,
+        /// Confirm destructive reboot without an interactive prompt.
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
     },
     /// Trigger a controlled host poweroff via Cedar `NodeAdmin`.
     Shutdown {
@@ -301,6 +316,9 @@ pub enum NodeSubcommand {
         /// Force poweroff even if workloads are active.
         #[arg(long, default_value_t = false)]
         force: bool,
+        /// Confirm destructive shutdown without an interactive prompt.
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
     },
     /// Remote cryptographic wipe and factory reset guarded by Cedar `NodeReset`.
     Reset(NodeResetArgs),
@@ -360,6 +378,9 @@ pub enum PisasuSubcommand {
         /// Reason for rollback.
         #[arg(long, default_value = "manual-rollback")]
         reason: String,
+        /// Confirm destructive rollback without an interactive prompt.
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
     },
     /// Query status of a `tecus` saga by ID.
     Saga {
@@ -436,6 +457,9 @@ pub enum StorageSubcommand {
         /// Volume identifier.
         #[arg(long)]
         name: String,
+        /// Confirm destructive volume deletion without an interactive prompt.
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
     },
     /// List locally pulled OCI/WASI image records.
     Images,
@@ -468,6 +492,9 @@ pub enum StorageSubcommand {
         /// Prune all images instead of keeping first pinned entry.
         #[arg(long, default_value_t = false)]
         all: bool,
+        /// Confirm pruning all images without an interactive prompt.
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
     },
     /// Wrap and export a LUKS2 recovery key escrow envelope using an EC P-256 public key PEM.
     EscrowKey {
@@ -694,6 +721,9 @@ pub enum CotisSubcommand {
         /// Cotis ID.
         #[arg(long)]
         id: String,
+        /// Confirm destructive Cotis removal without an interactive prompt.
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
     },
     /// Inspect status of a single Cotis.
     Get {
@@ -1039,11 +1069,18 @@ fn command_supports_fanout(cmd: &TopCommand) -> bool {
         cmd,
         TopCommand::Context(_)
             | TopCommand::Completions { .. }
+            | TopCommand::Reset(_)
+            | TopCommand::Node(NodeArgs {
+                command: NodeSubcommand::Reset(_),
+            })
+            | TopCommand::Apply { .. }
+            | TopCommand::Diff { .. }
             | TopCommand::Inspect(InspectArgs {
                 command: InspectSubcommand::Kmsg { follow: true, .. }
                     | InspectSubcommand::Watch { follow: true, .. }
                     | InspectSubcommand::Capture { .. }
-                    | InspectSubcommand::Bundle { .. },
+                    | InspectSubcommand::Bundle { .. }
+                    | InspectSubcommand::Metrics { raw: true, .. },
             })
             | TopCommand::Storage(StorageArgs {
                 command: StorageSubcommand::EscrowKey { out: Some(_), .. },
@@ -1056,6 +1093,117 @@ fn command_supports_fanout(cmd: &TopCommand) -> bool {
                     },
             })
     )
+}
+
+fn confirm_destructive_action_with_io<R: std::io::BufRead, W: Write>(
+    action: &str,
+    target: &str,
+    yes: bool,
+    is_tty: bool,
+    mut reader: R,
+    mut prompt_writer: W,
+) -> Result<(), IbctlError> {
+    if yes {
+        return Ok(());
+    }
+    if !is_tty {
+        return Err(IbctlError::InvalidArgument(format!(
+            "destructive operation '{action}' ({target}) requires --yes in non-interactive mode"
+        )));
+    }
+    write!(prompt_writer, "Confirm {action} ({target})? [y/N]: ")?;
+    prompt_writer.flush()?;
+    let mut answer = String::new();
+    reader.read_line(&mut answer)?;
+    let trimmed = answer.trim().to_ascii_lowercase();
+    if trimmed == "y" || trimmed == "yes" {
+        Ok(())
+    } else {
+        Err(IbctlError::Aborted(format!(
+            "aborted destructive operation '{action}' ({target})"
+        )))
+    }
+}
+
+fn validate_cli_preconditions_with_io<R: std::io::BufRead, W: Write>(
+    cli: &IbctlCli,
+    is_tty: bool,
+    reader: R,
+    prompt_writer: W,
+) -> Result<(), IbctlError> {
+    if cli.timeout_secs == Some(0) {
+        return Err(IbctlError::InvalidArgument(
+            "--timeout-secs must be >= 1".to_owned(),
+        ));
+    }
+    match &cli.command {
+        TopCommand::Node(NodeArgs {
+            command: NodeSubcommand::Reboot { reason, yes, .. },
+        }) => confirm_destructive_action_with_io(
+            "node reboot",
+            reason,
+            *yes,
+            is_tty,
+            reader,
+            prompt_writer,
+        ),
+        TopCommand::Node(NodeArgs {
+            command: NodeSubcommand::Shutdown { reason, yes, .. },
+        }) => confirm_destructive_action_with_io(
+            "node shutdown",
+            reason,
+            *yes,
+            is_tty,
+            reader,
+            prompt_writer,
+        ),
+        TopCommand::Storage(StorageArgs {
+            command: StorageSubcommand::DeleteVolume { name, yes },
+        }) => confirm_destructive_action_with_io(
+            "storage delete-volume",
+            name,
+            *yes,
+            is_tty,
+            reader,
+            prompt_writer,
+        ),
+        TopCommand::Storage(StorageArgs {
+            command: StorageSubcommand::PruneImages { all: true, yes },
+        }) => confirm_destructive_action_with_io(
+            "storage prune-images --all",
+            "all images",
+            *yes,
+            is_tty,
+            reader,
+            prompt_writer,
+        ),
+        TopCommand::Cotis(CotisArgs {
+            command: CotisSubcommand::Free { id, yes },
+        }) => confirm_destructive_action_with_io(
+            "cotis free",
+            id,
+            *yes,
+            is_tty,
+            reader,
+            prompt_writer,
+        ),
+        TopCommand::Pisasu(PisasuArgs {
+            command: PisasuSubcommand::Rollback { reason, yes },
+        }) => confirm_destructive_action_with_io(
+            "pisasu rollback",
+            reason,
+            *yes,
+            is_tty,
+            reader,
+            prompt_writer,
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn validate_cli_preconditions(cli: &IbctlCli) -> Result<(), IbctlError> {
+    let is_tty = rustix::termios::isatty(std::io::stdin());
+    validate_cli_preconditions_with_io(cli, is_tty, std::io::stdin().lock(), std::io::stderr())
 }
 
 struct NodeFanoutOutcome {
@@ -1243,9 +1391,7 @@ async fn execute_fanout_to_writer(
                 }
             }
             Err(join_err) => {
-                return Err(IbctlError::Io(std::io::Error::other(format!(
-                    "fan-out task panicked or was cancelled: {join_err}"
-                ))));
+                return Err(IbctlError::TaskJoin(join_err.to_string()));
             }
         }
         if next_idx < total {
@@ -1318,9 +1464,10 @@ async fn execute_fanout_to_writer(
     writer.flush()?;
 
     if failed_count > 0 {
-        return Err(IbctlError::Io(std::io::Error::other(format!(
-            "multi-node fan-out failed on {failed_count}/{total} node(s)"
-        ))));
+        return Err(IbctlError::FanoutFailed {
+            failed: failed_count,
+            total,
+        });
     }
     Ok(())
 }
@@ -1376,6 +1523,8 @@ pub async fn execute_cli_to_writer(
         }
         _ => {}
     }
+
+    validate_cli_preconditions(&cli)?;
 
     let is_long_stream = matches!(
         cli.command,
@@ -1612,5 +1761,134 @@ mod tests {
         assert_eq!(thirty.connect, defaults.connect);
         assert_eq!(thirty.tls_handshake, defaults.tls_handshake);
         assert_eq!(thirty.rpc, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn enforces_destructive_guards_fanout_exclusions_bare_bools_timeout_and_typed_errors() {
+        // Destructive ops reject missing --yes in non-TTY mode; non-all prune-images passes.
+        for args in [
+            vec!["ibctl", "node", "reboot"],
+            vec!["ibctl", "node", "shutdown"],
+            vec!["ibctl", "storage", "delete-volume", "--name", "v1"],
+            vec!["ibctl", "storage", "prune-images", "--all"],
+            vec!["ibctl", "cotis", "free", "--id", "c1"],
+            vec!["ibctl", "pisasu", "rollback"],
+        ] {
+            let cli = IbctlCli::try_parse_from(args.clone()).unwrap();
+            let err = validate_cli_preconditions_with_io(&cli, false, std::io::empty(), Vec::new())
+                .unwrap_err();
+            assert!(
+                matches!(err, IbctlError::InvalidArgument(_)),
+                "expected InvalidArgument for {args:?}, got {err:?}"
+            );
+            let mut prompt = Vec::new();
+            let aborted = validate_cli_preconditions_with_io(
+                &cli,
+                true,
+                std::io::Cursor::new(b"n\n"),
+                &mut prompt,
+            )
+            .unwrap_err();
+            assert!(matches!(aborted, IbctlError::Aborted(_)));
+            assert!(String::from_utf8_lossy(&prompt).contains("[y/N]"));
+            assert!(
+                validate_cli_preconditions_with_io(
+                    &cli,
+                    true,
+                    std::io::Cursor::new(b"yes\n"),
+                    Vec::new(),
+                )
+                .is_ok()
+            );
+            let mut with_yes = args;
+            with_yes.push("--yes");
+            let cli_yes = IbctlCli::try_parse_from(with_yes).unwrap();
+            assert!(
+                validate_cli_preconditions_with_io(&cli_yes, false, std::io::empty(), Vec::new())
+                    .is_ok()
+            );
+        }
+        let prune_safe = IbctlCli::try_parse_from(["ibctl", "storage", "prune-images"]).unwrap();
+        assert!(
+            validate_cli_preconditions_with_io(&prune_safe, false, std::io::empty(), Vec::new())
+                .is_ok()
+        );
+
+        // --timeout-secs 0 is rejected instead of clamping to 1s.
+        let zero_to =
+            IbctlCli::try_parse_from(["ibctl", "--timeout-secs", "0", "node", "info"]).unwrap();
+        assert!(matches!(
+            validate_cli_preconditions_with_io(&zero_to, false, std::io::empty(), Vec::new()),
+            Err(IbctlError::InvalidArgument(_))
+        ));
+
+        // --nodes excludes reset, node reset, apply, diff, and inspect metrics --raw.
+        for args in [
+            vec!["ibctl", "reset", "--confirm-token", "RESET:n1"],
+            vec!["ibctl", "node", "reset", "--confirm-token", "RESET:n1"],
+            vec!["ibctl", "apply", "--file", "/tmp/c.toml"],
+            vec!["ibctl", "diff", "--file", "/tmp/c.toml"],
+            vec!["ibctl", "inspect", "metrics", "--raw"],
+        ] {
+            let cli = IbctlCli::try_parse_from(args.clone()).unwrap();
+            assert!(
+                !command_supports_fanout(&cli.command),
+                "expected fanout exclusion for {args:?}"
+            );
+        }
+
+        // Bare boolean flags --wipe-state and --clear-tpm-seal parse as true, explicit false as false.
+        let bare = IbctlCli::try_parse_from([
+            "ibctl",
+            "node",
+            "reset",
+            "--confirm-token",
+            "RESET:n1",
+            "--wipe-state",
+            "--clear-tpm-seal",
+        ])
+        .unwrap();
+        if let TopCommand::Node(NodeArgs {
+            command: NodeSubcommand::Reset(r),
+        }) = bare.command
+        {
+            assert!(r.wipe_state);
+            assert!(r.clear_tpm_seal);
+        } else {
+            panic!("expected NodeResetArgs");
+        }
+        let explicit_false = IbctlCli::try_parse_from([
+            "ibctl",
+            "reset",
+            "--confirm-token",
+            "RESET:n1",
+            "--wipe-state",
+            "false",
+            "--clear-tpm-seal",
+            "false",
+        ])
+        .unwrap();
+        if let TopCommand::Reset(r) = explicit_false.command {
+            assert!(!r.wipe_state);
+            assert!(!r.clear_tpm_seal);
+        } else {
+            panic!("expected Reset");
+        }
+
+        // Typed IbctlError display strings do NOT mislabel non-I/O failures as "I/O error:".
+        let doc_err = IbctlError::DoctorUnhealthy {
+            passed: 5,
+            total: 7,
+        };
+        assert!(!doc_err.to_string().contains("I/O error:"));
+        let fan_err = IbctlError::FanoutFailed {
+            failed: 1,
+            total: 3,
+        };
+        assert!(!fan_err.to_string().contains("I/O error:"));
+        let dbg_err = IbctlError::DebugSessionExited(42);
+        assert!(!dbg_err.to_string().contains("I/O error:"));
+        let to_err = IbctlError::DebugSessionTimedOut(5);
+        assert!(!to_err.to_string().contains("I/O error:"));
     }
 }

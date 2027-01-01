@@ -434,10 +434,10 @@ pub async fn exec_doctor_to_writer(
     writeln!(writer, "{rendered}")?;
     writer.flush()?;
     if !report.healthy {
-        return Err(IbctlError::Io(std::io::Error::other(format!(
-            "doctor readiness check failed: {}/{} checks passed",
-            report.passed_checks, report.total_checks
-        ))));
+        return Err(IbctlError::DoctorUnhealthy {
+            passed: report.passed_checks,
+            total: report.total_checks,
+        });
     }
     Ok(())
 }
