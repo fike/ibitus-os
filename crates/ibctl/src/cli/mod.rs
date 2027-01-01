@@ -2,6 +2,8 @@
 //! Modular command-line parser and dispatch across all 7 `quatiara.v0` services (`ibctl`).
 
 mod cotis;
+#[cfg(test)]
+mod docs_tests;
 mod inspect;
 mod node;
 mod storage_pisan;

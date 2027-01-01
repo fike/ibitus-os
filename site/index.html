@@ -7,12 +7,22 @@
   <meta name="color-scheme" content="light dark">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
   <script src="./scripts/theme-init.js"></script>
-  <title>IbitusOS — Immutable, Zero-Root, API-First Distributed Server OS</title>
+  <title>IbitusOS | Immutable, Zero-Root, API-First Distributed Server OS</title>
   <meta name="description" content="IbitusOS unites Aurae's Rust API-first control plane and SPIFFE PQ-mTLS security with Plan 9 private namespaces and multi-tier isolation over EROFS + dm-verity.">
   <link rel="canonical" href="https://fike.github.io/ibitus-os/">
-  <meta property="og:title" content="IbitusOS — API-First Immutable Server OS">
+  <meta property="og:title" content="IbitusOS | API-First Immutable Server OS">
   <meta property="og:description" content="Synchronous Rust PID 1 (1.28-1.39 MiB RSS), 6 compartmentalized System Cotes, PQ-TLS 1.3 mTLS + Cedar PEP, durable ext4 slots, and UKI + EROFS dm-verity (5.723 s PoC-1 / 5.475 s Dogfood boot).">
   <meta property="og:type" content="website">
+  <meta property="og:url" content="https://fike.github.io/ibitus-os/">
+  <meta property="og:image" content="https://fike.github.io/ibitus-os/assets/og-card.svg">
+  <meta property="og:image:type" content="image/svg+xml">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="IbitusOS v0.2.0 architecture card: remote ibctl and boasaba over PQ-TLS 1.3 mTLS to oquenad + tecus and ipisd PID 1 (1.39 MiB RSS) above Linux 6.12.121 EROFS + dm-verity.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="IbitusOS | API-First Immutable Server OS">
+  <meta name="twitter:description" content="Synchronous Rust PID 1 (1.28-1.39 MiB RSS), 6 compartmentalized System Cotes, PQ-TLS 1.3 mTLS + Cedar PEP, durable ext4 slots, and UKI + EROFS dm-verity.">
+  <meta name="twitter:image" content="https://fike.github.io/ibitus-os/assets/og-card.svg">
   <link rel="preload" href="./assets/fonts/bricolage-grotesque-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="./assets/fonts/work-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="./assets/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
@@ -49,11 +59,9 @@
 
           <ul id="site-menu" class="site-menu" popover="auto">
             <li><a href="#workflows">Workflows</a></li>
-            <li><a href="#poc1">PoC-1 Data</a></li>
-            <li><a href="#tiers">Cotes Tiers</a></li>
+            <li><a href="#poc1">Benchmarks</a></li>
             <li><a href="#architecture">Architecture</a></li>
-            <li><a href="#repositories">Repositories</a></li>
-            <li><a href="./docs/">Documentation</a></li>
+            <li><a href="./docs/">Docs</a></li>
             <li><a href="https://github.com/fike/ibitus-os">GitHub</a></li>
           </ul>
         </nav>
@@ -77,13 +85,13 @@
     </div>
   </header>
 
-  <main id="main-content">
+  <main id="main-content" tabindex="-1">
     <section class="dossier-hero" aria-labelledby="hero-heading">
       <div class="container hero-grid">
         <div class="hero-thesis">
           <h1 id="hero-heading">Immutable zero-root server OS, API-first.</h1>
           <p class="hero-lead">
-            <strong>IbitusOS</strong> (from Old Tupi <em>ybytu</em>, wind) synthesizes <strong>Aurae</strong>&rsquo;s Rust API-first control plane and SPIFFE PQ-mTLS identity with <strong>Plan 9</strong> private namespaces per <strong>Cotis</strong>—without 9P lockstep I/O, SSH daemons, host shells, or global <code>root</code>.
+            <strong>IbitusOS</strong> (from Old Tupi <em>ybytu</em>, wind) synthesizes <strong>Aurae</strong>&rsquo;s Rust API-first control plane and SPIFFE PQ-mTLS identity with <strong>Plan 9</strong> private namespaces per <strong>Cotis</strong> (isolated workload compartment), without 9P lockstep I/O, SSH daemons, host shells, or global <code>root</code>.
           </p>
 
           <ul class="tolerance-strip" aria-label="Measured control plane benchmarks">
@@ -93,11 +101,12 @@
             <li class="tolerance-pill"><strong>86 / 86</strong> <code>ocad/policy</code> mutants</li>
           </ul>
 
-          <div class="install-console" aria-label="Quick local verification and PoC-1 VM boot">
+          <div class="install-console">
             <div class="install-console-head">
               <span>RUST 2024 WORKSPACE (optional: uirapia scan) + MONANGAR PoC-1</span>
               <span>APACHE-2.0</span>
             </div>
+            <p class="install-console-prereq">Prerequisite: clone <code>fike/ibitus-os</code> and <code>fike/monangar</code> side by side.</p>
             <div class="install-row">
               <pre><code id="cmd-verify-ws">cd ibitus-os &amp;&amp; cargo test --workspace --locked</code></pre>
               <span class="copy">
@@ -130,17 +139,10 @@
                 <span class="tip" role="status"></span>
               </span>
             </div>
-            <div class="install-console-foot">
-              <a href="./docs/how-to/day2-node-operations.html">Day-2 Operations</a>
-              <a href="./docs/explanation/concepts-and-glossary.html">Concepts &amp; Glossary</a>
-              <a href="./docs/security/threat-model.html">Threat Model</a>
-              <a href="./docs/explanation/horizon-2-framekernel.html">Horizon 2 Framekernel</a>
-            </div>
           </div>
 
           <div class="hero-actions">
             <a id="hero-primary-cta" class="btn-primary" href="./docs/tutorials/ibitusos-in-5-minutes.html">IbitusOS in 5 Minutes</a>
-            <a class="btn-secondary" href="./docs/tutorials/quickstart-poc1.html">PoC-1 Quickstart</a>
             <a class="btn-secondary" href="./docs/">Browse Documentation</a>
           </div>
         </div>
@@ -152,31 +154,52 @@
           </div>
 
           <div class="plate-schematic">
-            <svg viewBox="0 0 548 165" role="img" aria-label="Schematic showing remote ibctl and boasaba connecting over PQ-TLS 1.3 mTLS to oquenad with Cedar default-deny and 6 System Cotes supervised by synchronous ipisd PID 1 inside init.scope above EROFS dm-verity and ext4 state on Linux 6.12.121">
-              <rect x="8" y="20" width="156" height="122" fill="none" stroke="currentColor" stroke-width="1.5"/>
-              <text x="86" y="48" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="currentColor">ibctl · boasaba (mTLS)</text>
-              <text x="86" y="69" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="var(--ink-muted)">SPIFFE X.509 SAN</text>
-              <text x="86" y="90" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="var(--accent)">PQ-TLS 1.3 mTLS</text>
-              <text x="86" y="122" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--signal)">No SSH / No Shell</text>
+            <div class="stack-diagram" role="region" aria-label="Node stack: remote ibctl and boasaba connect over PQ-TLS 1.3 mTLS to oquenad with Cedar default-deny and 6 System Cotes supervised by synchronous ipisd PID 1 above EROFS dm-verity and ext4 state on Linux 6.12.121">
+              <div class="stack-node">
+                <span class="stack-title">ibctl · boasaba</span>
+                <span class="stack-role">Operator CLI &amp; Orchestrator Bridge</span>
+                <span class="stack-meta-row">
+                  <span class="stack-meta">SPIFFE X.509 SAN</span>
+                  <span class="stack-meta stack-meta-accent">PQ-TLS 1.3 mTLS</span>
+                  <span class="stack-meta stack-meta-signal">No SSH / No Shell</span>
+                </span>
+              </div>
 
-              <path d="M164 47h24" stroke="var(--accent)" stroke-width="1.6" fill="none"/>
+              <span class="stack-arrow" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
+                  <path d="M12 5v14M6 13l6 6 6-6"/>
+                </svg>
+              </span>
 
-              <rect x="188" y="16" width="166" height="62" fill="none" stroke="var(--accent)" stroke-width="1.8"/>
-              <text x="271" y="38" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600" fill="var(--accent)">oquenad + tecus</text>
-              <text x="271" y="57" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">Cedar PEP · WAL v1</text>
+              <div class="stack-pair">
+                <div class="stack-node stack-node-accent">
+                  <span class="stack-title stack-title-accent">oquenad + tecus</span>
+                  <span class="stack-role">API Gateway &amp; WAL</span>
+                  <span class="stack-meta">Cedar PEP · WAL v1</span>
+                </div>
+                <div class="stack-node stack-node-signal">
+                  <span class="stack-title stack-title-signal">ipisd (PID 1)</span>
+                  <span class="stack-role">Sync Supervisor</span>
+                  <span class="stack-meta">1.39 MiB · init.scope</span>
+                </div>
+              </div>
 
-              <rect x="188" y="90" width="166" height="56" fill="none" stroke="var(--signal)" stroke-width="1.6"/>
-              <text x="271" y="112" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600" fill="var(--signal)">ipisd (PID 1)</text>
-              <text x="271" y="131" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">1.39 MiB · init.scope</text>
+              <span class="stack-arrow" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
+                  <path d="M12 5v14M6 13l6 6 6-6"/>
+                </svg>
+              </span>
 
-              <path d="M354 47h24M354 118h24" stroke="currentColor" stroke-width="1.4" fill="none"/>
-
-              <rect x="378" y="20" width="162" height="122" fill="none" stroke="currentColor" stroke-width="1.5"/>
-              <text x="459" y="48" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600" fill="currentColor">Linux 6.12.121</text>
-              <text x="459" y="69" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="var(--ink-muted)">EROFS + dm-verity</text>
-              <text x="459" y="90" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="var(--ink-muted)">Signed UKI + TPM</text>
-              <text x="459" y="122" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--accent)">H2: Framekernel</text>
-            </svg>
+              <div class="stack-node">
+                <span class="stack-title">Linux 6.12.121</span>
+                <span class="stack-role">Verified Substrate</span>
+                <span class="stack-meta-row">
+                  <span class="stack-meta">EROFS + dm-verity</span>
+                  <span class="stack-meta">Signed UKI + TPM 2.0</span>
+                  <span class="stack-meta stack-meta-accent">H2: Framekernel</span>
+                </span>
+              </div>
+            </div>
           </div>
 
           <ul class="channel-list" aria-label="Component implementation milestones">
@@ -186,7 +209,7 @@
               <span class="channel-badge">VERIFIED</span>
             </li>
             <li class="channel-item">
-              <span class="channel-name">oquenad + ibctl + tecus</span>
+              <span class="channel-name">oquenad (API Gateway) + ibctl (CLI) + tecus (WAL)</span>
               <span class="channel-meta">PQ-TLS 1.3 mTLS, single-SAN Cedar PEP, hot cert reload &amp; crash-safe WAL</span>
               <span class="channel-badge">VERIFIED</span>
             </li>
@@ -196,12 +219,12 @@
               <span class="channel-badge">VERIFIED</span>
             </li>
             <li class="channel-item">
-              <span class="channel-name">arond / ocad / pisand / maiand / pisasud</span>
+              <span class="channel-name">arond (Identity) / ocad (Runtime) / pisand (Net) / maiand (Telemetry) / pisasud (OTA)</span>
               <span class="channel-meta">TPM2 HMAC + NTS + quotes, Tier 1 + Debug PTY, WG netlink/DHCP/SLAAC, <code>pstore</code>/<code>WatchEvents</code>/OTLP &amp; streaming OTA/<code>sysext</code></span>
               <span class="channel-badge">v0.2.0 VERIFIED</span>
             </li>
             <li class="channel-item">
-              <span class="channel-name">raicus / asoium / Tier 2–3 VMMs &amp; WASI</span>
+              <span class="channel-name">raicus (eBPF) / asoium (Proxy) / Tier 2–3 VMMs &amp; WASI</span>
               <span class="channel-meta"><code>aya</code> eBPF <code>sockmap</code>/KRSI, L4 mTLS proxy, Firecracker/Cloud Hypervisor, Wasmtime, dual-SPIRE HA</span>
               <span class="channel-badge channel-badge-signal">PLANNED · PH 2–3</span>
             </li>
@@ -234,7 +257,7 @@
             <div class="panel-inner">
               <div class="panel-copy">
                 <h3>Zero-shell boot over verified EROFS, dm-verity &amp; ext4 state</h3>
-                <p>Without any initramfs, shell, or SSH daemon, Linux <code>6.12.121</code> mounts <code>/dev/dm-0</code> read-only via kernel-cmdline <code>dm-mod.create</code>, mounts persistent <code>ext4</code> state on <code>/dev/vda6</code>, starts all 6 System Cotes under <code>ipisd</code> in <code>~0.18 s</code> (idle warm reboot <code>~2.3 s</code>), and answers remote mTLS health probes in <code>5.475 s</code> (<code>5.723 s</code> PoC-1)—a cold-boot timer that includes firmware boot plus an initial 5-second retry over QEMU&rsquo;s virtual port.</p>
+                <p>Without any initramfs, shell, or SSH daemon, Linux <code>6.12.121</code> mounts <code>/dev/dm-0</code> read-only via kernel-cmdline <code>dm-mod.create</code>, mounts persistent <code>ext4</code> state on <code>/dev/vda6</code>, starts all 6 System Cotes under <code>ipisd</code> in <code>~0.18 s</code> (idle warm reboot <code>~2.3 s</code>), and answers remote mTLS health probes in <code>5.475 s</code> (<code>5.723 s</code> PoC-1). That cold-boot timer includes firmware boot plus an initial 5-second retry over QEMU&rsquo;s virtual port.</p>
                 <ul class="panel-facts">
                   <li><span>Cold boot to RPC ready</span><strong>5.475 s Dogfood · 5.723 s PoC-1 (&lt; 10 s)</strong></li>
                   <li><span>PID 1 <code>ipisd</code> resident set</span><strong>1.39 MiB Dogfood · 1.28 MiB PoC-1 (&lt; 8 MiB)</strong></li>
@@ -311,7 +334,7 @@
                 <ul class="panel-facts">
                   <li><span>WAL schema contract</span><strong>Version 1 + ULID <code>SagaId</code></strong></li>
                   <li><span>Unsafe code footprint</span><strong><code>#![forbid(unsafe_code)]</code></strong></li>
-                  <li><span>Mutation test score</span><strong>123 / 179 caught (<code>v0.2.0</code>)</strong></li>
+                  <li><span>Mutation test score</span><strong>123 / 179 caught (<code>tecus</code>, <code>v0.2.0</code> · 2026-12-27)</strong></li>
                 </ul>
                 <p class="panel-guide-link"><a href="./docs/reference/contracts-quatiara.html">Inspect Quatiara &amp; Tecus specs &rarr;</a></p>
               </div>
@@ -383,10 +406,10 @@
           <p>Measurements collected from live QEMU/KVM + OVMF + <code>swtpm</code> boots (<code>monangar/scripts/run-poc1-functional.sh</code>) and workspace test suites against machine-readable gates in <code>monangar/benchmarks/poc1-gate.toml</code>.</p>
         </div>
 
-        <div class="bench-charts-grid" aria-label="Measured PoC-1 headroom charts">
-          <figure id="chart-boot-rss" class="calibration-plate chart-plate" data-zoomable-chart>
-            <div class="plate-header">
-              <span class="plate-title">PoC-1 HEADROOM · COLD BOOT &amp; PID 1 MEMORY</span>
+        <div class="bench-charts-grid">
+          <figure id="chart-boot-rss" class="calibration-plate chart-plate" aria-labelledby="chart-boot-rss-title" data-zoomable-chart>
+            <figcaption class="plate-header">
+              <span id="chart-boot-rss-title" class="plate-title">PoC-1 HEADROOM · COLD BOOT &amp; PID 1 MEMORY</span>
               <div class="plate-header-actions">
                 <span class="plate-status">ALL GATES PASS</span>
                 <button type="button" class="chart-zoom-btn" data-zoom-target="chart-boot-rss" aria-label="Zoom chart: PoC-1 Cold Boot and PID 1 Memory">
@@ -397,15 +420,15 @@
                   <span>Zoom</span>
                 </button>
               </div>
-            </div>
-            <div class="chart-legend" aria-hidden="true">
-              <span class="legend-item"><span class="legend-swatch legend-swatch-accent"></span>Measured Value</span>
-              <span class="legend-item"><span class="legend-swatch legend-swatch-signal"></span>PoC-1 Gate Cap (100%)</span>
+            </figcaption>
+            <div class="chart-legend">
+              <span class="legend-item"><span class="legend-swatch legend-swatch-accent" aria-hidden="true"></span>Measured Value</span>
+              <span class="legend-item"><span class="legend-swatch legend-swatch-signal" aria-hidden="true"></span>PoC-1 Gate Cap (100%)</span>
             </div>
             <ol class="chart-list">
               <li class="chart-row">
                 <span class="chart-row-label">PoC-1 Cold Boot (10 s max)</span>
-                <span class="chart-track">
+                <span class="chart-track chart-track-capped">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" x="0" y="0" width="57.2" height="18"/>
                   </svg>
@@ -414,7 +437,7 @@
               </li>
               <li class="chart-row">
                 <span class="chart-row-label">Dogfood Cold Boot (10 s max)</span>
-                <span class="chart-track">
+                <span class="chart-track chart-track-capped">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" x="0" y="0" width="54.8" height="18"/>
                   </svg>
@@ -423,7 +446,7 @@
               </li>
               <li class="chart-row">
                 <span class="chart-row-label">PoC-1 ipisd VmRSS (8 MiB max)</span>
-                <span class="chart-track">
+                <span class="chart-track chart-track-capped">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" x="0" y="0" width="16.0" height="18"/>
                   </svg>
@@ -432,7 +455,7 @@
               </li>
               <li class="chart-row">
                 <span class="chart-row-label">Dogfood ipisd VmRSS (8 MiB max)</span>
-                <span class="chart-track">
+                <span class="chart-track chart-track-capped">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" x="0" y="0" width="17.4" height="18"/>
                   </svg>
@@ -446,9 +469,9 @@
             </div>
           </figure>
 
-          <figure id="chart-quality-cov" class="calibration-plate chart-plate" data-zoomable-chart>
-            <div class="plate-header">
-              <span class="plate-title">VERIFICATION · COVERAGE &amp; MUTATION CATCH RATE</span>
+          <figure id="chart-quality-cov" class="calibration-plate chart-plate" aria-labelledby="chart-quality-cov-title" data-zoomable-chart>
+            <figcaption class="plate-header">
+              <span id="chart-quality-cov-title" class="plate-title">VERIFICATION · COVERAGE &amp; MUTATION CATCH RATE</span>
               <div class="plate-header-actions">
                 <span class="plate-status">0 UIRAPIA FINDINGS</span>
                 <button type="button" class="chart-zoom-btn" data-zoom-target="chart-quality-cov" aria-label="Zoom chart: Verification Coverage and Mutation Catch Rate">
@@ -459,10 +482,10 @@
                   <span>Zoom</span>
                 </button>
               </div>
-            </div>
-            <div class="chart-legend" aria-hidden="true">
-              <span class="legend-item"><span class="legend-swatch legend-swatch-accent"></span>Line Coverage (%) — <code>&ge; 80%</code> floor</span>
-              <span class="legend-item"><span class="legend-swatch legend-swatch-signal"></span>Mutation Catch Rate (%) — separate axis</span>
+            </figcaption>
+            <div class="chart-legend">
+              <span class="legend-item"><span class="legend-swatch legend-swatch-accent" aria-hidden="true"></span>Line Coverage (<code>&ge; 80%</code> floor)</span>
+              <span class="legend-item"><span class="legend-swatch legend-swatch-signal" aria-hidden="true"></span>Mutation Catch Rate (separate axis)</span>
             </div>
             <ol class="chart-list">
               <li class="chart-row">
@@ -503,20 +526,20 @@
               </li>
             </ol>
             <div class="plate-footer">
-              <span>Floor: <strong>&ge; 80% lines</strong></span>
+              <span>Baseline: <strong>v0.2.0 (2026-12-27 · 829bc2d)</strong> · floor <strong>&ge; 80% lines</strong></span>
               <span>Uirapia SAST: <strong>0 findings (4 repos)</strong></span>
             </div>
           </figure>
         </div>
 
-        <div class="telemetry-note" aria-label="Plain-English guide to boot timing">
+        <div class="telemetry-note">
           <p class="telemetry-note-summary">
-            <strong>Why the &lt; 10 s goal still holds:</strong> Once Linux mounts the verified disk, <code>ipisd</code> launches all 6 System Cotes in just <strong>0.18 s</strong> (an idle warm reboot completes in <strong>~2.3 s</strong>), while virtual firmware and kernel startup dominate cold boots. The automated test timer (~<strong>5.5 s</strong> idle) also includes an initial <strong>5-second retry wait</strong> because QEMU&rsquo;s virtual port accepts connections before the guest OS finishes starting—and keeping the ceiling at <strong>&lt; 10 s</strong> leaves honest headroom for production disk encryption, time sync, and physical server firmware.
+            <strong>Why the &lt; 10 s goal still holds:</strong> Once Linux mounts the verified disk, <code>ipisd</code> launches all 6 System Cotes in just <strong>0.18 s</strong> (an idle warm reboot completes in <strong>~2.3 s</strong>), while virtual firmware and kernel startup dominate cold boots. The automated test timer (~<strong>5.5 s</strong> idle) also includes an initial <strong>5-second retry wait</strong> because QEMU&rsquo;s virtual port accepts connections before the guest OS finishes starting. Keeping the ceiling at <strong>&lt; 10 s</strong> leaves honest headroom for production disk encryption, time sync, and physical server firmware.
           </p>
           <details class="telemetry-disclosure">
             <summary>How boot time is measured (idle vs. busy host &amp; why &lt; 10 s holds)</summary>
             <div class="telemetry-disclosure-body">
-              <p>The automated test starts polling immediately at launch. On a quiet machine, the VM finishes starting inside the first 5-second wait (~5.5 s reported). Under heavy background CI load, real startup crosses 5 seconds (7.2 s—still well under 10 s), so the client waits a second 5-second window and reports ~10.7 s.</p>
+              <p>The automated test starts polling immediately at launch. On a quiet machine, the VM finishes starting inside the first 5-second wait (~5.5 s reported). Under heavy background CI load, real startup crosses 5 seconds (7.2 s, still well under 10 s), so the client waits a second 5-second window and reports ~10.7 s.</p>
               <div class="table-wrapper" role="region" aria-labelledby="boot-breakdown-caption">
                 <table class="data-table">
                   <caption id="boot-breakdown-caption" class="table-caption">Cold-boot timing breakdown across measured host-load levels (QEMU/KVM + OVMF Secure Boot + swtpm)</caption>
@@ -670,7 +693,7 @@
           <p>Learning from real production leaks inside monolithic PID 1 daemons (Talos <code>#12822</code>), IbitusOS keeps PID 1 stripped to synchronous kernel primitives and distributes control-plane responsibilities across restartable System Cotes.</p>
         </div>
 
-        <div class="crate-grid" aria-label="Control plane compartmentalization and Horizon strategy">
+        <div class="crate-grid">
           <article class="crate-cell">
             <h3>ipisd · PID 1 (Verified)</h3>
             <p>Synchronous <code>rustix</code> loop (<code>#![forbid(unsafe_code)]</code>). Mounts early filesystems, enforces KSPP sysctls, moves PID 1 into <code>init.scope</code> (exempting kernel threads), and supervises Cotes in a fixed 256-event ring buffer.</p>
@@ -775,7 +798,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p>IbitusOS — Open-source under <a href="https://github.com/fike/ibitus-os/blob/main/LICENSE">Apache License 2.0</a>.</p>
+      <p>IbitusOS. Open-source under <a href="https://github.com/fike/ibitus-os/blob/main/LICENSE">Apache License 2.0</a>.</p>
       <ul class="footer-links">
         <li><a href="./docs/">Docs</a></li>
         <li><a href="./docs/security/assurance-case.html">Security</a></li>

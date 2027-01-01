@@ -50,11 +50,11 @@ function initSiteNav() {
     if (menuBtn) menuBtn.setAttribute("aria-expanded", "true");
   }
 
-  function syncLayout() {
+  function syncLayout(force = false) {
     if (isMeasuring) return;
     const isCurrentlyWide = header.classList.contains("is-wide");
     const currentWidth = header.getBoundingClientRect().width;
-    if (!isCurrentlyWide && currentWidth <= lastMeasuredWidth && lastMeasuredWidth > 0) {
+    if (!force && !isCurrentlyWide && currentWidth <= lastMeasuredWidth && lastMeasuredWidth > 0) {
       return;
     }
 
@@ -87,11 +87,17 @@ function initSiteNav() {
   }
 
   if (typeof ResizeObserver === "function") {
-    const observer = new ResizeObserver(() => syncLayout());
+    const observer = new ResizeObserver((entries) => {
+      const menuChanged = entries.some((entry) => entry.target === menu);
+      syncLayout(menuChanged);
+    });
     observer.observe(header);
     observer.observe(menu);
   }
-  syncLayout();
+  syncLayout(true);
+  if (document.fonts && typeof document.fonts.ready?.then === "function") {
+    document.fonts.ready.then(() => syncLayout(true)).catch(() => {});
+  }
 
   menu.addEventListener("click", (event) => {
     const anchor = event.target instanceof Element ? event.target.closest('a[href^="#"]') : null;
@@ -229,9 +235,12 @@ function initThemeToggle() {
   });
 
   window.addEventListener("storage", (event) => {
-    if (event.key !== "color-scheme") return;
-    const val = event.newValue;
-    meta.setAttribute("content", val === "light" || val === "dark" ? val : "light dark");
+    if (event.key === "color-scheme") {
+      const val = event.newValue;
+      meta.setAttribute("content", val === "light" || val === "dark" ? val : "light dark");
+    } else if (event.key === null) {
+      meta.setAttribute("content", "light dark");
+    }
   });
 }
 
@@ -321,6 +330,9 @@ function initWorkflowTabs() {
     tablist.addEventListener("scroll", syncFades, { passive: true });
     if (typeof ResizeObserver === "function") {
       new ResizeObserver(syncFades).observe(tablist);
+    }
+    if (document.fonts && typeof document.fonts.ready?.then === "function") {
+      document.fonts.ready.then(syncFades).catch(() => {});
     }
     syncFades();
   }

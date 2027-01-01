@@ -45,14 +45,14 @@ ibctl completions zsh        # Prints shell completions (bash | zsh | fish)
 Example `ibctl doctor` output on the 6-Cotis Dogfood lab VM (`4/7 PASS`, exit code `1` — it intentionally fails closed on `#3` `clock_readiness`, `#4` `aron_attestation` because Dogfood omits `--svid-cert`, and `#5` `state_partition` because it uses unencrypted `ext4` rather than LUKS2):
 
 ```text
-CHECK              STATUS  DETAIL
-mtls_node_info     PASS    node_id=ibitus-dogfood-vm trust_domain=ibitus.internal slot=A os_version=0.2.0 secure_boot=true tpm_ready=true
-node_health        PASS    overall=HEALTHY dm_verity_enforced=true watchdog_healthy=true clock_synchronized=true
-clock_readiness    FAIL    synchronized=true nts_verified=false rtc_synced=true offset_micros=0 source=ibitus-rtc-clock
-aron_attestation   FAIL    tpm_resource_manager_ok=true svid_expires_unix_ms=0 svid_unexpired=false
-state_partition    FAIL    encrypted=false tpm_pcr_sealed=false filesystem=ext4 free_bytes=3287445504
-pisasu_slot        PASS    active_slot=A boot_confirmed=true
-system_cotes       PASS    6/6 system cotes running and HEALTHY
+CHECK  NAME              STATUS  DETAIL
+1      mtls_node_info    PASS    node_id=ibitus-dogfood-vm trust_domain=ibitus.internal slot=A os_version=0.2.0 secure_boot=true tpm_ready=true
+2      node_health       PASS    overall=HEALTHY dm_verity_enforced=true watchdog_healthy=true clock_synchronized=true
+3      clock_readiness   FAIL    synchronized=true nts_verified=false rtc_synced=true offset_micros=0 source=ibitus-rtc-clock
+4      aron_attestation  FAIL    tpm_resource_manager_ok=true svid_expires_unix_ms=0 svid_unexpired=false
+5      state_partition   FAIL    encrypted=false tpm_pcr_sealed=false filesystem=ext4 free_bytes=3287445504
+6      pisasu_slot       PASS    active_slot=A boot_confirmed=true
+7      system_cotes      PASS    6/6 system cotes running and HEALTHY
 ```
 
 To run a command across multiple nodes in deterministic input order with bounded fan-out (`<= 64` unique nodes, concurrency `8`, excluding streaming/`--follow`/capture/bundle/`escrow --out`/debug PTY), pass `--nodes`:
@@ -70,6 +70,8 @@ Preview drift before mutating a node, then apply declaratively via `oquenad` + `
 ```toml
 # node-config.toml (minimal example; schema_version = 1)
 schema_version = 1
+node_id = "ibitus-node-01"
+trust_domain = "ibitus.internal"
 
 [sysctls]
 "net.core.somaxconn" = "4096"
@@ -174,9 +176,12 @@ ibctl storage escrow-key --wrapping-pubkey operator-wrap.pub --out recovery-escr
 To decommission a node cryptographically (`ResetNode`, which wipes LUKS2 headers/keyslots, shreds Factotum signer keys, and removes TPM-sealed blobs; top-level alias `ibctl reset`):
 
 ```bash
-ibctl node reset --confirm-token RESET:<NODE_ID> --wipe-state true --clear-tpm-seal true
+ibctl node reset --confirm-token RESET:<NODE_ID> --wipe-state --clear-tpm-seal
 # Optional: append --reboot-to-maintenance to restart into Maintenance Mode
+# Explicit --wipe-state false / --clear-tpm-seal false values are also accepted.
 ```
+
+> **Non-interactive destructive operations:** `ibctl node reboot`, `ibctl node shutdown`, `ibctl pisasu rollback`, `ibctl storage delete-volume`, `ibctl storage prune-images --all`, and `ibctl cotis free` prompt on TTYs and fail closed in non-interactive shells unless you pass `--yes` (`-y`).
 
 ---
 

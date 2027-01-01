@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" role="img" aria-labelledby="og-title og-desc">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="og-title">IbitusOS | Immutable, Zero-Root, API-First Distributed Server OS</title>
+  <desc id="og-desc">IbitusOS v0.2.0 verified control plane: remote ibctl and boasaba over PQ-TLS 1.3 mTLS and Cedar PEP to oquenad + tecus and synchronous ipisd PID 1 (1.39 MiB RSS) above Linux 6.12.121 with EROFS and dm-verity (5.475 s Dogfood boot, 6/6 System Cotes).</desc>
+  <style>
+    .ground { fill: #f4f3ef; }
+    .bezel { fill: #fcfbf8; stroke: #18202c; stroke-width: 1.5; }
+    .band { fill: #e8e6df; }
+    .rule { stroke: #c8c6bd; stroke-width: 1; }
+    .box { fill: #f4f3ef; stroke: #18202c; stroke-width: 1.5; }
+    .box-accent { fill: #dff1f7; stroke: #0d5c75; stroke-width: 1.8; }
+    .box-signal { fill: #f8e5dc; stroke: #a63a14; stroke-width: 1.8; }
+    .pill { fill: #fcfbf8; stroke: #18202c; stroke-width: 1.2; }
+    .pill-accent { fill: #dff1f7; stroke: #0d5c75; stroke-width: 1.2; }
+    .brand { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 26px; font-weight: 800; fill: #14181f; letter-spacing: -0.02em; }
+    .h1 { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 46px; font-weight: 800; fill: #14181f; letter-spacing: -0.03em; }
+    .lead { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 19px; font-weight: 400; fill: #3f4956; }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 16px; font-weight: 500; fill: #14181f; }
+    .mono-sm { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; font-weight: 600; fill: #3f4956; }
+    .mono-accent { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 15px; font-weight: 600; fill: #0d5c75; }
+    .mono-signal { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 15px; font-weight: 600; fill: #a63a14; }
+    .metric-val { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 24px; font-weight: 700; fill: #0d5c75; }
+    .metric-lbl { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 14px; font-weight: 600; fill: #3f4956; }
+    .node-title { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 19px; font-weight: 700; fill: #14181f; }
+    .node-title-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 18px; font-weight: 700; fill: #0d5c75; }
+    .node-title-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 18px; font-weight: 700; fill: #a63a14; }
+    .node-role { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 14px; font-weight: 400; fill: #3f4956; }
+    .arrow { stroke: #0d5c75; stroke-width: 2.2; fill: none; }
+  </style>
+
+  <!-- Canvas & Outer Architectural Bezel -->
+  <rect x="0" y="0" width="1200" height="630" class="ground"/>
+  <rect x="36" y="36" width="1128" height="558" class="bezel"/>
+
+  <!-- Top Header Band -->
+  <rect x="37" y="37" width="1126" height="66" class="band"/>
+  <line x1="36" y1="103" x2="1164" y2="103" class="rule"/>
+
+  <!-- Brand Mark -->
+  <rect x="64" y="54" width="32" height="32" fill="#0d5c75"/>
+  <rect x="71" y="61" width="18" height="18" fill="none" stroke="#fcfbf8" stroke-width="2.5"/>
+  <line x1="80" y1="61" x2="80" y2="79" stroke="#fcfbf8" stroke-width="2"/>
+  <text x="110" y="79" class="brand">IbitusOS</text>
+
+  <!-- Version & Verification Badges -->
+  <rect x="234" y="56" width="84" height="28" class="pill"/>
+  <text x="276" y="75" text-anchor="middle" class="mono-sm">v0.2.0</text>
+  <rect x="936" y="56" width="198" height="28" class="pill-accent"/>
+  <text x="1035" y="75" text-anchor="middle" class="mono-accent">v0.2.0 VERIFIED</text>
+
+  <!-- Left Column: Thesis & Empirical Metrics -->
+  <text x="64" y="180" class="h1">Immutable zero-root</text>
+  <text x="64" y="236" class="h1">server OS, API-first.</text>
+  <text x="64" y="286" class="lead">Rust PID 1 control plane &amp; Plan 9 private</text>
+  <text x="64" y="314" class="lead">namespaces. No SSH, no shells, no global root.</text>
+
+  <!-- Metric Strip -->
+  <rect x="64" y="366" width="252" height="68" class="box"/>
+  <text x="82" y="397" class="metric-val">5.475 s</text>
+  <text x="82" y="420" class="metric-lbl">Dogfood cold boot (&lt;10 s)</text>
+
+  <rect x="332" y="366" width="252" height="68" class="box"/>
+  <text x="350" y="397" class="metric-val">1.39 MiB</text>
+  <text x="350" y="420" class="metric-lbl">ipisd PID 1 RSS (&lt;8 MiB)</text>
+
+  <rect x="64" y="448" width="252" height="64" class="box"/>
+  <text x="82" y="476" class="metric-val">6 / 6</text>
+  <text x="82" y="499" class="metric-lbl">System Cotes verified live</text>
+
+  <rect x="332" y="448" width="252" height="64" class="box"/>
+  <text x="350" y="476" class="mono-accent">PQ-TLS 1.3 mTLS</text>
+  <text x="350" y="499" class="metric-lbl">Cedar default-deny PEP</text>
+
+  <!-- Vertical Divider -->
+  <line x1="616" y1="103" x2="616" y2="534" class="rule"/>
+
+  <!-- Right Column: 3-Tier Compartmentalized Node Stack -->
+  <text x="646" y="144" class="mono-sm">COMPARTMENTALIZED NODE STACK</text>
+
+  <!-- Tier 1: Remote Clients -->
+  <rect x="646" y="164" width="488" height="96" class="box"/>
+  <text x="890" y="196" text-anchor="middle" class="node-title">ibctl · boasaba</text>
+  <text x="890" y="219" text-anchor="middle" class="node-role">Operator CLI &amp; Orchestrator Bridge</text>
+  <text x="890" y="244" text-anchor="middle" class="mono-sm">SPIFFE X.509 SAN  ·  PQ-TLS 1.3 mTLS  ·  No SSH</text>
+
+  <!-- Arrow 1 -->
+  <path d="M890 266v24M882 282l8 8 8-8" class="arrow"/>
+
+  <!-- Tier 2: Control Plane + PID 1 -->
+  <rect x="646" y="298" width="236" height="98" class="box-accent"/>
+  <text x="764" y="330" text-anchor="middle" class="node-title-acc">oquenad + tecus</text>
+  <text x="764" y="353" text-anchor="middle" class="node-role">API Gateway &amp; WAL</text>
+  <text x="764" y="378" text-anchor="middle" class="mono-accent">Cedar PEP · WAL v1</text>
+
+  <rect x="898" y="298" width="236" height="98" class="box-signal"/>
+  <text x="1016" y="330" text-anchor="middle" class="node-title-sig">ipisd (PID 1)</text>
+  <text x="1016" y="353" text-anchor="middle" class="node-role">Sync Supervisor</text>
+  <text x="1016" y="378" text-anchor="middle" class="mono-signal">1.39 MiB · init.scope</text>
+
+  <!-- Arrow 2 -->
+  <path d="M890 402v24M882 418l8 8 8-8" class="arrow"/>
+
+  <!-- Tier 3: Verified Substrate -->
+  <rect x="646" y="434" width="488" height="78" class="box"/>
+  <text x="890" y="464" text-anchor="middle" class="node-title">Linux 6.12.121 · EROFS + dm-verity</text>
+  <text x="890" y="491" text-anchor="middle" class="mono-sm">Signed UKI + TPM 2.0  ·  H2: Framekernel</text>
+
+  <!-- Footer Band -->
+  <line x1="36" y1="534" x2="1164" y2="534" class="rule"/>
+  <rect x="37" y="535" width="1126" height="58" class="band"/>
+  <text x="64" y="570" class="mono-sm">fike.github.io/ibitus-os</text>
+  <text x="1134" y="570" text-anchor="end" class="mono-sm">quatiara · ibitus-os · monangar · boasaba  |  Apache-2.0</text>
+</svg>

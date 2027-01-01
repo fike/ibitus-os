@@ -253,6 +253,29 @@ h4,
   letter-spacing: -0.02em;
 }
 
+h1,
+h2,
+h3,
+h4 {
+  text-wrap: balance;
+}
+
+#mdbook-content main > p,
+#mdbook-content main > ul,
+#mdbook-content main > ol,
+#mdbook-content main > blockquote,
+#content main > p,
+#content main > ul,
+#content main > ol,
+#content main > blockquote {
+  max-inline-size: 66ch;
+}
+
+#mdbook-content main > p,
+#content main > p {
+  text-wrap: pretty;
+}
+
 .menu-title {
   font-weight: 700;
 }
@@ -300,13 +323,38 @@ th code {
   outline-offset: 2px;
 }
 
+.ibitus-home-label {
+  white-space: nowrap;
+}
+
 pre:focus-within > .buttons {
   visibility: visible;
   opacity: 1;
 }
 
 @media (max-width: 640px) {
-  .ibitus-home-full {
+  .ibitus-home-full,
+  .ibitus-title-suffix {
+    display: none;
+  }
+
+  .ibitus-home-link {
+    padding: 0.3rem 0.65rem;
+    margin-inline-end: 0.25rem;
+    font-size: 1.2rem;
+  }
+
+  .menu-title {
+    font-size: clamp(1.5rem, 4.4vw, 1.85rem);
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 520px) {
+  .right-buttons a[href$="print.html"],
+  .right-buttons a[aria-label*="Print this book"],
+  .right-buttons a[aria-label*="Suggest an edit"],
+  .right-buttons a[title*="Suggest an edit"] {
     display: none;
   }
 }
@@ -316,6 +364,7 @@ pre:focus-within > .buttons {
     min-block-size: 4.4rem;
   }
 
+  html.js #mdbook-menu-bar .icon-button,
   html.js #mdbook-menu-bar .ibitus-theme-toggle {
     min-inline-size: 4.4rem;
     min-block-size: 4.4rem;
@@ -658,7 +707,7 @@ pre:focus-within > .buttons {
 @media print {
   .content .table-wrapper {
     overflow: visible;
-    border-color: #000;
+    border-color: #18202c;
   }
 }
 

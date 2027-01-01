@@ -8,12 +8,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 OUT_DIR="${REPO_ROOT}/.site-dist"
+SITE_BASE_PATH="${SITE_BASE_PATH:-/ibitus-os}"
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--out DIR]
+Usage: $(basename "$0") [--out DIR] [--base-path PATH]
 
 Assembles site/ and compiles docs/ via mdbook into DIR (default: .site-dist).
+SITE_BASE_PATH defaults to /ibitus-os (pass --base-path / for root deployments).
 EOF
 }
 
@@ -27,6 +29,14 @@ while [ "$#" -gt 0 ]; do
             OUT_DIR="$2"
             shift 2
             ;;
+        --base-path)
+            if [ "$#" -lt 2 ]; then
+                echo "ERROR: --base-path requires a path argument" >&2
+                exit 2
+            fi
+            SITE_BASE_PATH="$2"
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -38,6 +48,14 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+# Normalize SITE_BASE_PATH: "" or "/" -> ""; otherwise "/foo" (no trailing slash).
+if [ -z "${SITE_BASE_PATH}" ] || [ "${SITE_BASE_PATH}" = "/" ]; then
+    SITE_BASE_PATH=""
+else
+    SITE_BASE_PATH="/${SITE_BASE_PATH#/}"
+    SITE_BASE_PATH="${SITE_BASE_PATH%/}"
+fi
 
 for req in mdbook python3; do
     if ! command -v "${req}" >/dev/null 2>&1; then
@@ -100,9 +118,9 @@ for dir in styles scripts assets .well-known; do
 done
 
 DOCS_OUT="${OUT_DIR}/docs"
-mdbook build "${MDBOOK_DIR}" -d "${DOCS_OUT}"
+MDBOOK_OUTPUT__HTML__SITE_URL="${SITE_BASE_PATH}/docs/" mdbook build "${MDBOOK_DIR}" -d "${DOCS_OUT}"
 
-python3 - "${SITE_DIR}" "${MDBOOK_DIR}" "${OUT_DIR}" "${DOCS_OUT}" "${REPO_ROOT}/docs" <<'PY'
+python3 - "${SITE_DIR}" "${MDBOOK_DIR}" "${OUT_DIR}" "${DOCS_OUT}" "${REPO_ROOT}/docs" "${SITE_BASE_PATH}" <<'PY'
 import base64
 import hashlib
 import html
@@ -113,7 +131,7 @@ import sys
 from html.parser import HTMLParser
 from urllib.parse import unquote
 
-site_dir, mdbook_dir, out_dir, docs_out, raw_docs_dir = sys.argv[1:6]
+site_dir, mdbook_dir, out_dir, docs_out, raw_docs_dir, base_path = sys.argv[1:7]
 
 
 def short_hash(path: str) -> str:
@@ -127,20 +145,27 @@ theme_init_hash = short_hash(os.path.join(site_dir, "scripts/theme-init.js"))
 book_css_hash = short_hash(os.path.join(mdbook_dir, "theme/ibitus-book.css"))
 book_js_hash = short_hash(os.path.join(mdbook_dir, "theme/ibitus-book.js"))
 
-replacements_site = [
+replacements_index = [
     ('./styles/main.css"', f'./styles/main.css?v={css_hash}"'),
     ('./scripts/main.js"', f'./scripts/main.js?v={js_hash}"'),
     ('./scripts/theme-init.js"', f'./scripts/theme-init.js?v={theme_init_hash}"'),
-    ('/ibitus-os/styles/main.css"', f'/ibitus-os/styles/main.css?v={css_hash}"'),
-    ('/ibitus-os/scripts/main.js"', f'/ibitus-os/scripts/main.js?v={js_hash}"'),
-    ('/ibitus-os/scripts/theme-init.js"', f'/ibitus-os/scripts/theme-init.js?v={theme_init_hash}"'),
 ]
 
-for name in ("index.html", "404.html"):
+base_prefix = f"{base_path}/" if base_path else "/"
+replacements_404 = [
+    ('./styles/main.css"', f'{base_prefix}styles/main.css?v={css_hash}"'),
+    ('./scripts/main.js"', f'{base_prefix}scripts/main.js?v={js_hash}"'),
+    ('./scripts/theme-init.js"', f'{base_prefix}scripts/theme-init.js?v={theme_init_hash}"'),
+    ('./assets/favicon.svg"', f'{base_prefix}assets/favicon.svg"'),
+    ('href="./"', f'href="{base_prefix}"'),
+    ('href="./docs/"', f'href="{base_prefix}docs/"'),
+]
+
+for name, replacements in (("index.html", replacements_index), ("404.html", replacements_404)):
     target = os.path.join(out_dir, name)
     with open(target, "r", encoding="utf-8") as fh:
         text = fh.read()
-    for src, dst in replacements_site:
+    for src, dst in replacements:
         text = text.replace(src, dst)
     with open(target, "w", encoding="utf-8") as fh:
         fh.write(text)
@@ -333,10 +358,10 @@ def check_html_links(rel_name: str) -> None:
         if url.startswith(("http://", "https://", "mailto:", "#")):
             continue
         clean = unquote(url.split("#", 1)[0].split("?", 1)[0])
-        if not clean or clean in ("/ibitus-os", "/ibitus-os/"):
+        if not clean or (base_path and clean in (base_path, base_prefix)) or (not base_path and clean == "/"):
             resolved = os.path.join(out_dir, "index.html")
-        elif clean.startswith("/ibitus-os/"):
-            rel_clean = clean[len("/ibitus-os/"):]
+        elif base_path and clean.startswith(base_prefix):
+            rel_clean = clean[len(base_prefix):]
             resolved = os.path.normpath(os.path.join(out_dir, rel_clean))
             if clean.endswith("/"):
                 resolved = os.path.join(resolved, "index.html")
