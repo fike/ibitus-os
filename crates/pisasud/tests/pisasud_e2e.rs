@@ -802,6 +802,26 @@ async fn pisasud_e2e_signed_ota_oci_cosign_and_sysext() {
         fs::read(dir.path().join("slot-b.erofs")).unwrap(),
         b"slot-b-rootfs"
     );
+    // ESP UKI must NOT be written before CommitUpdate, and staged_saga_id is persisted atomically.
+    assert!(!esp_linux.join("ibitus-slot-b+3.efi").exists());
+    let slots_doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("pisasu/slots.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        slots_doc.get("staged_saga_id").and_then(|v| v.as_str()),
+        Some(staged.saga_id.as_str())
+    );
+
+    // CommitUpdate atomically installs ibitus-slot-b+3.efi; pre-reboot RollbackUpdate removes it.
+    let committed_b = pisasu
+        .commit_update(CommitUpdateRequest {
+            saga_id: staged.saga_id,
+            reboot_immediately: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(committed_b.committed);
     assert!(esp_linux.join("ibitus-slot-b+3.efi").exists());
     let slot_status = pisasu
         .get_slot_status(GetSlotStatusRequest {})
@@ -809,9 +829,42 @@ async fn pisasud_e2e_signed_ota_oci_cosign_and_sysext() {
         .unwrap()
         .into_inner();
     assert_eq!(slot_status.slots[1].boot_attempts_remaining, 3);
+    let rb_b = pisasu
+        .rollback_update(RollbackUpdateRequest {
+            reason: "pre-reboot-cancel".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(rb_b.rolled_back);
+    assert!(!esp_linux.join("ibitus-slot-b+3.efi").exists());
 
-    // Promote active slot A UKI from +2-1 to healthy on ConfirmBootHealth.
+    // ConfirmBootHealth fails closed BEFORE updating boot_confirmed/min_security_epoch if ESP UKI
+    // target is a symlink, then succeeds once replaced with a regular file.
+    let victim_uki = dir.path().join("victim-uki.efi");
+    fs::write(&victim_uki, b"untouched").unwrap();
+    std::os::unix::fs::symlink(&victim_uki, esp_linux.join("ibitus-slot-a.efi")).unwrap();
     fs::write(esp_linux.join("ibitus-slot-a+2-1.efi"), b"slot-a-uki").unwrap();
+    assert_eq!(
+        pisasu
+            .confirm_boot_health(ConfirmBootHealthRequest {
+                notes: "must-fail".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert!(
+        !pisasu
+            .get_slot_status(GetSlotStatusRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .boot_confirmed
+    );
+    fs::remove_file(esp_linux.join("ibitus-slot-a.efi")).unwrap();
+
     let confirmed = pisasu
         .confirm_boot_health(ConfirmBootHealthRequest {
             notes: "e2e-ok".to_owned(),

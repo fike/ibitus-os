@@ -608,11 +608,13 @@ fn run_cotis_exec_args(args: &[String]) -> Result<(), String> {
     set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
 
     let fd_path = format!("/proc/self/fd/{}", exec_fd.as_raw_fd());
-    let err = Command::new(fd_path)
-        .arg0(exec_path)
-        .args(rest)
-        .env_clear()
-        .exec();
+    let mut cmd = Command::new(fd_path);
+    cmd.arg0(exec_path).args(rest).env_clear();
+    #[cfg(coverage)]
+    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile_file);
+    }
+    let err = cmd.exec();
     Err(format!("exec '{exec_path}' failed: {err}"))
 }
 

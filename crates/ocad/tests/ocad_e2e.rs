@@ -207,15 +207,19 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
     assert!(!leaked_env.status.success());
 
     // Invalid stage2 trampoline args must fail closed with diagnostic mentioning stage2.
-    let bad_stage2 = Command::new(&runtime.trampoline_bin)
+    let mut bad_stage2_cmd = Command::new(&runtime.trampoline_bin);
+    bad_stage2_cmd
         .arg("--cotis-trampoline-stage2")
         .arg("--bogus")
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
+        .stderr(Stdio::piped());
+    #[cfg(coverage)]
+    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        bad_stage2_cmd.env("LLVM_PROFILE_FILE", profile_file);
+    }
+    let bad_stage2 = bad_stage2_cmd.output().unwrap();
     assert!(!bad_stage2.status.success());
     assert!(
         String::from_utf8_lossy(&bad_stage2.stderr).contains("stage2"),
@@ -1027,4 +1031,279 @@ async fn ocad_rejects_duplicate_alloc_reloads_on_restart_and_isolates_debug_and_
     );
 
     handle2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_cotis_grace_60_on_sigterm_ignoring_workload_and_cancel_never_wedges() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const {
+        assert!(ocad::runtime::MAX_STOP_GRACE_SECONDS < 60);
+    }
+
+    let ocad_bin = PathBuf::from(env!("CARGO_BIN_EXE_ocad"));
+    let raw_probe_bin = PathBuf::from(env!("CARGO_BIN_EXE_ibitus-cotis-probe"));
+    let dir = tempdir().unwrap();
+    let probe_bin = dir.path().join("ibitus-cotis-probe");
+    fs::copy(&raw_probe_bin, &probe_bin).unwrap();
+    fs::set_permissions(&probe_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let wal = dir.path().join("tecus/ocad-cancel.jsonl");
+    let cg_root = dir.path().join("cgroup");
+    fs::create_dir_all(cg_root.join("workloads")).unwrap();
+    let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
+    let runtime = Arc::new(
+        OcadRuntime::new(
+            dir.path(),
+            &cg_root,
+            ocad_bin,
+            false,
+            None,
+            SagaRunner::new(store),
+        )
+        .unwrap()
+        .with_max_stop_grace(Duration::from_millis(350)),
+    );
+
+    let uds = dir.path().join("ocad-cancel.sock");
+    let listener = UnixListener::bind(&uds).unwrap();
+    let handle = serve_uds_with_shutdown(listener, runtime, std::future::pending());
+    let mut client = CotisServiceClient::new(connect_uds(uds).await);
+
+    client
+        .allocate_cotis(AllocateCotisRequest {
+            spec: Some(CotisSpec {
+                cotis_id: "ign-term".to_owned(),
+                tier: CotisTier::Oci as i32,
+                image_ref: "oci://local/probe".to_owned(),
+                command: vec![
+                    probe_bin.display().to_string(),
+                    "--ignore-sigterm".to_owned(),
+                ],
+                trusted_workload: true,
+                limits: Some(ResourceLimits {
+                    memory_max_bytes: 32 * 1024 * 1024,
+                    cpu_quota_micros: 100_000,
+                    cpu_period_micros: 100_000,
+                    pids_max: 16,
+                    io_weight: 100,
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+    let started = client
+        .start_cotis(StartCotisRequest {
+            cotis_id: "ign-term".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    let first_pid = started.pid;
+    assert!(first_pid > 0);
+
+    // Wait until the probe has installed its SIGTERM handler before sending StopCotis.
+    let log_file = workload_log_path(dir.path(), "ign-term");
+    let wait_ready = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .contains("ignore_sigterm=true ready")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_ready,
+            "probe never became ready"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Cancel StopCotis(grace_seconds=60) mid-grace via a short client timeout; detached task must
+    // finish killing the SIGTERM-ignoring workload and clear entry.starting.
+    let mut cancel_client = client.clone();
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(100),
+        cancel_client.stop_cotis(StopCotisRequest {
+            cotis_id: "ign-term".to_owned(),
+            grace_seconds: 60,
+        }),
+    )
+    .await;
+    assert!(cancelled.is_err(), "expected client timeout mid-grace");
+
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let after_cancel = client
+        .get_cotis(GetCotisRequest {
+            cotis_id: "ign-term".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    assert_eq!(after_cancel.state, CotisState::Stopped as i32);
+    assert!(
+        !PathBuf::from(format!("/proc/{first_pid}")).exists(),
+        "orphan pid {first_pid} still alive after cancelled StopCotis"
+    );
+
+    // Restart must NOT fail with "lifecycle transition in progress", and a full
+    // StopCotis(grace_seconds=60) must finish promptly via max_stop_grace.
+    let restarted = client
+        .start_cotis(StartCotisRequest {
+            cotis_id: "ign-term".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    let second_pid = restarted.pid;
+    assert!(second_pid > 0);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.stop_cotis(StopCotisRequest {
+            cotis_id: "ign-term".to_owned(),
+            grace_seconds: 60,
+        }),
+    )
+    .await
+    .expect("StopCotis(60) exceeded bounded grace")
+    .unwrap()
+    .into_inner()
+    .cotis
+    .unwrap();
+    assert_eq!(stopped.state, CotisState::Stopped as i32);
+    assert!(!PathBuf::from(format!("/proc/{second_pid}")).exists());
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tier1_allocate_start_stop_start_lifecycle_and_debug_roots_sweep() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ocad_bin = PathBuf::from(env!("CARGO_BIN_EXE_ocad"));
+    let raw_probe_bin = PathBuf::from(env!("CARGO_BIN_EXE_ibitus-cotis-probe"));
+    let dir = tempdir().unwrap();
+    let probe_bin = dir.path().join("ibitus-cotis-probe");
+    fs::copy(&raw_probe_bin, &probe_bin).unwrap();
+    fs::set_permissions(&probe_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Seed stale debug-roots entry before startup; OcadRuntime::new must sweep it.
+    let stale_debug = dir.path().join("debug-roots/stale-crash-ulid");
+    fs::create_dir_all(&stale_debug).unwrap();
+    fs::write(stale_debug.join("marker"), b"stale").unwrap();
+
+    // Seed a stale 0-byte placeholder file inside cotes/<id>/rootfs/<exec_bin>.
+    let rel_exec = probe_bin.strip_prefix("/").unwrap();
+    let stale_placeholder = dir.path().join("cotes/restart-01/rootfs").join(rel_exec);
+    fs::create_dir_all(stale_placeholder.parent().unwrap()).unwrap();
+    fs::write(&stale_placeholder, b"").unwrap();
+    fs::set_permissions(&stale_placeholder, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let wal = dir.path().join("tecus/ocad-restart-life.jsonl");
+    let cg_root = dir.path().join("cgroup");
+    fs::create_dir_all(cg_root.join("workloads")).unwrap();
+    let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
+    let runtime = Arc::new(
+        OcadRuntime::new(
+            dir.path(),
+            &cg_root,
+            ocad_bin,
+            false,
+            None,
+            SagaRunner::new(store),
+        )
+        .unwrap(),
+    );
+    assert!(
+        !stale_debug.exists(),
+        "stale debug-roots directory must be swept on startup"
+    );
+
+    let uds = dir.path().join("ocad-restart-life.sock");
+    let listener = UnixListener::bind(&uds).unwrap();
+    let handle = serve_uds_with_shutdown(listener, runtime, std::future::pending());
+    let mut client = CotisServiceClient::new(connect_uds(uds).await);
+
+    client
+        .allocate_cotis(AllocateCotisRequest {
+            spec: Some(CotisSpec {
+                cotis_id: "restart-01".to_owned(),
+                tier: CotisTier::Oci as i32,
+                image_ref: "oci://local/probe".to_owned(),
+                command: vec![probe_bin.display().to_string()],
+                trusted_workload: true,
+                limits: Some(ResourceLimits {
+                    memory_max_bytes: 32 * 1024 * 1024,
+                    cpu_quota_micros: 100_000,
+                    cpu_period_micros: 100_000,
+                    pids_max: 16,
+                    io_weight: 100,
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+    // Allocate -> Start -> Stop -> Start -> Stop -> Free.
+    for cycle in 1..=2 {
+        let s = client
+            .start_cotis(StartCotisRequest {
+                cotis_id: "restart-01".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .cotis
+            .unwrap();
+        assert_eq!(s.state, CotisState::Running as i32, "cycle {cycle}");
+        let log_file = workload_log_path(dir.path(), "restart-01");
+        let wait_ready = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if fs::read_to_string(&log_file)
+                .unwrap_or_default()
+                .contains("ready")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_ready,
+                "cycle {cycle} probe never became ready"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let stopped = client
+            .stop_cotis(StopCotisRequest {
+                cotis_id: "restart-01".to_owned(),
+                grace_seconds: 1,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .cotis
+            .unwrap();
+        assert_eq!(stopped.state, CotisState::Stopped as i32, "cycle {cycle}");
+    }
+
+    assert!(
+        client
+            .free_cotis(FreeCotisRequest {
+                cotis_id: "restart-01".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .removed
+    );
+    handle.shutdown().await.unwrap();
 }

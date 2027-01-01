@@ -245,7 +245,7 @@ fn write_resolv_conf_atomic(path: &Path, servers: &[IpAddr]) -> Result<(), DnsEr
     let mode = Mode::from_raw_mode(0o644);
     let fd = open(
         &tmp,
-        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         mode,
     )
     .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
@@ -266,7 +266,7 @@ fn write_resolv_conf_atomic(path: &Path, servers: &[IpAddr]) -> Result<(), DnsEr
     }
     let dir_fd = open(
         parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;

@@ -1237,10 +1237,12 @@ fn execute_debug_exec_stage2(parsed: &DebugExecArgs) -> Result<(), String> {
     }
 
     let exec_proc_path = format!("/proc/self/fd/{}", exec_fd.as_raw_fd());
-    let err = Command::new(&exec_proc_path)
-        .arg0(&parsed.bin_path)
-        .env_clear()
-        .exec();
+    let mut cmd = Command::new(&exec_proc_path);
+    cmd.arg0(&parsed.bin_path).env_clear();
+    if !parsed.isolate_namespaces {
+        crate::runtime::preserve_llvm_profile_env(&mut cmd);
+    }
+    let err = cmd.exec();
     Err(format!("exec '{}' failed: {err}", parsed.bin_path))
 }
 
@@ -1285,7 +1287,8 @@ pub fn run_debug_exec_trampoline_main(args: &[String]) -> Result<(), String> {
         .as_ref()
         .ok_or_else(|| "missing required --rootfs-dir for isolated debug exec".to_owned())?;
     let self_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let mut child = Command::new(self_exe)
+    let mut stage2_cmd = Command::new(self_exe);
+    stage2_cmd
         .arg("--debug-exec-trampoline-stage2")
         .arg("--bin")
         .arg(&parsed.bin_path)
@@ -1300,7 +1303,9 @@ pub fn run_debug_exec_trampoline_main(args: &[String]) -> Result<(), String> {
         .arg("--rootfs-dir")
         .arg(rootfs)
         .arg("--isolate-namespaces")
-        .env_clear()
+        .env_clear();
+    crate::runtime::preserve_llvm_profile_env(&mut stage2_cmd);
+    let mut child = stage2_cmd
         .spawn()
         .map_err(|e| format!("spawn debug exec stage2: {e}"))?;
     let status = child
@@ -1371,6 +1376,7 @@ fn spawn_approved_diagnostic_binary(
         .stdin(Stdio::from(peer_read))
         .stdout(Stdio::from(peer_write))
         .stderr(Stdio::from(peer_err));
+    crate::runtime::preserve_llvm_profile_env(&mut cmd);
 
     cmd.spawn().map_err(|e| {
         format!(
@@ -1996,6 +2002,7 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
         mut worker_handle,
         mut stdout_handle,
     } = args;
+    let mut terminal = Some(terminal);
 
     let std_deadline = Instant::now()
         .checked_add(effective_ttl)
@@ -2172,27 +2179,29 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
                                     }
                                 }
                             }
-                            Some(debug_session_input::Frame::Resize(DebugSessionResize { cols, rows })) => {
-                                match terminal.resize(cols, rows) {
-                                    Ok((new_cols, new_rows)) => {
-                                        record_debug_audit(
-                                            runtime.audit_log_path.as_deref(),
-                                            &target_cotis_id,
-                                            caller_spiffe.as_deref(),
-                                            "DebugSessionResize",
-                                            true,
-                                            &format!("debug_cotis_id={debug_cotis_id} cols={new_cols} rows={new_rows}"),
-                                        );
-                                    }
-                                    Err(err) => {
-                                        record_debug_audit(
-                                            runtime.audit_log_path.as_deref(),
-                                            &target_cotis_id,
-                                            caller_spiffe.as_deref(),
-                                            "DebugSessionResize",
-                                            false,
-                                            &format!("debug_cotis_id={debug_cotis_id} error={err}"),
-                                        );
+                                    Some(debug_session_input::Frame::Resize(DebugSessionResize { cols, rows })) => {
+                                if let Some(ref term) = terminal {
+                                    match term.resize(cols, rows) {
+                                        Ok((new_cols, new_rows)) => {
+                                            record_debug_audit(
+                                                runtime.audit_log_path.as_deref(),
+                                                &target_cotis_id,
+                                                caller_spiffe.as_deref(),
+                                                "DebugSessionResize",
+                                                true,
+                                                &format!("debug_cotis_id={debug_cotis_id} cols={new_cols} rows={new_rows}"),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            record_debug_audit(
+                                                runtime.audit_log_path.as_deref(),
+                                                &target_cotis_id,
+                                                caller_spiffe.as_deref(),
+                                                "DebugSessionResize",
+                                                false,
+                                                &format!("debug_cotis_id={debug_cotis_id} error={err}"),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -2293,13 +2302,29 @@ async fn run_session_supervisor(args: SessionSupervisorArgs) {
         }
     }
 
+    // Always release host PTY/pipe descriptors before waiting so master_ctl never leaks
+    // if the worker or stdout drain exceeds the 2s bound.
+    drop(host_write.take());
+    drop(stdin_eof_write.take());
+    drop(cancel_write.take());
+    drop(terminal.take());
+
     if !worker_done {
-        worker_exit_code = tokio::time::timeout(Duration::from_secs(2), &mut worker_handle)
-            .await
-            .ok()
-            .and_then(Result::ok);
+        match tokio::time::timeout(Duration::from_secs(2), &mut worker_handle).await {
+            Ok(res) => {
+                worker_exit_code = res.ok();
+            }
+            Err(_) => {
+                worker_handle.abort();
+            }
+        }
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), &mut stdout_handle).await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut stdout_handle)
+        .await
+        .is_err()
+    {
+        stdout_handle.abort();
+    }
 
     let final_code = if flags.ttl_expired.load(Ordering::Acquire) {
         DEBUG_TTL_EXIT_CODE

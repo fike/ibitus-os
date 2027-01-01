@@ -145,6 +145,23 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     state.poll_events_once(true);
+    serve_state_with_policy_seeded(listener, state, policy, shutdown)
+}
+
+fn serve_state_with_policy_seeded<F>(
+    listener: UnixListener,
+    state: Arc<MaiandState>,
+    policy: PeerAuthPolicy,
+    shutdown: F,
+) -> MaiandHandle
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let policy = if !state.cfg.trusted_gateway_cgroups.is_empty() {
+        policy.with_peer_cgroup_lookup(true)
+    } else {
+        policy
+    };
     let svc = MaiandServiceImpl::from_state(state);
     let router = grpc_server_builder("maiand").add_service(
         InspectServiceServer::new(svc).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES),
@@ -247,15 +264,16 @@ where
         let tcp = TcpListener::bind(listen_addr)
             .await
             .map_err(|e| format!("bind openmetrics {listen_addr}: {e}"))?;
-        let handle = spawn_openmetrics_https_server(
-            tcp,
-            Arc::clone(&cfg),
-            state.started_at,
-            state.nvme_probe(),
-            async move {
+        let cfg_om = Arc::clone(&cfg);
+        let started_at = state.started_at;
+        let probe_om = state.nvme_probe();
+        let handle = tokio::task::spawn_blocking(move || {
+            spawn_openmetrics_https_server(tcp, cfg_om, started_at, probe_om, async move {
                 let _ = om_shutdown_rx.await;
-            },
-        )
+            })
+        })
+        .await
+        .map_err(|e| format!("openmetrics startup task join error: {e}"))?
         .map_err(|e| e.to_string())?;
         om_handle = Some(handle);
     }
@@ -274,7 +292,11 @@ where
         None
     };
 
-    let handle = serve_state_with_policy(listener, state, policy, shutdown);
+    let state_seed = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || state_seed.poll_events_once(true))
+        .await
+        .map_err(|e| format!("initial event poll join error: {e}"))?;
+    let handle = serve_state_with_policy_seeded(listener, state, policy, shutdown);
     tracing::info!(uds = %args.uds.display(), socket_mode = %args.socket_mode, "maiand ready");
     println!("maiand: ready (uds={})", args.uds.display());
     let wait_res = handle.wait().await.map_err(|e| e.to_string());

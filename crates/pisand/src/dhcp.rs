@@ -758,12 +758,15 @@ impl DhcpManager {
             mac,
             initial_timeout,
             &*transport,
-            &*netlink,
+            &netlink,
             &dns,
         )
         .await?;
-        if let Some(ref lease) = acquired {
-            self.upsert_lease(lease)?;
+        if let Some(lease_to_save) = acquired.clone() {
+            let mgr_save = Arc::clone(self);
+            tokio::task::spawn_blocking(move || mgr_save.upsert_lease(&lease_to_save))
+                .await
+                .map_err(|e| DhcpError::Apply(format!("DHCP lease save join error: {e}")))??;
         }
 
         let mgr = Arc::clone(self);
@@ -791,11 +794,16 @@ impl DhcpManager {
                     match transport.request(&iface_bg, &req_params).await {
                         Ok(Some(ack)) if ack.msg_type == DhcpMessageType::Ack => {
                             if let Ok(next_lease) = lease_from_ack(&iface_bg, &ack)
-                                && apply_lease_to_system(&next_lease, ifindex, &*netlink, &dns)
+                                && apply_lease_to_system(&next_lease, ifindex, &netlink, &dns)
                                     .await
                                     .is_ok()
                             {
-                                let _ = mgr.upsert_lease(&next_lease);
+                                let mgr_save = Arc::clone(&mgr);
+                                let lease_save = next_lease.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    mgr_save.upsert_lease(&lease_save)
+                                })
+                                .await;
                                 current_lease = Some(next_lease);
                                 backoff_secs = 2;
                                 continue;
@@ -814,13 +822,17 @@ impl DhcpManager {
                     mac,
                     initial_timeout,
                     &*transport,
-                    &*netlink,
+                    &netlink,
                     &dns,
                 )
                 .await
                 {
                     Ok(Some(next_lease)) => {
-                        let _ = mgr.upsert_lease(&next_lease);
+                        let mgr_save = Arc::clone(&mgr);
+                        let lease_save = next_lease.clone();
+                        let _ =
+                            tokio::task::spawn_blocking(move || mgr_save.upsert_lease(&lease_save))
+                                .await;
                         current_lease = Some(next_lease);
                         backoff_secs = 2;
                     }
@@ -842,14 +854,26 @@ impl DhcpManager {
     }
 
     /// Cancels any active DHCPv4 task for `iface`, clears its dynamic DNS resolvers, and removes
-    /// its persisted lease entry.
-    pub async fn stop_interface(&self, iface: &str, dns: &DnsManager) -> Result<(), DhcpError> {
+    /// its persisted lease entry off the Tokio async reactor thread.
+    pub async fn stop_interface(
+        self: &Arc<Self>,
+        iface: &str,
+        dns: &Arc<DnsManager>,
+    ) -> Result<(), DhcpError> {
         let iface_mutex = self.interface_lock(iface);
         let _iface_guard = iface_mutex.lock().await;
         self.cancel_task(iface).await;
-        dns.set_dhcp_v4(iface, &[])
+        let dns_bg = Arc::clone(dns);
+        let iface_dns = iface.to_owned();
+        tokio::task::spawn_blocking(move || dns_bg.set_dhcp_v4(&iface_dns, &[]))
+            .await
+            .map_err(|e| DhcpError::Apply(format!("DHCP DNS clear join error: {e}")))?
             .map_err(|e| DhcpError::Apply(e.to_string()))?;
-        self.remove_lease(iface)?;
+        let mgr_rm = Arc::clone(self);
+        let iface_rm = iface.to_owned();
+        tokio::task::spawn_blocking(move || mgr_rm.remove_lease(&iface_rm))
+            .await
+            .map_err(|e| DhcpError::Apply(format!("DHCP lease remove join error: {e}")))??;
         Ok(())
     }
 
@@ -925,7 +949,7 @@ impl DhcpManager {
         let mode = Mode::from_raw_mode(0o600);
         let fd = open(
             &tmp,
-            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             mode,
         )
         .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
@@ -943,7 +967,7 @@ impl DhcpManager {
         }
         let dir_fd = open(
             parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
@@ -958,8 +982,8 @@ async fn acquire_once(
     mac: [u8; 6],
     timeout: Duration,
     transport: &dyn DhcpTransport,
-    netlink: &dyn NetlinkDriver,
-    dns: &DnsManager,
+    netlink: &Arc<dyn NetlinkDriver>,
+    dns: &Arc<DnsManager>,
 ) -> Result<Option<DhcpLease>, DhcpError> {
     let xid = next_xid();
     let Some(offer) = transport.discover(iface, mac, xid, timeout).await? else {
@@ -1020,29 +1044,38 @@ fn lease_from_ack(iface: &str, ack: &DhcpMessage) -> Result<DhcpLease, DhcpError
 async fn apply_lease_to_system(
     lease: &DhcpLease,
     ifindex: u32,
-    netlink: &dyn NetlinkDriver,
-    dns: &DnsManager,
+    netlink: &Arc<dyn NetlinkDriver>,
+    dns: &Arc<DnsManager>,
 ) -> Result<(), DhcpError> {
-    netlink
-        .apply_interface(
+    let nl = Arc::clone(netlink);
+    let dns_bg = Arc::clone(dns);
+    let iface_name = lease.interface_name.clone();
+    let ipv4_addr = lease.ipv4_addr;
+    let prefix_len = lease.prefix_len;
+    let gateway = lease.gateway;
+    let dns_ips: Vec<IpAddr> = lease.dns_servers.iter().copied().map(IpAddr::V4).collect();
+    tokio::task::spawn_blocking(move || -> Result<(), DhcpError> {
+        nl.apply_interface(
             ifindex,
             0,
             Some(true),
-            &[(IpAddr::V4(lease.ipv4_addr), lease.prefix_len)],
+            &[(IpAddr::V4(ipv4_addr), prefix_len)],
         )
         .map_err(|e| DhcpError::Apply(e.to_string()))?;
-    if let Some(gw) = lease.gateway {
-        netlink
-            .apply_static_routes(
+        if let Some(gw) = gateway {
+            nl.apply_static_routes(
                 ifindex,
                 &[(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, IpAddr::V4(gw), 100)],
             )
             .map_err(|e| DhcpError::Apply(e.to_string()))?;
-    }
-    let dns_ips: Vec<IpAddr> = lease.dns_servers.iter().copied().map(IpAddr::V4).collect();
-    dns.set_dhcp_v4(&lease.interface_name, &dns_ips)
-        .map_err(|e| DhcpError::Apply(e.to_string()))?;
-    Ok(())
+        }
+        dns_bg
+            .set_dhcp_v4(&iface_name, &dns_ips)
+            .map_err(|e| DhcpError::Apply(e.to_string()))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| DhcpError::Apply(format!("DHCP apply task join error: {e}")))?
 }
 
 fn mask_to_prefix_len(mask: Ipv4Addr) -> Result<u8, DhcpError> {

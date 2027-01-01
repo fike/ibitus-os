@@ -617,7 +617,7 @@ impl SlaacManager {
             mac,
             initial_timeout,
             &*transport,
-            &*netlink,
+            &netlink,
             &dns,
         )
         .await?;
@@ -632,7 +632,7 @@ impl SlaacManager {
                     mac,
                     initial_timeout,
                     &*transport,
-                    &*netlink,
+                    &netlink,
                     &dns,
                 )
                 .await;
@@ -648,12 +648,21 @@ impl SlaacManager {
         Ok(acquired)
     }
 
-    /// Cancels any active SLAAC task for `iface` and clears SLAAC RDNSS DNS entries.
-    pub async fn stop_interface(&self, iface: &str, dns: &DnsManager) -> Result<(), SlaacError> {
+    /// Cancels any active SLAAC task for `iface` and clears SLAAC RDNSS DNS entries off the
+    /// Tokio async reactor thread.
+    pub async fn stop_interface(
+        &self,
+        iface: &str,
+        dns: &Arc<DnsManager>,
+    ) -> Result<(), SlaacError> {
         let iface_mutex = self.interface_lock(iface);
         let _iface_guard = iface_mutex.lock().await;
         self.cancel_task(iface).await;
-        dns.set_slaac_v6(iface, &[])
+        let dns_bg = Arc::clone(dns);
+        let iface_dns = iface.to_owned();
+        tokio::task::spawn_blocking(move || dns_bg.set_slaac_v6(&iface_dns, &[]))
+            .await
+            .map_err(|e| SlaacError::Apply(format!("SLAAC DNS clear join error: {e}")))?
             .map_err(|e| SlaacError::Apply(e.to_string()))?;
         Ok(())
     }
@@ -687,8 +696,8 @@ async fn solicit_and_apply(
     mac: [u8; 6],
     timeout: Duration,
     transport: &dyn SlaacTransport,
-    netlink: &dyn NetlinkDriver,
-    dns: &DnsManager,
+    netlink: &Arc<dyn NetlinkDriver>,
+    dns: &Arc<DnsManager>,
 ) -> Result<Vec<Ipv6Addr>, SlaacError> {
     let Some((router_addr, ra)) = transport
         .solicit_router(iface, ifindex, mac, timeout)
@@ -710,14 +719,18 @@ async fn solicit_and_apply(
         }
     }
 
-    if !cidrs.is_empty() {
-        netlink
-            .apply_interface(ifindex, 0, Some(true), &cidrs)
-            .map_err(|e| SlaacError::Apply(e.to_string()))?;
-    }
-    if ra.router_lifetime_secs > 0 {
-        netlink
-            .apply_static_routes(
+    let nl = Arc::clone(netlink);
+    let dns_bg = Arc::clone(dns);
+    let iface_owned = iface.to_owned();
+    let router_lifetime_secs = ra.router_lifetime_secs;
+    let dns_ips: Vec<IpAddr> = ra.rdnss_servers.iter().copied().map(IpAddr::V6).collect();
+    tokio::task::spawn_blocking(move || -> Result<(), SlaacError> {
+        if !cidrs.is_empty() {
+            nl.apply_interface(ifindex, 0, Some(true), &cidrs)
+                .map_err(|e| SlaacError::Apply(e.to_string()))?;
+        }
+        if router_lifetime_secs > 0 {
+            nl.apply_static_routes(
                 ifindex,
                 &[(
                     IpAddr::V6(Ipv6Addr::UNSPECIFIED),
@@ -727,10 +740,14 @@ async fn solicit_and_apply(
                 )],
             )
             .map_err(|e| SlaacError::Apply(e.to_string()))?;
-    }
-    let dns_ips: Vec<IpAddr> = ra.rdnss_servers.iter().copied().map(IpAddr::V6).collect();
-    dns.set_slaac_v6(iface, &dns_ips)
-        .map_err(|e| SlaacError::Apply(e.to_string()))?;
+        }
+        dns_bg
+            .set_slaac_v6(&iface_owned, &dns_ips)
+            .map_err(|e| SlaacError::Apply(e.to_string()))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| SlaacError::Apply(format!("SLAAC apply task join error: {e}")))??;
 
     Ok(derived_addrs)
 }

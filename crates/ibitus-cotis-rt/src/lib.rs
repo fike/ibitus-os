@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{FlockOperation, flock};
+use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, geteuid, pidfd_open};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -123,6 +124,7 @@ pub fn cgroup_path_matches(actual: &str, allowed: &str) -> bool {
 pub struct PeerAuthPolicy {
     allowed_uids: Vec<u32>,
     allowed_cgroup_substrings: Vec<String>,
+    lookup_peer_cgroup: bool,
 }
 
 impl PeerAuthPolicy {
@@ -132,6 +134,7 @@ impl PeerAuthPolicy {
         Self {
             allowed_uids: vec![geteuid().as_raw()],
             allowed_cgroup_substrings: Vec::new(),
+            lookup_peer_cgroup: false,
         }
     }
 
@@ -141,6 +144,7 @@ impl PeerAuthPolicy {
         Self {
             allowed_uids: uids,
             allowed_cgroup_substrings: Vec::new(),
+            lookup_peer_cgroup: false,
         }
     }
 
@@ -162,10 +166,19 @@ impl PeerAuthPolicy {
         self
     }
 
+    /// Explicitly requests `pidfd`-verified peer cgroup v2 lookup even without a cgroup
+    /// allowlist (for daemons such as `arond` and `maiand` that authorize per-RPC using
+    /// `PeerCredentials.cgroup_path`).
+    #[must_use]
+    pub fn with_peer_cgroup_lookup(mut self, enabled: bool) -> Self {
+        self.lookup_peer_cgroup = enabled;
+        self
+    }
+
     /// Returns `true` when this policy requires a verified peer cgroup v2 path.
     #[must_use]
     pub fn requires_cgroup(&self) -> bool {
-        !self.allowed_cgroup_substrings.is_empty()
+        self.lookup_peer_cgroup || !self.allowed_cgroup_substrings.is_empty()
     }
 
     /// Evaluates whether `creds` satisfies both UID and optional cgroup v2 constraints.
@@ -413,14 +426,50 @@ pub struct AuthenticatedUnixIncoming {
     accept_task: JoinHandle<()>,
 }
 
+fn is_resource_exhaustion_accept_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error().map(Errno::from_raw_os_error),
+        Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM)
+    )
+}
+
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    ) {
+        return true;
+    }
+    matches!(
+        err.raw_os_error().map(Errno::from_raw_os_error),
+        Some(
+            Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM | Errno::PROTO | Errno::PERM
+        )
+    )
+}
+
 impl AuthenticatedUnixIncoming {
     /// Wraps `listener` with mandatory `SO_PEERCRED` `policy` enforcement.
     #[must_use]
     pub fn new(listener: UnixListener, policy: PeerAuthPolicy) -> Self {
         let (tx, rx) = mpsc::channel(64);
+        let lookup_cgroup = policy.requires_cgroup();
         let accept_task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
+                    Err(err) if is_transient_accept_error(&err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "transient UDS accept error; continuing accept loop"
+                        );
+                        if is_resource_exhaustion_accept_error(&err) {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        continue;
+                    }
                     Err(err) => {
                         let _ = tx.send(Err(err)).await;
                         break;
@@ -433,14 +482,18 @@ impl AuthenticatedUnixIncoming {
                         let uid = peer_cred.uid();
                         let gid = peer_cred.gid();
                         let pid = peer_cred.pid();
-                        let cgroup_path = match pid {
-                            Some(raw_pid) => tokio::task::spawn_blocking(move || {
-                                read_verified_peer_cgroup(raw_pid, uid)
-                            })
-                            .await
-                            .ok()
-                            .flatten(),
-                            None => None,
+                        let cgroup_path = if lookup_cgroup {
+                            match pid {
+                                Some(raw_pid) => tokio::task::spawn_blocking(move || {
+                                    read_verified_peer_cgroup(raw_pid, uid)
+                                })
+                                .await
+                                .ok()
+                                .flatten(),
+                                None => None,
+                            }
+                        } else {
+                            None
                         };
                         let creds = PeerCredentials {
                             uid,
@@ -1100,6 +1153,44 @@ mod tests {
         let mut buf = Vec::new();
         client.read_to_end(&mut buf).await.unwrap();
         assert_eq!(buf, b"ping");
+
+        // Verify PeerAuthPolicy::requires_cgroup() and transient accept error classification.
+        let uid_only = PeerAuthPolicy::allow_current_uid();
+        assert!(!uid_only.requires_cgroup());
+        assert!(
+            PeerAuthPolicy::allow_current_uid()
+                .with_peer_cgroup_lookup(true)
+                .requires_cgroup()
+        );
+        assert!(
+            PeerAuthPolicy::allow_current_uid()
+                .with_cgroup_allowlist(vec!["/system/oquenad".to_owned()])
+                .requires_cgroup()
+        );
+        assert!(is_transient_accept_error(&io::Error::from(
+            io::ErrorKind::ConnectionAborted
+        )));
+        assert!(is_transient_accept_error(&io::Error::from(
+            io::ErrorKind::Interrupted
+        )));
+        assert!(is_transient_accept_error(&io::Error::from_raw_os_error(
+            Errno::MFILE.raw_os_error()
+        )));
+        assert!(is_transient_accept_error(&io::Error::from_raw_os_error(
+            Errno::NOBUFS.raw_os_error()
+        )));
+        assert!(is_resource_exhaustion_accept_error(
+            &io::Error::from_raw_os_error(Errno::MFILE.raw_os_error())
+        ));
+        assert!(!is_resource_exhaustion_accept_error(&io::Error::from(
+            io::ErrorKind::ConnectionAborted
+        )));
+        assert!(!is_transient_accept_error(&io::Error::from_raw_os_error(
+            Errno::BADF.raw_os_error()
+        )));
+        assert!(!is_transient_accept_error(&io::Error::from_raw_os_error(
+            Errno::INVAL.raw_os_error()
+        )));
 
         // Private parent dir -> 0600 JSONL + sidecar lockfile + rotation.
         let priv_dir = dir.path().join("priv");

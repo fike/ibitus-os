@@ -109,10 +109,15 @@ pub struct KmsgReader {
 }
 
 impl KmsgReader {
-    /// Opens `path` non-blockingly (`O_RDONLY | O_NONBLOCK`) anchored to `current_boot_epoch_ms()`.
+    /// Opens `path` non-blockingly (`O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`) anchored to
+    /// `current_boot_epoch_ms()`.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let fd = open(path, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty())
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
         Ok(Self {
             file: File::from(fd),
             boot_epoch_ms: current_boot_epoch_ms(),
@@ -388,10 +393,13 @@ mod tests {
         assert_eq!(combined[0].cotis_id, "old");
         assert_eq!(combined[1].cotis_id, "b");
 
-        // Symlink audit log files are refused fail-closed.
+        // Symlink audit log and kmsg files are refused fail-closed.
         let sym_audit = dir.path().join("sym-audit.jsonl");
         std::os::unix::fs::symlink(&audit, &sym_audit).unwrap();
         assert!(read_audit_events(&sym_audit, "", false).is_empty());
+        let sym_kmsg = dir.path().join("sym-kmsg");
+        std::os::unix::fs::symlink(&audit, &sym_kmsg).unwrap();
+        assert!(KmsgReader::open(&sym_kmsg).is_err());
 
         // Tail requests exceeding MAX_KMSG_TAIL_LINES are clamped safely.
         let many_kmsg = dir.path().join("many-kmsg");

@@ -24,6 +24,7 @@ fn status_field(status: &str, key: &str) -> String {
 }
 
 fn main() {
+    let ignore_sigterm = env::args().any(|a| a == "--ignore-sigterm");
     let pid = std::process::id();
     let uid = geteuid().as_raw();
     let gid = getegid().as_raw();
@@ -35,6 +36,33 @@ fn main() {
     #[allow(deprecated)]
     let unshare_blocked = matches!(unshare(UnshareFlags::NEWUTS), Err(Errno::PERM));
     let sentinel = env::var("IBITUS_SENTINEL").unwrap_or_else(|_| "unset".to_owned());
+
+    if ignore_sigterm {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            std::process::exit(1);
+        };
+        rt.block_on(async move {
+            let Ok(mut sigterm) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            else {
+                std::process::exit(1);
+            };
+            println!(
+                "ibitus-cotis-probe: pid={pid} uid={uid} gid={gid} no_new_privs={no_new_privs} seccomp={seccomp} seccomp_filters={seccomp_filters} cap_eff={cap_eff} unshare_blocked={unshare_blocked} env_sentinel={sentinel} ignore_sigterm=true ready"
+            );
+            let _ = io::stdout().flush();
+            loop {
+                tokio::select! {
+                    _ = sigterm.recv() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
+            }
+        });
+        return;
+    }
 
     println!(
         "ibitus-cotis-probe: pid={pid} uid={uid} gid={gid} no_new_privs={no_new_privs} seccomp={seccomp} seccomp_filters={seccomp_filters} cap_eff={cap_eff} unshare_blocked={unshare_blocked} env_sentinel={sentinel} ready"

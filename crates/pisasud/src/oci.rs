@@ -386,17 +386,19 @@ impl OciHttpClient {
         let writer_res = writer_task
             .await
             .map_err(|e| StateError::Io(e.to_string()))?;
+        // Prefer the writer's underlying disk/I/O error over a generic closed-channel error.
+        let out = match writer_res {
+            Ok(val) => val,
+            Err(err) => {
+                let _ = fs::remove_file(dst_path);
+                return Err(err);
+            }
+        };
         if let Err(err) = fetch_res {
             let _ = fs::remove_file(dst_path);
             return Err(err);
         }
-        match writer_res {
-            Ok(out) => Ok(out),
-            Err(err) => {
-                let _ = fs::remove_file(dst_path);
-                Err(err)
-            }
-        }
+        Ok(out)
     }
 
     async fn get_parts_to_channel(
@@ -748,8 +750,18 @@ pub async fn pull_oci_distribution_v2(
 
     let mut total_bytes = u64::try_from(manifest_bytes.len()).unwrap_or(0);
     let store_dir = blobs_dir.join("sha256");
-    fs::create_dir_all(&store_dir).map_err(|e| StateError::Io(e.to_string()))?;
-    persist_blob_readonly(&store_dir.join(&want_hex), &manifest_bytes)?;
+    let store_dir_init = store_dir.clone();
+    let manifest_hex_init = want_hex.clone();
+    let manifest_bytes_init = manifest_bytes.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), StateError> {
+        fs::create_dir_all(&store_dir_init).map_err(|e| StateError::Io(e.to_string()))?;
+        persist_blob_readonly(
+            &store_dir_init.join(&manifest_hex_init),
+            &manifest_bytes_init,
+        )
+    })
+    .await
+    .map_err(|e| StateError::Io(e.to_string()))??;
 
     for bd in blob_digests {
         validate_prefixed_digest(&bd)?;
@@ -1630,22 +1642,23 @@ async fn stream_blob_readonly(
     let tmp_clone = tmp.clone();
     let store_clone = store_dir.to_path_buf();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(FILE_STREAM_CHANNEL_CAPACITY);
-    let writer_task = tokio::task::spawn_blocking(move || -> Result<(u64, String), StateError> {
-        let mut file = init_res;
-        let mut ctx = digest::Context::new(&digest::SHA256);
-        let mut written = 0u64;
-        while let Some(chunk) = rx.blocking_recv() {
-            if let Err(err) = file.write_all(&chunk) {
-                drop(file);
-                let _ = fs::remove_file(&tmp_clone);
-                return Err(StateError::Io(err.to_string()));
+    let writer_task =
+        tokio::task::spawn_blocking(move || -> Result<(u64, String, File), StateError> {
+            let mut file = init_res;
+            let mut ctx = digest::Context::new(&digest::SHA256);
+            let mut written = 0u64;
+            while let Some(chunk) = rx.blocking_recv() {
+                if let Err(err) = file.write_all(&chunk) {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_clone);
+                    return Err(StateError::Io(err.to_string()));
+                }
+                ctx.update(&chunk);
+                written = written.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
             }
-            ctx.update(&chunk);
-            written = written.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
-        }
-        let got_hex = encode_hex_lower(ctx.finish().as_ref());
-        Ok((written, got_hex))
-    });
+            let got_hex = encode_hex_lower(ctx.finish().as_ref());
+            Ok((written, got_hex, file))
+        });
 
     let _drop_guard = (tmp.clone(), store_clone.clone());
     let fetch_res = client
@@ -1665,32 +1678,42 @@ async fn stream_blob_readonly(
     let writer_res = writer_task
         .await
         .map_err(|e| StateError::Io(e.to_string()))?;
+    // Prefer writer disk errors over "streaming file writer terminated early".
+    let (written, got_hex, file) = match writer_res {
+        Ok(val) => val,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
     if let Err(err) = fetch_res {
+        drop(file);
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    let (written, got_hex) = writer_res?;
     if got_hex != hex {
+        drop(file);
         let _ = fs::remove_file(&tmp);
         return Err(StateError::InvalidDigest(format!(
             "OCI blob digest mismatch: expected sha256:{hex}, got sha256:{got_hex}"
         )));
     }
     let tmp_fin = tmp.clone();
-    tokio::task::spawn_blocking(move || {
-        let file = rustix::fs::open(
-            &tmp_fin,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| {
-            StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
-        })?;
-        finalize_blob_readonly(&tmp_fin, File::from(file), &dst, &store_clone)
+    let fin_res = tokio::task::spawn_blocking(move || {
+        finalize_blob_readonly(&tmp_fin, file, &dst, &store_clone)
     })
-    .await
-    .map_err(|e| StateError::Io(e.to_string()))??;
-    Ok(written)
+    .await;
+    match fin_res {
+        Ok(Ok(())) => Ok(written),
+        Ok(Err(err)) => {
+            let _ = fs::remove_file(&tmp);
+            Err(err)
+        }
+        Err(join_err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(StateError::Io(join_err.to_string()))
+        }
+    }
 }
 
 fn encode_hex_lower(bytes: &[u8]) -> String {
@@ -2920,5 +2943,48 @@ mod tests {
         );
 
         assert!(decode_public_key_spki_der(b"not-a-pem").is_err());
+    }
+
+    #[tokio::test]
+    async fn streaming_writer_surfaces_disk_error_instead_of_closed_channel() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let body = vec![b'x'; 4096];
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let missing_parent_dst = dir.path().join("no-such-dir/artifact.bin");
+        let err = OciHttpClient::default()
+            .get_url_to_hashed_file(
+                &format!("http://{addr}/artifact.bin"),
+                65_536,
+                &[],
+                &missing_parent_dst,
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("terminated early"),
+            "writer error was masked by channel close: {msg}"
+        );
+        assert!(
+            msg.contains("No such file") || msg.contains("os error 2"),
+            "unexpected disk error message: {msg}"
+        );
+        let _ = srv.await;
     }
 }

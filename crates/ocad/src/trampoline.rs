@@ -711,13 +711,15 @@ fn is_allowed_preisolation_env_var(key: &std::ffi::OsStr, value: &std::ffi::OsSt
     // LLVM's `-C instrument-coverage` profiler runtime constructor (`compiler-rt`
     // `InstrProfilingFile.c:truncateCurrentFile`) calls
     // `setenv("__LLVM_PROFILE_RT_INIT_ONCE", "__LLVM_PROFILE_RT_INIT_ONCE", 1)`
-    // before `main()` even when spawned with `env_clear()`. Permit only that exact
-    // sentinel under `cfg(coverage)`; production (`not(coverage)`) builds remain
-    // strictly empty-environment fail-closed, and Stage 2 still runs `.env_clear()`
-    // before exec'ing the workload.
+    // before `main()` even when spawned with `env_clear()`, and child test processes
+    // need `LLVM_PROFILE_FILE` to avoid scattering `.profraw` files under crate roots.
+    // Permit only those exact variables under `cfg(coverage)`; production (`not(coverage)`)
+    // builds remain strictly empty-environment fail-closed, and Stage 2 still runs
+    // `.env_clear()` before exec'ing isolated workloads.
     #[cfg(coverage)]
     {
-        key == "__LLVM_PROFILE_RT_INIT_ONCE" && value == "__LLVM_PROFILE_RT_INIT_ONCE"
+        (key == "__LLVM_PROFILE_RT_INIT_ONCE" && value == "__LLVM_PROFILE_RT_INIT_ONCE")
+            || key == "LLVM_PROFILE_FILE"
     }
     #[cfg(not(coverage))]
     {
@@ -851,11 +853,14 @@ fn finish_trampoline_stage1(
     }
 
     let self_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let mut child = Command::new(self_exe)
+    let mut stage2_cmd = Command::new(self_exe);
+    stage2_cmd
         .arg("--cotis-trampoline-stage2")
         .arg("--config-stdin")
         .env_clear()
-        .stdin(Stdio::piped())
+        .stdin(Stdio::piped());
+    crate::runtime::preserve_llvm_profile_env(&mut stage2_cmd);
+    let mut child = stage2_cmd
         .spawn()
         .map_err(|e| format!("spawn stage2 trampoline: {e}"))?;
 
@@ -918,12 +923,12 @@ fn execute_stage2(cfg: &TrampolineConfig) -> Result<(), String> {
     }
 
     let fd_path = format!("/proc/self/fd/{}", exec_fd.as_raw_fd());
-    let err = Command::new(fd_path)
-        .arg0(exec_bin)
-        .args(rest)
-        .env_clear()
-        .envs(&cfg.env)
-        .exec();
+    let mut exec_cmd = Command::new(fd_path);
+    exec_cmd.arg0(exec_bin).args(rest).env_clear();
+    if !cfg.isolate_namespaces {
+        crate::runtime::preserve_llvm_profile_env(&mut exec_cmd);
+    }
+    let err = exec_cmd.envs(&cfg.env).exec();
     Err(format!("exec '{exec_bin}' failed: {err}"))
 }
 
@@ -943,8 +948,19 @@ pub(crate) fn setup_isolated_debug_rootfs_and_pivot(
         .map_err(|e| format!("create debug rootfs '{}': {e}", rootfs.display()))?;
     fs::set_permissions(rootfs, Permissions::from_mode(0o755))
         .map_err(|e| format!("chmod debug rootfs '{}': {e}", rootfs.display()))?;
-    mount_bind_recursive(rootfs, rootfs)
-        .map_err(|e| format!("bind-mount debug rootfs self '{}': {e}", rootfs.display()))?;
+    mount(
+        "tmpfs",
+        rootfs,
+        "tmpfs",
+        MountFlags::NOSUID | MountFlags::NODEV,
+        Some(c"size=8m,mode=0755"),
+    )
+    .map_err(|e| {
+        format!(
+            "mount ephemeral debug rootfs tmpfs '{}': {e}",
+            rootfs.display()
+        )
+    })?;
 
     let rootfs_fd = openat2(
         CWD,
@@ -1050,8 +1066,14 @@ fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<(), String>
     fs::create_dir_all(rootfs).map_err(|e| format!("create rootfs '{}': {e}", rootfs.display()))?;
     fs::set_permissions(rootfs, Permissions::from_mode(0o755))
         .map_err(|e| format!("chmod rootfs '{}': {e}", rootfs.display()))?;
-    mount_bind_recursive(rootfs, rootfs)
-        .map_err(|e| format!("bind-mount rootfs self '{}': {e}", rootfs.display()))?;
+    mount(
+        "tmpfs",
+        rootfs,
+        "tmpfs",
+        MountFlags::NOSUID | MountFlags::NODEV,
+        Some(c"size=8m,mode=0755"),
+    )
+    .map_err(|e| format!("mount ephemeral rootfs tmpfs '{}': {e}", rootfs.display()))?;
 
     let rootfs_fd = openat2(
         CWD,
@@ -1144,7 +1166,24 @@ fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<(), String>
         Mode::empty(),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
     );
-    if matches!(already_exists, Err(Errno::NOENT)) {
+    let needs_bind = match already_exists {
+        Err(Errno::NOENT) => true,
+        Ok(existing_fd) => {
+            // Defense-in-depth: never execute a stale 0-byte placeholder file if a non-tmpfs
+            // rootfs was somehow reused across restarts.
+            let is_empty_regular = fstat(&existing_fd)
+                .map(|st| {
+                    FileType::from_raw_mode(st.st_mode) == FileType::RegularFile && st.st_size == 0
+                })
+                .unwrap_or(false);
+            drop(existing_fd);
+            is_empty_regular
+        }
+        Err(err) => {
+            return Err(format!("check cmd target '{exec_bin}' in rootfs: {err}"));
+        }
+    };
+    if needs_bind {
         let cmd_fd = open_and_validate_workload_exec_with_policy(
             exec_bin,
             ExecValidationPolicy::for_isolate_namespaces(cfg.isolate_namespaces),
@@ -1163,8 +1202,6 @@ fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<(), String>
             "",
         )
         .map_err(|e| format!("remount cmd binary read-only: {e}"))?;
-    } else if let Err(err) = already_exists {
-        return Err(format!("check cmd target '{exec_bin}' in rootfs: {err}"));
     }
 
     let put_old = rootfs.join(".old_root");
@@ -1891,10 +1928,18 @@ mod tests {
             "__LLVM_PROFILE_RT_INIT_ONCE",
             "__LLVM_PROFILE_RT_INIT_ONCE",
         )]));
+        let profile_only =
+            check_clean_preisolation_env(vars(&[("LLVM_PROFILE_FILE", "/tmp/test-%p-%m.profraw")]));
         #[cfg(coverage)]
-        assert!(sentinel_only.is_ok());
+        {
+            assert!(sentinel_only.is_ok());
+            assert!(profile_only.is_ok());
+        }
         #[cfg(not(coverage))]
-        assert!(sentinel_only.is_err());
+        {
+            assert!(sentinel_only.is_err());
+            assert!(profile_only.is_err());
+        }
     }
 
     #[test]

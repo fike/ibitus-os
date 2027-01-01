@@ -385,17 +385,16 @@ pub async fn stage_ota_bundle_to_slot(
 
     let root_dst_owned = root_dst.clone();
     let verity_dst_owned = verity_dst.clone();
-    let esp_dir_owned = ota_cfg.slot_targets.esp_linux_dir.clone();
+    let staging_dir_owned = staging_dir.to_path_buf();
+    let staged_uki_dst = staged_uki_path(staging_dir, target_slot)?;
     tokio::task::spawn_blocking(move || -> Result<PathBuf, StateError> {
         let commit_res = (|| -> Result<PathBuf, StateError> {
             write_verified_file_to_target(&staged_root, &root_dst_owned)?;
             write_verified_file_to_target(&staged_verity, &verity_dst_owned)?;
-            stage_uki_from_file_with_boot_tries(
-                &esp_dir_owned,
-                target_slot,
-                &staged_uki,
-                DEFAULT_BOOT_TRIES,
-            )
+            // Defer ESP UKI installation to CommitUpdate so StageUpdate never mutates ESP state.
+            write_verified_file_to_target(&staged_uki, &staged_uki_dst)?;
+            fsync_dir_path(&staging_dir_owned)?;
+            Ok(staged_uki_dst)
         })();
         let _ = fs::remove_file(&staged_root);
         let _ = fs::remove_file(&staged_verity);
@@ -404,6 +403,235 @@ pub async fn stage_ota_bundle_to_slot(
     })
     .await
     .map_err(|e| StateError::Io(e.to_string()))?
+}
+
+/// Persisted backup entry for a regular-file UKI moved out of `esp_linux_dir`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EspUkiBackupFile {
+    /// Original filename inside `esp_linux_dir`.
+    pub original_name: String,
+    /// Absolute backup file path in the daemon-controlled backup directory.
+    pub backup_path: String,
+}
+
+/// Journaled ESP UKI installation record captured by `CommitUpdate` for rollback/recovery.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EspInstallRecord {
+    /// Target `SlotId` (`1` = A, `2` = B).
+    pub slot: i32,
+    /// Filename written into `esp_linux_dir` (`ibitus-slot-{a|b}+3.efi`).
+    pub installed_name: String,
+    /// Prior UKI files backed up before installation.
+    pub backups: Vec<EspUkiBackupFile>,
+}
+
+/// Journaled promotion record returned by `confirm_slot_uki_healthy_with_transition`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConfirmedUkiTransition {
+    /// Confirmed `SlotId` (`1` = A, `2` = B).
+    pub slot: i32,
+    /// Original counting filename (`ibitus-slot-{a|b}+<left>(-<done>)?.efi`).
+    pub original_name: String,
+    /// Promoted confirmed filename (`ibitus-slot-{a|b}.efi`).
+    pub confirmed_name: String,
+}
+
+/// Returns the staging directory path holding a verified UKI between `StageUpdate` and
+/// `CommitUpdate`.
+pub fn staged_uki_path(staging_dir: &Path, slot: i32) -> Result<PathBuf, StateError> {
+    let prefix = slot_uki_prefix(slot)?;
+    Ok(staging_dir.join(format!("staged-{prefix}.efi")))
+}
+
+/// Returns `true` when `esp_linux_dir` contains at least one regular-file UKI for `slot`.
+#[must_use]
+pub fn slot_has_uki_in_esp(esp_linux_dir: &Path, slot: i32) -> bool {
+    let Ok(prefix) = slot_uki_prefix(slot) else {
+        return false;
+    };
+    let exact = format!("{prefix}.efi");
+    let plus = format!("{prefix}+");
+    let Ok(entries) = fs::read_dir(esp_linux_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            return false;
+        };
+        if name == exact || (name.starts_with(&plus) && name.ends_with(".efi")) {
+            fs::symlink_metadata(entry.path())
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    })
+}
+
+fn backup_slot_ukis(
+    esp_linux_dir: &Path,
+    prefix: &str,
+    backup_dir: &Path,
+) -> Result<Vec<EspUkiBackupFile>, StateError> {
+    let mut backups = Vec::new();
+    match fs::symlink_metadata(esp_linux_dir) {
+        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(StateError::InvalidIdentifier(format!(
+                "ESP directory '{}' must be a real directory",
+                esp_linux_dir.display()
+            )));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(backups),
+        Err(err) => return Err(StateError::Io(err.to_string())),
+    }
+    let exact = format!("{prefix}.efi");
+    let plus = format!("{prefix}+");
+    let mut matching = Vec::new();
+    for entry_res in fs::read_dir(esp_linux_dir).map_err(|e| StateError::Io(e.to_string()))? {
+        let entry = entry_res.map_err(|e| StateError::Io(e.to_string()))?;
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if name == exact || (name.starts_with(&plus) && name.ends_with(".efi")) {
+            let p = entry.path();
+            if fs::symlink_metadata(&p)
+                .map_err(|e| StateError::Io(e.to_string()))?
+                .file_type()
+                .is_file()
+            {
+                matching.push((name.to_owned(), p));
+            }
+        }
+    }
+    matching.sort();
+    if matching.is_empty() {
+        return Ok(backups);
+    }
+    ensure_staging_dir(backup_dir)?;
+    for (name, path) in matching {
+        let dst = backup_dir.join(format!("{}-{name}.bak", Ulid::generate()));
+        copy_file_atomic_to_regular(&path, &dst)?;
+        backups.push(EspUkiBackupFile {
+            original_name: name,
+            backup_path: dst.display().to_string(),
+        });
+    }
+    Ok(backups)
+}
+
+/// Backs up any existing regular-file UKIs for `slot` and installs `staged_uki` into
+/// `esp_linux_dir` as `ibitus-slot-{a|b}+3.efi`.
+pub fn install_staged_uki_to_esp(
+    esp_linux_dir: &Path,
+    staged_uki: &Path,
+    slot: i32,
+    backup_dir: &Path,
+) -> Result<EspInstallRecord, StateError> {
+    let prefix = slot_uki_prefix(slot)?;
+    let backups = backup_slot_ukis(esp_linux_dir, prefix, backup_dir)?;
+    let install_res =
+        stage_uki_from_file_with_boot_tries(esp_linux_dir, slot, staged_uki, DEFAULT_BOOT_TRIES);
+    let installed = match install_res {
+        Ok(p) => p,
+        Err(err) => {
+            for b in &backups {
+                let _ = fs::remove_file(&b.backup_path);
+            }
+            return Err(err);
+        }
+    };
+    let installed_name = installed
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    Ok(EspInstallRecord {
+        slot,
+        installed_name,
+        backups,
+    })
+}
+
+/// Removes all regular-file UKIs for `slot` from `esp_linux_dir`, saving backups into `backup_dir`.
+pub fn remove_slot_ukis_with_backup(
+    esp_linux_dir: &Path,
+    slot: i32,
+    backup_dir: &Path,
+) -> Result<Vec<EspUkiBackupFile>, StateError> {
+    let prefix = slot_uki_prefix(slot)?;
+    let backups = backup_slot_ukis(esp_linux_dir, prefix, backup_dir)?;
+    if backups.is_empty() {
+        return Ok(backups);
+    }
+    for b in &backups {
+        let p = esp_linux_dir.join(&b.original_name);
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StateError::Io(err.to_string())),
+        }
+    }
+    fsync_dir_path(esp_linux_dir)?;
+    Ok(backups)
+}
+
+/// Restores `esp_linux_dir` back to the state captured before `install_staged_uki_to_esp`
+/// (removing current UKIs for `record.slot` and restoring every backed-up file).
+pub fn restore_esp_uki_from_record(
+    esp_linux_dir: &Path,
+    record: &EspInstallRecord,
+) -> Result<(), StateError> {
+    let prefix = slot_uki_prefix(record.slot)?;
+    if esp_linux_dir.exists() {
+        let keep_none = esp_linux_dir.join(".never-match");
+        remove_other_slot_ukis(esp_linux_dir, prefix, &keep_none)?;
+    }
+    for b in &record.backups {
+        if b.original_name.contains('/') || b.original_name.contains("..") {
+            return Err(StateError::InvalidIdentifier(b.original_name.clone()));
+        }
+        let backup_src = Path::new(&b.backup_path);
+        if backup_src.is_file() {
+            ensure_non_symlink_dir(esp_linux_dir)?;
+            let target = esp_linux_dir.join(&b.original_name);
+            copy_file_atomic_to_regular(backup_src, &target)?;
+        }
+    }
+    if esp_linux_dir.exists() {
+        fsync_dir_path(esp_linux_dir)?;
+    }
+    for b in &record.backups {
+        let _ = fs::remove_file(&b.backup_path);
+    }
+    Ok(())
+}
+
+/// Restores a list of backed-up UKI files into `esp_linux_dir` and deletes the backups.
+pub fn restore_esp_uki_backups(
+    esp_linux_dir: &Path,
+    backups: &[EspUkiBackupFile],
+) -> Result<(), StateError> {
+    if backups.is_empty() {
+        return Ok(());
+    }
+    ensure_non_symlink_dir(esp_linux_dir)?;
+    for b in backups {
+        if b.original_name.contains('/') || b.original_name.contains("..") {
+            return Err(StateError::InvalidIdentifier(b.original_name.clone()));
+        }
+        let src = Path::new(&b.backup_path);
+        if src.is_file() {
+            copy_file_atomic_to_regular(src, &esp_linux_dir.join(&b.original_name))?;
+        }
+    }
+    fsync_dir_path(esp_linux_dir)?;
+    for b in backups {
+        let _ = fs::remove_file(&b.backup_path);
+    }
+    Ok(())
 }
 
 /// Atomically writes `ibitus-slot-{a|b}+{tries}.efi` FIRST, then removes prior boot-count
@@ -454,6 +682,18 @@ pub fn confirm_slot_uki_healthy(
     esp_linux_dir: &Path,
     slot: i32,
 ) -> Result<Option<PathBuf>, StateError> {
+    Ok(
+        confirm_slot_uki_healthy_with_transition(esp_linux_dir, slot)?
+            .map(|t| esp_linux_dir.join(t.confirmed_name)),
+    )
+}
+
+/// Promotes a counting UKI for `slot` to `ibitus-slot-{a|b}.efi`, returning the transition record
+/// so saga compensation or crash recovery can revert the rename if metadata commit fails.
+pub fn confirm_slot_uki_healthy_with_transition(
+    esp_linux_dir: &Path,
+    slot: i32,
+) -> Result<Option<ConfirmedUkiTransition>, StateError> {
     let prefix = slot_uki_prefix(slot)?;
     match fs::symlink_metadata(esp_linux_dir) {
         Ok(meta) => {
@@ -488,7 +728,13 @@ pub fn confirm_slot_uki_healthy(
     let Some(chosen) = candidates.pop() else {
         return Ok(None);
     };
-    let confirmed = esp_linux_dir.join(format!("{prefix}.efi"));
+    let original_name = chosen
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let confirmed_name = format!("{prefix}.efi");
+    let confirmed = esp_linux_dir.join(&confirmed_name);
     if let Ok(meta) = fs::symlink_metadata(&confirmed)
         && !meta.file_type().is_file()
     {
@@ -502,22 +748,52 @@ pub fn confirm_slot_uki_healthy(
         fs::remove_file(stale).map_err(|e| StateError::Io(e.to_string()))?;
     }
     fsync_dir_path(esp_linux_dir)?;
-    Ok(Some(confirmed))
+    Ok(Some(ConfirmedUkiTransition {
+        slot,
+        original_name,
+        confirmed_name,
+    }))
+}
+
+/// Reverts a previously promoted UKI back to its original boot-counting filename.
+pub fn revert_confirmed_slot_uki(
+    esp_linux_dir: &Path,
+    transition: &ConfirmedUkiTransition,
+) -> Result<(), StateError> {
+    if transition.original_name.contains('/')
+        || transition.original_name.contains("..")
+        || transition.confirmed_name.contains('/')
+        || transition.confirmed_name.contains("..")
+    {
+        return Err(StateError::InvalidIdentifier(
+            transition.confirmed_name.clone(),
+        ));
+    }
+    let confirmed = esp_linux_dir.join(&transition.confirmed_name);
+    let original = esp_linux_dir.join(&transition.original_name);
+    if let Ok(meta) = fs::symlink_metadata(&confirmed)
+        && meta.file_type().is_file()
+    {
+        fs::rename(&confirmed, &original).map_err(|e| StateError::Io(e.to_string()))?;
+        fsync_dir_path(esp_linux_dir)?;
+    }
+    Ok(())
 }
 
 /// Parses `systemd-boot` UKI filenames returning `(tries_left, tries_done)` for `slot`.
 #[must_use]
 pub fn inspect_esp_boot_attempts(esp_linux_dir: &Path, slot: i32) -> Option<(u32, u32)> {
     let prefix = slot_uki_prefix(slot).ok()?;
-    let entries = fs::read_dir(esp_linux_dir).ok()?;
+    let mut names: Vec<String> = fs::read_dir(esp_linux_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .collect();
+    names.sort();
     let confirmed_name = format!("{prefix}.efi");
     let counting_prefix = format!("{prefix}+");
     let mut saw_confirmed = false;
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let Some(name) = fname.to_str() else {
-            continue;
-        };
+    for name in names {
         if name == confirmed_name {
             saw_confirmed = true;
             continue;
@@ -527,11 +803,17 @@ pub fn inspect_esp_boot_attempts(esp_linux_dir: &Path, slot: i32) -> Option<(u32
             .and_then(|s| s.strip_suffix(".efi"))
         {
             if let Some((left_s, done_s)) = rest.split_once('-') {
-                let left = left_s.parse::<u32>().ok()?;
-                let done = done_s.parse::<u32>().ok()?;
+                let Ok(left) = left_s.parse::<u32>() else {
+                    continue;
+                };
+                let Ok(done) = done_s.parse::<u32>() else {
+                    continue;
+                };
                 return Some((left, done));
             }
-            let left = rest.parse::<u32>().ok()?;
+            let Ok(left) = rest.parse::<u32>() else {
+                continue;
+            };
             return Some((left, 0));
         }
     }
@@ -972,12 +1254,33 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(uki_staged.ends_with("ibitus-slot-b+3.efi"));
+        assert_eq!(
+            uki_staged,
+            staged_uki_path(&staging_dir, SlotId::B as i32).unwrap()
+        );
+        assert!(
+            !esp_linux.join("ibitus-slot-b+3.efi").exists(),
+            "stage_ota_bundle_to_slot must not mutate ESP before CommitUpdate"
+        );
+        let backup_dir = dir.path().join("esp-backup");
+        let rec = install_staged_uki_to_esp(&esp_linux, &uki_staged, SlotId::B as i32, &backup_dir)
+            .unwrap();
+        let esp_uki_path = esp_linux.join(&rec.installed_name);
+        assert!(esp_uki_path.ends_with("ibitus-slot-b+3.efi"));
+        assert!(esp_uki_path.exists());
+        let _ = fs::remove_file(&uki_staged);
         assert_eq!(fs::read_dir(&staging_dir).unwrap().count(), 0);
         assert_eq!(
             inspect_esp_boot_attempts(&esp_linux, SlotId::B as i32),
             Some((3, 0))
         );
+        // Malformed counting filename must be skipped instead of aborting directory scan.
+        fs::write(esp_linux.join("ibitus-slot-b+bogus.efi"), b"bad").unwrap();
+        assert_eq!(
+            inspect_esp_boot_attempts(&esp_linux, SlotId::B as i32),
+            Some((3, 0))
+        );
+        let _ = fs::remove_file(esp_linux.join("ibitus-slot-b+bogus.efi"));
 
         // Bad UKI digest fails BEFORE touching root_b or verity_b.
         fs::write(dir.path().join("root-b.img"), b"old-root").unwrap();
@@ -1010,13 +1313,22 @@ mod tests {
         assert_eq!(fs::read(&victim).unwrap(), b"untouched");
 
         // Simulate systemd-boot decrementing +3 -> +0-3, add a symlink impersonator, confirm skips symlink.
-        fs::rename(&uki_staged, esp_linux.join("ibitus-slot-b+0-3.efi")).unwrap();
+        fs::rename(&esp_uki_path, esp_linux.join("ibitus-slot-b+0-3.efi")).unwrap();
         std::os::unix::fs::symlink(&victim, esp_linux.join("ibitus-slot-b+9.efi")).unwrap();
-        let promoted = confirm_slot_uki_healthy(&esp_linux, SlotId::B as i32)
+        let transition = confirm_slot_uki_healthy_with_transition(&esp_linux, SlotId::B as i32)
             .unwrap()
             .unwrap();
+        let promoted = esp_linux.join(&transition.confirmed_name);
         assert!(promoted.ends_with("ibitus-slot-b.efi"));
         assert_eq!(fs::read(&promoted).unwrap(), b"uki-binary");
+        revert_confirmed_slot_uki(&esp_linux, &transition).unwrap();
+        assert!(esp_linux.join(&transition.original_name).exists());
+        let promoted_again = confirm_slot_uki_healthy(&esp_linux, SlotId::B as i32)
+            .unwrap()
+            .unwrap();
+        assert!(promoted_again.ends_with("ibitus-slot-b.efi"));
+        restore_esp_uki_from_record(&esp_linux, &rec).unwrap();
+        assert!(!promoted_again.exists());
 
         // Streaming HTTP(S) OTA stages directly to disk, rejects digest mismatch, and enforces split timeouts.
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

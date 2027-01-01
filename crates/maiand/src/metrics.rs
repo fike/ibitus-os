@@ -1426,28 +1426,38 @@ async fn handle_openmetrics_conn(
 
     let target = TargetResource::node(&ctx.cfg.node_id, &ctx.cfg.trust_domain);
     let authorized = if peer_spiffe.trust_domain() == ctx.cfg.trust_domain {
-        match ctx.policy.active_evaluator() {
-            Ok(evaluator) => {
-                let inspect_ok = evaluator
-                    .authorize_spiffe_principal(
-                        &peer_spiffe,
-                        Action::InspectRead,
-                        &target,
-                        RequestContext::none(),
-                    )
-                    .is_ok_and(|d| d.allowed);
-                let hw_ok = evaluator
-                    .authorize_spiffe_principal(
-                        &peer_spiffe,
-                        Action::HardwareRead,
-                        &target,
-                        RequestContext::none(),
-                    )
-                    .is_ok_and(|d| d.allowed);
-                inspect_ok && hw_ok
+        let policy = Arc::clone(&ctx.policy);
+        let peer_for_eval = peer_spiffe.clone();
+        let target_for_eval = target.clone();
+        match tokio::task::spawn_blocking(move || -> Result<bool, MetricsError> {
+            let evaluator = policy.active_evaluator()?;
+            let inspect_ok = evaluator
+                .authorize_spiffe_principal(
+                    &peer_for_eval,
+                    Action::InspectRead,
+                    &target_for_eval,
+                    RequestContext::none(),
+                )
+                .is_ok_and(|d| d.allowed);
+            let hw_ok = evaluator
+                .authorize_spiffe_principal(
+                    &peer_for_eval,
+                    Action::HardwareRead,
+                    &target_for_eval,
+                    RequestContext::none(),
+                )
+                .is_ok_and(|d| d.allowed);
+            Ok(inspect_ok && hw_ok)
+        })
+        .await
+        {
+            Ok(Ok(allowed)) => allowed,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "failing closed on OpenMetrics dynamic Cedar reload error");
+                false
             }
             Err(err) => {
-                tracing::warn!(error = %err, "failing closed on OpenMetrics dynamic Cedar reload error");
+                tracing::warn!(error = %err, "failing closed on OpenMetrics Cedar task join error");
                 false
             }
         }
@@ -1834,21 +1844,19 @@ pub async fn push_otlp_once(
     let ca_path = cfg
         .telemetry
         .tls_ca_cert
-        .as_deref()
+        .clone()
         .ok_or_else(|| MetricsError::Tls("OTLP push requires --tls-ca-cert".to_owned()))?;
     let cert_path = cfg
         .telemetry
         .tls_cert
-        .as_deref()
+        .clone()
         .ok_or_else(|| MetricsError::Tls("OTLP push requires --tls-cert".to_owned()))?;
     let key_path = cfg
         .telemetry
         .tls_key
-        .as_deref()
+        .clone()
         .ok_or_else(|| MetricsError::Tls("OTLP push requires --tls-key".to_owned()))?;
 
-    let materials = MtlsClientMaterials::from_pem_files(ca_path, cert_path, key_path)
-        .map_err(|e| MetricsError::Tls(e.to_string()))?;
     let expected_spiffe_str = cfg
         .telemetry
         .otlp_expected_spiffe
@@ -1856,8 +1864,14 @@ pub async fn push_otlp_once(
         .unwrap_or_else(|| format!("spiffe://{}/system/otel-collector", cfg.trust_domain));
     let expected_spiffe =
         SpiffeId::parse(&expected_spiffe_str).map_err(|e| MetricsError::Tls(e.to_string()))?;
-    let client_tls = build_mtls_client_config(&materials, &expected_spiffe)
-        .map_err(|e| MetricsError::Tls(e.to_string()))?;
+    let client_tls = tokio::task::spawn_blocking(move || -> Result<_, MetricsError> {
+        let materials = MtlsClientMaterials::from_pem_files(&ca_path, &cert_path, &key_path)
+            .map_err(|e| MetricsError::Tls(e.to_string()))?;
+        build_mtls_client_config(&materials, &expected_spiffe)
+            .map_err(|e| MetricsError::Tls(e.to_string()))
+    })
+    .await
+    .map_err(|e| MetricsError::Tls(format!("OTLP TLS task join error: {e}")))??;
 
     let channel = connect_mtls_channel(
         &endpoint,
@@ -1870,6 +1884,85 @@ pub async fn push_otlp_once(
 
     let snap = collect_metrics_snapshot(cfg, started_at, nvme_probe);
     let req_msg = encode_otlp_request(&snap);
+
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready()
+        .await
+        .map_err(|e| MetricsError::Otlp(format!("OTLP channel not ready: {e}")))?;
+    let path = tonic::codegen::http::uri::PathAndQuery::from_static(
+        "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
+    );
+    let resp = grpc
+        .unary(
+            tonic::Request::new(req_msg),
+            path,
+            ProstOtlpCodec::<ExportMetricsServiceRequest, ExportMetricsServiceResponse>::default(),
+        )
+        .await
+        .map_err(|e| MetricsError::Otlp(e.to_string()))?;
+    Ok(resp.into_inner())
+}
+
+async fn push_otlp_once_arc(
+    cfg: Arc<MaiandConfig>,
+    started_at: Instant,
+    nvme_probe: Option<Arc<dyn NvmeProbe>>,
+    sni_override: Option<String>,
+) -> Result<ExportMetricsServiceResponse, MetricsError> {
+    let raw_ep = cfg
+        .telemetry
+        .otlp_endpoint
+        .as_deref()
+        .ok_or_else(|| MetricsError::Otlp("OTLP endpoint is not configured".to_owned()))?;
+    let endpoint = GatewayEndpoint::parse(raw_ep).map_err(|e| MetricsError::Otlp(e.to_string()))?;
+
+    let ca_path = cfg
+        .telemetry
+        .tls_ca_cert
+        .clone()
+        .ok_or_else(|| MetricsError::Tls("OTLP push requires --tls-ca-cert".to_owned()))?;
+    let cert_path = cfg
+        .telemetry
+        .tls_cert
+        .clone()
+        .ok_or_else(|| MetricsError::Tls("OTLP push requires --tls-cert".to_owned()))?;
+    let key_path = cfg
+        .telemetry
+        .tls_key
+        .clone()
+        .ok_or_else(|| MetricsError::Tls("OTLP push requires --tls-key".to_owned()))?;
+
+    let expected_spiffe_str = cfg
+        .telemetry
+        .otlp_expected_spiffe
+        .clone()
+        .unwrap_or_else(|| format!("spiffe://{}/system/otel-collector", cfg.trust_domain));
+    let expected_spiffe =
+        SpiffeId::parse(&expected_spiffe_str).map_err(|e| MetricsError::Tls(e.to_string()))?;
+    let client_tls = tokio::task::spawn_blocking(move || -> Result<_, MetricsError> {
+        let materials = MtlsClientMaterials::from_pem_files(&ca_path, &cert_path, &key_path)
+            .map_err(|e| MetricsError::Tls(e.to_string()))?;
+        build_mtls_client_config(&materials, &expected_spiffe)
+            .map_err(|e| MetricsError::Tls(e.to_string()))
+    })
+    .await
+    .map_err(|e| MetricsError::Tls(format!("OTLP TLS task join error: {e}")))??;
+
+    let channel = connect_mtls_channel(
+        &endpoint,
+        client_tls,
+        sni_override.as_deref(),
+        TransportTimeouts::default(),
+    )
+    .await
+    .map_err(|e| MetricsError::Otlp(e.to_string()))?;
+
+    let req_msg = tokio::task::spawn_blocking(move || {
+        let snap = collect_metrics_snapshot(&cfg, started_at, nvme_probe.as_deref());
+        encode_otlp_request(&snap)
+    })
+    .await
+    .map_err(|e| MetricsError::Otlp(format!("OTLP snapshot task join error: {e}")))?;
 
     let mut grpc = tonic::client::Grpc::new(channel);
     grpc.ready()
@@ -1907,7 +2000,7 @@ where
             tokio::select! {
                 _ = &mut shutdown => break,
                 _ = ticker.tick() => {
-                    if let Err(err) = push_otlp_once(&cfg, started_at, nvme_probe.as_deref(), None).await {
+                    if let Err(err) = push_otlp_once_arc(Arc::clone(&cfg), started_at, nvme_probe.clone(), None).await {
                         tracing::warn!(error = %err, "OTLP metrics push failed");
                     }
                 }
