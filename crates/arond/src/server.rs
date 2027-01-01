@@ -101,6 +101,10 @@ pub struct ArondArgs {
     #[arg(long, default_value = "/var/lib/ibitus")]
     pub state_dir: PathBuf,
 
+    /// Signed `PcrPolicyBundle` JSON path enabling `IBTPMv3\0` `TPM2_PolicyAuthorize` custody.
+    #[arg(long, default_value = "/run/ibitus/arond/pcr-policy.json")]
+    pub pcr_policy: PathBuf,
+
     /// Node SPIFFE trust domain.
     #[arg(long, default_value = "ibitus.internal")]
     pub trust_domain: String,
@@ -348,7 +352,8 @@ where
 
     let tpm = Arc::new(
         LinuxTpmrmDevice::new(&args.tpmrm)
-            .with_ak_blob_path(args.state_dir.join(ibitus_cotis_rt::ARON_AK_BLOB_REL)),
+            .with_ak_blob_path(args.state_dir.join(ibitus_cotis_rt::ARON_AK_BLOB_REL))
+            .with_pcr_policy_path(&args.pcr_policy),
     );
     let ntpd_status_path = args.ntpd_status_path.clone();
     let clock: Arc<dyn ClockProbe> = Arc::new(SystemClockProbe {
@@ -638,6 +643,7 @@ mod tests {
             svid_renew_before_secs: DEFAULT_RENEW_BEFORE_SECS,
             svid_poll_interval_secs: 30,
             state_dir: dir.path().to_path_buf(),
+            pcr_policy: dir.path().join("pcr-policy.json"),
             trust_domain: "ibitus.internal".to_owned(),
             node_id: "node-01".to_owned(),
             spire_endpoint: vec![],

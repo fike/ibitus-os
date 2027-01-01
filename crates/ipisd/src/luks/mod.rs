@@ -41,7 +41,8 @@ pub use activate::{
 pub use header::{is_luks2_device, parse_luks2_header, read_luks2_header_from_path};
 pub use tpm::{
     DecodedSealedBlobV2, FileTpmTransport, LinuxTpmrmUnsealer, TpmUnsealBackend, TpmWireTransport,
-    UnixSocketTpmTransport, decode_sealed_blob_v2, seal_pcr_bound_v2, send_tpm2_startup_clear,
+    UnixSocketTpmTransport, decode_sealed_blob_v2, seal_pcr_authorized_v3, seal_pcr_bound_v2,
+    send_tpm2_startup_clear, stage_arond_pcr_policy_bundle,
 };
 
 use header::*;
@@ -60,6 +61,10 @@ pub const MAX_SEALED_BLOB_BYTES: usize = 16 * 1024;
 pub const DEFAULT_STATE_MAPPER_NAME: &str = "ibitus-state";
 /// Default path to the TPM 2.0 PCR-sealed LUKS2 keyfile on the read-only ESP.
 pub const DEFAULT_LUKS_SEALED_BLOB_PATH: &str = "/boot/efi/EFI/ibitus/state-luks.sealed";
+/// Default path to the signed `PcrPolicyBundle` JSON authorizing A/B UKI PCR 11 values on ESP.
+pub const DEFAULT_PCR_POLICY_PATH: &str = "/boot/efi/EFI/ibitus/pcr-policy.json";
+/// Default staged copy of `pcr-policy.json` written by `ipisd` for non-root `arond`.
+pub const DEFAULT_AROND_PCR_POLICY_PATH: &str = "/run/ibitus/arond/pcr-policy.json";
 /// Default runtime JSON status written after unlock attempt and read by `pisasud`.
 pub const DEFAULT_LUKS_STATUS_PATH: &str = "/run/ibitus/state-luks-status.json";
 /// Default Linux TPM 2.0 resource manager device node.

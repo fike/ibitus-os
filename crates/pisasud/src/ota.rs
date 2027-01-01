@@ -71,6 +71,10 @@ pub struct OtaTargetManifest {
     pub verity_uri: String,
     /// Artifact source URI for the signed UKI EFI binary.
     pub uki_uri: String,
+    /// Optional ECDSA P-256 signed PCR 11 policy entry authorizing the target UKI for
+    /// `IBTPMv3\0` `TPM2_PolicyAuthorize` continuity across A/B OTA updates (`#172`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcr_policy_entry: Option<ibitus_tpm2_wire::PcrPolicyBundleEntry>,
 }
 
 /// Ed25519-signed envelope carrying an [`OtaTargetManifest`].
@@ -387,8 +391,17 @@ pub async fn stage_ota_bundle_to_slot(
     let verity_dst_owned = verity_dst.clone();
     let staging_dir_owned = staging_dir.to_path_buf();
     let staged_uki_dst = staged_uki_path(staging_dir, target_slot)?;
+    let esp_policy_path = esp_pcr_policy_path_for(&ota_cfg.slot_targets.esp_linux_dir);
+    let staged_policy_dst = staged_pcr_policy_path(staging_dir, target_slot)?;
+    let policy_entry = manifest.pcr_policy_entry.clone();
     tokio::task::spawn_blocking(move || -> Result<PathBuf, StateError> {
         let commit_res = (|| -> Result<PathBuf, StateError> {
+            verify_and_stage_uki_pcr_policy(
+                &staged_uki,
+                policy_entry.as_ref(),
+                &esp_policy_path,
+                &staged_policy_dst,
+            )?;
             write_verified_file_to_target(&staged_root, &root_dst_owned)?;
             write_verified_file_to_target(&staged_verity, &verity_dst_owned)?;
             // Defer ESP UKI installation to CommitUpdate so StageUpdate never mutates ESP state.
@@ -423,6 +436,9 @@ pub struct EspInstallRecord {
     pub installed_name: String,
     /// Prior UKI files backed up before installation.
     pub backups: Vec<EspUkiBackupFile>,
+    /// Optional backup path for `/boot/efi/EFI/ibitus/pcr-policy.json` before OTA merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcr_policy_backup: Option<String>,
 }
 
 /// Journaled promotion record returned by `confirm_slot_uki_healthy_with_transition`.
@@ -441,6 +457,152 @@ pub struct ConfirmedUkiTransition {
 pub fn staged_uki_path(staging_dir: &Path, slot: i32) -> Result<PathBuf, StateError> {
     let prefix = slot_uki_prefix(slot)?;
     Ok(staging_dir.join(format!("staged-{prefix}.efi")))
+}
+
+/// Derives `<esp>/EFI/ibitus/pcr-policy.json` alongside `<esp>/EFI/Linux`.
+#[must_use]
+pub fn esp_pcr_policy_path_for(esp_linux_dir: &Path) -> PathBuf {
+    esp_linux_dir
+        .parent()
+        .unwrap_or(esp_linux_dir)
+        .join("ibitus/pcr-policy.json")
+}
+
+/// Returns the staging path holding a verified `PcrPolicyBundleEntry` JSON for `slot`.
+pub fn staged_pcr_policy_path(staging_dir: &Path, slot: i32) -> Result<PathBuf, StateError> {
+    let prefix = slot_uki_prefix(slot)?;
+    Ok(staging_dir.join(format!("staged-{prefix}-pcr-policy.json")))
+}
+
+fn verify_and_stage_uki_pcr_policy(
+    uki_path: &Path,
+    entry_opt: Option<&ibitus_tpm2_wire::PcrPolicyBundleEntry>,
+    esp_policy_path: &Path,
+    staged_policy_dst: &Path,
+) -> Result<(), StateError> {
+    let esp_policy_exists = fs::symlink_metadata(esp_policy_path).is_ok();
+    match entry_opt {
+        Some(entry) => {
+            if entry.authorized_pcrs != [11u8] {
+                return Err(StateError::PreconditionFailed(format!(
+                    "OTA pcr_policy_entry authorized_pcrs {:?} must equal [11]",
+                    entry.authorized_pcrs
+                )));
+            }
+            let uki_bytes = read_regular_bounded(uki_path, MAX_UKI_BYTES)?;
+            let actual_pcr11 = ibitus_tpm2_wire::calculate_uki_pcr11_from_pe(&uki_bytes)
+                .map_err(|e| StateError::PreconditionFailed(format!("UKI PCR 11 error: {e}")))?;
+            let actual_digest = sha256_hex_lower(&actual_pcr11);
+            if !entry.pcr_digest_hex.eq_ignore_ascii_case(&actual_digest) {
+                return Err(StateError::PreconditionFailed(
+                    "OTA pcr_policy_entry pcr_digest_hex does not match staged UKI PCR 11"
+                        .to_owned(),
+                ));
+            }
+            let digest_arr: [u8; 32] =
+                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &actual_pcr11)
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| {
+                        StateError::PreconditionFailed("PCR 11 digest length".to_owned())
+                    })?;
+            let expected_approved =
+                ibitus_tpm2_wire::compute_policy_pcr_digest(&[11u8], &digest_arr)
+                    .map_err(|e| StateError::PreconditionFailed(e.to_string()))?;
+            let expected_approved_hex = expected_approved
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            if !entry
+                .approved_policy_hex
+                .eq_ignore_ascii_case(&expected_approved_hex)
+            {
+                return Err(StateError::PreconditionFailed(
+                    "OTA pcr_policy_entry approved_policy_hex mismatch".to_owned(),
+                ));
+            }
+            if esp_policy_exists {
+                let bundle = ibitus_tpm2_wire::PcrPolicyBundle::load_from_path(esp_policy_path)
+                    .map_err(|e| StateError::PreconditionFailed(e.to_string()))?;
+                let (px, py) = bundle
+                    .public_coords()
+                    .map_err(|e| StateError::PreconditionFailed(e.to_string()))?;
+                ibitus_tpm2_wire::verify_pcr_policy_entry_signature(&px, &py, entry)
+                    .map_err(|e| StateError::PreconditionFailed(format!("PCR policy sig: {e}")))?;
+            }
+            let mut encoded =
+                serde_json::to_vec_pretty(entry).map_err(|e| StateError::Io(e.to_string()))?;
+            encoded.push(b'\n');
+            atomic_write_bytes(staged_policy_dst, &encoded)?;
+            Ok(())
+        }
+        None => {
+            let _ = fs::remove_file(staged_policy_dst);
+            if esp_policy_exists {
+                let uki_bytes = read_regular_bounded(uki_path, MAX_UKI_BYTES)?;
+                let actual_pcr11 = ibitus_tpm2_wire::calculate_uki_pcr11_from_pe(&uki_bytes)
+                    .map_err(|e| {
+                        StateError::PreconditionFailed(format!("UKI PCR 11 error: {e}"))
+                    })?;
+                let digest_arr: [u8; 32] =
+                    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &actual_pcr11)
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| {
+                            StateError::PreconditionFailed("PCR 11 digest length".to_owned())
+                        })?;
+                let bundle = ibitus_tpm2_wire::PcrPolicyBundle::load_from_path(esp_policy_path)
+                    .map_err(|e| StateError::PreconditionFailed(e.to_string()))?;
+                let pref = bundle
+                    .policy_ref()
+                    .map_err(|e| StateError::PreconditionFailed(e.to_string()))?;
+                bundle
+                    .select_matching_entry(&[11u8], &digest_arr, &pref)
+                    .map_err(|_| {
+                        StateError::PreconditionFailed(
+                            "OTA UKI PCR 11 is not authorized in ESP pcr-policy.json and manifest omitted pcr_policy_entry".to_owned(),
+                        )
+                    })?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Backs up `<esp>/EFI/ibitus/pcr-policy.json`, merges the staged verified entry idempotently
+/// (preserving previous slot entries for rollback), and returns the backup file path if modified.
+pub fn merge_staged_pcr_policy_into_esp(
+    esp_linux_dir: &Path,
+    staged_entry_path: &Path,
+    backup_dir: &Path,
+) -> Result<Option<String>, StateError> {
+    let esp_policy_path = esp_pcr_policy_path_for(esp_linux_dir);
+    if !staged_entry_path.exists() || !esp_policy_path.exists() {
+        return Ok(None);
+    }
+    let mut bundle = ibitus_tpm2_wire::PcrPolicyBundle::load_from_path(&esp_policy_path)
+        .map_err(|e| StateError::PreconditionFailed(e.to_string()))?;
+    let raw_entry = read_regular_bounded(
+        staged_entry_path,
+        u64::try_from(ibitus_tpm2_wire::MAX_PCR_POLICY_JSON_BYTES).unwrap_or(262_144),
+    )?;
+    let entry: ibitus_tpm2_wire::PcrPolicyBundleEntry = serde_json::from_slice(&raw_entry)
+        .map_err(|e| StateError::PreconditionFailed(format!("invalid staged PCR entry: {e}")))?;
+    ensure_staging_dir(backup_dir)?;
+    let backup_path = backup_dir.join(format!("{}-pcr-policy.json.bak", Ulid::generate()));
+    copy_file_atomic_to_regular(&esp_policy_path, &backup_path)?;
+    if let Err(err) = bundle.merge_entry(entry) {
+        let _ = fs::remove_file(&backup_path);
+        return Err(StateError::PreconditionFailed(err.to_string()));
+    }
+    let mut encoded =
+        serde_json::to_vec_pretty(&bundle).map_err(|e| StateError::Io(e.to_string()))?;
+    encoded.push(b'\n');
+    atomic_write_bytes(&esp_policy_path, &encoded)?;
+    if let Some(parent) = esp_policy_path.parent() {
+        fsync_dir_path(parent)?;
+    }
+    Ok(Some(backup_path.display().to_string()))
 }
 
 /// Returns `true` when `esp_linux_dir` contains at least one regular-file UKI for `slot`.
@@ -552,6 +714,7 @@ pub fn install_staged_uki_to_esp(
         slot,
         installed_name,
         backups,
+        pcr_policy_backup: None,
     })
 }
 
@@ -605,6 +768,18 @@ pub fn restore_esp_uki_from_record(
     }
     for b in &record.backups {
         let _ = fs::remove_file(&b.backup_path);
+    }
+    if let Some(ref bak) = record.pcr_policy_backup {
+        let bak_path = Path::new(bak);
+        if bak_path.is_file() {
+            let esp_policy_path = esp_pcr_policy_path_for(esp_linux_dir);
+            if let Some(parent) = esp_policy_path.parent() {
+                ensure_non_symlink_dir(parent)?;
+                copy_file_atomic_to_regular(bak_path, &esp_policy_path)?;
+                fsync_dir_path(parent)?;
+            }
+        }
+        let _ = fs::remove_file(bak_path);
     }
     Ok(())
 }
@@ -1205,6 +1380,7 @@ mod tests {
             rootfs_uri: format!("file://{}", root_src.display()),
             verity_uri: format!("file://{}", verity_src.display()),
             uki_uri: format!("file://{}", uki_src.display()),
+            pcr_policy_entry: None,
         };
         let (kp, anchors) = test_ota_signer("ota-2026");
         let signed = sign_manifest("ota-2026", &kp, manifest.clone());
@@ -1502,5 +1678,137 @@ mod tests {
         assert!(!esp_linux.join("ibitus-slot-b+3.efi").exists());
         assert!(!esp_linux.join("ibitus-slot-b+10-2.efi").exists());
         assert!(!esp_linux.join("ibitus-slot-b+bogus.efi").exists());
+    }
+
+    fn synthetic_pe(cmdline: &[u8]) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x380];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x86..0x88].copy_from_slice(&2u16.to_le_bytes());
+        for (i, (name, data, ptr)) in [
+            (b".linux\0\0", b"kern".as_slice(), 0x200u32),
+            (b".cmdline", cmdline, 0x280u32),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let off = 0x80 + 24 + i * 40;
+            pe[off..off + 8].copy_from_slice(name);
+            let len = u32::try_from(data.len()).unwrap();
+            pe[off + 8..off + 12].copy_from_slice(&len.to_le_bytes());
+            pe[off + 16..off + 20].copy_from_slice(&len.to_le_bytes());
+            pe[off + 20..off + 24].copy_from_slice(&ptr.to_le_bytes());
+            let p = usize::try_from(ptr).unwrap();
+            pe[p..p + data.len()].copy_from_slice(data);
+        }
+        pe
+    }
+
+    #[test]
+    fn ota_pcr_policy_verifies_merges_and_reverts_cleanly() {
+        let dir = tempdir().unwrap();
+        let esp_linux = dir.path().join("esp/EFI/Linux");
+        let esp_ibitus = dir.path().join("esp/EFI/ibitus");
+        let staging = dir.path().join("staging");
+        let backup = dir.path().join("backup");
+        fs::create_dir_all(&esp_linux).unwrap();
+        fs::create_dir_all(&esp_ibitus).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let pkcs8 = aws_lc_rs::signature::EcdsaKeyPair::generate_pkcs8(
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &rng,
+        )
+        .unwrap();
+        let wrong_pkcs8 = aws_lc_rs::signature::EcdsaKeyPair::generate_pkcs8(
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &rng,
+        )
+        .unwrap();
+        let uki_a = synthetic_pe(b"slot=a");
+        let uki_b = synthetic_pe(b"slot=b");
+        let uki_b_path = dir.path().join("slot-b.efi");
+        fs::write(&uki_b_path, &uki_b).unwrap();
+        let pcr_a = ibitus_tpm2_wire::calculate_uki_pcr11_from_pe(&uki_a).unwrap();
+        let pcr_b = ibitus_tpm2_wire::calculate_uki_pcr11_from_pe(&uki_b).unwrap();
+
+        let (entry_a, px, py) = ibitus_tpm2_wire::sign_pcr_policy_entry_ecdsa_p256(
+            pkcs8.as_ref(),
+            "slot-a",
+            &[11],
+            &[(11, pcr_a)],
+            ibitus_tpm2_wire::DEFAULT_PCR_POLICY_REF,
+        )
+        .unwrap();
+        let (entry_b, _, _) = ibitus_tpm2_wire::sign_pcr_policy_entry_ecdsa_p256(
+            pkcs8.as_ref(),
+            "slot-b",
+            &[11],
+            &[(11, pcr_b)],
+            ibitus_tpm2_wire::DEFAULT_PCR_POLICY_REF,
+        )
+        .unwrap();
+        let (entry_b_wrong_key, _, _) = ibitus_tpm2_wire::sign_pcr_policy_entry_ecdsa_p256(
+            wrong_pkcs8.as_ref(),
+            "slot-b",
+            &[11],
+            &[(11, pcr_b)],
+            ibitus_tpm2_wire::DEFAULT_PCR_POLICY_REF,
+        )
+        .unwrap();
+        let hex32 = |b: &[u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let esp_pol = esp_pcr_policy_path_for(&esp_linux);
+        let init_bundle = ibitus_tpm2_wire::PcrPolicyBundle {
+            version: 1,
+            key_id: "ota-k1".to_owned(),
+            pub_x_hex: hex32(&px),
+            pub_y_hex: hex32(&py),
+            entries: vec![entry_a],
+        };
+        fs::write(&esp_pol, serde_json::to_vec(&init_bundle).unwrap()).unwrap();
+
+        let staged_pol = staged_pcr_policy_path(&staging, SlotId::B as i32).unwrap();
+        // Missing entry when ESP has pcr-policy.json fails closed.
+        assert!(verify_and_stage_uki_pcr_policy(&uki_b_path, None, &esp_pol, &staged_pol).is_err());
+        // Mismatched PCR 11 fails closed.
+        assert!(
+            verify_and_stage_uki_pcr_policy(
+                &uki_b_path,
+                Some(&init_bundle.entries[0]),
+                &esp_pol,
+                &staged_pol
+            )
+            .is_err()
+        );
+        // Wrong signer key fails closed.
+        assert!(
+            verify_and_stage_uki_pcr_policy(
+                &uki_b_path,
+                Some(&entry_b_wrong_key),
+                &esp_pol,
+                &staged_pol
+            )
+            .is_err()
+        );
+        // Valid entry stages, merges preserving Slot A, and reverts on rollback restore.
+        verify_and_stage_uki_pcr_policy(&uki_b_path, Some(&entry_b), &esp_pol, &staged_pol)
+            .unwrap();
+        let bak = merge_staged_pcr_policy_into_esp(&esp_linux, &staged_pol, &backup)
+            .unwrap()
+            .unwrap();
+        let merged = ibitus_tpm2_wire::PcrPolicyBundle::load_from_path(&esp_pol).unwrap();
+        assert_eq!(merged.entries.len(), 2);
+        let rec = EspInstallRecord {
+            slot: SlotId::B as i32,
+            installed_name: "ibitus-slot-b+3.efi".to_owned(),
+            backups: Vec::new(),
+            pcr_policy_backup: Some(bak),
+        };
+        restore_esp_uki_from_record(&esp_linux, &rec).unwrap();
+        let reverted = ibitus_tpm2_wire::PcrPolicyBundle::load_from_path(&esp_pol).unwrap();
+        assert_eq!(reverted.entries.len(), 1);
+        assert_eq!(reverted.entries[0].label, "slot-a");
     }
 }

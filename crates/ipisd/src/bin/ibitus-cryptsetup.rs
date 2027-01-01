@@ -10,9 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use ibitus_tpm2_wire::{
+    DEFAULT_AUTHORIZED_SEAL_PCRS, DEFAULT_PCR_POLICY_REF, PcrPolicyBundle,
+    calculate_uki_pcr11_from_pe, sign_pcr_policy_entry_ecdsa_p256,
+};
 use ipisd::luks::{
-    DEFAULT_STATE_MAPPER_NAME, FileTpmTransport, UnixSocketTpmTransport, seal_pcr_bound_v2,
-    send_tpm2_startup_clear,
+    DEFAULT_STATE_MAPPER_NAME, FileTpmTransport, UnixSocketTpmTransport, seal_pcr_authorized_v3,
+    seal_pcr_bound_v2, send_tpm2_startup_clear,
 };
 use ipisd::luks2_crypto::{add_keyslot_pbkdf2, encrypt_payload_into_luks2, recover_volume_key};
 use rustix::fs::{Mode, OFlags, fchmod, fstat, open};
@@ -35,7 +39,7 @@ fn main() {
 fn dispatch(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first() else {
         return Err(
-            "missing subcommand (expected open, luksAddKey, close, encrypt-payload, or seal-tpm2)"
+            "missing subcommand (expected open, luksAddKey, close, encrypt-payload, seal-tpm2, or sign-pcr-policy)"
                 .to_owned(),
         );
     };
@@ -46,8 +50,11 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "close" => cmd_close(rest),
         "encrypt-payload" => cmd_encrypt_payload(rest),
         "seal-tpm2" => cmd_seal_tpm2(rest),
+        "sign-pcr-policy" => cmd_sign_pcr_policy(rest),
         "--help" | "-h" => {
-            println!("ibitus-cryptsetup: open | luksAddKey | close | encrypt-payload | seal-tpm2");
+            println!(
+                "ibitus-cryptsetup: open | luksAddKey | close | encrypt-payload | seal-tpm2 | sign-pcr-policy"
+            );
             Ok(())
         }
         other => Err(format!("unknown subcommand '{other}'")),
@@ -500,11 +507,30 @@ fn parse_pcr_arg(raw: &str) -> Result<(u8, [u8; 32]), String> {
     Ok((idx, digest))
 }
 
+fn write_regular_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir '{}': {e}", parent.display()))?;
+    }
+    let fd = open(
+        path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(mode),
+    )
+    .map_err(|e| format!("create '{}': {e}", path.display()))?;
+    let _ = fchmod(&fd, Mode::from_raw_mode(mode));
+    let mut f = File::from(fd);
+    f.write_all(bytes)
+        .map_err(|e| format!("write '{}': {e}", path.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("sync '{}': {e}", path.display()))
+}
+
 fn cmd_seal_tpm2(args: &[String]) -> Result<(), String> {
     let mut tpm_dev: Option<PathBuf> = None;
     let mut swtpm_sock: Option<PathBuf> = None;
     let mut key_file: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut pcr_policy_path: Option<PathBuf> = None;
     let mut pcrs: Vec<(u8, [u8; 32])> = Vec::new();
     let mut i = 0usize;
 
@@ -525,6 +551,12 @@ fn cmd_seal_tpm2(args: &[String]) -> Result<(), String> {
                 let raw = args.get(i).ok_or("--pcr requires IDX=64HEX")?;
                 pcrs.push(parse_pcr_arg(raw)?);
             }
+            "--pcr-policy" => {
+                i += 1;
+                pcr_policy_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--pcr-policy requires a path")?,
+                ));
+            }
             "--key-file" => {
                 i += 1;
                 key_file = Some(PathBuf::from(
@@ -542,40 +574,165 @@ fn cmd_seal_tpm2(args: &[String]) -> Result<(), String> {
 
     let kf = key_file.ok_or("seal-tpm2 requires --key-file")?;
     let out = out_path.ok_or("seal-tpm2 requires --out")?;
-    if pcrs.is_empty() {
+    let bundle = match pcr_policy_path {
+        Some(ref p) => Some(PcrPolicyBundle::load_from_path(p).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    if bundle.is_none() && pcrs.is_empty() {
         return Err("seal-tpm2 requires at least one --pcr IDX=64HEX".to_owned());
     }
     let secret = read_secret_file(&kf, MAX_SEAL_SECRET_BYTES)?;
 
+    let seal_with = |wire: &mut dyn ipisd::luks::TpmWireTransport| -> Result<Vec<u8>, String> {
+        if let Some(ref b) = bundle {
+            let auth_pcrs = b.authorized_pcrs().map_err(|e| e.to_string())?;
+            let pinned: Vec<(u8, [u8; 32])> = pcrs
+                .iter()
+                .copied()
+                .filter(|(idx, _)| !auth_pcrs.contains(idx))
+                .collect();
+            seal_pcr_authorized_v3(wire, secret.as_slice(), &pinned, b).map_err(|e| e.to_string())
+        } else {
+            seal_pcr_bound_v2(wire, secret.as_slice(), &pcrs).map_err(|e| e.to_string())
+        }
+    };
+
     let sealed = match (tpm_dev, swtpm_sock) {
         (Some(dev), None) => {
             let mut wire = FileTpmTransport::open(&dev).map_err(|e| e.to_string())?;
-            seal_pcr_bound_v2(&mut wire, secret.as_slice(), &pcrs).map_err(|e| e.to_string())?
+            seal_with(&mut wire)?
         }
         (None, Some(sock)) => {
             let mut wire = UnixSocketTpmTransport::connect(&sock).map_err(|e| e.to_string())?;
             send_tpm2_startup_clear(&mut wire).map_err(|e| e.to_string())?;
-            seal_pcr_bound_v2(&mut wire, secret.as_slice(), &pcrs).map_err(|e| e.to_string())?
+            seal_with(&mut wire)?
         }
         _ => return Err("seal-tpm2 requires exactly one of --tpm or --swtpm-sock".to_owned()),
     };
 
-    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir '{}': {e}", parent.display()))?;
-    }
-    let fd = open(
-        &out,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(|e| format!("create '{}': {e}", out.display()))?;
-    let _ = fchmod(&fd, Mode::from_raw_mode(0o600));
-    let mut f = File::from(fd);
-    f.write_all(&sealed)
-        .map_err(|e| format!("write '{}': {e}", out.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("sync '{}': {e}", out.display()))?;
+    write_regular_atomic_mode(&out, &sealed, 0o600)?;
     println!("sealed {} bytes to {}", sealed.len(), out.display());
+    Ok(())
+}
+
+fn parse_label_value(raw: &str, flag: &str) -> Result<(String, String), String> {
+    let (label, value) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("{flag} expects LABEL=VALUE, got '{raw}'"))?;
+    if label.trim().is_empty() || value.trim().is_empty() {
+        return Err(format!("{flag} label and value must be non-empty"));
+    }
+    Ok((label.trim().to_owned(), value.trim().to_owned()))
+}
+
+fn cmd_sign_pcr_policy(args: &[String]) -> Result<(), String> {
+    let mut key_der_path: Option<PathBuf> = None;
+    let mut key_id: Option<String> = None;
+    let mut policy_ref = String::from_utf8_lossy(DEFAULT_PCR_POLICY_REF).into_owned();
+    let mut out_path: Option<PathBuf> = None;
+    let mut entry_out: Option<PathBuf> = None;
+    let mut measurements: Vec<(String, [u8; 32])> = Vec::new();
+    let mut i = 0usize;
+
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "--key-pkcs8-der" => {
+                i += 1;
+                key_der_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--key-pkcs8-der requires a path")?,
+                ));
+            }
+            "--key-id" => {
+                i += 1;
+                key_id = Some(args.get(i).ok_or("--key-id requires a string")?.clone());
+            }
+            "--policy-ref" => {
+                i += 1;
+                policy_ref = args.get(i).ok_or("--policy-ref requires a string")?.clone();
+            }
+            "--uki" => {
+                i += 1;
+                let (label, path_str) =
+                    parse_label_value(args.get(i).ok_or("--uki requires LABEL=PATH")?, "--uki")?;
+                let bytes = read_secret_file(Path::new(&path_str), 128 * 1024 * 1024)?;
+                let pcr11 = calculate_uki_pcr11_from_pe(bytes.as_slice())
+                    .map_err(|e| format!("calculate UKI PCR 11 for '{path_str}': {e}"))?;
+                measurements.push((label, pcr11));
+            }
+            "--pcr11" => {
+                i += 1;
+                let (label, hex_val) = parse_label_value(
+                    args.get(i).ok_or("--pcr11 requires LABEL=64HEX")?,
+                    "--pcr11",
+                )?;
+                let (_, digest) = parse_pcr_arg(&format!("11={hex_val}"))?;
+                measurements.push((label, digest));
+            }
+            "--out" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires a path")?));
+            }
+            "--entry-out" => {
+                i += 1;
+                entry_out = Some(PathBuf::from(
+                    args.get(i).ok_or("--entry-out requires a path")?,
+                ));
+            }
+            other => return Err(format!("unknown sign-pcr-policy flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let key_path = key_der_path.ok_or("sign-pcr-policy requires --key-pkcs8-der")?;
+    let key_id = key_id
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("sign-pcr-policy requires non-empty --key-id")?;
+    let out = out_path.ok_or("sign-pcr-policy requires --out")?;
+    if measurements.is_empty() {
+        return Err("sign-pcr-policy requires at least one --uki or --pcr11".to_owned());
+    }
+    if entry_out.is_some() && measurements.len() != 1 {
+        return Err("--entry-out requires exactly one --uki or --pcr11".to_owned());
+    }
+
+    let pkcs8 = read_secret_file(&key_path, 16 * 1024)?;
+    let mut entries = Vec::with_capacity(measurements.len());
+    let mut pub_xy: Option<([u8; 32], [u8; 32])> = None;
+    for (label, pcr11) in &measurements {
+        let (entry, px, py) = sign_pcr_policy_entry_ecdsa_p256(
+            pkcs8.as_slice(),
+            label,
+            DEFAULT_AUTHORIZED_SEAL_PCRS,
+            &[(11, *pcr11)],
+            policy_ref.as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+        pub_xy = Some((px, py));
+        entries.push(entry);
+    }
+    let (pub_x, pub_y) = pub_xy.ok_or("no PCR policy entries signed")?;
+    let hex32 = |b: &[u8; 32]| hex_encode_lower(b).as_str().to_owned();
+    let bundle = PcrPolicyBundle {
+        version: 1,
+        key_id,
+        pub_x_hex: hex32(&pub_x),
+        pub_y_hex: hex32(&pub_y),
+        entries,
+    };
+    bundle.validate().map_err(|e| e.to_string())?;
+    let mut json = serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?;
+    json.push(b'\n');
+    write_regular_atomic_mode(&out, &json, 0o644)?;
+    if let Some(ep) = entry_out {
+        let mut ej = serde_json::to_vec_pretty(&bundle.entries[0]).map_err(|e| e.to_string())?;
+        ej.push(b'\n');
+        write_regular_atomic_mode(&ep, &ej, 0o644)?;
+    }
+    println!(
+        "signed {} PCR policy entry(s) into {}",
+        bundle.entries.len(),
+        out.display()
+    );
     Ok(())
 }
 
@@ -655,6 +812,37 @@ mod tests {
         assert!(cmd_encrypt_payload(&[s("--unknown")]).is_err());
         assert!(cmd_seal_tpm2(&[]).is_err());
         assert!(cmd_seal_tpm2(&[s("--unknown")]).is_err());
+        assert!(cmd_sign_pcr_policy(&[]).is_err());
+        assert!(cmd_sign_pcr_policy(&[s("--unknown")]).is_err());
+
+        // Exercise sign-pcr-policy end-to-end with raw PKCS#8 DER key (no PEM headers).
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let pkcs8 = aws_lc_rs::signature::EcdsaKeyPair::generate_pkcs8(
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &rng,
+        )
+        .unwrap();
+        let key_der = dir.path().join("ota-pcr.der");
+        let pol_out = dir.path().join("pcr-policy.json");
+        let entry_out = dir.path().join("slot-b-entry.json");
+        fs::write(&key_der, pkcs8.as_ref()).unwrap();
+        cmd_sign_pcr_policy(&[
+            s("--key-pkcs8-der"),
+            key_der.to_str().unwrap().to_owned(),
+            s("--key-id"),
+            s("ota-k1"),
+            s("--pcr11"),
+            format!("slot-b={}", "22".repeat(32)),
+            s("--out"),
+            pol_out.to_str().unwrap().to_owned(),
+            s("--entry-out"),
+            entry_out.to_str().unwrap().to_owned(),
+        ])
+        .unwrap();
+        let loaded = PcrPolicyBundle::load_from_path(&pol_out).unwrap();
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].label, "slot-b");
+        assert!(entry_out.is_file());
 
         // Exercise live cmd_open + cmd_luks_add_key with host cryptsetup when available.
         let cryptsetup = Path::new("/usr/sbin/cryptsetup");
@@ -1063,5 +1251,174 @@ mod tests {
         .unwrap();
         assert!(sealed_out.is_file());
         srv.join().unwrap();
+    }
+
+    fn build_synthetic_uki(cmdline: &[u8]) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x380];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84 + 2..0x84 + 4].copy_from_slice(&2u16.to_le_bytes());
+        pe[0x84 + 16..0x84 + 18].copy_from_slice(&0u16.to_le_bytes());
+        let sections: [(&[u8; 8], &[u8], u32); 2] = [
+            (b".linux\0\0", b"kernel", 0x200),
+            (b".cmdline", cmdline, 0x280),
+        ];
+        for (i, (name, data, ptr)) in sections.iter().enumerate() {
+            let off = 0x80 + 24 + i * 40;
+            pe[off..off + 8].copy_from_slice(*name);
+            let len = u32::try_from(data.len()).unwrap();
+            pe[off + 8..off + 12].copy_from_slice(&len.to_le_bytes());
+            pe[off + 16..off + 20].copy_from_slice(&len.to_le_bytes());
+            pe[off + 20..off + 24].copy_from_slice(&ptr.to_le_bytes());
+            let p = usize::try_from(*ptr).unwrap();
+            pe[p..p + data.len()].copy_from_slice(data);
+        }
+        pe
+    }
+
+    #[test]
+    fn sign_pcr_policy_cli_and_seal_pcr_policy_validation_paths() {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+
+        let dir = tempdir().unwrap();
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let key_path = dir.path().join("policy.pk8.der");
+        fs::write(&key_path, pkcs8.as_ref()).unwrap();
+        let uki_path = dir.path().join("slot-a.efi");
+        fs::write(&uki_path, build_synthetic_uki(b"ibitus.slot=a")).unwrap();
+        let bundle_out = dir.path().join("pcr-policy.json");
+        let entry_out = dir.path().join("entry-a.json");
+
+        // Single --uki with --entry-out succeeds and produces valid PcrPolicyBundle.
+        dispatch(&[
+            s("sign-pcr-policy"),
+            s("--key-pkcs8-der"),
+            key_path.to_str().unwrap().to_owned(),
+            s("--key-id"),
+            s("k-test-1"),
+            s("--policy-ref"),
+            s("ibitus-pcr-auth-v1"),
+            s("--uki"),
+            format!("slot-a={}", uki_path.display()),
+            s("--out"),
+            bundle_out.to_str().unwrap().to_owned(),
+            s("--entry-out"),
+            entry_out.to_str().unwrap().to_owned(),
+        ])
+        .unwrap();
+        let loaded = PcrPolicyBundle::load_from_path(&bundle_out).unwrap();
+        assert_eq!(loaded.key_id, "k-test-1");
+        assert_eq!(loaded.entries.len(), 1);
+        assert!(entry_out.is_file());
+
+        // Multiple entries (--uki + --pcr11) succeed without --entry-out.
+        let pcr11_hex = "ab".repeat(32);
+        dispatch(&[
+            s("sign-pcr-policy"),
+            s("--key-pkcs8-der"),
+            key_path.to_str().unwrap().to_owned(),
+            s("--key-id"),
+            s("k-test-2"),
+            s("--uki"),
+            format!("slot-a={}", uki_path.display()),
+            s("--pcr11"),
+            format!("slot-b={pcr11_hex}"),
+            s("--out"),
+            bundle_out.to_str().unwrap().to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            PcrPolicyBundle::load_from_path(&bundle_out)
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
+
+        // parse_label_value and cmd_sign_pcr_policy rejection paths.
+        assert!(parse_label_value("no-equals", "--uki").is_err());
+        assert!(parse_label_value("=val", "--uki").is_err());
+        assert!(parse_label_value("label=", "--uki").is_err());
+        assert!(cmd_sign_pcr_policy(&[s("--unknown")]).is_err());
+        assert!(cmd_sign_pcr_policy(&[s("--key-id"), s("k"), s("--out"), s("/tmp/x")]).is_err());
+        assert!(
+            cmd_sign_pcr_policy(&[
+                s("--key-pkcs8-der"),
+                key_path.to_str().unwrap().to_owned(),
+                s("--out"),
+                s("/tmp/x")
+            ])
+            .is_err()
+        );
+        assert!(
+            cmd_sign_pcr_policy(&[
+                s("--key-pkcs8-der"),
+                key_path.to_str().unwrap().to_owned(),
+                s("--key-id"),
+                s("k")
+            ])
+            .is_err()
+        );
+        assert!(
+            cmd_sign_pcr_policy(&[
+                s("--key-pkcs8-der"),
+                key_path.to_str().unwrap().to_owned(),
+                s("--key-id"),
+                s("k"),
+                s("--out"),
+                bundle_out.to_str().unwrap().to_owned(),
+            ])
+            .is_err()
+        );
+        // --entry-out with 2 measurements must fail.
+        assert!(
+            cmd_sign_pcr_policy(&[
+                s("--key-pkcs8-der"),
+                key_path.to_str().unwrap().to_owned(),
+                s("--key-id"),
+                s("k"),
+                s("--pcr11"),
+                format!("a={pcr11_hex}"),
+                s("--pcr11"),
+                format!("b={}", "cd".repeat(32)),
+                s("--out"),
+                bundle_out.to_str().unwrap().to_owned(),
+                s("--entry-out"),
+                entry_out.to_str().unwrap().to_owned(),
+            ])
+            .is_err()
+        );
+
+        // cmd_seal_tpm2 --pcr-policy validation (missing file, bad JSON, missing --tpm/--swtpm-sock).
+        let kf = dir.path().join("key.bin");
+        fs::write(&kf, b"0123456789abcdef0123456789abcdef").unwrap();
+        let bad_pol = dir.path().join("bad-policy.json");
+        fs::write(&bad_pol, b"{bad").unwrap();
+        let sealed_out = dir.path().join("out.sealed");
+        assert!(
+            cmd_seal_tpm2(&[
+                s("--key-file"),
+                kf.to_str().unwrap().to_owned(),
+                s("--out"),
+                sealed_out.to_str().unwrap().to_owned(),
+                s("--pcr-policy"),
+                bad_pol.to_str().unwrap().to_owned(),
+            ])
+            .is_err()
+        );
+        assert!(
+            cmd_seal_tpm2(&[
+                s("--key-file"),
+                kf.to_str().unwrap().to_owned(),
+                s("--out"),
+                sealed_out.to_str().unwrap().to_owned(),
+                s("--pcr-policy"),
+                bundle_out.to_str().unwrap().to_owned(),
+            ])
+            .is_err()
+        );
     }
 }

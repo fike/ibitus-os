@@ -333,8 +333,10 @@ pub enum StateMountOutcome {
 pub struct LuksMountOptions<'a> {
     /// Require LUKS2 encryption (reject plaintext ext4 or tmpfs fallback when enabled).
     pub require_luks2: bool,
-    /// Path to the TPM 2.0 PCR-bound `IBTPMv2\0` sealed key blob.
+    /// Path to the TPM 2.0 PCR-bound `IBTPMv2\0` or `IBTPMv3\0` sealed key blob.
     pub sealed_blob_path: &'a Path,
+    /// Path to the signed `PcrPolicyBundle` JSON used for `IBTPMv3\0` `TPM2_PolicyAuthorize`.
+    pub pcr_policy_path: &'a Path,
     /// Path to `/dev/tpmrm0`.
     pub tpm_device_path: &'a Path,
     /// Path to `/run/ibitus/state-luks-status.json`.
@@ -377,7 +379,8 @@ pub fn mount_state_partition_with_luks(
                 expected_pcrs: DEFAULT_LUKS_PCRS.to_vec(),
                 status_path: luks_opts.status_path.to_path_buf(),
             };
-            let unsealer = LinuxTpmrmUnsealer::new(luks_opts.tpm_device_path);
+            let unsealer = LinuxTpmrmUnsealer::new(luks_opts.tpm_device_path)
+                .with_pcr_policy_path(luks_opts.pcr_policy_path);
             let activator = CryptsetupActivator::default();
             let (mapper_dev, header) =
                 unlock_luks2_state_device(&unlock_cfg, &unsealer, &activator).map_err(|e| {
@@ -529,9 +532,17 @@ impl<'a> LuksMountOptions<'a> {
         Self {
             require_luks2,
             sealed_blob_path,
+            pcr_policy_path: Path::new(crate::luks::DEFAULT_PCR_POLICY_PATH),
             tpm_device_path: Path::new(DEFAULT_TPM_DEVICE),
             status_path: Path::new(DEFAULT_LUKS_STATUS_PATH),
         }
+    }
+
+    /// Overrides the signed `PcrPolicyBundle` path used when unsealing `IBTPMv3\0` blobs.
+    #[must_use]
+    pub fn with_pcr_policy_path(mut self, path: &'a Path) -> Self {
+        self.pcr_policy_path = path;
+        self
     }
 }
 

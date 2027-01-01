@@ -239,6 +239,105 @@ pub fn seal_pcr_bound_v2(
     seal_res
 }
 
+/// Seals `secret` under an `IBTPMv3\0` `TPM2_PolicyAuthorize` policy covering `bundle`'s
+/// authorized PCRs plus optional `pinned_pcr_values` (e.g. `[7, 12]`).
+pub fn seal_pcr_authorized_v3(
+    transport: &mut dyn TpmWireTransport,
+    secret: &[u8],
+    pinned_pcr_values: &[(u8, [u8; 32])],
+    bundle: &tpm2::PcrPolicyBundle,
+) -> Result<Vec<u8>, LuksError> {
+    let auth_pcrs = bundle
+        .authorized_pcrs()
+        .map_err(|e| map_wire_err(e, None))?;
+    let policy_ref = bundle.policy_ref().map_err(|e| map_wire_err(e, None))?;
+    let key_sign = bundle.key_sign().map_err(|e| map_wire_err(e, None))?;
+
+    let mut sorted = pinned_pcr_values.to_vec();
+    sorted.sort_unstable_by_key(|(idx, _)| *idx);
+    for pair in sorted.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(LuksError::InvalidSealedBlob(format!(
+                "duplicate pinned PCR index {}",
+                pair[0].0
+            )));
+        }
+    }
+    for (idx, _) in &sorted {
+        if *idx >= 24 {
+            return Err(LuksError::InvalidSealedBlob(format!(
+                "pinned PCR index {idx} out of range (0..24)"
+            )));
+        }
+    }
+    let pinned_pcrs: Vec<u8> = sorted.iter().map(|(idx, _)| *idx).collect();
+    let pinned_digest: Option<[u8; 32]> = if sorted.is_empty() {
+        None
+    } else {
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        for (_, val) in &sorted {
+            ctx.update(val);
+        }
+        Some(
+            ctx.finish()
+                .as_ref()
+                .try_into()
+                .map_err(|_| LuksError::MalformedTpmResponse("pinned PCR digest".to_owned()))?,
+        )
+    };
+    let mut adapter = WireTransportAdapter(transport);
+    tpm2::seal_policy_authorized_v3(
+        &mut adapter,
+        secret,
+        &tpm2::PolicyAuthorizeSealParams {
+            authorized_pcrs: &auth_pcrs,
+            pinned_pcrs: &pinned_pcrs,
+            pinned_pcr_digest: pinned_digest.as_ref(),
+            key_sign: &key_sign,
+            policy_ref: &policy_ref,
+        },
+    )
+    .map_err(|e| map_wire_err(e, None))
+}
+
+/// Copies and validates `esp_policy_path` into `dst_path` so non-root `arond` can read the
+/// signed `PcrPolicyBundle` without needing direct access to `/boot/efi`.
+pub fn stage_arond_pcr_policy_bundle(
+    esp_policy_path: &Path,
+    dst_path: &Path,
+    owner_uid: Option<u32>,
+    owner_gid: Option<u32>,
+) -> Result<bool, String> {
+    match fs::symlink_metadata(esp_policy_path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(format!(
+                "stat PCR policy '{}': {err}",
+                esp_policy_path.display()
+            ));
+        }
+    }
+    let bundle = tpm2::PcrPolicyBundle::load_from_path(esp_policy_path)
+        .map_err(|e| format!("invalid PCR policy '{}': {e}", esp_policy_path.display()))?;
+    let mut encoded = serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?;
+    encoded.push(b'\n');
+    let mode = if owner_uid.is_some() { 0o600 } else { 0o640 };
+    write_atomic_file(dst_path, &encoded, mode).map_err(|e| e.to_string())?;
+    if rustix::process::geteuid().as_raw() == 0
+        && let Some(uid) = owner_uid
+    {
+        let gid = owner_gid.unwrap_or(uid);
+        rustix::fs::chown(
+            dst_path,
+            Some(rustix::process::Uid::from_raw(uid)),
+            Some(rustix::process::Gid::from_raw(gid)),
+        )
+        .map_err(|e| format!("chown '{}': {e}", dst_path.display()))?;
+    }
+    Ok(true)
+}
+
 /// Abstract TPM 2.0 PCR-policy unsealing backend.
 pub trait TpmUnsealBackend {
     /// Unseals an `IBTPMv2\0` blob enforcing `expected_pcrs`.
@@ -254,6 +353,8 @@ pub trait TpmUnsealBackend {
 pub struct LinuxTpmrmUnsealer {
     /// Path to `/dev/tpmrm0`.
     pub tpm_path: PathBuf,
+    /// Optional path to `pcr-policy.json` required when unsealing `IBTPMv3\0` blobs.
+    pub pcr_policy_path: Option<PathBuf>,
 }
 
 impl LinuxTpmrmUnsealer {
@@ -262,12 +363,21 @@ impl LinuxTpmrmUnsealer {
     pub fn new(tpm_path: impl Into<PathBuf>) -> Self {
         Self {
             tpm_path: tpm_path.into(),
+            pcr_policy_path: None,
         }
     }
 
+    /// Configures the signed `PcrPolicyBundle` path used for `IBTPMv3\0` `TPM2_PolicyAuthorize`
+    /// unsealing.
+    #[must_use]
+    pub fn with_pcr_policy_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.pcr_policy_path = Some(path.into());
+        self
+    }
+
     /// Executes `CreatePrimary(SRK) -> Load -> StartAuthSession(salted, AES-128-CFB, POLICY) ->
-    /// PolicyPCR -> Unseal(encrypted response + HMAC verification)` with best-effort
-    /// `FlushContext` cleanup on every exit path.
+    /// PolicyPCR (or PolicyAuthorize for `IBTPMv3\0`) -> Unseal(encrypted response + HMAC)`
+    /// with best-effort `FlushContext` cleanup on every exit path.
     pub fn unseal_with_transport(
         &self,
         transport: &mut dyn TpmWireTransport,
@@ -275,6 +385,18 @@ impl LinuxTpmrmUnsealer {
         expected_pcrs: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, LuksError> {
         let wanted = canonical_pcr_list(expected_pcrs)?;
+        if tpm2::is_sealed_blob_v3(sealed_blob) {
+            let policy_path = self.pcr_policy_path.as_deref().ok_or_else(|| {
+                LuksError::InvalidSealedBlob(
+                    "IBTPMv3 sealed blob requires configured pcr_policy_path".to_owned(),
+                )
+            })?;
+            let bundle = tpm2::PcrPolicyBundle::load_from_path(policy_path)
+                .map_err(|e| map_wire_err(e, Some(policy_path)))?;
+            let mut adapter = WireTransportAdapter(transport);
+            return tpm2::unseal_policy_authorized_v3(&mut adapter, sealed_blob, &wanted, &bundle)
+                .map_err(|e| map_wire_err(e, None));
+        }
         let (blob_pcrs, pub_blob, priv_blob) = decode_sealed_blob_v2(sealed_blob)?;
         if blob_pcrs != wanted {
             return Err(LuksError::InvalidSealedBlob(format!(

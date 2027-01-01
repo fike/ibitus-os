@@ -473,6 +473,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
         rootfs_uri: format!("file://{}", ota_root_src.display()),
         verity_uri: format!("file://{}", ota_verity_src.display()),
         uki_uri: format!("file://{}", ota_uki_src.display()),
+        pcr_policy_entry: None,
     };
     let cli_ota_msg = pisasud::ota::canonical_ota_signing_message(&cli_ota_manifest).unwrap();
     let cli_ota_signed = pisasud::ota::SignedOtaManifest {
