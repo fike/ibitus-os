@@ -720,14 +720,42 @@ impl NodeState {
     }
 }
 
-/// Probes `<sysroot>/sys/fs/cgroup/system/<name>/{cgroup.procs,memory.current}` for all six
-/// compartmentalized System Cotes.
+/// Probes `<sysroot>/sys/fs/cgroup/system/<name>/{cgroup.procs,memory.current}` for the six
+/// canonical System Cotes plus any additional supervised System Cotis cgroups (e.g. `ntp-daemon`).
 #[must_use]
 pub fn probe_system_cotes_from_sysroot(root: &Path) -> Vec<SystemCotisStatus> {
-    ["arond", "oquenad", "ocad", "pisand", "maiand", "pisasud"]
+    let mut names: Vec<String> = ["arond", "oquenad", "ocad", "pisand", "maiand", "pisasud"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let system_cg_root = root.join("sys/fs/cgroup/system");
+    if let Ok(entries) = fs::read_dir(&system_cg_root) {
+        let mut extras: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_type()
+                    .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+            })
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= 64
+                    && name.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                    })
+                    && !names.contains(name)
+            })
+            .take(64)
+            .collect();
+        extras.sort();
+        names.extend(extras);
+    }
+
+    names
         .into_iter()
         .map(|name| {
-            let cg_dir = root.join("sys/fs/cgroup/system").join(name);
+            let cg_dir = system_cg_root.join(&name);
             let pid = fs::read_to_string(cg_dir.join("cgroup.procs"))
                 .ok()
                 .and_then(|s| {
@@ -743,7 +771,7 @@ pub fn probe_system_cotes_from_sysroot(root: &Path) -> Vec<SystemCotisStatus> {
                 .unwrap_or(0);
             let running = pid > 0;
             SystemCotisStatus {
-                name: name.to_owned(),
+                name,
                 running,
                 pid,
                 restart_count: 0,
@@ -1845,6 +1873,19 @@ tmpfs /run tmpfs rw,nosuid,nodev,mode=0755 0 0\n";
         assert!(probed_arond.running);
         assert_eq!(probed_arond.pid, 4321);
         assert_eq!(probed_arond.memory_current_bytes, 65536);
+
+        let ntp_cg = dir.path().join("sys/fs/cgroup/system/ntp-daemon");
+        fs::create_dir_all(&ntp_cg).unwrap();
+        fs::write(ntp_cg.join("cgroup.procs"), "5678\n").unwrap();
+        fs::write(ntp_cg.join("memory.current"), "32768\n").unwrap();
+        let cotes_with_ntp = probe_system_cotes_from_sysroot(dir.path());
+        let probed_ntp = cotes_with_ntp
+            .iter()
+            .find(|c| c.name == "ntp-daemon")
+            .unwrap();
+        assert!(probed_ntp.running);
+        assert_eq!(probed_ntp.pid, 5678);
+        assert_eq!(probed_ntp.memory_current_bytes, 32768);
 
         let probed_oq = cotes.iter().find(|c| c.name == "oquenad").unwrap();
         assert!(probed_oq.running);

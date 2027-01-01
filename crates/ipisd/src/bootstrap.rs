@@ -717,8 +717,14 @@ pub fn prepare_cotis_runtime_ownership(
     let run_ibitus = run_root.join("ibitus");
     let audit_dir = run_ibitus.join("audit");
     let power_dir = run_ibitus.join("power");
+    let ntpd_run_dir = run_ibitus.join("ntpd-rs");
     mk_chmod(&audit_dir, 0o2770)?;
     mk_chmod(&power_dir, 0o0700)?;
+    let has_nonroot_arond = specs.iter().any(|s| s.name == "arond" && s.uid.is_some());
+    mk_chmod(
+        &ntpd_run_dir,
+        if has_nonroot_arond { 0o2750 } else { 0o0750 },
+    )?;
     for spec in specs {
         let dir_mode = if spec.uid.is_some() { 0o2750 } else { 0o0750 };
         mk_chmod(&run_ibitus.join(&spec.name), dir_mode)?;
@@ -769,6 +775,7 @@ pub fn prepare_cotis_runtime_ownership(
                 }
             }
             "arond" => {
+                do_chown(&ntpd_run_dir, u, ipc_gid, Some(0o2750))?;
                 let aron_dir = state_root.join("aron");
                 if aron_dir.exists() {
                     do_chown(&aron_dir, u, g, Some(0o0700))?;
@@ -802,7 +809,7 @@ pub fn prepare_cotis_runtime_ownership(
                     do_chown(&kmsg, 0, g, Some(0o0640))?;
                 }
             }
-            "ntpd-rs" => {
+            "ntpd-rs" | "ntp-daemon" => {
                 let ntpd_dir = state_root.join("ntpd-rs");
                 if ntpd_dir.exists() {
                     do_chown(&ntpd_dir, u, g, Some(0o0750))?;
@@ -1192,6 +1199,9 @@ mod tests {
                 gid: Some(1001),
                 supplementary_gids: vec![1000, 1010],
                 capabilities: vec![],
+                after: vec![],
+                ready_path: None,
+                ready_timeout_ms: 0,
             },
             SystemCotisSpec {
                 name: "rootless-none".to_owned(),
@@ -1204,6 +1214,9 @@ mod tests {
                 gid: None,
                 supplementary_gids: vec![],
                 capabilities: vec![],
+                after: vec![],
+                ready_path: None,
+                ready_timeout_ms: 0,
             },
         ];
 
@@ -1212,9 +1225,35 @@ mod tests {
         let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode_of(&run_root.join("ibitus/audit")), 0o2770);
         assert_eq!(mode_of(&run_root.join("ibitus/power")), 0o0700);
+        assert_eq!(mode_of(&run_root.join("ibitus/ntpd-rs")), 0o0750);
         assert_eq!(mode_of(&run_root.join("ibitus/oquenad")), 0o2750);
         assert_eq!(mode_of(&run_root.join("ibitus/rootless-none")), 0o0750);
         assert_eq!(mode_of(&state_root.join("oquenad")), 0o0700);
+
+        let nonroot_arond = vec![SystemCotisSpec {
+            name: "arond".to_owned(),
+            exec_path: "/usr/libexec/ibitus/arond".to_owned(),
+            args: vec![],
+            memory_max_bytes: 1024,
+            pids_max: 8,
+            restart_on_failure: true,
+            uid: Some(1002),
+            gid: Some(1002),
+            supplementary_gids: vec![1000, 1010],
+            capabilities: vec![],
+            after: vec![],
+            ready_path: None,
+            ready_timeout_ms: 0,
+        }];
+        prepare_cotis_runtime_ownership(
+            &run_root,
+            &state_root,
+            &cg_root,
+            &dev_root,
+            &nonroot_arond,
+        )
+        .unwrap();
+        assert_eq!(mode_of(&run_root.join("ibitus/ntpd-rs")), 0o2750);
     }
 
     #[test]

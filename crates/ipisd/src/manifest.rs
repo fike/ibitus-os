@@ -10,6 +10,12 @@ use thiserror::Error;
 /// Supported `SystemManifest` schema version.
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
+/// Default bounded readiness wait timeout in milliseconds before degraded spawn fallback.
+pub const DEFAULT_READY_TIMEOUT_MS: u64 = 5_000;
+
+/// Hard upper bound on per-Cotis readiness wait timeout in milliseconds (`60s`).
+pub const MAX_READY_TIMEOUT_MS: u64 = 60_000;
+
 /// Prohibited shell, interpreter, and privilege-escalation basenames.
 pub const FORBIDDEN_BASENAMES: &[&str] = &[
     "sh", "bash", "ash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox", "toybox", "env",
@@ -60,6 +66,38 @@ pub enum ManifestError {
     /// Unknown or disallowed Linux capability name requested for a System Cotis.
     #[error("invalid or disallowed Linux capability '{0}'")]
     InvalidCapability(String),
+    /// System Cotis declares an `after` dependency that does not exist in the manifest.
+    #[error("System Cotis '{cotis}' depends on unknown System Cotis '{dependency}'")]
+    UnknownDependency {
+        /// Dependent System Cotis name.
+        cotis: String,
+        /// Missing dependency name.
+        dependency: String,
+    },
+    /// System Cotis declares a dependency on itself.
+    #[error("System Cotis '{0}' cannot depend on itself")]
+    SelfDependency(String),
+    /// Dependency graph contains a cycle preventing topological startup ordering.
+    #[error("System Cotis dependency cycle detected involving '{0}'")]
+    DependencyCycle(String),
+    /// Declared `ready_path` violates `/run/ibitus/` canonical path constraints.
+    #[error("System Cotis '{cotis}' has invalid ready_path '{path}'")]
+    InvalidReadyPath {
+        /// Target System Cotis name.
+        cotis: String,
+        /// Rejected readiness path.
+        path: String,
+    },
+    /// Declared `ready_timeout_ms` exceeds [`MAX_READY_TIMEOUT_MS`].
+    #[error(
+        "System Cotis '{cotis}' ready_timeout_ms={timeout_ms} exceeds max {MAX_READY_TIMEOUT_MS}"
+    )]
+    InvalidReadyTimeout {
+        /// Target System Cotis name.
+        cotis: String,
+        /// Rejected timeout value in milliseconds.
+        timeout_ms: u64,
+    },
 }
 
 /// Static supervision specification for a single unprivileged System Cotis.
@@ -91,6 +129,15 @@ pub struct SystemCotisSpec {
     /// Allowlisted Linux capabilities preserved across privilege drop (ambient/bounding).
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Optional System Cotis names that must be started (and pass their `ready_path`) first.
+    #[serde(default)]
+    pub after: Vec<String>,
+    /// Optional canonical `/run/ibitus/...` socket or regular file signalling readiness.
+    #[serde(default)]
+    pub ready_path: Option<String>,
+    /// Optional readiness wait timeout in milliseconds (`0` selects [`DEFAULT_READY_TIMEOUT_MS`]).
+    #[serde(default)]
+    pub ready_timeout_ms: u64,
 }
 
 const fn default_true() -> bool {
@@ -149,10 +196,111 @@ impl SystemManifest {
                     return Err(ManifestError::InvalidCapability(cap.clone()));
                 }
             }
+            if let Some(ref ready_path) = spec.ready_path {
+                validate_ready_path(&spec.name, ready_path)?;
+            }
+            if spec.ready_timeout_ms > MAX_READY_TIMEOUT_MS {
+                return Err(ManifestError::InvalidReadyTimeout {
+                    cotis: spec.name.clone(),
+                    timeout_ms: spec.ready_timeout_ms,
+                });
+            }
         }
+
+        validate_dependency_dag(&self.cotes, &seen)?;
 
         Ok(())
     }
+}
+
+fn validate_ready_path(cotis: &str, path: &str) -> Result<(), ManifestError> {
+    let Some(rest) = path.strip_prefix("/run/ibitus/") else {
+        return Err(ManifestError::InvalidReadyPath {
+            cotis: cotis.to_owned(),
+            path: path.to_owned(),
+        });
+    };
+    if rest.is_empty()
+        || path.ends_with('/')
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || rest
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(ManifestError::InvalidReadyPath {
+            cotis: cotis.to_owned(),
+            path: path.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_dependency_dag(
+    cotes: &[SystemCotisSpec],
+    known_names: &HashSet<&str>,
+) -> Result<(), ManifestError> {
+    use std::collections::{HashMap, VecDeque};
+
+    let mut index_by_name = HashMap::with_capacity(cotes.len());
+    for (idx, spec) in cotes.iter().enumerate() {
+        index_by_name.insert(spec.name.as_str(), idx);
+    }
+
+    let mut indegree = vec![0usize; cotes.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); cotes.len()];
+
+    for (idx, spec) in cotes.iter().enumerate() {
+        let mut seen_deps = HashSet::with_capacity(spec.after.len());
+        for dep in &spec.after {
+            if dep == &spec.name {
+                return Err(ManifestError::SelfDependency(spec.name.clone()));
+            }
+            if !known_names.contains(dep.as_str()) {
+                return Err(ManifestError::UnknownDependency {
+                    cotis: spec.name.clone(),
+                    dependency: dep.clone(),
+                });
+            }
+            if seen_deps.insert(dep.as_str())
+                && let Some(&dep_idx) = index_by_name.get(dep.as_str())
+            {
+                dependents[dep_idx].push(idx);
+                indegree[idx] = indegree[idx].saturating_add(1);
+            }
+        }
+    }
+
+    let mut queue = VecDeque::new();
+    for (idx, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            queue.push_back(idx);
+        }
+    }
+
+    let mut visited = 0usize;
+    while let Some(u) = queue.pop_front() {
+        visited = visited.saturating_add(1);
+        for &v in &dependents[u] {
+            indegree[v] = indegree[v].saturating_sub(1);
+            if indegree[v] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+
+    if visited < cotes.len() {
+        let culprit = cotes
+            .iter()
+            .enumerate()
+            .find(|(idx, _)| indegree[*idx] > 0)
+            .map(|(_, spec)| spec.name.clone())
+            .unwrap_or_default();
+        return Err(ManifestError::DependencyCycle(culprit));
+    }
+
+    Ok(())
 }
 
 fn is_valid_cotis_name(name: &str) -> bool {
@@ -351,6 +499,9 @@ cotes = []
                 gid: None,
                 supplementary_gids: vec![],
                 capabilities: vec![],
+                after: vec![],
+                ready_path: None,
+                ready_timeout_ms: 0,
             }],
         };
         assert!(matches!(
@@ -393,6 +544,167 @@ capabilities = ["CAP_NET_ADMIN"]
         assert_eq!(
             parsed_confined.cotes[0].capabilities,
             vec!["CAP_NET_ADMIN".to_owned()]
+        );
+    }
+
+    #[test]
+    fn validates_readiness_dag_cycles_ready_paths_and_timeouts() {
+        let valid_dag = r#"
+schema_version = 1
+
+[[cotes]]
+name = "pisand"
+exec_path = "/usr/libexec/ibitus/pisand"
+memory_max_bytes = 1024
+pids_max = 8
+ready_path = "/run/ibitus/pisand/pisand.sock"
+
+[[cotes]]
+name = "ntp-daemon"
+exec_path = "/usr/libexec/ibitus/ntp-daemon"
+memory_max_bytes = 1024
+pids_max = 8
+after = ["pisand"]
+ready_path = "/run/ibitus/ntp-daemon/observe"
+ready_timeout_ms = 10000
+
+[[cotes]]
+name = "arond"
+exec_path = "/usr/libexec/ibitus/arond"
+memory_max_bytes = 1024
+pids_max = 8
+after = ["pisand", "ntp-daemon"]
+ready_path = "/run/ibitus/arond/arond.sock"
+
+[[cotes]]
+name = "oquenad"
+exec_path = "/usr/libexec/ibitus/oquenad"
+memory_max_bytes = 1024
+pids_max = 8
+after = ["arond", "pisand"]
+"#;
+        let parsed = SystemManifest::from_toml_str(valid_dag).expect("valid DAG manifest");
+        assert_eq!(parsed.cotes[1].after, vec!["pisand"]);
+        assert_eq!(parsed.cotes[1].ready_timeout_ms, 10_000);
+        assert_eq!(
+            parsed.cotes[2].ready_path.as_deref(),
+            Some("/run/ibitus/arond/arond.sock")
+        );
+
+        let self_dep = r#"
+schema_version = 1
+[[cotes]]
+name = "arond"
+exec_path = "/usr/libexec/ibitus/arond"
+memory_max_bytes = 1024
+pids_max = 8
+after = ["arond"]
+"#;
+        assert_eq!(
+            SystemManifest::from_toml_str(self_dep),
+            Err(ManifestError::SelfDependency("arond".to_owned()))
+        );
+
+        let unknown_dep = r#"
+schema_version = 1
+[[cotes]]
+name = "arond"
+exec_path = "/usr/libexec/ibitus/arond"
+memory_max_bytes = 1024
+pids_max = 8
+after = ["missing"]
+"#;
+        assert_eq!(
+            SystemManifest::from_toml_str(unknown_dep),
+            Err(ManifestError::UnknownDependency {
+                cotis: "arond".to_owned(),
+                dependency: "missing".to_owned(),
+            })
+        );
+
+        let cycle2 = r#"
+schema_version = 1
+[[cotes]]
+name = "a"
+exec_path = "/usr/libexec/ibitus/arond"
+memory_max_bytes = 1024
+pids_max = 8
+after = ["b"]
+[[cotes]]
+name = "b"
+exec_path = "/usr/libexec/ibitus/oquenad"
+memory_max_bytes = 1024
+pids_max = 8
+after = ["a"]
+"#;
+        assert!(matches!(
+            SystemManifest::from_toml_str(cycle2),
+            Err(ManifestError::DependencyCycle(_))
+        ));
+
+        let cycle3 = r#"
+schema_version = 1
+[[cotes]]
+name = "a"
+exec_path = "/usr/libexec/ibitus/arond"
+memory_max_bytes = 1024
+pids_max = 8
+after = ["c"]
+[[cotes]]
+name = "b"
+exec_path = "/usr/libexec/ibitus/pisand"
+memory_max_bytes = 1024
+pids_max = 8
+after = ["a"]
+[[cotes]]
+name = "c"
+exec_path = "/usr/libexec/ibitus/oquenad"
+memory_max_bytes = 1024
+pids_max = 8
+after = ["b"]
+"#;
+        assert!(matches!(
+            SystemManifest::from_toml_str(cycle3),
+            Err(ManifestError::DependencyCycle(_))
+        ));
+
+        for bad_ready in [
+            "",
+            "/run/other/x.sock",
+            "/run/ibitus/",
+            "/run/ibitus/a/",
+            "/run/ibitus//a.sock",
+            "/run/ibitus/./a.sock",
+            "/run/ibitus/../escape",
+            "/run/ibitus/a b.sock",
+        ] {
+            let m = format!(
+                "schema_version = 1\n[[cotes]]\nname = \"arond\"\nexec_path = \"/usr/libexec/ibitus/arond\"\nmemory_max_bytes = 1024\npids_max = 8\nready_path = \"{bad_ready}\"\n"
+            );
+            assert!(
+                matches!(
+                    SystemManifest::from_toml_str(&m),
+                    Err(ManifestError::InvalidReadyPath { .. })
+                ),
+                "expected InvalidReadyPath for {bad_ready:?}"
+            );
+        }
+
+        let bad_timeout = r#"
+schema_version = 1
+[[cotes]]
+name = "arond"
+exec_path = "/usr/libexec/ibitus/arond"
+memory_max_bytes = 1024
+pids_max = 8
+ready_timeout_ms = 60001
+"#;
+        assert_eq!(
+            SystemManifest::from_toml_str(bad_timeout),
+            Err(ManifestError::InvalidReadyTimeout {
+                cotis: "arond".to_owned(),
+                timeout_ms: 60_001,
+            })
         );
     }
 }

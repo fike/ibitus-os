@@ -900,3 +900,94 @@ async fn svid_rotator_updates_live_attestation_expiry_and_status_json() {
     rot_task.await.unwrap();
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn require_nts_starts_fail_closed_and_transitions_ready_when_status_snapshot_appears() {
+    use arond::clock::{NtpdStatusSnapshot, write_ntpd_status_atomic};
+
+    let dir = tempdir().unwrap();
+    let ca = generate_simple_self_signed(["ca.ibitus.internal".to_owned()]).unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    fs::write(&ca_path, ca.cert.pem()).unwrap();
+
+    let status_path = dir.path().join("ntpd-rs/status.json");
+    let now_secs = SystemClockProbe::default().now_unix_secs();
+    let clock = Arc::new(SystemClockProbe {
+        require_kernel_sync: false,
+        ntpd_status_path: status_path.clone(),
+        require_nts: true,
+        ..SystemClockProbe::default()
+    });
+    let state = Arc::new(
+        AronState::new_with_custody(
+            "nts-node",
+            "ibitus.internal",
+            &ca_path,
+            dir.path(),
+            vec![],
+            Arc::new(TestTpm { healthy: true }),
+            clock,
+            KeyCustodyPolicy::RequireTpm,
+        )
+        .unwrap()
+        .with_attested_gateway_uids(vec![current_euid()]),
+    );
+    let uds = dir.path().join("arond.sock");
+    let listener = UnixListener::bind(&uds).unwrap();
+    let handle = serve_uds_with_shutdown(listener, state, std::future::pending());
+    let mut client = AronServiceClient::new(connect_uds(uds).await);
+
+    // Before status.json exists: clock gate fails closed and JWT minting is rejected.
+    let before = client
+        .get_clock_readiness(GetClockReadinessRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!before.synchronized);
+    assert!(!before.nts_verified);
+    let mint_err = client
+        .mint_jwt_svid(with_caller(
+            MintJwtSvidRequest {
+                audience: vec!["nts-test".to_owned()],
+                subject_cotis_id: "probe-01".to_owned(),
+            },
+            "spiffe://ibitus.internal/workload/probe-01",
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(mint_err.code(), Code::FailedPrecondition);
+
+    // Once producer writes a fresh synchronized NTS snapshot, clock gate & minting succeed.
+    let snap = NtpdStatusSnapshot {
+        updated_unix_secs: now_secs,
+        nts_peers_active: 2,
+        stratum: 2,
+        offset_micros: 1_200,
+        synchronized: true,
+    };
+    write_ntpd_status_atomic(&status_path, &snap).unwrap();
+
+    let after = client
+        .get_clock_readiness(GetClockReadinessRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(after.synchronized);
+    assert!(after.nts_verified);
+    assert_eq!(after.source_daemon, "ntpd-rs");
+
+    let minted = client
+        .mint_jwt_svid(with_caller(
+            MintJwtSvidRequest {
+                audience: vec!["nts-test".to_owned()],
+                subject_cotis_id: "probe-01".to_owned(),
+            },
+            "spiffe://ibitus.internal/workload/probe-01",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(minted.token.matches('.').count(), 2);
+
+    handle.shutdown().await.unwrap();
+}
