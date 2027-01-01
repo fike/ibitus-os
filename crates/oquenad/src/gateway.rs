@@ -31,18 +31,18 @@ use quatiara::v0::{
     GetClockReadinessRequest, GetClockReadinessResponse, GetCotisRequest, GetCotisResponse,
     GetDatapathStatsRequest, GetDatapathStatsResponse, GetHardwareHealthRequest,
     GetHardwareHealthResponse, GetMeshStatusRequest, GetMeshStatusResponse,
-    GetStatePartitionStatusRequest, GetStatePartitionStatusResponse,
-    GetTelemetryExportConfigRequest, GetTelemetryExportConfigResponse, GetTrustBundleRequest,
-    GetTrustBundleResponse, HotplugResourcesRequest, HotplugResourcesResponse, ListCotesRequest,
-    ListCotesResponse, ListImagesRequest, ListImagesResponse, ListInterfacesRequest,
-    ListInterfacesResponse, ListProcessesRequest, ListProcessesResponse, ListVolumesRequest,
-    ListVolumesResponse, LogEntry, LsmEvent, MintJwtSvidRequest, MintJwtSvidResponse, NodeEvent,
-    PacketFrame, PruneImagesRequest, PruneImagesResponse, PullImageRequest, PullImageResponse,
-    RemoveWireGuardPeerRequest, RemoveWireGuardPeerResponse, RestoreCotisRequest,
-    RestoreCotisResponse, SnapshotCotisRequest, SnapshotCotisResponse, StartCotisRequest,
-    StartCotisResponse, StartPacketCaptureRequest, StopCotisRequest, StopCotisResponse,
-    StreamKernelLogsRequest, StreamLsmEventsRequest, ThawCotisRequest, ThawCotisResponse,
-    WatchEventsRequest, debug_session_input,
+    GetStatePartitionStatusRequest, GetStatePartitionStatusResponse, GetStorageDiskUsageRequest,
+    GetStorageDiskUsageResponse, GetTelemetryExportConfigRequest, GetTelemetryExportConfigResponse,
+    GetTrustBundleRequest, GetTrustBundleResponse, HotplugResourcesRequest,
+    HotplugResourcesResponse, ListCotesRequest, ListCotesResponse, ListImagesRequest,
+    ListImagesResponse, ListInterfacesRequest, ListInterfacesResponse, ListProcessesRequest,
+    ListProcessesResponse, ListVolumesRequest, ListVolumesResponse, LogEntry, LsmEvent,
+    MintJwtSvidRequest, MintJwtSvidResponse, NodeEvent, PacketFrame, PruneImagesRequest,
+    PruneImagesResponse, PullImageRequest, PullImageResponse, RemoveWireGuardPeerRequest,
+    RemoveWireGuardPeerResponse, RestoreCotisRequest, RestoreCotisResponse, SnapshotCotisRequest,
+    SnapshotCotisResponse, StartCotisRequest, StartCotisResponse, StartPacketCaptureRequest,
+    StopCotisRequest, StopCotisResponse, StreamKernelLogsRequest, StreamLsmEventsRequest,
+    ThawCotisRequest, ThawCotisResponse, WatchEventsRequest, debug_session_input,
 };
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
@@ -275,9 +275,23 @@ impl StorageService for OquenadStorageService {
         request: Request<PruneImagesRequest>,
     ) -> Result<Response<PruneImagesResponse>, Status> {
         authz_node(&self.state, request.extensions(), Action::StorageManage)?;
+        let req = request.into_inner();
+        quatiara::validation::validate_prune_thresholds(
+            req.high_threshold_percent,
+            req.low_threshold_percent,
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        self.client().await?.prune_images(req).await
+    }
+
+    async fn get_storage_disk_usage(
+        &self,
+        request: Request<GetStorageDiskUsageRequest>,
+    ) -> Result<Response<GetStorageDiskUsageResponse>, Status> {
+        authz_node(&self.state, request.extensions(), Action::StorageRead)?;
         self.client()
             .await?
-            .prune_images(request.into_inner())
+            .get_storage_disk_usage(request.into_inner())
             .await
     }
 
@@ -395,6 +409,32 @@ impl PisanService for OquenadPisanService {
         for dns in &req.dns_servers {
             dns.parse::<std::net::IpAddr>()
                 .map_err(|_| Status::invalid_argument(format!("invalid DNS server IP '{dns}'")))?;
+        }
+        if req.slave_interfaces.len() > 32 {
+            return Err(Status::invalid_argument(
+                "slave_interfaces count exceeds maximum 32",
+            ));
+        }
+        for slave in &req.slave_interfaces {
+            crate::node_config::validate_iface_name(slave).map_err(Status::invalid_argument)?;
+        }
+        if !req.master_interface.trim().is_empty() {
+            crate::node_config::validate_iface_name(&req.master_interface)
+                .map_err(Status::invalid_argument)?;
+        }
+        if let Some(ref bond) = req.bond
+            && bond.miimon_ms > 60_000
+        {
+            return Err(Status::invalid_argument(
+                "bond.miimon_ms exceeds maximum 60000",
+            ));
+        }
+        if let Some(ref vrf) = req.vrf
+            && matches!(vrf.table_id, 0 | 253..=255)
+        {
+            return Err(Status::invalid_argument(
+                "vrf.table_id cannot be reserved (0, 253..=255)",
+            ));
         }
         self.client().await?.configure_interface(req).await
     }
@@ -610,6 +650,10 @@ type DebugSessionProxyStream =
 #[tonic::async_trait]
 impl CotisService for OquenadCotisService {
     type OpenDebugSessionStream = DebugSessionProxyStream;
+    type ExecCotisStream = crate::gateway_streaming::ExecCotisProxyStream;
+    type AttachCotisStream = crate::gateway_streaming::AttachCotisProxyStream;
+    type StreamCotisLogsStream = crate::gateway_streaming::CotisLogsProxyStream;
+    type PortForwardCotisStream = crate::gateway_streaming::PortForwardCotisProxyStream;
     async fn allocate_cotis(
         &self,
         request: Request<AllocateCotisRequest>,
@@ -1026,6 +1070,68 @@ impl CotisService for OquenadCotisService {
         Ok(Response::new(Box::pin(
             tokio_stream::wrappers::ReceiverStream::new(out_rx),
         )))
+    }
+
+    async fn exec_cotis(
+        &self,
+        request: Request<Streaming<quatiara::v0::ExecCotisInput>>,
+    ) -> Result<Response<Self::ExecCotisStream>, Status> {
+        let stream = crate::gateway_streaming::proxy_exec_cotis(&self.state, request).await?;
+        Ok(Response::new(stream))
+    }
+
+    async fn attach_cotis(
+        &self,
+        request: Request<Streaming<quatiara::v0::AttachCotisInput>>,
+    ) -> Result<Response<Self::AttachCotisStream>, Status> {
+        let stream = crate::gateway_streaming::proxy_attach_cotis(&self.state, request).await?;
+        Ok(Response::new(stream))
+    }
+
+    async fn stream_cotis_logs(
+        &self,
+        request: Request<quatiara::v0::StreamCotisLogsRequest>,
+    ) -> Result<Response<Self::StreamCotisLogsStream>, Status> {
+        let stream =
+            crate::gateway_streaming::proxy_stream_cotis_logs(&self.state, request).await?;
+        Ok(Response::new(stream))
+    }
+
+    async fn port_forward_cotis(
+        &self,
+        request: Request<Streaming<quatiara::v0::PortForwardCotisInput>>,
+    ) -> Result<Response<Self::PortForwardCotisStream>, Status> {
+        let stream =
+            crate::gateway_streaming::proxy_port_forward_cotis(&self.state, request).await?;
+        Ok(Response::new(stream))
+    }
+
+    async fn get_cotis_stats(
+        &self,
+        request: Request<quatiara::v0::GetCotisStatsRequest>,
+    ) -> Result<Response<quatiara::v0::GetCotisStatsResponse>, Status> {
+        authz_cotis(
+            &self.state,
+            request.extensions(),
+            Action::CotisRead,
+            &request.get_ref().cotis_id,
+            RequestContext::none(),
+        )?;
+        self.client()
+            .await?
+            .get_cotis_stats(request.into_inner())
+            .await
+    }
+
+    async fn list_cotis_stats(
+        &self,
+        request: Request<quatiara::v0::ListCotisStatsRequest>,
+    ) -> Result<Response<quatiara::v0::ListCotisStatsResponse>, Status> {
+        authz_node(&self.state, request.extensions(), Action::CotisRead)?;
+        self.client()
+            .await?
+            .list_cotis_stats(request.into_inner())
+            .await
     }
 }
 
@@ -1456,6 +1562,7 @@ mod tests {
                         slaac_v6: false,
                         dns_servers: vec![],
                         static_routes: vec![],
+                        ..Default::default()
                     },
                     "/role/operator/alice",
                 ))
@@ -1476,6 +1583,7 @@ mod tests {
                         slaac_v6: false,
                         dns_servers: vec![],
                         static_routes: vec![],
+                        ..Default::default()
                     },
                     "/role/operator/alice",
                 ))

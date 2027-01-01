@@ -817,6 +817,8 @@ fn prune_images_unlinks_unreferenced_oci_blobs_and_preserves_shared_layers() {
             pulled_unix_ms: 1,
             signature_verified: false,
             verified_signer: String::new(),
+            layer_digests: Vec::new(),
+            last_used_unix_ms: 1,
         })
         .unwrap();
     state
@@ -827,6 +829,8 @@ fn prune_images_unlinks_unreferenced_oci_blobs_and_preserves_shared_layers() {
             pulled_unix_ms: 2,
             signature_verified: false,
             verified_signer: String::new(),
+            layer_digests: Vec::new(),
+            last_used_unix_ms: 2,
         })
         .unwrap();
 

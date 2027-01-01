@@ -128,6 +128,7 @@ impl ReconcileInterfacesStep {
                 slaac_v6: p.slaac_v6,
                 dns_servers: p.dns_servers.clone(),
                 static_routes: Vec::new(),
+                ..Default::default()
             }),
             (Some(l), None) => Some(ConfigureInterfaceRequest {
                 name: iface.name.clone(),
@@ -138,6 +139,7 @@ impl ReconcileInterfacesStep {
                 slaac_v6: false,
                 dns_servers: Vec::new(),
                 static_routes: Vec::new(),
+                ..Default::default()
             }),
             (None, Some(p)) => Some(ConfigureInterfaceRequest {
                 name: p.name.clone(),
@@ -148,6 +150,7 @@ impl ReconcileInterfacesStep {
                 slaac_v6: p.slaac_v6,
                 dns_servers: p.dns_servers.clone(),
                 static_routes: Vec::new(),
+                ..Default::default()
             }),
             (None, None) if iface.vlan_id != 0 => {
                 // `pisand` does not yet expose DeleteInterface/RTM_DELLINK; clear dynamic state.
@@ -160,6 +163,7 @@ impl ReconcileInterfacesStep {
                     slaac_v6: false,
                     dns_servers: Vec::new(),
                     static_routes: Vec::new(),
+                    ..Default::default()
                 })
             }
             (None, None) => None,
@@ -185,6 +189,7 @@ impl SagaStep<ApplySagaCtx> for ReconcileInterfacesStep {
                     slaac_v6: iface.slaac_v6,
                     dns_servers: iface.dns_servers.clone(),
                     static_routes: Vec::new(),
+                    ..Default::default()
                 },
             )) {
                 return Err(merge_rollback_err(err, self.compensate(ctx)));
@@ -874,6 +879,7 @@ impl SagaStep<()> for InterfaceRecoveryStep<'_> {
                     .unwrap_or(false),
                 dns_servers,
                 static_routes: Vec::new(),
+                ..Default::default()
             });
         }
         let endpoints = self.backends.clone();

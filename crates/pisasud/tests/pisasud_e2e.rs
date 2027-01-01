@@ -580,13 +580,25 @@ async fn pisasu_ab_lifecycle_and_storage_persist_over_uds() {
         2
     );
     let pruned_unused = storage
-        .prune_images(PruneImagesRequest { unused_only: true })
+        .prune_images(PruneImagesRequest {
+            unused_only: true,
+            ..Default::default()
+        })
         .await
         .unwrap()
         .into_inner();
     assert_eq!(pruned_unused.removed_count, 2);
+    let usage = storage
+        .get_storage_disk_usage(quatiara::v0::GetStorageDiskUsageRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(usage.total_bytes > 0);
     let pruned = storage
-        .prune_images(PruneImagesRequest { unused_only: false })
+        .prune_images(PruneImagesRequest {
+            unused_only: false,
+            ..Default::default()
+        })
         .await
         .unwrap()
         .into_inner();

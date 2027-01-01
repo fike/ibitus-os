@@ -335,14 +335,38 @@ pub(super) fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<
     fs::create_dir_all(rootfs).map_err(|e| format!("create rootfs '{}': {e}", rootfs.display()))?;
     fs::set_permissions(rootfs, Permissions::from_mode(0o755))
         .map_err(|e| format!("chmod rootfs '{}': {e}", rootfs.display()))?;
-    mount(
-        "tmpfs",
-        rootfs,
-        "tmpfs",
-        MountFlags::NOSUID | MountFlags::NODEV,
-        Some(c"size=8m,mode=0755"),
-    )
-    .map_err(|e| format!("mount ephemeral rootfs tmpfs '{}': {e}", rootfs.display()))?;
+    if !cfg.overlay_lower_dirs.is_empty() {
+        let upper = cfg
+            .overlay_upper_dir
+            .as_deref()
+            .ok_or_else(|| "missing overlay_upper_dir".to_owned())?;
+        let work = cfg
+            .overlay_work_dir
+            .as_deref()
+            .ok_or_else(|| "missing overlay_work_dir".to_owned())?;
+        fs::create_dir_all(upper)
+            .map_err(|e| format!("create overlay upper '{}': {e}", upper.display()))?;
+        fs::create_dir_all(work)
+            .map_err(|e| format!("create overlay work '{}': {e}", work.display()))?;
+        let opts = oci_spec::format_overlayfs_options(&cfg.overlay_lower_dirs, upper, work)?;
+        mount(
+            "overlay",
+            rootfs,
+            "overlay",
+            MountFlags::NOSUID | MountFlags::NODEV,
+            Some(opts.as_c_str()),
+        )
+        .map_err(|e| format!("mount overlayfs rootfs '{}': {e}", rootfs.display()))?;
+    } else {
+        mount(
+            "tmpfs",
+            rootfs,
+            "tmpfs",
+            MountFlags::NOSUID | MountFlags::NODEV,
+            Some(c"size=8m,mode=0755"),
+        )
+        .map_err(|e| format!("mount ephemeral rootfs tmpfs '{}': {e}", rootfs.display()))?;
+    }
 
     let rootfs_fd = openat2(
         CWD,
@@ -420,6 +444,39 @@ pub(super) fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<
         for sub in submounts {
             mount_remount(&sub, remount_flags, "").map_err(|e| format!("remount '{sub}': {e}"))?;
         }
+        let prop_flags = match quatiara::v0::MountPropagation::try_from(bind.propagation) {
+            Ok(quatiara::v0::MountPropagation::Rshared) => {
+                if !quatiara::validation::ALLOWED_CSI_PROPAGATION_PREFIXES
+                    .iter()
+                    .any(|prefix| bind.source.starts_with(prefix))
+                {
+                    return Err(format!(
+                        "rshared propagation denied outside CSI prefix for '{}'",
+                        bind.source.display()
+                    ));
+                }
+                MountPropagationFlags::SHARED | MountPropagationFlags::REC
+            }
+            Ok(quatiara::v0::MountPropagation::Rslave) => {
+                if !quatiara::validation::ALLOWED_CSI_PROPAGATION_PREFIXES
+                    .iter()
+                    .any(|prefix| bind.source.starts_with(prefix))
+                {
+                    return Err(format!(
+                        "rslave propagation denied outside CSI prefix for '{}'",
+                        bind.source.display()
+                    ));
+                }
+                MountPropagationFlags::DOWNSTREAM | MountPropagationFlags::REC
+            }
+            _ => MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        };
+        mount_change(&target_canonical, prop_flags).map_err(|e| {
+            format!(
+                "set mount propagation for '{}': {e}",
+                bind.destination.display()
+            )
+        })?;
     }
 
     let Some(exec_bin) = cfg.command.first() else {
@@ -481,12 +538,12 @@ pub(super) fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<
     let _ = fs::remove_dir("/.old_root");
 
     harden_proc_mounts()?;
-    mount_remount(
-        "/",
-        MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
-        "",
-    )
-    .map_err(|e| format!("remount rootfs read-only: {e}"))?;
+    let root_flags = if cfg.root_readonly {
+        MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV
+    } else {
+        MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV
+    };
+    mount_remount("/", root_flags, "").map_err(|e| format!("remount rootfs: {e}"))?;
     Ok(())
 }
 

@@ -482,7 +482,10 @@ impl IbitusClient {
         unused_only: bool,
     ) -> Result<PruneImagesResponse, ClientError> {
         Ok(StorageServiceClient::new(self.channel.clone())
-            .prune_images(PruneImagesRequest { unused_only })
+            .prune_images(PruneImagesRequest {
+                unused_only,
+                ..Default::default()
+            })
             .await?
             .into_inner())
     }
@@ -527,6 +530,7 @@ impl IbitusClient {
             slaac_v6: false,
             dns_servers: Vec::new(),
             static_routes: Vec::new(),
+            ..Default::default()
         })
         .await
     }

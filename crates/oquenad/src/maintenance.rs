@@ -19,10 +19,12 @@ use quatiara::spiffe::SpiffeId;
 use quatiara::v0::node_service_server::{NodeService, NodeServiceServer};
 use quatiara::v0::{
     ApplyNodeConfigRequest, ApplyNodeConfigResponse, DiffNodeConfigRequest, DiffNodeConfigResponse,
-    GetDay0SeedStatusRequest, GetDay0SeedStatusResponse, GetHealthRequest, GetHealthResponse,
-    GetNodeInfoRequest, GetNodeInfoResponse, HealthState, HealthStatus, InstallPolicyBundleRequest,
-    InstallPolicyBundleResponse, ListSystemCotesRequest, ListSystemCotesResponse, RebootRequest,
-    RebootResponse, ResetNodeRequest, ResetNodeResponse, ShutdownRequest, ShutdownResponse,
+    GetDay0SeedStatusRequest, GetDay0SeedStatusResponse, GetHardwareInventoryRequest,
+    GetHardwareInventoryResponse, GetHealthRequest, GetHealthResponse, GetNodeInfoRequest,
+    GetNodeInfoResponse, GetTopologyRequest, GetTopologyResponse, HealthState, HealthStatus,
+    InstallPolicyBundleRequest, InstallPolicyBundleResponse, ListSystemCotesRequest,
+    ListSystemCotesResponse, RebootRequest, RebootResponse, ResetNodeRequest, ResetNodeResponse,
+    ShutdownRequest, ShutdownResponse,
 };
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
 use rustls::ServerConfig;
@@ -466,6 +468,20 @@ impl NodeService for MaintenanceNodeService {
         &self,
         _request: Request<ResetNodeRequest>,
     ) -> Result<Response<ResetNodeResponse>, Status> {
+        Err(maintenance_disabled_rpc())
+    }
+
+    async fn get_hardware_inventory(
+        &self,
+        _request: Request<GetHardwareInventoryRequest>,
+    ) -> Result<Response<GetHardwareInventoryResponse>, Status> {
+        Err(maintenance_disabled_rpc())
+    }
+
+    async fn get_topology(
+        &self,
+        _request: Request<GetTopologyRequest>,
+    ) -> Result<Response<GetTopologyResponse>, Status> {
         Err(maintenance_disabled_rpc())
     }
 }

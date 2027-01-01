@@ -3,6 +3,7 @@
 
 mod landlock;
 mod mount;
+pub mod oci_spec;
 mod privs;
 mod seccomp;
 mod stage;
@@ -44,7 +45,8 @@ use seccompiler::{
 use serde::{Deserialize, Serialize};
 
 use crate::policy::{
-    ALLOWED_MOUNT_SOURCE_PREFIXES, validate_executable_path_with_policy, validate_private_mount,
+    ALLOWED_MOUNT_SOURCE_PREFIXES, validate_executable_path_with_policy,
+    validate_private_mount_with_propagation,
 };
 
 pub use landlock::{
@@ -103,6 +105,10 @@ pub const MASKED_PROC_PATHS: &[&str] = &[
     "/proc/kmsg",
 ];
 
+fn default_root_readonly() -> bool {
+    true
+}
+
 /// Validated private bind-mount entry forwarded to the Tier 1 trampoline over `stdin`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrampolineBindMount {
@@ -112,6 +118,9 @@ pub struct TrampolineBindMount {
     pub destination: PathBuf,
     /// Whether the mount and all nested submounts are remounted read-only.
     pub read_only: bool,
+    /// Mount propagation mode (`quatiara::v0::MountPropagation` numeric value).
+    #[serde(default)]
+    pub propagation: i32,
 }
 
 /// Structured Tier 1 isolation configuration serialized from `ocad` to `--cotis-trampoline`.
@@ -139,6 +148,18 @@ pub struct TrampolineConfig {
     /// Optional TCP connect port allowlist enforced via Landlock ABI v4+ (`AccessNet::ConnectTcp`).
     #[serde(default)]
     pub landlock_tcp_connect_ports: Vec<u16>,
+    /// Ordered read-only OCI `overlayfs` lowerdirs (upper-most first); falls back to `tmpfs` if empty.
+    #[serde(default)]
+    pub overlay_lower_dirs: Vec<PathBuf>,
+    /// Writable `overlayfs` upperdir when `overlay_lower_dirs` is non-empty.
+    #[serde(default)]
+    pub overlay_upper_dir: Option<PathBuf>,
+    /// Scratch `overlayfs` workdir when `overlay_lower_dirs` is non-empty.
+    #[serde(default)]
+    pub overlay_work_dir: Option<PathBuf>,
+    /// Whether the pivoted container rootfs is remounted read-only (`true` by default).
+    #[serde(default = "default_root_readonly")]
+    pub root_readonly: bool,
     /// Validated executable path + arguments.
     pub command: Vec<String>,
 }
@@ -169,7 +190,26 @@ pub fn parse_trampoline_config_json(bytes: &[u8]) -> Result<TrampolineConfig, St
             .destination
             .to_str()
             .ok_or_else(|| "non-UTF-8 bind mount destination".to_owned())?;
-        validate_private_mount(src, dst, mount_spec.read_only, false).map_err(|e| e.to_string())?;
+        validate_private_mount_with_propagation(
+            src,
+            dst,
+            mount_spec.read_only,
+            false,
+            mount_spec.propagation,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    if !cfg.overlay_lower_dirs.is_empty() {
+        let upper = cfg
+            .overlay_upper_dir
+            .as_deref()
+            .ok_or_else(|| "overlayfs requires overlay_upper_dir".to_owned())?;
+        let work = cfg
+            .overlay_work_dir
+            .as_deref()
+            .ok_or_else(|| "overlayfs requires overlay_work_dir".to_owned())?;
+        let _ = oci_spec::format_overlayfs_options(&cfg.overlay_lower_dirs, upper, work)?;
     }
 
     if cfg.isolate_namespaces {

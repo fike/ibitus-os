@@ -18,10 +18,7 @@ use ibitus_cotis_rt::dirfs::{
     unlinkat_in_dir,
 };
 use quatiara::v0::{CotisRecord, CotisSpec, CotisState, PrivateMount, ResourceLimits, SpiffeId};
-use rustix::event::{PollFd, PollFlags, poll};
-use rustix::fs::{
-    FileType, Mode, OFlags, fchmod, fcntl_getfl, fcntl_setfl, fstat, openat, renameat,
-};
+use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, openat, renameat};
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use tecus::{RecoveryReport, SagaError, SagaRunner, SagaStep};
@@ -105,6 +102,8 @@ pub struct ManagedWorkload {
     pub starting: bool,
     /// Allocation timestamp (Unix ms).
     pub created_unix_ms: u64,
+    /// Live stdout/stderr broadcast channel feeding `AttachCotis` and `StreamCotisLogs(follow)`.
+    pub log_broadcast: tokio::sync::broadcast::Sender<quatiara::v0::CotisLogEntry>,
 }
 
 impl ManagedWorkload {
@@ -163,6 +162,8 @@ struct PersistedMount {
     read_only: bool,
     #[serde(default)]
     virtio_fs_dax: bool,
+    #[serde(default)]
+    propagation: i32,
 }
 
 /// Serializable mirror of `SpiffeId` for `meta.json` persistence.
@@ -193,6 +194,8 @@ struct PersistedCotisMeta {
     disk_cache_mode: i32,
     #[serde(default)]
     workload_spiffe_id: Option<PersistedSpiffeId>,
+    #[serde(default)]
+    parent_cotis_id: String,
     created_unix_ms: u64,
 }
 
@@ -223,6 +226,7 @@ impl PersistedCotisMeta {
                     destination: m.destination.clone(),
                     read_only: m.read_only,
                     virtio_fs_dax: m.virtio_fs_dax,
+                    propagation: m.propagation,
                 })
                 .collect(),
             trusted_workload: spec.trusted_workload,
@@ -232,6 +236,7 @@ impl PersistedCotisMeta {
                 trust_domain: s.trust_domain.clone(),
                 path: s.path.clone(),
             }),
+            parent_cotis_id: spec.parent_cotis_id.clone(),
             created_unix_ms,
         }
     }
@@ -258,6 +263,7 @@ impl PersistedCotisMeta {
                     destination: m.destination,
                     read_only: m.read_only,
                     virtio_fs_dax: m.virtio_fs_dax,
+                    propagation: m.propagation,
                 })
                 .collect(),
             trusted_workload: self.trusted_workload,
@@ -268,7 +274,9 @@ impl PersistedCotisMeta {
                 path: s.path,
             }),
             trust_attestation: Vec::new(),
+            parent_cotis_id: self.parent_cotis_id,
         };
+        let (log_broadcast, _) = tokio::sync::broadcast::channel(256);
         ManagedWorkload {
             spec,
             state: CotisState::Stopped,
@@ -277,6 +285,7 @@ impl PersistedCotisMeta {
             child: None,
             starting: false,
             created_unix_ms: self.created_unix_ms,
+            log_broadcast,
         }
     }
 }
@@ -830,20 +839,47 @@ impl OcadRuntime {
             return Err(err.to_string());
         }
 
-        let (log_reader, log_writer) = match std::io::pipe() {
+        let (stdout_reader, stdout_writer) = match std::io::pipe() {
             Ok(pair) => pair,
             Err(err) => {
                 cleanup_cg(self, &spec.cotis_id, &cg_dir);
-                return Err(format!("create workload log pipe: {err}"));
+                return Err(format!("create workload stdout pipe: {err}"));
             }
         };
-        let log_writer_err = match log_writer.try_clone() {
-            Ok(cloned) => cloned,
+        let (stderr_reader, stderr_writer) = match std::io::pipe() {
+            Ok(pair) => pair,
             Err(err) => {
                 cleanup_cg(self, &spec.cotis_id, &cg_dir);
-                return Err(format!("clone workload log pipe: {err}"));
+                return Err(format!("create workload stderr pipe: {err}"));
             }
         };
+
+        let overlay_lower_dirs = if self.isolate_namespaces {
+            crate::trampoline::oci_spec::resolve_overlay_lower_dirs(
+                &self.state_dir,
+                &spec.image_ref,
+            )
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let (overlay_upper_dir, overlay_work_dir) = if overlay_lower_dirs.is_empty() {
+            (None, None)
+        } else {
+            (
+                Some(cotis_dir.join("overlay/upper")),
+                Some(cotis_dir.join("overlay/work")),
+            )
+        };
+        if let Ok(oci_spec) = crate::trampoline::oci_spec::build_oci_runtime_spec(
+            spec,
+            65534,
+            65534,
+            &format!("/workloads/{}", spec.cotis_id),
+            true,
+        ) {
+            let _ = crate::trampoline::oci_spec::write_oci_bundle_config(&cotis_dir, &oci_spec);
+        }
 
         let cfg = TrampolineConfig {
             cgroup_dir: Some(cg_dir.clone()),
@@ -859,6 +895,7 @@ impl OcadRuntime {
                     source: PathBuf::from(&m.source),
                     destination: PathBuf::from(&m.destination),
                     read_only: m.read_only,
+                    propagation: m.propagation,
                 })
                 .collect(),
             env: spec
@@ -868,6 +905,10 @@ impl OcadRuntime {
                 .collect::<BTreeMap<_, _>>(),
             landlock_tcp_bind_ports: Vec::new(),
             landlock_tcp_connect_ports: Vec::new(),
+            overlay_lower_dirs,
+            overlay_upper_dir,
+            overlay_work_dir,
+            root_readonly: true,
             command: spec.command.clone(),
         };
         let cfg_bytes = match serde_json::to_vec(&cfg) {
@@ -905,8 +946,8 @@ impl OcadRuntime {
             .arg("--config-stdin")
             .env_clear()
             .stdin(Stdio::piped())
-            .stdout(Stdio::from(log_writer))
-            .stderr(Stdio::from(log_writer_err));
+            .stdout(Stdio::from(stdout_writer))
+            .stderr(Stdio::from(stderr_writer));
         preserve_llvm_profile_env(&mut cmd);
 
         let mut child = match cmd.spawn() {
@@ -920,16 +961,26 @@ impl OcadRuntime {
         // Drop parent copies of the pipe write ends immediately so EOF arrives when the child exits.
         drop(cmd);
 
+        let log_tx = self
+            .workloads
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&spec.cotis_id).map(|e| e.log_broadcast.clone()))
+            .unwrap_or_else(|| tokio::sync::broadcast::channel(16).0);
         let log_path = cotis_dir.join("output.log");
+        let cri_log_path = cotis_dir.join("cri.log");
         let join_handle = match std::thread::Builder::new()
             .name(format!("ocad-log-{}", spec.cotis_id))
             .spawn(move || {
                 let _slot = slot_guard;
-                drain_bounded_log_cancelable(
-                    log_reader,
+                crate::cri_streaming::drain_dual_logs_cancelable(
+                    stdout_reader,
+                    stderr_reader,
                     cancel_read,
                     &log_path,
+                    &cri_log_path,
                     MAX_WORKLOAD_LOG_BYTES,
+                    log_tx,
                 );
             }) {
             Ok(jh) => jh,
@@ -973,6 +1024,12 @@ impl OcadRuntime {
             let _ = fs::remove_dir(&cg_dir);
             return Err("missing piped stdin on tier1 trampoline child".to_owned());
         }
+        let _ = crate::trampoline::oci_spec::write_oci_container_state(
+            &cotis_dir,
+            &spec.cotis_id,
+            CotisState::Running,
+            Some(child.id()),
+        );
         Ok(child)
     }
 
@@ -1167,79 +1224,6 @@ pub fn drain_bounded_log(mut reader: impl Read, log_path: &Path, max_bytes: u64)
             buf.get(..n).unwrap_or(&[]),
         ) {
             return;
-        }
-    }
-    let _ = file.sync_data();
-}
-
-/// Cancelable pipe log drainer polling `log_reader` and `cancel_read`; drains any buffered bytes
-/// from `log_reader` before returning on cancel so trailing output is never dropped (`SR-15`).
-fn drain_bounded_log_cancelable(
-    mut log_reader: std::io::PipeReader,
-    cancel_read: std::io::PipeReader,
-    log_path: &Path,
-    max_bytes: u64,
-) {
-    if max_bytes == 0 {
-        return;
-    }
-    if let Ok(flags) = fcntl_getfl(log_reader.as_fd()) {
-        let _ = fcntl_setfl(log_reader.as_fd(), flags | OFlags::NONBLOCK);
-    }
-    let backup_path = log_path.with_extension("log.1");
-    let mut cur_len = fs::metadata(log_path).map(|m| m.len()).unwrap_or(0);
-    let Some(mut file) = open_rotated_log_file(log_path, false) else {
-        return;
-    };
-    let mut buf = [0u8; 4096];
-    let drain_available = |reader: &mut std::io::PipeReader,
-                           file: &mut File,
-                           cur_len: &mut u64,
-                           buf: &mut [u8; 4096]|
-     -> Option<bool> {
-        loop {
-            match reader.read(buf) {
-                Ok(0) => return Some(true),
-                Ok(n) => {
-                    if !write_rotated_log_chunk(
-                        log_path,
-                        &backup_path,
-                        max_bytes,
-                        file,
-                        cur_len,
-                        buf.get(..n).unwrap_or(&[]),
-                    ) {
-                        return None;
-                    }
-                }
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == ErrorKind::WouldBlock => return Some(false),
-                Err(_) => return Some(true),
-            }
-        }
-    };
-
-    loop {
-        let mut fds = [
-            PollFd::new(&log_reader, PollFlags::IN),
-            PollFd::new(&cancel_read, PollFlags::IN),
-        ];
-        match poll(&mut fds, None) {
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(_) => break,
-        }
-        let log_revents = fds[0].revents();
-        let cancel_revents = fds[1].revents();
-        if !log_revents.is_empty() {
-            match drain_available(&mut log_reader, &mut file, &mut cur_len, &mut buf) {
-                Some(true) | None => break,
-                Some(false) => {}
-            }
-        }
-        if !cancel_revents.is_empty() {
-            let _ = drain_available(&mut log_reader, &mut file, &mut cur_len, &mut buf);
-            break;
         }
     }
     let _ = file.sync_data();
@@ -1449,13 +1433,19 @@ mod tests {
         let loaded = load_persisted_workloads(&cotes, &cg_root, false);
         assert!(loaded.is_empty());
 
-        // Cancelable log drainer flushes buffered bytes and joins even while writer remains open.
+        // Cancelable dual log drainer flushes buffered bytes and joins even while writer remains open.
         let (log_r, mut log_w) = std::io::pipe().unwrap();
+        let (err_r, err_w) = std::io::pipe().unwrap();
         let (cancel_r, cancel_w) = std::io::pipe().unwrap();
         let log_out = dir.path().join("cancel-test.log");
+        let cri_out = dir.path().join("cancel-test-cri.log");
         let log_out_t = log_out.clone();
+        let cri_out_t = cri_out.clone();
+        let (btx, _) = tokio::sync::broadcast::channel(8);
         let jh = std::thread::spawn(move || {
-            drain_bounded_log_cancelable(log_r, cancel_r, &log_out_t, 4096);
+            crate::cri_streaming::drain_dual_logs_cancelable(
+                log_r, err_r, cancel_r, &log_out_t, &cri_out_t, 4096, btx,
+            );
         });
         log_w.write_all(b"trailing-bytes").unwrap();
         std::thread::sleep(Duration::from_millis(20));
@@ -1465,6 +1455,7 @@ mod tests {
         };
         h.cancel_and_join();
         drop(log_w);
+        drop(err_w);
         assert_eq!(fs::read_to_string(&log_out).unwrap(), "trailing-bytes");
     }
 }

@@ -6,13 +6,15 @@ use std::time::Duration;
 
 use quatiara::v0::cotis_service_server::CotisService;
 use quatiara::v0::{
-    AllocateCotisRequest, AllocateCotisResponse, AttachDebugCotisRequest, AttachDebugCotisResponse,
-    CotisState, CotisTier, DebugSessionInput, FreeCotisRequest, FreeCotisResponse,
-    FreezeCotisRequest, FreezeCotisResponse, GetCotisRequest, GetCotisResponse,
-    HotplugResourcesRequest, HotplugResourcesResponse, ListCotesRequest, ListCotesResponse,
-    ResourceLimits, RestoreCotisRequest, RestoreCotisResponse, SnapshotCotisRequest,
-    SnapshotCotisResponse, StartCotisRequest, StartCotisResponse, StopCotisRequest,
-    StopCotisResponse, ThawCotisRequest, ThawCotisResponse,
+    AllocateCotisRequest, AllocateCotisResponse, AttachCotisInput, AttachDebugCotisRequest,
+    AttachDebugCotisResponse, CotisState, CotisTier, DebugSessionInput, ExecCotisInput,
+    FreeCotisRequest, FreeCotisResponse, FreezeCotisRequest, FreezeCotisResponse, GetCotisRequest,
+    GetCotisResponse, GetCotisStatsRequest, GetCotisStatsResponse, HotplugResourcesRequest,
+    HotplugResourcesResponse, ListCotesRequest, ListCotesResponse, ListCotisStatsRequest,
+    ListCotisStatsResponse, PortForwardCotisInput, ResourceLimits, RestoreCotisRequest,
+    RestoreCotisResponse, SnapshotCotisRequest, SnapshotCotisResponse, StartCotisRequest,
+    StartCotisResponse, StopCotisRequest, StopCotisResponse, StreamCotisLogsRequest,
+    ThawCotisRequest, ThawCotisResponse,
 };
 use tecus::SagaStep;
 use tonic::{Request, Response, Status, Streaming};
@@ -116,6 +118,10 @@ type DebugSessionStream = DebugSessionOutputStream;
 #[tonic::async_trait]
 impl CotisService for OcadServiceImpl {
     type OpenDebugSessionStream = DebugSessionStream;
+    type ExecCotisStream = crate::cri_streaming::ExecCotisOutputStream;
+    type AttachCotisStream = crate::cri_streaming::AttachCotisOutputStream;
+    type StreamCotisLogsStream = crate::cri_streaming::CotisLogOutputStream;
+    type PortForwardCotisStream = crate::cri_streaming::PortForwardCotisOutputStream;
     async fn allocate_cotis(
         &self,
         request: Request<AllocateCotisRequest>,
@@ -154,6 +160,7 @@ impl CotisService for OcadServiceImpl {
                     "Cotis '{cotis_id}' is already allocated"
                 )));
             }
+            let (log_broadcast, _) = tokio::sync::broadcast::channel(256);
             map.insert(
                 cotis_id.clone(),
                 ManagedWorkload {
@@ -164,6 +171,7 @@ impl CotisService for OcadServiceImpl {
                     child: None,
                     starting: true,
                     created_unix_ms: created,
+                    log_broadcast,
                 },
             );
         }
@@ -889,5 +897,126 @@ impl CotisService for OcadServiceImpl {
         )
         .await?;
         Ok(Response::new(stream))
+    }
+
+    async fn exec_cotis(
+        &self,
+        request: Request<Streaming<ExecCotisInput>>,
+    ) -> Result<Response<Self::ExecCotisStream>, Status> {
+        let caller = extract_attested_caller(request.metadata(), self.runtime.isolate_namespaces)?;
+        let stream = crate::cri_streaming::handle_exec_cotis(
+            Arc::clone(&self.runtime),
+            caller,
+            request.into_inner(),
+        )
+        .await?;
+        Ok(Response::new(stream))
+    }
+
+    async fn attach_cotis(
+        &self,
+        request: Request<Streaming<AttachCotisInput>>,
+    ) -> Result<Response<Self::AttachCotisStream>, Status> {
+        let caller = extract_attested_caller(request.metadata(), self.runtime.isolate_namespaces)?;
+        let stream = crate::cri_streaming::handle_attach_cotis(
+            Arc::clone(&self.runtime),
+            caller,
+            request.into_inner(),
+        )
+        .await?;
+        Ok(Response::new(stream))
+    }
+
+    async fn stream_cotis_logs(
+        &self,
+        request: Request<StreamCotisLogsRequest>,
+    ) -> Result<Response<Self::StreamCotisLogsStream>, Status> {
+        let stream = crate::cri_streaming::handle_stream_cotis_logs(
+            Arc::clone(&self.runtime),
+            request.into_inner(),
+        )
+        .await?;
+        Ok(Response::new(stream))
+    }
+
+    async fn port_forward_cotis(
+        &self,
+        request: Request<Streaming<PortForwardCotisInput>>,
+    ) -> Result<Response<Self::PortForwardCotisStream>, Status> {
+        let caller = extract_attested_caller(request.metadata(), self.runtime.isolate_namespaces)?;
+        let stream = crate::cri_streaming::handle_port_forward_cotis(
+            Arc::clone(&self.runtime),
+            caller,
+            request.into_inner(),
+        )
+        .await?;
+        Ok(Response::new(stream))
+    }
+
+    async fn get_cotis_stats(
+        &self,
+        request: Request<GetCotisStatsRequest>,
+    ) -> Result<Response<GetCotisStatsResponse>, Status> {
+        let cotis_id = request.into_inner().cotis_id;
+        let pid = {
+            let mut map = self
+                .runtime
+                .workloads
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let entry = map
+                .get_mut(&cotis_id)
+                .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
+            OcadRuntime::refresh_liveness(entry);
+            entry.pid
+        };
+        let cg_dir = self.runtime.workload_cgroup_dir(&cotis_id);
+        let stats = tokio::task::spawn_blocking(move || {
+            crate::stats::collect_cotis_stats(
+                &cotis_id,
+                &cg_dir,
+                pid,
+                std::path::Path::new("/proc"),
+            )
+        })
+        .await
+        .map_err(|e| Status::internal(format!("stats task failed: {e}")))?;
+        Ok(Response::new(GetCotisStatsResponse { stats: Some(stats) }))
+    }
+
+    async fn list_cotis_stats(
+        &self,
+        _request: Request<ListCotisStatsRequest>,
+    ) -> Result<Response<ListCotisStatsResponse>, Status> {
+        let targets: Vec<(String, Option<u32>, std::path::PathBuf)> = {
+            let mut map = self
+                .runtime
+                .workloads
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let mut out = Vec::with_capacity(map.len());
+            for (id, entry) in map.iter_mut() {
+                OcadRuntime::refresh_liveness(entry);
+                out.push((id.clone(), entry.pid, self.runtime.workload_cgroup_dir(id)));
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+        let stats = tokio::task::spawn_blocking(move || {
+            targets
+                .into_iter()
+                .map(|(id, pid, cg_dir)| {
+                    crate::stats::collect_cotis_stats(
+                        &id,
+                        &cg_dir,
+                        pid,
+                        std::path::Path::new("/proc"),
+                    )
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| Status::internal(format!("list stats task failed: {e}")))?;
+        Ok(Response::new(ListCotisStatsResponse { stats }))
     }
 }

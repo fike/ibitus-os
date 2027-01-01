@@ -165,6 +165,10 @@ async fn ibctl_executes_node_and_pisasu_commands_with_global_flags_and_spiffe_pi
     fs::write(&ca_path, ca_cert.pem()).unwrap();
     fs::write(&cert_path, cli_cert.pem()).unwrap();
     fs::write(&key_path, cli_key.serialize_pem()).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let (tls_cfg, _) = build_mtls_client_and_server_setup(
         ca_cert.pem().as_bytes(),
@@ -374,6 +378,10 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     fs::write(&ca_path, ca_cert.pem()).unwrap();
     fs::write(&cert_path, cli_cert.pem()).unwrap();
     fs::write(&key_path, cli_key.serialize_pem()).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let state_dir = dir.path().join("state");
     fs::create_dir_all(&state_dir).unwrap();

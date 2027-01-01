@@ -7,6 +7,7 @@ use std::env;
 use std::process::ExitCode;
 
 use clap::Parser;
+use ocad::cri_streaming::{run_exec_trampoline_main, run_portforward_trampoline_main};
 use ocad::debug_session::{run_debug_exec_trampoline_main, run_debug_exec_trampoline_stage2_main};
 use ocad::server::{OcadArgs, run_cli};
 use ocad::trampoline::{run_trampoline_main, run_trampoline_stage2_main};
@@ -37,6 +38,20 @@ fn main() -> ExitCode {
     if raw_args.get(1).map(String::as_str) == Some("--debug-exec-trampoline-stage2") {
         if let Err(err) = run_debug_exec_trampoline_stage2_main(raw_args.get(2..).unwrap_or(&[])) {
             eprintln!("ocad debug exec trampoline stage2 error: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+    if raw_args.get(1).map(String::as_str) == Some("--cotis-portforward-trampoline") {
+        if let Err(err) = run_portforward_trampoline_main(raw_args.get(2..).unwrap_or(&[])) {
+            eprintln!("ocad portforward trampoline error: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+    if raw_args.get(1).map(String::as_str) == Some("--cotis-exec-trampoline") {
+        if let Err(err) = run_exec_trampoline_main(raw_args.get(2..).unwrap_or(&[])) {
+            eprintln!("ocad exec trampoline error: {err}");
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;

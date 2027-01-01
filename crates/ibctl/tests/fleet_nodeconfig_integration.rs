@@ -109,6 +109,10 @@ fn generate_test_pki(dir: &Path, spiffe_role: &str) -> Result<TestPki, Box<dyn s
     fs::write(&ca_path, ca_cert.pem())?;
     fs::write(&cert_path, cli_cert.pem())?;
     fs::write(&key_path, cli_key.serialize_pem())?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
+    }
 
     Ok(TestPki {
         ca_pem: ca_cert.pem(),

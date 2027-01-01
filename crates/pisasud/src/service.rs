@@ -12,12 +12,13 @@ use quatiara::v0::{
     CreateVolumeRequest, CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse,
     EscrowRecoveryKeyRequest, EscrowRecoveryKeyResponse, GetSagaStatusRequest,
     GetSagaStatusResponse, GetSlotStatusRequest, GetSlotStatusResponse,
-    GetStatePartitionStatusRequest, GetStatePartitionStatusResponse, ImageRecord,
-    ListImagesRequest, ListImagesResponse, ListSysextsRequest, ListSysextsResponse,
-    ListVolumesRequest, ListVolumesResponse, MountSysextRequest, MountSysextResponse,
-    PruneImagesRequest, PruneImagesResponse, PullImageRequest, PullImageResponse,
-    RollbackUpdateRequest, RollbackUpdateResponse, SlotId, SlotMetadata, StageUpdateRequest,
-    StageUpdateResponse, SysextRecord, UnmountSysextRequest, UnmountSysextResponse, VolumeRecord,
+    GetStatePartitionStatusRequest, GetStatePartitionStatusResponse, GetStorageDiskUsageRequest,
+    GetStorageDiskUsageResponse, ImageRecord, ListImagesRequest, ListImagesResponse,
+    ListSysextsRequest, ListSysextsResponse, ListVolumesRequest, ListVolumesResponse,
+    MountSysextRequest, MountSysextResponse, PruneImagesRequest, PruneImagesResponse,
+    PullImageRequest, PullImageResponse, RollbackUpdateRequest, RollbackUpdateResponse, SlotId,
+    SlotMetadata, StageUpdateRequest, StageUpdateResponse, SysextRecord, UnmountSysextRequest,
+    UnmountSysextResponse, VolumeRecord,
 };
 use tecus::SagaStep;
 use tonic::{Request, Response, Status};
@@ -1253,6 +1254,8 @@ impl StorageService for PisasudStorageService {
                 pulled_unix_ms: now_ms,
                 signature_verified: pulled.signature_verified,
                 verified_signer: pulled.verified_signer,
+                layer_digests: pulled.layer_digests,
+                last_used_unix_ms: now_ms,
             };
             let st = Arc::clone(&self.state);
             run_storage_blocking(move || st.record_pulled_image(record)).await?
@@ -1277,24 +1280,38 @@ impl StorageService for PisasudStorageService {
         _request: Request<ListImagesRequest>,
     ) -> Result<Response<ListImagesResponse>, Status> {
         let st = Arc::clone(&self.state);
-        let images = run_storage_blocking(move || st.list_images()).await?;
-        Ok(Response::new(ListImagesResponse {
-            images: images.iter().map(ImageRecord::from).collect(),
-        }))
+        let images = run_storage_blocking(move || st.list_image_records()).await?;
+        Ok(Response::new(ListImagesResponse { images }))
     }
 
     async fn prune_images(
         &self,
         request: Request<PruneImagesRequest>,
     ) -> Result<Response<PruneImagesResponse>, Status> {
-        let unused_only = request.into_inner().unused_only;
+        let req = request.into_inner();
+        let opts = crate::state::ImagePruneOptions {
+            unused_only: req.unused_only,
+            min_age_seconds: req.min_age_seconds,
+            target_reclaim_bytes: req.target_reclaim_bytes,
+            high_threshold_percent: req.high_threshold_percent,
+            low_threshold_percent: req.low_threshold_percent,
+        };
         let st = Arc::clone(&self.state);
-        let (removed_count, reclaimed_bytes) =
-            run_storage_blocking(move || st.prune_images(unused_only)).await?;
+        let out = run_storage_blocking(move || st.prune_images_with_policy(opts)).await?;
         Ok(Response::new(PruneImagesResponse {
-            reclaimed_bytes,
-            removed_count,
+            reclaimed_bytes: out.reclaimed_bytes,
+            removed_count: out.removed_count,
+            removed_digests: out.removed_digests,
         }))
+    }
+
+    async fn get_storage_disk_usage(
+        &self,
+        _request: Request<GetStorageDiskUsageRequest>,
+    ) -> Result<Response<GetStorageDiskUsageResponse>, Status> {
+        let st = Arc::clone(&self.state);
+        let usage = run_storage_blocking(move || st.get_storage_disk_usage()).await?;
+        Ok(Response::new(usage))
     }
 
     async fn create_volume(

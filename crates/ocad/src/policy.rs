@@ -754,11 +754,29 @@ pub fn validate_private_mount(
     read_only: bool,
     virtio_fs_dax: bool,
 ) -> Result<(), PolicyValidationError> {
+    validate_private_mount_with_propagation(
+        source,
+        destination,
+        read_only,
+        virtio_fs_dax,
+        quatiara::v0::MountPropagation::Private as i32,
+    )
+}
+
+/// Validates a single Tier 1 private bind mount including explicit CSI `propagation` rules.
+pub fn validate_private_mount_with_propagation(
+    source: &str,
+    destination: &str,
+    read_only: bool,
+    virtio_fs_dax: bool,
+    propagation: i32,
+) -> Result<(), PolicyValidationError> {
     let mount = PrivateMount {
         source: source.to_owned(),
         destination: destination.to_owned(),
         read_only,
         virtio_fs_dax,
+        propagation,
     };
     quatiara::validation::validate_private_mounts(&[mount], false).map_err(|err| match err {
         quatiara::validation::ValidationError::InvalidMount(msg) => {
@@ -893,6 +911,7 @@ mod tests {
             destination: "/data".to_owned(),
             read_only: false,
             virtio_fs_dax: true,
+            ..Default::default()
         });
         assert!(matches!(
             validate_cotis_spec(&rw_dax),
@@ -1016,6 +1035,7 @@ mod tests {
                 destination: dst.to_owned(),
                 read_only: ro,
                 virtio_fs_dax: dax,
+                ..Default::default()
             });
             assert_eq!(validate_cotis_spec(&spec).is_ok(), expect_ok, "{src}:{dst}");
         }
@@ -1039,10 +1059,11 @@ mod tests {
         }
         assert!(validate_debug_request("app-01", "oci://dbg", 901).is_err());
 
-        // validate_resource_limits bounds checks.
+        // validate_resource_limits bounds checks (quatiara enforces MIN_MEMORY_MAX_BYTES = 4 MiB).
+        let min_mem = 4 * 1024 * 1024;
         assert!(
             validate_resource_limits(&ResourceLimits {
-                memory_max_bytes: 1024,
+                memory_max_bytes: min_mem,
                 cpu_quota_micros: 0,
                 cpu_period_micros: 0,
                 pids_max: 1,
@@ -1052,7 +1073,7 @@ mod tests {
         );
         assert!(
             validate_resource_limits(&ResourceLimits {
-                memory_max_bytes: 1024,
+                memory_max_bytes: min_mem,
                 cpu_quota_micros: 1_000,
                 cpu_period_micros: 1_000_000,
                 pids_max: 1,
@@ -1062,42 +1083,49 @@ mod tests {
         );
         for bad_limits in [
             ResourceLimits {
-                memory_max_bytes: 1024,
+                memory_max_bytes: min_mem - 1,
+                cpu_quota_micros: 0,
+                cpu_period_micros: 0,
+                pids_max: 1,
+                io_weight: 0,
+            },
+            ResourceLimits {
+                memory_max_bytes: min_mem,
                 cpu_quota_micros: 50_000,
                 cpu_period_micros: 0,
                 pids_max: 4,
                 io_weight: 100,
             },
             ResourceLimits {
-                memory_max_bytes: 1024,
+                memory_max_bytes: min_mem,
                 cpu_quota_micros: 0,
                 cpu_period_micros: 100_000,
                 pids_max: 4,
                 io_weight: 100,
             },
             ResourceLimits {
-                memory_max_bytes: 1024,
+                memory_max_bytes: min_mem,
                 cpu_quota_micros: 999,
                 cpu_period_micros: 100_000,
                 pids_max: 4,
                 io_weight: 100,
             },
             ResourceLimits {
-                memory_max_bytes: 1024,
+                memory_max_bytes: min_mem,
                 cpu_quota_micros: 50_000,
                 cpu_period_micros: 999,
                 pids_max: 4,
                 io_weight: 100,
             },
             ResourceLimits {
-                memory_max_bytes: 1024,
+                memory_max_bytes: min_mem,
                 cpu_quota_micros: 50_000,
                 cpu_period_micros: 1_000_001,
                 pids_max: 4,
                 io_weight: 100,
             },
             ResourceLimits {
-                memory_max_bytes: 1024,
+                memory_max_bytes: min_mem,
                 cpu_quota_micros: 50_000,
                 cpu_period_micros: 100_000,
                 pids_max: 4,
@@ -1135,8 +1163,31 @@ mod tests {
             destination: "/data".to_owned(),
             read_only: true,
             virtio_fs_dax: true,
+            ..Default::default()
         });
         assert!(validate_cotis_spec(&microvm_dax).is_ok());
+
+        // CSI rshared/rslave propagation allowed strictly beneath /var/lib/ibitus/volumes/csi/.
+        assert!(
+            validate_private_mount_with_propagation(
+                "/var/lib/ibitus/volumes/csi/pvc-1",
+                "/mnt/csi",
+                false,
+                false,
+                quatiara::v0::MountPropagation::Rshared as i32,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_private_mount_with_propagation(
+                "/var/lib/ibitus/volumes/plain",
+                "/mnt/csi",
+                false,
+                false,
+                quatiara::v0::MountPropagation::Rshared as i32,
+            )
+            .is_err()
+        );
 
         // Forbidden env vars fail closed via quatiara::validation.
         for bad_env in ["LD_PRELOAD", "PYTHONPATH", "BASH_ENV"] {

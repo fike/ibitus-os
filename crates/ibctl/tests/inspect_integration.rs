@@ -107,6 +107,12 @@ async fn ibctl_inspect_hardware_watch_metrics_and_telemetry_config_over_mtls() {
     fs::write(&aud_key_path, aud_key).unwrap();
     fs::write(&upd_cert_path, upd_cert).unwrap();
     fs::write(&upd_key_path, upd_key).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for p in [&op_key_path, &aud_key_path, &upd_key_path] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
 
     let cg_root = dir.path().join("cgroup");
     fs::create_dir_all(cg_root.join("workloads/c1")).unwrap();

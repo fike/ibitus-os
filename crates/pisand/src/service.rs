@@ -18,10 +18,12 @@ use ibitus_cotis_rt::PeerCredentials;
 use ibitus_cotis_rt::dirfs::{fsync_dir, open_dir_nofollow, unlinkat_in_dir};
 use quatiara::v0::pisan_service_server::PisanService;
 use quatiara::v0::{
+    BondMode as ProtoBondMode, BondXmitHashPolicy as ProtoBondHashPolicy,
     ConfigureInterfaceRequest, ConfigureInterfaceResponse, ConfigureWireGuardPeerRequest,
     ConfigureWireGuardPeerResponse, GetDatapathStatsRequest, GetDatapathStatsResponse,
-    GetMeshStatusRequest, GetMeshStatusResponse, ListInterfacesRequest, ListInterfacesResponse,
-    NetworkInterface, RemoveWireGuardPeerRequest, RemoveWireGuardPeerResponse,
+    GetMeshStatusRequest, GetMeshStatusResponse, LinkKind as ProtoLinkKind, ListInterfacesRequest,
+    ListInterfacesResponse, NetworkInterface, RemoveWireGuardPeerRequest,
+    RemoveWireGuardPeerResponse,
 };
 use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, openat, renameat};
 use serde::{Deserialize, Serialize};
@@ -537,6 +539,55 @@ impl PisanService for PisandServiceImpl {
         let parsed_dns = parse_dns_servers(&req.dns_servers)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
+        if let Some(dc_spec) = build_datacenter_link_spec(&req, &parsed_cidrs)? {
+            let st_dc = Arc::clone(&self.state);
+            let _cfg_guard = self.state.config_lock.lock().await;
+            let dc_name = dc_spec.name.clone();
+            let dc_mtu = dc_spec.mtu;
+            let dc_up = dc_spec.admin_up;
+            let dc_cidrs = req.cidr_addrs.clone();
+            let applied = run_blocking(move || {
+                let link = crate::datacenter::apply_datacenter_link(&st_dc, &dc_spec)
+                    .map_err(Status::invalid_argument)?;
+                if !parsed_routes.is_empty() {
+                    st_dc
+                        .netlink
+                        .apply_static_routes(link.ifindex, &parsed_routes)
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                }
+                st_dc
+                    .dns
+                    .set_static(&dc_name, &parsed_dns)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                let current = st_dc.current_interfaces()?;
+                if let Some(found) = current.into_iter().find(|i| i.name == link.name) {
+                    return Ok(found);
+                }
+                let addrs = st_dc
+                    .netlink
+                    .dump_addrs()
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                Ok(NetworkInterface {
+                    name: link.name,
+                    ifindex: link.ifindex,
+                    up: dc_up,
+                    mtu: st_dc.netlink.reported_mtu(link.ifindex).unwrap_or(dc_mtu),
+                    cidr_addrs: addrs.get(&link.ifindex).cloned().unwrap_or(dc_cidrs),
+                })
+            })
+            .await?;
+            return Ok(Response::new(ConfigureInterfaceResponse {
+                interface: Some(applied),
+            }));
+        }
+
+        let master_iface = if req.master_interface.trim().is_empty() {
+            None
+        } else {
+            validate_iface_name(&req.master_interface).map_err(map_val_err)?;
+            Some(req.master_interface.clone())
+        };
+
         let vlan_iface_name = if vlan_id != 0 {
             let candidate = format!("{}.{vlan_id}", req.name);
             validate_iface_name(&candidate).map_err(|_| {
@@ -620,6 +671,26 @@ impl PisanService for PisandServiceImpl {
                 st.netlink
                     .apply_interface(target_ifindex, req_mtu, set_up, &cidrs_for_nl)
                     .map_err(|e| Status::internal(e.to_string()))?;
+
+                if let Some(ref master_name) = master_iface {
+                    let master_ifindex = current
+                        .iter()
+                        .find(|i| i.name == *master_name)
+                        .map(|i| i.ifindex)
+                        .or_else(|| {
+                            st.netlink
+                                .get_link_info(master_name)
+                                .ok()
+                                .flatten()
+                                .map(|(idx, _)| idx)
+                        })
+                        .ok_or_else(|| {
+                            Status::not_found(format!("master interface '{master_name}' not found"))
+                        })?;
+                    st.netlink
+                        .enslave_link(target_ifindex, master_ifindex, false)
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                }
 
                 if !routes_for_nl.is_empty() {
                     st.netlink
@@ -1007,6 +1078,123 @@ fn map_val_err(err: NetworkValidationError) -> Status {
     Status::invalid_argument(err.to_string())
 }
 
+const MAX_SLAVE_INTERFACES: usize = 32;
+
+fn build_datacenter_link_spec(
+    req: &ConfigureInterfaceRequest,
+    parsed_cidrs: &[(IpAddr, u8)],
+) -> Result<Option<crate::datacenter::DatacenterLinkSpec>, Status> {
+    use crate::datacenter::{
+        BondConfig, BondMode, BondXmitHashPolicy, BridgeConfig, DatacenterLinkKind,
+        DatacenterLinkSpec, VrfConfig,
+    };
+
+    if req.slave_interfaces.len() > MAX_SLAVE_INTERFACES {
+        return Err(Status::invalid_argument(format!(
+            "too many slave_interfaces ({} > {MAX_SLAVE_INTERFACES})",
+            req.slave_interfaces.len()
+        )));
+    }
+    for slave in &req.slave_interfaces {
+        validate_iface_name(slave).map_err(map_val_err)?;
+    }
+    let master = if req.master_interface.trim().is_empty() {
+        None
+    } else {
+        validate_iface_name(&req.master_interface).map_err(map_val_err)?;
+        Some(req.master_interface.clone())
+    };
+
+    let link_kind = ProtoLinkKind::try_from(req.link_kind)
+        .map_err(|_| Status::invalid_argument(format!("invalid link_kind {}", req.link_kind)))?;
+    let has_dc_cfg = req.bond.is_some() || req.bridge.is_some() || req.vrf.is_some();
+    let kind = match link_kind {
+        ProtoLinkKind::Bond => {
+            if req.bridge.is_some() || req.vrf.is_some() {
+                return Err(Status::invalid_argument(
+                    "bond link_kind cannot include bridge or vrf config",
+                ));
+            }
+            let b = req.bond.as_ref().ok_or_else(|| {
+                Status::invalid_argument("bond link_kind requires bond configuration")
+            })?;
+            let mode = match ProtoBondMode::try_from(b.mode) {
+                Ok(ProtoBondMode::ActiveBackup) => BondMode::ActiveBackup,
+                Ok(ProtoBondMode::BalanceXor) => BondMode::BalanceXor,
+                Ok(ProtoBondMode::Ieee8023ad) | Ok(ProtoBondMode::Unspecified) => {
+                    BondMode::Ieee8023ad
+                }
+                Err(_) => return Err(Status::invalid_argument("invalid bond mode")),
+            };
+            let xmit_hash_policy = match ProtoBondHashPolicy::try_from(b.xmit_hash_policy) {
+                Ok(ProtoBondHashPolicy::Layer2) => BondXmitHashPolicy::Layer2,
+                Ok(ProtoBondHashPolicy::Layer23) => BondXmitHashPolicy::Layer23,
+                Ok(ProtoBondHashPolicy::Layer34) | Ok(ProtoBondHashPolicy::Unspecified) => {
+                    BondXmitHashPolicy::Layer34
+                }
+                Err(_) => {
+                    return Err(Status::invalid_argument("invalid bond xmit_hash_policy"));
+                }
+            };
+            DatacenterLinkKind::Bond(BondConfig {
+                mode,
+                miimon_ms: if b.miimon_ms == 0 { 100 } else { b.miimon_ms },
+                xmit_hash_policy,
+                lacp_rate_fast: b.lacp_rate_fast,
+                min_links: b.min_links,
+            })
+        }
+        ProtoLinkKind::Bridge => {
+            if req.bond.is_some() || req.vrf.is_some() {
+                return Err(Status::invalid_argument(
+                    "bridge link_kind cannot include bond or vrf config",
+                ));
+            }
+            let br = req.bridge.as_ref();
+            DatacenterLinkKind::Bridge(BridgeConfig {
+                stp_enabled: br.is_some_and(|c| c.stp_enabled),
+                vlan_filtering: br.is_none_or(|c| c.vlan_filtering),
+            })
+        }
+        ProtoLinkKind::Vrf => {
+            if req.bond.is_some() || req.bridge.is_some() {
+                return Err(Status::invalid_argument(
+                    "vrf link_kind cannot include bond or bridge config",
+                ));
+            }
+            let v = req.vrf.as_ref().ok_or_else(|| {
+                Status::invalid_argument("vrf link_kind requires vrf configuration")
+            })?;
+            DatacenterLinkKind::Vrf(VrfConfig {
+                table_id: v.table_id,
+            })
+        }
+        ProtoLinkKind::Unspecified | ProtoLinkKind::Physical | ProtoLinkKind::Vlan => {
+            if has_dc_cfg {
+                return Err(Status::invalid_argument(
+                    "bond/bridge/vrf config requires matching link_kind",
+                ));
+            }
+            return Ok(None);
+        }
+    };
+
+    if req.vlan_id != 0 {
+        return Err(Status::invalid_argument(
+            "vlan_id cannot be combined directly with bond/bridge/vrf creation",
+        ));
+    }
+    Ok(Some(DatacenterLinkSpec {
+        name: req.name.clone(),
+        mtu: req.mtu,
+        admin_up: true,
+        kind,
+        slaves: req.slave_interfaces.clone(),
+        master,
+        cidrs: parsed_cidrs.to_vec(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1188,6 +1376,7 @@ mod tests {
                 slaac_v6: false,
                 dns_servers: vec!["1.1.1.1".to_owned()],
                 static_routes: vec![],
+                ..Default::default()
             });
             req.extensions_mut().insert(c1);
             s1.configure_interface(req).await
@@ -1202,6 +1391,7 @@ mod tests {
                 slaac_v6: false,
                 dns_servers: vec!["9.9.9.9".to_owned()],
                 static_routes: vec![],
+                ..Default::default()
             });
             req.extensions_mut().insert(c2);
             s2.configure_interface(req).await
@@ -1263,12 +1453,7 @@ mod tests {
         let mut deny_mutate = Request::new(ConfigureInterfaceRequest {
             name: "eth0".to_owned(),
             mtu: 1500,
-            cidr_addrs: vec![],
-            vlan_id: 0,
-            dhcp_v4: false,
-            slaac_v6: false,
-            dns_servers: vec![],
-            static_routes: vec![],
+            ..Default::default()
         });
         deny_mutate.extensions_mut().insert(PeerCredentials {
             uid: read_only_uid,
@@ -1289,11 +1474,7 @@ mod tests {
             name: "eth0".to_owned(),
             mtu: 1500,
             cidr_addrs: (1..=33).map(|i| format!("10.0.0.{i}/32")).collect(),
-            vlan_id: 0,
-            dhcp_v4: false,
-            slaac_v6: false,
-            dns_servers: vec![],
-            static_routes: vec![],
+            ..Default::default()
         });
         too_many.extensions_mut().insert(PeerCredentials {
             uid,
