@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Factotum ES256 (`P-256`) JWT-SVID signing key custody, TPM SRK sealing, JWKS export, and JWS validation (`aws-lc-rs`).
 
-use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Component, Path, PathBuf};
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::digest;
@@ -16,6 +16,8 @@ use aws_lc_rs::signature::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ibitus_cotis_rt::dirfs::{fsync_dir, open_dir_nofollow, statat_nofollow, unlinkat_in_dir};
+use rustix::fs::{FileType, Mode, OFlags, fchmod, openat, renameat};
 use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -37,7 +39,6 @@ pub const MAX_JWT_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_SECRET_KEY_FILE_BYTES: usize = 64 * 1024;
 const SEALED_ENVELOPE_AAD: &[u8] = b"ibitus-arond-jwt-signer-v1";
 const SEALED_ENVELOPE_MODE: &str = "tpm2-srk-aead";
-static JWKS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Key custody enforcement policy governing TPM sealing and plaintext PKCS#8 fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,45 +246,80 @@ impl FactotumSigner {
         Ok(doc.to_string())
     }
 
-    /// Atomically refreshes the public `<state_dir>/jwks.json` endpoint payload (`0644`), refusing symlinks.
+    /// Atomically refreshes the public `<state_dir>/jwks.json` endpoint payload (`0644`), using
+    /// `dirfd`-pinned `openat`/`renameat`/`fsync_dir` and CSPRNG temp names while refusing symlinks.
     pub fn write_jwks_file(&self, path: &Path) -> Result<(), JwtError> {
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-        if let Some(dir) = parent {
-            fs::create_dir_all(dir).map_err(|e| JwtError::Io(e.to_string()))?;
-        }
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-        {
-            return Err(JwtError::Io(format!(
-                "refused symlink or non-regular JWKS path '{}'",
-                path.display()
-            )));
-        }
-        let body = self.jwks_json()?;
-        let seq = JWKS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".jwks.json.tmp.{}.{}", std::process::id(), seq);
-        let tmp_path = match parent {
-            Some(dir) => dir.join(tmp_name),
-            None => PathBuf::from(tmp_name),
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .components()
+            .next_back()
+            .and_then(|c| match c {
+                Component::Normal(n) => Some(n),
+                _ => None,
+            })
+            .ok_or_else(|| JwtError::Io(format!("invalid JWKS path '{}'", path.display())))?;
+        let dir_fd = match open_dir_nofollow(parent) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(parent).map_err(|e| JwtError::Io(e.to_string()))?;
+                open_dir_nofollow(parent).map_err(|e| JwtError::Io(e.to_string()))?
+            }
+            Err(err) => {
+                return Err(JwtError::Io(format!(
+                    "refused unsafe JWKS parent '{}': {err}",
+                    parent.display()
+                )));
+            }
         };
+        match statat_nofollow(dir_fd.as_fd(), file_name) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
+                return Err(JwtError::Io(format!(
+                    "refused symlink or non-regular JWKS path '{}'",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(JwtError::Io(err.to_string())),
+        }
+
+        let body = self.jwks_json()?;
+        let mut suffix = [0u8; 8];
+        SystemRandom::new()
+            .fill(&mut suffix)
+            .map_err(|e| JwtError::Io(format!("JWKS tmp RNG: {e}")))?;
+        let mut hex = String::with_capacity(16);
+        for b in suffix {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        let tmp_name = format!(".jwks.json.tmp.{}.{hex}", std::process::id());
+        let mode = Mode::from_raw_mode(0o644);
+        let fd = openat(
+            dir_fd.as_fd(),
+            tmp_name.as_str(),
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode,
+        )
+        .map_err(|e| JwtError::Io(e.to_string()))?;
 
         let write_res = (|| -> Result<(), JwtError> {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o644)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&tmp_path)
-                .map_err(|e| JwtError::Io(e.to_string()))?;
+            fchmod(&fd, mode).map_err(|e| JwtError::Io(e.to_string()))?;
+            let mut f = File::from(fd);
             f.write_all(body.as_bytes())
                 .map_err(|e| JwtError::Io(e.to_string()))?;
             f.sync_all().map_err(|e| JwtError::Io(e.to_string()))?;
             drop(f);
-            fs::rename(&tmp_path, path).map_err(|e| JwtError::Io(e.to_string()))
+            renameat(dir_fd.as_fd(), tmp_name.as_str(), dir_fd.as_fd(), file_name)
+                .map_err(|e| JwtError::Io(e.to_string()))?;
+            fsync_dir(dir_fd.as_fd()).map_err(|e| JwtError::Io(e.to_string()))?;
+            Ok(())
         })();
 
         if write_res.is_err() {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = unlinkat_in_dir(dir_fd.as_fd(), std::ffi::OsStr::new(&tmp_name), false);
         }
         write_res
     }
@@ -509,7 +545,7 @@ fn jwk_coordinates(public_key_bytes: &[u8]) -> Result<(String, String), JwtError
 fn ensure_secure_aron_dir(state_dir: &Path) -> Result<PathBuf, JwtError> {
     fs::create_dir_all(state_dir).map_err(|e| JwtError::Io(e.to_string()))?;
     let aron_dir = state_dir.join("aron");
-    match fs::symlink_metadata(&aron_dir) {
+    let created = match fs::symlink_metadata(&aron_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(JwtError::Io(format!(
@@ -517,40 +553,75 @@ fn ensure_secure_aron_dir(state_dir: &Path) -> Result<PathBuf, JwtError> {
                     aron_dir.display()
                 )));
             }
+            false
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             DirBuilder::new()
                 .mode(0o700)
                 .create(&aron_dir)
                 .map_err(|e| JwtError::Io(e.to_string()))?;
+            true
         }
         Err(err) => return Err(JwtError::Io(err.to_string())),
-    }
+    };
     fs::set_permissions(&aron_dir, Permissions::from_mode(0o700))
         .map_err(|e| JwtError::Io(e.to_string()))?;
+    if created {
+        let state_fd = open_dir_nofollow(state_dir).map_err(|e| JwtError::Io(e.to_string()))?;
+        fsync_dir(state_fd.as_fd()).map_err(|e| JwtError::Io(e.to_string()))?;
+    }
     Ok(aron_dir)
 }
 
 fn write_new_secret_file(path: &Path, bytes: &[u8]) -> Result<(), JwtError> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .components()
+        .next_back()
+        .and_then(|c| match c {
+            Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .ok_or_else(|| JwtError::Io(format!("invalid secret key path '{}'", path.display())))?;
+    let dir_fd = open_dir_nofollow(parent).map_err(|e| {
+        JwtError::Io(format!(
+            "refused unsafe secret parent '{}': {e}",
+            parent.display()
+        ))
+    })?;
+    if let Ok(st) = statat_nofollow(dir_fd.as_fd(), file_name)
+        && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
     {
         return Err(JwtError::Io(format!(
             "refused symlink at secret key path '{}'",
             path.display()
         )));
     }
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|e| JwtError::Io(e.to_string()))?;
-    f.write_all(bytes)
-        .map_err(|e| JwtError::Io(e.to_string()))?;
-    f.sync_all().map_err(|e| JwtError::Io(e.to_string()))?;
-    Ok(())
+    let mode = Mode::from_raw_mode(0o600);
+    let fd = openat(
+        dir_fd.as_fd(),
+        file_name,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        mode,
+    )
+    .map_err(|e| JwtError::Io(e.to_string()))?;
+    let write_res = (|| -> Result<(), JwtError> {
+        fchmod(&fd, mode).map_err(|e| JwtError::Io(e.to_string()))?;
+        let mut f = File::from(fd);
+        f.write_all(bytes)
+            .map_err(|e| JwtError::Io(e.to_string()))?;
+        f.sync_all().map_err(|e| JwtError::Io(e.to_string()))?;
+        drop(f);
+        fsync_dir(dir_fd.as_fd()).map_err(|e| JwtError::Io(e.to_string()))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = unlinkat_in_dir(dir_fd.as_fd(), file_name, false);
+    }
+    write_res
 }
 
 fn read_existing_secret_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, JwtError> {
@@ -893,6 +964,15 @@ mod tests {
         let jwks_sym_path = jwks_sym.path().join("jwks.json");
         symlink(jwks_sym.path().join("target"), &jwks_sym_path).unwrap();
         assert!(signer.write_jwks_file(&jwks_sym_path).is_err());
+
+        let sym_parent = jwks_sym.path().join("sym_parent");
+        symlink(jwks_sym.path(), &sym_parent).unwrap();
+        assert!(
+            signer
+                .write_jwks_file(&sym_parent.join("jwks.json"))
+                .is_err()
+        );
+        assert!(write_new_secret_file(&sym_parent.join("s.key"), b"k").is_err());
 
         // TPM SRK sealing writes jwt-signer.sealed (0600) and never writes plaintext jwt-signer.pkcs8.
         let tpm_dir = tempdir().unwrap();

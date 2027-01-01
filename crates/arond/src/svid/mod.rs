@@ -9,18 +9,23 @@ mod storage;
 mod tests;
 mod validation;
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::future::Future;
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv6Addr};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::fd::AsFd;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::rand::{SystemRandom, generate};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use ibitus_cotis_rt::dirfs::{
+    fsync_dir, open_dir_nofollow, openat_dir_nofollow, read_dir_names, statat_nofollow,
+    unlinkat_in_dir,
+};
 #[cfg(test)]
 use ibitus_cotis_rt::http1::find_header_end;
 use ibitus_cotis_rt::http1::{Http1Response, exchange_http1_buffered};
@@ -29,7 +34,9 @@ use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, PublicKeyData,
     SanType,
 };
-use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, open};
+use rustix::fs::{
+    FileType, Mode, OFlags, fchmod, fstat, mkdirat, open, openat, readlinkat, renameat, symlinkat,
+};
 use rustls::ClientConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -48,8 +55,8 @@ use crate::clock::ClockProbe;
 pub use acme::{AcmeEndpoint, AcmeMtlsAuthority, AcmeTlsMaterials};
 pub use rotator::{SvidRotator, SvidRotatorConfig, compute_renewal_deadline_secs};
 pub use storage::{
-    atomic_write_file_nofollow, read_private_key_bounded, read_regular_bounded, read_svid_status,
-    write_svid_status,
+    atomic_write_file_nofollow, commit_generation_dir_atomic, read_private_key_bounded,
+    read_regular_bounded, read_svid_status, write_svid_status,
 };
 pub use validation::{
     inspect_leaf_validity, validate_renewed_bundle, validate_renewed_bundle_strict,
@@ -132,5 +139,6 @@ pub trait SvidAuthority: Send + Sync {
     ) -> Result<RenewedSvidBundle, SvidError>;
 }
 
-/// Optional callback producing `(header_name, header_value)` TPM quote headers per ACME call.
-pub type TpmQuoteHeaderProvider = Arc<dyn Fn() -> Option<(String, String)> + Send + Sync>;
+/// Optional callback invoked with the ACME `Replay-Nonce` string, returning
+/// `Some((quote_b64, quote_nonce_hex))` to attach `X-Ibitus-Tpm-Quote` and `X-Ibitus-Nonce`.
+pub type TpmQuoteHeaderProvider = Arc<dyn Fn(&str) -> Option<(String, String)> + Send + Sync>;

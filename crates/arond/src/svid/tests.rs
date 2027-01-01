@@ -545,7 +545,8 @@ async fn acme_mtls_authority_renews_over_pq_tls13_mtls_and_uds() {
             &cli_key_path,
         )
         .unwrap()
-        .with_tpm_quote_provider(Arc::new(|| {
+        .with_tpm_quote_provider(Arc::new(|acme_nonce| {
+            assert_eq!(acme_nonce, "test-nonce-123");
             Some(("dHBtLXF1b3Rl".to_owned(), "deadbeef".to_owned()))
         })),
     );
@@ -1579,4 +1580,99 @@ async fn enforces_server_auth_eku_dns_ip_sans_ipv6_framing_and_strict_chunked_ht
         );
         t.await.unwrap();
     }
+
+    // Empty-body responses (e.g. HEAD /new-nonce) must reject unexpected buffered body bytes.
+    let (mut c, mut s) = tokio::io::duplex(1024);
+    let head_srv = tokio::spawn(async move {
+        let mut req = [0u8; 64];
+        let _ = s.read(&mut req).await;
+        let _ = s
+            .write_all(b"HTTP/1.1 200 OK\r\nReplay-Nonce: n1\r\n\r\nunexpected")
+            .await;
+        let _ = s.shutdown().await;
+    });
+    assert!(
+        exchange_http1_buffered(
+            &mut c,
+            b"HEAD /new-nonce HTTP/1.1\r\n\r\n",
+            true,
+            MAX_HTTP_BODY_BYTES,
+            Duration::from_secs(2)
+        )
+        .await
+        .is_err()
+    );
+    head_srv.await.unwrap();
+
+    // Endpoint hardening: reject leading/trailing whitespace, Unicode whitespace, port 0, and '@'.
+    for bad_ep in [
+        " https://ca.internal:8443",
+        "https://ca.internal:8443 ",
+        "https://ca.internal\u{00a0}:8443",
+        "https://ca.internal:0",
+        "https://[::1]:0",
+        "https://user@ca.internal:8443",
+    ] {
+        assert!(AcmeEndpoint::parse(bad_ep).is_err(), "accepted {bad_ep:?}");
+    }
+    assert!(normalize_endpoint_path(" /renew", "/acme").is_err());
+
+    // Versioned generation-dir rotation preserves O_NOFOLLOW leaf reads, prunes stale dirs,
+    // and rejects escaping symlinks.
+    let gen_dir = tempdir().unwrap();
+    let root = gen_dir.path().join("svids");
+    let g1 = commit_generation_dir_atomic(
+        &root,
+        "current",
+        &[
+            ("ca.pem", b"ca1", 0o644),
+            ("server.key", b"k1", 0o600),
+            ("server.pem", b"c1", 0o644),
+        ],
+    )
+    .unwrap();
+    let g2 = commit_generation_dir_atomic(
+        &root,
+        "current",
+        &[
+            ("ca.pem", b"ca2", 0o644),
+            ("server.key", b"k2", 0o600),
+            ("server.pem", b"c2", 0o644),
+        ],
+    )
+    .unwrap();
+    let g3 = commit_generation_dir_atomic(
+        &root,
+        "current",
+        &[
+            ("ca.pem", b"ca3", 0o644),
+            ("server.key", b"k3", 0o600),
+            ("server.pem", b"c3", 0o644),
+        ],
+    )
+    .unwrap();
+    assert!(!g1.exists(), "oldest generation should be pruned");
+    assert!(g2.exists(), "previous generation retained");
+    assert!(g3.exists(), "active generation retained");
+    assert_eq!(
+        read_regular_bounded(&root.join("current/server.pem"), MAX_PEM_READ_BYTES).unwrap(),
+        b"c3"
+    );
+    assert_eq!(
+        read_private_key_bounded(&root.join("current/server.key"), MAX_PEM_READ_BYTES)
+            .unwrap()
+            .as_slice(),
+        b"k3"
+    );
+
+    let esc_root = gen_dir.path().join("esc");
+    fs::create_dir_all(&esc_root).unwrap();
+    std::os::unix::fs::symlink("/etc", esc_root.join("current")).unwrap();
+    assert!(
+        commit_generation_dir_atomic(&esc_root, "current", &[("ca.pem", b"x", 0o644)]).is_err()
+    );
+    let spiffe = SpiffeId::parse("spiffe://ibitus.internal/system/oquenad").unwrap();
+    let gen_cfg =
+        SvidRotatorConfig::with_generation_root(spiffe, &root, gen_dir.path().join("status.json"));
+    assert_eq!(gen_cfg.generation_root.as_deref(), Some(root.as_path()));
 }

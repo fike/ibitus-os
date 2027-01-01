@@ -22,6 +22,9 @@ pub struct SvidRotatorConfig {
     pub ca_path: PathBuf,
     /// Runtime SVID status JSON path (`0644`, default `/run/ibitus/arond-svid-status.json`).
     pub status_path: PathBuf,
+    /// Optional root directory enabling versioned generation-dir (`gen-*`) + atomic symlink swap
+    /// (`<root>/current/{ca.pem,server.pem,server.key}`) instead of per-file renames.
+    pub generation_root: Option<PathBuf>,
     /// Minimum renewal lead time before `notAfter` in seconds.
     pub renew_before_secs: u64,
     /// Background polling interval between expiration checks.
@@ -48,8 +51,34 @@ impl SvidRotatorConfig {
             key_path: key_path.into(),
             ca_path: ca_path.into(),
             status_path: status_path.into(),
+            generation_root: None,
             renew_before_secs: DEFAULT_RENEW_BEFORE_SECS,
             poll_interval: DEFAULT_SVID_POLL_INTERVAL,
+        }
+    }
+
+    /// Builds a configuration storing rotated credentials in versioned `gen-*` subdirectories under
+    /// `root_dir`, atomically swapped via the relative symlink `<root_dir>/current`.
+    #[must_use]
+    pub fn with_generation_root(
+        spiffe_id: SpiffeId,
+        root_dir: impl Into<PathBuf>,
+        status_path: impl Into<PathBuf>,
+    ) -> Self {
+        let root = root_dir.into();
+        let active = root.join("current");
+        Self {
+            cert_path: active.join("server.pem"),
+            key_path: active.join("server.key"),
+            ca_path: active.join("ca.pem"),
+            generation_root: Some(root),
+            ..Self::new(
+                spiffe_id,
+                active.join("server.pem"),
+                active.join("server.key"),
+                active.join("ca.pem"),
+                status_path,
+            )
         }
     }
 }
@@ -242,11 +271,41 @@ impl SvidRotator {
         // path fails atomically without leaving ca.pem, server.key, server.pem, or status out of sync.
         self.validate_all_write_targets()?;
 
-        commit_rotated_files_atomic(&[
-            (&self.config.ca_path, &bundle.ca_pem, 0o644),
-            (&self.config.key_path, key_pem.as_bytes(), 0o600),
-            (&self.config.cert_path, &bundle.cert_pem, 0o644),
-        ])?;
+        if let Some((root_dir, link_name)) = self.effective_generation_root() {
+            let ca_name = self
+                .config
+                .ca_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| SvidError::InvalidConfig("invalid CA filename".to_owned()))?;
+            let key_name = self
+                .config
+                .key_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| SvidError::InvalidConfig("invalid key filename".to_owned()))?;
+            let cert_name = self
+                .config
+                .cert_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| SvidError::InvalidConfig("invalid cert filename".to_owned()))?;
+            commit_generation_dir_atomic(
+                &root_dir,
+                &link_name,
+                &[
+                    (ca_name, &bundle.ca_pem, 0o644),
+                    (key_name, key_pem.as_bytes(), 0o600),
+                    (cert_name, &bundle.cert_pem, 0o644),
+                ],
+            )?;
+        } else {
+            commit_rotated_files_atomic(&[
+                (&self.config.ca_path, &bundle.ca_pem, 0o644),
+                (&self.config.key_path, key_pem.as_bytes(), 0o600),
+                (&self.config.cert_path, &bundle.cert_pem, 0o644),
+            ])?;
+        }
 
         let now_ms = now_secs.saturating_mul(1000);
         let status = SvidRuntimeStatus {
@@ -265,12 +324,55 @@ impl SvidRotator {
         Ok(status)
     }
 
+    fn effective_generation_root(&self) -> Option<(PathBuf, String)> {
+        if let Some(root) = &self.config.generation_root {
+            return Some((root.clone(), "current".to_owned()));
+        }
+        let ca_parent = self.config.ca_path.parent()?;
+        let key_parent = self.config.key_path.parent()?;
+        let cert_parent = self.config.cert_path.parent()?;
+        if ca_parent != key_parent || ca_parent != cert_parent {
+            return None;
+        }
+        if ca_parent.file_name().and_then(|n| n.to_str()) != Some("current") {
+            return None;
+        }
+        let root = ca_parent.parent()?;
+        match fs::symlink_metadata(ca_parent) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                Some((root.to_path_buf(), "current".to_owned()))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Some((root.to_path_buf(), "current".to_owned()))
+            }
+            _ => None,
+        }
+    }
+
     fn validate_all_write_targets(&self) -> Result<(), SvidError> {
+        validate_write_target_nofollow(&self.config.status_path)?;
+        if let Some((root_dir, link_name)) = self.effective_generation_root() {
+            validate_generation_root(&root_dir, &link_name)?;
+            for path in [
+                &self.config.ca_path,
+                &self.config.key_path,
+                &self.config.cert_path,
+            ] {
+                if let Ok(meta) = fs::symlink_metadata(path)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(SvidError::Io(format!(
+                        "refusing to overwrite symlink '{}'",
+                        path.display()
+                    )));
+                }
+            }
+            return Ok(());
+        }
         for path in [
             &self.config.ca_path,
             &self.config.key_path,
             &self.config.cert_path,
-            &self.config.status_path,
         ] {
             validate_write_target_nofollow(path)?;
         }

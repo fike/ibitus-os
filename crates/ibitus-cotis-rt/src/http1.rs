@@ -220,6 +220,11 @@ pub fn parse_http1_head(raw: &str) -> Result<ParsedHttp1Head, Http1Error> {
             }
             content_length = Some(cl);
         } else if key == "transfer-encoding" {
+            if chunked {
+                return Err(Http1Error::Protocol(
+                    "duplicate Transfer-Encoding header".to_owned(),
+                ));
+            }
             if !trimmed_val.eq_ignore_ascii_case("chunked") {
                 return Err(Http1Error::Protocol(format!(
                     "unsupported Transfer-Encoding '{trimmed_val}'"
@@ -586,6 +591,11 @@ where
     tokio::time::timeout(timeout, async {
         let (parsed, initial) = write_and_read_head(stream, req, timeout).await?;
         if allow_empty_body {
+            if !initial.is_empty() {
+                return Err(Http1Error::Protocol(
+                    "unexpected body bytes on empty-body HTTP response".to_owned(),
+                ));
+            }
             return Ok(Http1Response {
                 status_code: parsed.status_code,
                 headers: parsed.headers,
@@ -641,6 +651,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2",
             "HTTP/1.1 200 OK\r\nContent-Length: abc",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked",
         ] {
             assert!(parse_http1_head(bad).is_err(), "should reject: {bad:?}");
@@ -811,6 +822,28 @@ mod tests {
                 &mut cli,
                 b"GET /trunc HTTP/1.1\r\n\r\n",
                 false,
+                1024,
+                Duration::from_secs(2),
+            )
+            .await
+            .is_err()
+        );
+        t.await.unwrap();
+
+        let (mut cli, mut srv) = tokio::io::duplex(1024);
+        let t = tokio::spawn(async move {
+            let mut req = [0u8; 64];
+            let _ = srv.read(&mut req).await;
+            srv.write_all(b"HTTP/1.1 200 OK\r\nReplay-Nonce: n1\r\n\r\nextra")
+                .await
+                .unwrap();
+            let _ = srv.shutdown().await;
+        });
+        assert!(
+            exchange_http1_buffered(
+                &mut cli,
+                b"HEAD /nonce HTTP/1.1\r\n\r\n",
+                true,
                 1024,
                 Duration::from_secs(2),
             )

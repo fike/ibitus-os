@@ -69,6 +69,10 @@ pub fn read_ntpd_status(path: &Path) -> Option<NtpdStatusSnapshot> {
     if (st.st_mode & 0o022) != 0 {
         return None;
     }
+    let euid = rustix::process::geteuid().as_raw();
+    if st.st_uid != 0 && st.st_uid != euid {
+        return None;
+    }
     let max_u64 = u64::try_from(MAX_NTPD_STATUS_BYTES).unwrap_or(u64::MAX);
     if st.st_size < 0 || u64::try_from(st.st_size).unwrap_or(u64::MAX) > max_u64 {
         return None;
@@ -539,7 +543,7 @@ pub fn evaluate_kernel_clock_with_maxerror(
 
     let max_error_limit = max_skew_micros
         .saturating_mul(4)
-        .max(DEFAULT_MAX_ERROR_MICROS);
+        .min(DEFAULT_MAX_ERROR_MICROS);
     let below_floor = now_unix_secs < MIN_VALID_UNIX_SECS;
     let kernel_unsync = kernel_state == libc::TIME_ERROR || (kernel_status & libc::STA_UNSYNC) != 0;
     let skew_exceeded = effective_offset.saturating_abs() > max_skew_micros
@@ -645,10 +649,7 @@ impl ClockProbe for SystemClockProbe {
             }
         };
 
-        let nts_fresh = fs::symlink_metadata(&self.ntpd_status_path)
-            .is_ok()
-            .then(|| read_ntpd_status(&self.ntpd_status_path))
-            .flatten()
+        let nts_fresh = read_ntpd_status(&self.ntpd_status_path)
             .is_some_and(|snap| is_ntpd_snapshot_verified(&snap, now_secs, self.max_skew_micros));
 
         if report.synchronized && nts_fresh {
@@ -1041,5 +1042,20 @@ Sources:
             )
             .is_err()
         );
+
+        // Strict max_skew_micros must NOT be floored to DEFAULT_MAX_ERROR_MICROS (2s).
+        let strict_rep = evaluate_kernel_clock_with_maxerror(
+            now,
+            libc::TIME_OK,
+            0,
+            0,
+            0,
+            500_000, // exceeds 4 * 50_000 = 200_000
+            0,
+            50_000,
+            "kernel",
+        );
+        assert!(strict_rep.clock_skew_blocked);
+        assert!(!strict_rep.synchronized);
     }
 }

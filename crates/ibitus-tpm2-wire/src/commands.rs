@@ -155,35 +155,93 @@ pub fn build_pcr_read_cmd(pcr_indices: &[u8]) -> Result<Vec<u8>, TpmWireError> {
 
 /// Parses a `TPM2_PCR_Read` response and returns the SHA-256 digest over concatenated PCR values.
 pub fn parse_pcr_read_digest(resp: &[u8], expected_count: usize) -> Result<[u8; 32], TpmWireError> {
+    parse_pcr_read_digest_checked(resp, expected_count, None)
+}
+
+/// Parses a `TPM2_PCR_Read` response verifying the echoed `pcrSelectionOut` matches `TPM_ALG_SHA256`
+/// and the exact 24-bit bitmap for `expected_indices`, every digest is 32 bytes, and there are no
+/// trailing bytes.
+pub fn parse_pcr_read_digest_for_indices(
+    resp: &[u8],
+    expected_indices: &[u8],
+) -> Result<[u8; 32], TpmWireError> {
+    let expected_bitmap = crate::encode_pcr_selection(expected_indices)?;
+    parse_pcr_read_digest_checked(resp, expected_indices.len(), Some(expected_bitmap))
+}
+
+fn parse_pcr_read_digest_checked(
+    resp: &[u8],
+    expected_count: usize,
+    expected_bitmap: Option<[u8; 3]>,
+) -> Result<[u8; 32], TpmWireError> {
     parse_tpm_header(resp, TPM_ST_NO_SESSIONS)?;
     let mut pos = 14usize;
     let sel_count =
         usize::try_from(read_u32_be(resp, pos, "pcrSelectionOut.count")?).map_err(|_| {
             TpmWireError::MalformedResponse("pcrSelectionOut.count overflow".to_owned())
         })?;
+    if sel_count != 1 {
+        return Err(TpmWireError::MalformedResponse(format!(
+            "pcrSelectionOut.count {sel_count} != 1"
+        )));
+    }
     pos = pos.checked_add(4).ok_or_else(|| {
         TpmWireError::MalformedResponse("pcrSelectionOut offset overflow".to_owned())
     })?;
-    for _ in 0..sel_count {
-        let sizeof_select = usize::from(
-            *read_slice(
-                resp,
-                pos.checked_add(2).ok_or_else(|| {
-                    TpmWireError::MalformedResponse("selection offset overflow".to_owned())
-                })?,
-                1,
-                "sizeofSelect",
-            )?
-            .first()
-            .ok_or_else(|| TpmWireError::MalformedResponse("sizeofSelect missing".to_owned()))?,
-        );
-        pos = pos
-            .checked_add(3)
-            .and_then(|v| v.checked_add(sizeof_select))
-            .ok_or_else(|| {
-                TpmWireError::MalformedResponse("selection entry overflow".to_owned())
-            })?;
+    let hash_alg = read_u16_be(resp, pos, "pcrSelectionOut.hash")?;
+    if hash_alg != TPM_ALG_SHA256 {
+        return Err(TpmWireError::MalformedResponse(format!(
+            "pcrSelectionOut.hash 0x{hash_alg:04x} != TPM_ALG_SHA256"
+        )));
     }
+    let sizeof_select = usize::from(
+        *read_slice(
+            resp,
+            pos.checked_add(2).ok_or_else(|| {
+                TpmWireError::MalformedResponse("selection offset overflow".to_owned())
+            })?,
+            1,
+            "sizeofSelect",
+        )?
+        .first()
+        .ok_or_else(|| TpmWireError::MalformedResponse("sizeofSelect missing".to_owned()))?,
+    );
+    if sizeof_select != 3 {
+        return Err(TpmWireError::MalformedResponse(format!(
+            "pcrSelectionOut.sizeofSelect {sizeof_select} != 3"
+        )));
+    }
+    let select_bytes = read_slice(
+        resp,
+        pos.checked_add(3).ok_or_else(|| {
+            TpmWireError::MalformedResponse("pcrSelect offset overflow".to_owned())
+        })?,
+        3,
+        "pcrSelect",
+    )?;
+    let actual_bitmap = [select_bytes[0], select_bytes[1], select_bytes[2]];
+    if let Some(exp) = expected_bitmap {
+        if actual_bitmap != exp {
+            return Err(TpmWireError::MalformedResponse(format!(
+                "pcrSelectionOut bitmap {actual_bitmap:?} != expected {exp:?}"
+            )));
+        }
+    } else {
+        let bits = usize::try_from(
+            actual_bitmap[0].count_ones()
+                + actual_bitmap[1].count_ones()
+                + actual_bitmap[2].count_ones(),
+        )
+        .unwrap_or(0);
+        if bits != expected_count {
+            return Err(TpmWireError::MalformedResponse(format!(
+                "pcrSelectionOut selected {bits} PCRs, expected {expected_count}"
+            )));
+        }
+    }
+    pos = pos
+        .checked_add(6)
+        .ok_or_else(|| TpmWireError::MalformedResponse("selection entry overflow".to_owned()))?;
     let digest_count = usize::try_from(read_u32_be(resp, pos, "pcrValues.count")?)
         .map_err(|_| TpmWireError::MalformedResponse("pcrValues.count overflow".to_owned()))?;
     if digest_count != expected_count {
@@ -197,6 +255,11 @@ pub fn parse_pcr_read_digest(resp: &[u8], expected_count: usize) -> Result<[u8; 
     let mut ctx = digest::Context::new(&digest::SHA256);
     for _ in 0..digest_count {
         let d_len = usize::from(read_u16_be(resp, pos, "pcrDigest.size")?);
+        if d_len != 32 {
+            return Err(TpmWireError::MalformedResponse(format!(
+                "PCR digest length {d_len} != 32"
+            )));
+        }
         pos = pos
             .checked_add(2)
             .ok_or_else(|| TpmWireError::MalformedResponse("pcrDigest size overflow".to_owned()))?;
@@ -205,6 +268,12 @@ pub fn parse_pcr_read_digest(resp: &[u8], expected_count: usize) -> Result<[u8; 
         pos = pos.checked_add(d_len).ok_or_else(|| {
             TpmWireError::MalformedResponse("pcrDigest advance overflow".to_owned())
         })?;
+    }
+    if pos != resp.len() {
+        return Err(TpmWireError::MalformedResponse(format!(
+            "TPM2_PCR_Read response has {} trailing byte(s)",
+            resp.len().saturating_sub(pos)
+        )));
     }
     ctx.finish()
         .as_ref()
