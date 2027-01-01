@@ -32,6 +32,8 @@ use crate::tpm::LinuxTpmrmDevice;
 const MAX_JWKS_CONNECTIONS: usize = 32;
 const MAX_JWKS_REQUEST_BYTES: usize = 4_096;
 const MAX_GRPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const JWKS_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const JWKS_ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Command-line flags for the `arond` System Cotis.
 #[derive(Debug, Parser)]
@@ -78,6 +80,14 @@ pub struct ArondArgs {
     /// (defaults to `spiffe://<trust_domain>/system/oquenad`).
     #[arg(long)]
     pub svid_spiffe_id: Option<String>,
+
+    /// DNS SAN(s) included in SVID CSRs and validated on renewed server certificates.
+    #[arg(long = "svid-dns-name")]
+    pub svid_dns_names: Vec<String>,
+
+    /// IP SAN(s) included in SVID CSRs and validated on renewed server certificates.
+    #[arg(long = "svid-ip-san")]
+    pub svid_ip_sans: Vec<std::net::IpAddr>,
 
     /// Minimum lead time in seconds prior to leaf `notAfter` before triggering SVID renewal.
     #[arg(long, default_value_t = DEFAULT_RENEW_BEFORE_SECS)]
@@ -149,6 +159,10 @@ pub struct ArondArgs {
     #[arg(long = "gateway-peer-uid")]
     pub gateway_peer_uids: Vec<u32>,
 
+    /// Optional required cgroup v2 path pattern enforced on attested gateway UDS callers.
+    #[arg(long)]
+    pub gateway_peer_cgroup: Option<String>,
+
     /// Hardened UDS permissions (`0600` or `0660`).
     #[arg(long, default_value = "0600")]
     pub socket_mode: String,
@@ -214,8 +228,16 @@ where
             tokio::select! {
                 _ = &mut shutdown => break,
                 accepted = listener.accept() => {
-                    let Ok((stream, _peer)) = accepted else {
-                        break;
+                    let (stream, _peer) = match accepted {
+                        Ok(conn) => conn,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "transient JWKS HTTP accept error; backing off");
+                            tokio::select! {
+                                _ = &mut shutdown => break,
+                                () = tokio::time::sleep(JWKS_ACCEPT_BACKOFF) => {}
+                            }
+                            continue;
+                        }
                     };
                     if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                         let st = Arc::clone(&state);
@@ -235,7 +257,7 @@ where
 async fn handle_jwks_conn(mut stream: TcpStream, state: &AronState) {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
-    let read_res = tokio::time::timeout(Duration::from_secs(2), async {
+    let read_res = tokio::time::timeout(JWKS_IO_TIMEOUT, async {
         loop {
             let n = stream.read(&mut chunk).await?;
             if n == 0 {
@@ -282,8 +304,11 @@ async fn handle_jwks_conn(mut stream: TcpStream, state: &AronState) {
         }
         _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
     };
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(JWKS_IO_TIMEOUT, async {
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    })
+    .await;
 }
 
 /// Starts `arond` UDS listener (and optional JWKS HTTP server + SVID rotator) until `SIGTERM` or `SIGINT`.
@@ -345,6 +370,9 @@ where
     )?
     .with_attested_gateway_uids(args.gateway_peer_uids)
     .with_svid_status_path(&args.svid_status_path);
+    if let Some(cg) = args.gateway_peer_cgroup {
+        state = state.with_attested_gateway_cgroup(cg);
+    }
     if let Some(svid_cert) = &args.svid_cert {
         state = state.with_svid_cert_path(svid_cert);
     }
@@ -378,8 +406,24 @@ where
             auth = auth.with_allowed_uds_peer_uids(args.acme_peer_uids.clone());
         }
         let authority = Arc::new(auth);
+        for dns in &args.svid_dns_names {
+            if dns.is_empty()
+                || dns
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                return Err(format!("invalid --svid-dns-name '{dns}'"));
+            }
+        }
+        if args.svid_dns_names.is_empty() && args.svid_ip_sans.is_empty() {
+            tracing::warn!(
+                "no --svid-dns-name or --svid-ip-san configured; rotated SVID will carry only SPIFFE URI SAN"
+            );
+        }
         let poll_secs = args.svid_poll_interval_secs.max(1);
         let rot_cfg = SvidRotatorConfig {
+            dns_names: args.svid_dns_names,
+            ip_sans: args.svid_ip_sans,
             renew_before_secs: args.svid_renew_before_secs,
             poll_interval: Duration::from_secs(poll_secs),
             ..SvidRotatorConfig::new(
@@ -589,6 +633,8 @@ mod tests {
             acme_endpoint: None,
             acme_peer_uids: vec![],
             svid_spiffe_id: None,
+            svid_dns_names: vec![],
+            svid_ip_sans: vec![],
             svid_renew_before_secs: DEFAULT_RENEW_BEFORE_SECS,
             svid_poll_interval_secs: 30,
             state_dir: dir.path().to_path_buf(),
@@ -606,6 +652,7 @@ mod tests {
             allowed_peer_uids: vec![],
             allowed_peer_cgroups: vec![],
             gateway_peer_uids: vec![],
+            gateway_peer_cgroup: None,
             socket_mode: "0600".to_owned(),
             jwks_listen: None,
         };
@@ -730,10 +777,65 @@ mod tests {
         ])
         .unwrap();
 
+        let with_sans = ArondArgs::try_parse_from([
+            "arond",
+            "--svid-dns-name",
+            "oquenad.ibitus.internal",
+            "--svid-ip-san",
+            "127.0.0.1",
+            "--gateway-peer-cgroup",
+            "/system/oquenad",
+        ])
+        .unwrap();
+        assert_eq!(with_sans.svid_dns_names, vec!["oquenad.ibitus.internal"]);
+        assert_eq!(
+            with_sans.svid_ip_sans,
+            vec!["127.0.0.1".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            with_sans.gateway_peer_cgroup.as_deref(),
+            Some("/system/oquenad")
+        );
+
         run_cli_with_shutdown(args2, async {
             tokio::time::sleep(Duration::from_millis(40)).await;
         })
         .await
         .unwrap();
+
+        // JWKS HTTP server responds 200 OK and shuts down promptly even with an idle client socket.
+        let jwks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jwks_addr = jwks_listener.local_addr().unwrap();
+        let jwks_state = Arc::new(
+            AronState::new(
+                "node-01",
+                "ibitus.internal",
+                ca_path,
+                &dir.path().join("jwks-state"),
+                vec![],
+                Arc::new(MockTpmDevice::healthy()),
+                Arc::new(SystemClockProbe::default()),
+            )
+            .unwrap(),
+        );
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let jwks_task = serve_jwks_http(jwks_listener, jwks_state, async move {
+            let _ = stop_rx.await;
+        });
+        let mut client = TcpStream::connect(jwks_addr).await.unwrap();
+        client
+            .write_all(b"GET /.well-known/jwks.json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("\"kty\":\"EC\""));
+        let _idle_client = TcpStream::connect(jwks_addr).await.unwrap();
+        let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(3), jwks_task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

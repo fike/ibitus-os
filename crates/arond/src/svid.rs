@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, Ipv6Addr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -140,7 +141,11 @@ impl AcmeEndpoint {
     /// Rejects plaintext `http://` TCP endpoints and `..` path traversal.
     pub fn parse(raw: &str) -> Result<Self, SvidError> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.contains("..") {
+        if trimmed.is_empty()
+            || raw.bytes().any(|b| b.is_ascii_control())
+            || trimmed.contains("..")
+            || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+        {
             return Err(SvidError::InvalidConfig(format!(
                 "invalid ACME endpoint '{raw}'"
             )));
@@ -387,7 +392,7 @@ impl AcmeMtlsAuthority {
         body: &[u8],
     ) -> Result<HttpResponse, SvidError> {
         let host_header = match &self.endpoint {
-            AcmeEndpoint::Https { host, port, .. } => format!("{host}:{port}"),
+            AcmeEndpoint::Https { host, port, .. } => format_host_port(host, *port),
             AcmeEndpoint::Unix { .. } => "localhost".to_owned(),
         };
 
@@ -395,10 +400,16 @@ impl AcmeMtlsAuthority {
             "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n"
         );
         for (name, val) in extra_headers {
-            let clean_val = val.replace(['\r', '\n'], "");
+            if name.bytes().any(|b| b.is_ascii_control())
+                || val.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(SvidError::InvalidConfig(format!(
+                    "control character rejected in ACME HTTP header '{name}'"
+                )));
+            }
             req.push_str(name);
             req.push_str(": ");
-            req.push_str(&clean_val);
+            req.push_str(val);
             req.push_str("\r\n");
         }
         if !body.is_empty() {
@@ -415,7 +426,7 @@ impl AcmeMtlsAuthority {
                 let cfg = tls_cfg.ok_or_else(|| {
                     SvidError::InvalidConfig("HTTPS ACME request missing TLS config".to_owned())
                 })?;
-                let addr = format!("{host}:{port}");
+                let addr = format_host_port(host, *port);
                 let raw = tokio::time::timeout(self.timeout, TcpStream::connect(&addr))
                     .await
                     .map_err(|_| SvidError::Authority(format!("TCP connect timeout to {addr}")))?
@@ -640,6 +651,10 @@ pub struct SvidRotatorConfig {
     pub spiffe_id: SpiffeId,
     /// Optional DNS SANs included in the generated CSR alongside the SPIFFE URI SAN.
     pub dns_names: Vec<String>,
+    /// Optional IP SANs included in the generated CSR alongside the SPIFFE URI SAN.
+    pub ip_sans: Vec<IpAddr>,
+    /// Require renewed leaf certificates to include the `serverAuth` ExtendedKeyUsage.
+    pub require_server_auth: bool,
     /// Active server/node X.509-SVID certificate PEM path (`0644`).
     pub cert_path: PathBuf,
     /// Active private key PEM path (`0600`).
@@ -655,7 +670,8 @@ pub struct SvidRotatorConfig {
 }
 
 impl SvidRotatorConfig {
-    /// Builds a configuration with default renewal lead time (`300s`) and poll interval (`30s`).
+    /// Builds a configuration with default renewal lead time (`300s`), poll interval (`30s`),
+    /// and mandatory `serverAuth` EKU verification.
     #[must_use]
     pub fn new(
         spiffe_id: SpiffeId,
@@ -667,6 +683,8 @@ impl SvidRotatorConfig {
         Self {
             spiffe_id,
             dns_names: Vec::new(),
+            ip_sans: Vec::new(),
+            require_server_auth: true,
             cert_path: cert_path.into(),
             key_path: key_path.into(),
             ca_path: ca_path.into(),
@@ -814,6 +832,9 @@ impl SvidRotator {
             .try_into()
             .map_err(|e| SvidError::InvalidConfig(format!("invalid SPIFFE SAN URI: {e}")))?;
         params.subject_alt_names.push(SanType::URI(uri_ia5));
+        for ip in &self.config.ip_sans {
+            params.subject_alt_names.push(SanType::IpAddress(*ip));
+        }
 
         let csr = params
             .serialize_request(&key_pair)
@@ -847,11 +868,13 @@ impl SvidRotator {
         };
 
         let now_secs = self.clock.now_unix_secs();
-        let not_after_secs = validate_renewed_bundle_with_policy(
+        let not_after_secs = validate_renewed_bundle_strict(
             &bundle,
             &expected_spki,
             &self.config.spiffe_id,
             &self.config.dns_names,
+            &self.config.ip_sans,
+            self.config.require_server_auth,
             existing_ca_pem.as_deref(),
             now_secs,
         )?;
@@ -974,12 +997,37 @@ pub fn validate_renewed_bundle(
 }
 
 /// Validates a renewed SVID bundle with full DNS SAN allowlist and CA cross-sign pinning against
-/// `existing_ca_pem` (if already present on disk).
+/// `existing_ca_pem` (if already present on disk), requiring `serverAuth` EKU.
 pub fn validate_renewed_bundle_with_policy(
     bundle: &RenewedSvidBundle,
     expected_spki_der: &[u8],
     expected_spiffe: &SpiffeId,
     expected_dns_names: &[String],
+    existing_ca_pem: Option<&[u8]>,
+    now_secs: u64,
+) -> Result<u64, SvidError> {
+    validate_renewed_bundle_strict(
+        bundle,
+        expected_spki_der,
+        expected_spiffe,
+        expected_dns_names,
+        &[],
+        true,
+        existing_ca_pem,
+        now_secs,
+    )
+}
+
+/// Validates a renewed SVID bundle with DNS/IP SAN allowlist + presence checks, explicit
+/// `serverAuth` EKU enforcement, and CA cross-sign pinning against `existing_ca_pem`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_renewed_bundle_strict(
+    bundle: &RenewedSvidBundle,
+    expected_spki_der: &[u8],
+    expected_spiffe: &SpiffeId,
+    expected_dns_names: &[String],
+    expected_ip_sans: &[IpAddr],
+    require_server_auth: bool,
     existing_ca_pem: Option<&[u8]>,
     now_secs: u64,
 ) -> Result<u64, SvidError> {
@@ -1054,10 +1102,20 @@ pub fn validate_renewed_bundle_with_policy(
         .ok_or_else(|| {
             SvidError::Validation("renewed leaf missing ExtendedKeyUsage extension".to_owned())
         })?;
-    if (!eku.value.server_auth && !eku.value.client_auth) || eku.value.any {
+    if eku.value.any {
         return Err(SvidError::Validation(
-            "renewed leaf ExtendedKeyUsage must include serverAuth or clientAuth without anyExtendedKeyUsage"
-                .to_owned(),
+            "renewed leaf ExtendedKeyUsage must not include anyExtendedKeyUsage".to_owned(),
+        ));
+    }
+    if require_server_auth {
+        if !eku.value.server_auth {
+            return Err(SvidError::Validation(
+                "renewed server SVID leaf ExtendedKeyUsage must include serverAuth".to_owned(),
+            ));
+        }
+    } else if !eku.value.server_auth && !eku.value.client_auth {
+        return Err(SvidError::Validation(
+            "renewed leaf ExtendedKeyUsage must include serverAuth or clientAuth".to_owned(),
         ));
     }
 
@@ -1068,6 +1126,8 @@ pub fn validate_renewed_bundle_with_policy(
             SvidError::Validation("renewed leaf missing SubjectAlternativeName".to_owned())
         })?;
     let mut matched_uri: Option<&str> = None;
+    let mut seen_dns: Vec<String> = Vec::new();
+    let mut seen_ips: Vec<IpAddr> = Vec::new();
     for gn in &san.value.general_names {
         match gn {
             GeneralName::URI(uri) => {
@@ -1087,12 +1147,55 @@ pub fn validate_renewed_bundle_with_policy(
                         "renewed leaf contains unexpected DNS SAN '{dns}'"
                     )));
                 }
+                seen_dns.push(dns.to_ascii_lowercase());
+            }
+            GeneralName::IPAddress(raw) => {
+                let ip = match raw.len() {
+                    4 => {
+                        let arr: [u8; 4] = (*raw).try_into().map_err(|_| {
+                            SvidError::Validation("invalid IPv4 SAN byte length".to_owned())
+                        })?;
+                        IpAddr::from(arr)
+                    }
+                    16 => {
+                        let arr: [u8; 16] = (*raw).try_into().map_err(|_| {
+                            SvidError::Validation("invalid IPv6 SAN byte length".to_owned())
+                        })?;
+                        IpAddr::from(arr)
+                    }
+                    len => {
+                        return Err(SvidError::Validation(format!(
+                            "renewed leaf contains invalid IP SAN byte length {len}"
+                        )));
+                    }
+                };
+                if !expected_ip_sans.contains(&ip) {
+                    return Err(SvidError::Validation(format!(
+                        "renewed leaf contains unexpected IP SAN '{ip}'"
+                    )));
+                }
+                seen_ips.push(ip);
             }
             other => {
                 return Err(SvidError::Validation(format!(
                     "renewed leaf contains disallowed SAN entry type: {other:?}"
                 )));
             }
+        }
+    }
+    for req_dns in expected_dns_names {
+        let lower = req_dns.to_ascii_lowercase();
+        if !seen_dns.iter().any(|d| d == &lower) {
+            return Err(SvidError::Validation(format!(
+                "renewed leaf missing requested DNS SAN '{req_dns}'"
+            )));
+        }
+    }
+    for req_ip in expected_ip_sans {
+        if !seen_ips.contains(req_ip) {
+            return Err(SvidError::Validation(format!(
+                "renewed leaf missing requested IP SAN '{req_ip}'"
+            )));
         }
     }
     let first_uri = matched_uri
@@ -1589,9 +1692,22 @@ async fn exchange_http1<S: AsyncRead + AsyncWrite + Unpin>(
             });
         }
 
-        let is_chunked = headers
-            .get("transfer-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let is_chunked = match headers.get("transfer-encoding") {
+            Some(te) => {
+                let tokens: Vec<String> = te
+                    .split(',')
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                if tokens.as_slice() != ["chunked"] {
+                    return Err(SvidError::Authority(format!(
+                        "unsupported Transfer-Encoding header '{te}'"
+                    )));
+                }
+                true
+            }
+            None => false,
+        };
         let content_length = headers
             .get("content-length")
             .map(|v| {
@@ -1601,6 +1717,12 @@ async fn exchange_http1<S: AsyncRead + AsyncWrite + Unpin>(
             })
             .transpose()?;
 
+        if is_chunked && content_length.is_some() {
+            return Err(SvidError::Authority(
+                "conflicting Transfer-Encoding and Content-Length headers".to_owned(),
+            ));
+        }
+
         if let Some(cl) = content_length
             && cl > MAX_HTTP_BODY_BYTES
         {
@@ -1609,23 +1731,49 @@ async fn exchange_http1<S: AsyncRead + AsyncWrite + Unpin>(
             ));
         }
 
-        loop {
+        let body = loop {
             if let Some(cl) = content_length
                 && u64::try_from(body_raw.len()).unwrap_or(u64::MAX) >= cl
             {
                 let cl_usize = usize::try_from(cl).unwrap_or(usize::MAX);
                 body_raw.truncate(cl_usize);
-                break;
+                break body_raw;
             }
-            if is_chunked && body_raw.windows(5).any(|w| w == b"0\r\n\r\n") {
-                break;
+            if is_chunked
+                && let ChunkedState::Complete(decoded) =
+                    try_decode_chunked_body(&body_raw, MAX_HTTP_BODY_BYTES)?
+            {
+                break decoded;
             }
             let n = stream
                 .read(&mut chunk)
                 .await
                 .map_err(|e| SvidError::Authority(format!("HTTP body read failed: {e}")))?;
             if n == 0 {
-                break;
+                if is_chunked {
+                    match try_decode_chunked_body(&body_raw, MAX_HTTP_BODY_BYTES)? {
+                        ChunkedState::Complete(decoded) => break decoded,
+                        ChunkedState::Incomplete => {
+                            return Err(SvidError::Authority(
+                                "truncated chunked HTTP response body".to_owned(),
+                            ));
+                        }
+                    }
+                }
+                if let Some(cl) = content_length
+                    && u64::try_from(body_raw.len()).unwrap_or(u64::MAX) < cl
+                {
+                    return Err(SvidError::Authority(format!(
+                        "truncated HTTP response body: received {} of {cl} bytes",
+                        body_raw.len()
+                    )));
+                }
+                if u64::try_from(body_raw.len()).unwrap_or(u64::MAX) > MAX_HTTP_BODY_BYTES {
+                    return Err(SvidError::Authority(
+                        "HTTP response body exceeded 1 MiB limit".to_owned(),
+                    ));
+                }
+                break body_raw;
             }
             if let Some(s) = chunk.get(..n) {
                 body_raw.extend_from_slice(s);
@@ -1637,17 +1785,6 @@ async fn exchange_http1<S: AsyncRead + AsyncWrite + Unpin>(
                     "HTTP response body exceeded 1 MiB limit".to_owned(),
                 ));
             }
-        }
-
-        let body = if is_chunked {
-            decode_chunked_body(&body_raw, MAX_HTTP_BODY_BYTES)?
-        } else {
-            if u64::try_from(body_raw.len()).unwrap_or(u64::MAX) > MAX_HTTP_BODY_BYTES {
-                return Err(SvidError::Authority(
-                    "HTTP response body exceeded 1 MiB limit".to_owned(),
-                ));
-            }
-            body_raw
         };
 
         Ok(HttpResponse {
@@ -1685,56 +1822,168 @@ fn parse_http_headers(raw: &str) -> Result<(u16, BTreeMap<String, String>), Svid
     Ok((code, map))
 }
 
-fn decode_chunked_body(raw: &[u8], max_bytes: u64) -> Result<Vec<u8>, SvidError> {
+enum ChunkedState {
+    Complete(Vec<u8>),
+    Incomplete,
+}
+
+fn try_decode_chunked_body(raw: &[u8], max_bytes: u64) -> Result<ChunkedState, SvidError> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     loop {
-        let rest = raw
-            .get(pos..)
-            .ok_or_else(|| SvidError::Authority("truncated chunked body".to_owned()))?;
-        let crlf = rest
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| SvidError::Authority("missing chunk size CRLF".to_owned()))?;
+        let Some(rest) = raw.get(pos..) else {
+            return Ok(ChunkedState::Incomplete);
+        };
+        let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return Ok(ChunkedState::Incomplete);
+        };
         let size_line = std::str::from_utf8(rest.get(..crlf).unwrap_or(&[]))
             .map_err(|_| SvidError::Authority("invalid chunk size UTF-8".to_owned()))?;
         let hex = size_line.split(';').next().unwrap_or("").trim();
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SvidError::Authority(format!("invalid chunk size '{hex}'")));
+        }
         let size = usize::from_str_radix(hex, 16)
             .map_err(|_| SvidError::Authority(format!("invalid chunk size '{hex}'")))?;
-        pos = pos.saturating_add(crlf).saturating_add(2);
+        pos = pos
+            .checked_add(crlf)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| SvidError::Authority("chunked offset overflow".to_owned()))?;
         if size == 0 {
-            break;
+            let trailer_start = pos;
+            loop {
+                let Some(trailer_rest) = raw.get(pos..) else {
+                    return Ok(ChunkedState::Incomplete);
+                };
+                if trailer_rest.len() > MAX_HTTP_HEADER_BYTES.saturating_add(2) {
+                    return Err(SvidError::Authority(
+                        "chunked trailer section exceeded 16 KiB limit".to_owned(),
+                    ));
+                }
+                if trailer_rest.starts_with(b"\r\n") {
+                    pos = pos.checked_add(2).ok_or_else(|| {
+                        SvidError::Authority("chunked trailer offset overflow".to_owned())
+                    })?;
+                    if pos != raw.len() {
+                        return Err(SvidError::Authority(
+                            "unexpected trailing bytes after chunked body".to_owned(),
+                        ));
+                    }
+                    return Ok(ChunkedState::Complete(out));
+                }
+                let Some(line_end) = trailer_rest.windows(2).position(|w| w == b"\r\n") else {
+                    if trailer_rest.contains(&b'\n') {
+                        return Err(SvidError::Authority(
+                            "invalid bare LF in chunked trailer".to_owned(),
+                        ));
+                    }
+                    return Ok(ChunkedState::Incomplete);
+                };
+                if trailer_rest
+                    .get(..line_end)
+                    .is_some_and(|line| line.contains(&b'\n') || line.contains(&b'\r'))
+                {
+                    return Err(SvidError::Authority(
+                        "invalid bare CR/LF in chunked trailer".to_owned(),
+                    ));
+                }
+                pos = pos
+                    .checked_add(line_end)
+                    .and_then(|v| v.checked_add(2))
+                    .ok_or_else(|| {
+                        SvidError::Authority("chunked trailer offset overflow".to_owned())
+                    })?;
+                if pos.saturating_sub(trailer_start) > MAX_HTTP_HEADER_BYTES {
+                    return Err(SvidError::Authority(
+                        "chunked trailer section exceeded 16 KiB limit".to_owned(),
+                    ));
+                }
+            }
         }
-        let end = pos.saturating_add(size);
-        let chunk = raw
-            .get(pos..end)
-            .ok_or_else(|| SvidError::Authority("truncated chunk payload".to_owned()))?;
-        if u64::try_from(out.len().saturating_add(chunk.len())).unwrap_or(u64::MAX) > max_bytes {
+        let next_total = out
+            .len()
+            .checked_add(size)
+            .ok_or_else(|| SvidError::Authority("chunked body size overflow".to_owned()))?;
+        if u64::try_from(next_total).unwrap_or(u64::MAX) > max_bytes {
             return Err(SvidError::Authority(
                 "chunked body exceeded maximum size".to_owned(),
             ));
         }
+        let end = pos
+            .checked_add(size)
+            .ok_or_else(|| SvidError::Authority("chunk offset overflow".to_owned()))?;
+        let after_crlf = end
+            .checked_add(2)
+            .ok_or_else(|| SvidError::Authority("chunk CRLF offset overflow".to_owned()))?;
+        if raw.len() < after_crlf {
+            return Ok(ChunkedState::Incomplete);
+        }
+        let chunk = raw
+            .get(pos..end)
+            .ok_or_else(|| SvidError::Authority("truncated chunk payload".to_owned()))?;
+        if raw.get(end..after_crlf) != Some(b"\r\n") {
+            return Err(SvidError::Authority(
+                "chunk payload missing terminating CRLF".to_owned(),
+            ));
+        }
         out.extend_from_slice(chunk);
-        pos = end.saturating_add(2);
+        pos = after_crlf;
     }
-    Ok(out)
+}
+
+#[cfg(test)]
+fn decode_chunked_body(raw: &[u8], max_bytes: u64) -> Result<Vec<u8>, SvidError> {
+    match try_decode_chunked_body(raw, max_bytes)? {
+        ChunkedState::Complete(out) => Ok(out),
+        ChunkedState::Incomplete => Err(SvidError::Authority("truncated chunked body".to_owned())),
+    }
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), SvidError> {
+    if authority
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(SvidError::InvalidConfig(format!(
+            "invalid host '{authority}'"
+        )));
+    }
     if let Some(rest) = authority.strip_prefix('[') {
         let (ip, after) = rest
             .split_once(']')
             .ok_or_else(|| SvidError::InvalidConfig(format!("invalid host '{authority}'")))?;
-        let port = if let Some(p_str) = after.strip_prefix(':') {
+        if ip.parse::<Ipv6Addr>().is_err() {
+            return Err(SvidError::InvalidConfig(format!(
+                "invalid IPv6 literal '{authority}'"
+            )));
+        }
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(p_str) = after.strip_prefix(':') {
             p_str
                 .parse::<u16>()
                 .map_err(|_| SvidError::InvalidConfig(format!("invalid port '{authority}'")))?
         } else {
-            default_port
+            return Err(SvidError::InvalidConfig(format!(
+                "invalid host '{authority}'"
+            )));
         };
         return Ok((ip.to_owned(), port));
     }
     if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return Err(SvidError::InvalidConfig(format!(
+                "invalid host '{authority}'"
+            )));
+        }
         let port = p_str
             .parse::<u16>()
             .map_err(|_| SvidError::InvalidConfig(format!("invalid port '{authority}'")))?;
@@ -1745,7 +1994,11 @@ fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
 
 fn normalize_endpoint_path(raw: &str, base_path: &str) -> Result<String, SvidError> {
     let trimmed = raw.trim();
-    if trimmed.contains("..") || trimmed.contains(['\r', '\n']) {
+    if trimmed.is_empty()
+        || raw.bytes().any(|b| b.is_ascii_control())
+        || trimmed.contains("..")
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+    {
         return Err(SvidError::Authority(format!("unsafe ACME path '{raw}'")));
     }
     if let Some(rest) = trimmed.strip_prefix("https://") {
@@ -1892,10 +2145,30 @@ mod tests {
                 for ext in exts {
                     if let ParsedExtension::SubjectAlternativeName(san) = ext {
                         for gn in &san.general_names {
-                            if let GeneralName::URI(uri) = gn {
-                                params
-                                    .subject_alt_names
-                                    .push(SanType::URI((*uri).try_into().unwrap()));
+                            match gn {
+                                GeneralName::URI(uri) => {
+                                    params
+                                        .subject_alt_names
+                                        .push(SanType::URI((*uri).try_into().unwrap()));
+                                }
+                                GeneralName::DNSName(dns) => {
+                                    params
+                                        .subject_alt_names
+                                        .push(SanType::DnsName((*dns).try_into().unwrap()));
+                                }
+                                GeneralName::IPAddress(raw) if raw.len() == 4 => {
+                                    let arr: [u8; 4] = (*raw).try_into().unwrap();
+                                    params
+                                        .subject_alt_names
+                                        .push(SanType::IpAddress(IpAddr::from(arr)));
+                                }
+                                GeneralName::IPAddress(raw) if raw.len() == 16 => {
+                                    let arr: [u8; 16] = (*raw).try_into().unwrap();
+                                    params
+                                        .subject_alt_names
+                                        .push(SanType::IpAddress(IpAddr::from(arr)));
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -3053,5 +3326,259 @@ mod tests {
         );
         assert_eq!(fs::read(&rb_ca).unwrap(), b"old-ca");
         assert_eq!(fs::read(&rb_key).unwrap(), b"old-key");
+    }
+
+    #[tokio::test]
+    async fn enforces_server_auth_eku_dns_ip_sans_ipv6_framing_and_strict_chunked_http() {
+        let dir = tempdir().unwrap();
+        let ca = TestCa::new("ibitus-h3-m5-ca");
+        let spiffe = SpiffeId::parse("spiffe://ibitus.internal/system/oquenad").unwrap();
+        let now_secs = 1_750_000_000u64;
+        let epoch = date_time_ymd(1970, 1, 1);
+        let req_ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+        // H3: Rotation preserves requested DNS and IP SANs + ServerAuth EKU.
+        let cert_path = dir.path().join("h3/server.pem");
+        let key_path = dir.path().join("h3/server.key");
+        let ca_path = dir.path().join("h3/ca.pem");
+        let status_path = dir.path().join("h3/status.json");
+        let auth = Arc::new(StaticAuthority {
+            ca: TestCa {
+                ca_key: KeyPair::from_pem(&ca.ca_key.serialize_pem()).unwrap(),
+                ca_params: ca.ca_params.clone(),
+                ca_pem: ca.ca_pem.clone(),
+            },
+            now_secs,
+            ttl_secs: 3600,
+            override_spiffe: None,
+            extra_uri: None,
+            wrong_key: false,
+            fail_msg: None,
+            calls: AtomicUsize::new(0),
+        });
+        let clock = Arc::new(FixedClockProbe {
+            now: now_secs,
+            offset_micros: 0,
+            max_micros: 500_000,
+        });
+        let cfg = SvidRotatorConfig {
+            dns_names: vec!["oquenad.ibitus.internal".to_owned()],
+            ip_sans: vec![req_ip],
+            ..SvidRotatorConfig::new(
+                spiffe.clone(),
+                &cert_path,
+                &key_path,
+                &ca_path,
+                &status_path,
+            )
+        };
+        let rotator = SvidRotator::new(cfg, auth, clock);
+        rotator.rotate_once().await.unwrap();
+        let rotated_pem = fs::read(&cert_path).unwrap();
+        let rotated_der = CertificateDer::pem_slice_iter(&rotated_pem)
+            .next()
+            .unwrap()
+            .unwrap();
+        let (_, parsed) = parse_x509_certificate(rotated_der.as_ref()).unwrap();
+        let san = parsed.subject_alternative_name().unwrap().unwrap();
+        assert!(san.value.general_names.iter().any(
+            |gn| matches!(gn, GeneralName::DNSName(d) if d.eq_ignore_ascii_case("oquenad.ibitus.internal"))
+        ));
+        assert!(
+            san.value
+                .general_names
+                .iter()
+                .any(|gn| matches!(gn, GeneralName::IPAddress(b) if *b == [127, 0, 0, 1]))
+        );
+
+        // H3: clientAuth-only leaf is rejected when require_server_auth=true, allowed when false.
+        let issuer = Issuer::from_params(&ca.ca_params, &ca.ca_key);
+        let co_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut co_p = CertificateParams::new(vec!["oquenad.ibitus.internal".to_owned()]).unwrap();
+        co_p.not_before = epoch + Duration::from_secs(now_secs - 10);
+        co_p.not_after = epoch + Duration::from_secs(now_secs + 600);
+        co_p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        co_p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        co_p.subject_alt_names.push(SanType::URI(
+            spiffe.to_string().as_str().try_into().unwrap(),
+        ));
+        let co_bundle = RenewedSvidBundle {
+            cert_pem: co_p.signed_by(&co_key, &issuer).unwrap().pem().into_bytes(),
+            ca_pem: ca.ca_pem.clone(),
+            expires_unix_ms: 0,
+        };
+        let co_spki = co_key.subject_public_key_info();
+        assert!(
+            validate_renewed_bundle_with_policy(
+                &co_bundle,
+                &co_spki,
+                &spiffe,
+                &["oquenad.ibitus.internal".to_owned()],
+                None,
+                now_secs,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_renewed_bundle_strict(
+                &co_bundle,
+                &co_spki,
+                &spiffe,
+                &["oquenad.ibitus.internal".to_owned()],
+                &[],
+                false,
+                None,
+                now_secs,
+            )
+            .is_ok()
+        );
+
+        // H3: Silently stripped DNS or IP SAN and unexpected IP SAN are rejected.
+        let (no_san_dns_leaf, _) =
+            ca.sign_leaf(&spiffe.to_string(), now_secs - 10, now_secs + 600, &[]);
+        let no_san_der = CertificateDer::pem_slice_iter(&no_san_dns_leaf)
+            .next()
+            .unwrap()
+            .unwrap();
+        let (_, no_san_parsed) = parse_x509_certificate(no_san_der.as_ref()).unwrap();
+        assert!(
+            validate_renewed_bundle_strict(
+                &RenewedSvidBundle {
+                    cert_pem: no_san_dns_leaf.clone(),
+                    ca_pem: ca.ca_pem.clone(),
+                    expires_unix_ms: 0,
+                },
+                no_san_parsed.public_key().raw,
+                &spiffe,
+                &["oquenad.ibitus.internal".to_owned()],
+                &[],
+                true,
+                None,
+                now_secs,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_renewed_bundle_strict(
+                &RenewedSvidBundle {
+                    cert_pem: no_san_dns_leaf,
+                    ca_pem: ca.ca_pem.clone(),
+                    expires_unix_ms: 0,
+                },
+                no_san_parsed.public_key().raw,
+                &spiffe,
+                &[],
+                &[req_ip],
+                true,
+                None,
+                now_secs,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_renewed_bundle_strict(
+                &RenewedSvidBundle {
+                    cert_pem: rotated_pem,
+                    ca_pem: ca.ca_pem.clone(),
+                    expires_unix_ms: 0,
+                },
+                parsed.public_key().raw,
+                &spiffe,
+                &["oquenad.ibitus.internal".to_owned()],
+                &[],
+                true,
+                None,
+                now_secs,
+            )
+            .is_err()
+        );
+
+        // M5: IPv6 host/port formatting, invalid endpoints, and whitespace/control rejection.
+        assert_eq!(format_host_port("::1", 8443), "[::1]:8443");
+        assert_eq!(format_host_port("localhost", 8443), "localhost:8443");
+        for bad_ep in [
+            "https://[::1]junk/acme",
+            "https://[not-ipv6]:8443/acme",
+            "https://ca.internal/acme\tbad",
+            "https://ca.internal/acme\n",
+            "https://ca.internal/acme path",
+        ] {
+            assert!(
+                AcmeEndpoint::parse(bad_ep).is_err(),
+                "expected parse error for {bad_ep}"
+            );
+        }
+        for bad_path in ["", "/re new", "/renew\x07", "/renew\r\n"] {
+            assert!(
+                normalize_endpoint_path(bad_path, "/acme").is_err(),
+                "expected path error for {bad_path:?}"
+            );
+        }
+
+        // M5: Chunked body containing embedded "0\r\n\r\n" + trailers + strict CRLF checks.
+        let embedded = b"prefix\r\n0\r\n\r\nsuffix";
+        let framed = format!("{:x}\r\n", embedded.len())
+            .into_bytes()
+            .into_iter()
+            .chain(embedded.iter().copied())
+            .chain(*b"\r\n0\r\nX-Check: ok\r\n\r\n")
+            .collect::<Vec<_>>();
+        assert_eq!(decode_chunked_body(&framed, 1024).unwrap(), embedded);
+        assert!(decode_chunked_body(b"5\r\nhelloXX0\r\n\r\n", 1024).is_err());
+        assert!(decode_chunked_body(b"5\r\nhello\r\n0\r\n", 1024).is_err());
+        assert!(decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\nextra", 1024).is_err());
+        assert!(decode_chunked_body(b"5\r\nhello\r\n0\r\nX-Bad: 1\n\r\n", 1024).is_err());
+
+        // exchange_http1 over duplex verifies embedded 0\r\n\r\n, conflicting TE+CL, unsupported TE, and EOF CL check.
+        let (mut cli, mut srv) = tokio::io::duplex(4096);
+        let framed_clone = framed.clone();
+        let srv_task = tokio::spawn(async move {
+            let mut req = [0u8; 64];
+            let _ = srv.read(&mut req).await;
+            let hdr = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            srv.write_all(hdr).await.unwrap();
+            srv.write_all(&framed_clone[..15]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            srv.write_all(&framed_clone[15..]).await.unwrap();
+            let _ = srv.shutdown().await;
+        });
+        let resp = exchange_http1(
+            &mut cli,
+            b"GET / HTTP/1.1\r\n\r\n",
+            false,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.body, embedded);
+        srv_task.await.unwrap();
+
+        for bad_raw in [
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+                .as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe".as_slice(),
+        ] {
+            let (mut c, mut s) = tokio::io::duplex(1024);
+            let raw_owned = bad_raw.to_vec();
+            let t = tokio::spawn(async move {
+                let mut req = [0u8; 64];
+                let _ = s.read(&mut req).await;
+                let _ = s.write_all(&raw_owned).await;
+                let _ = s.shutdown().await;
+            });
+            assert!(
+                exchange_http1(
+                    &mut c,
+                    b"GET / HTTP/1.1\r\n\r\n",
+                    false,
+                    Duration::from_secs(2)
+                )
+                .await
+                .is_err()
+            );
+            t.await.unwrap();
+        }
     }
 }

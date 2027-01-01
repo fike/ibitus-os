@@ -35,6 +35,7 @@ pub const DEFAULT_TCG_EVENT_LOG_PATH: &str = "/sys/kernel/security/tpm0/binary_b
 /// Hard upper bound on bytes read from the TCG event log (`4 MiB`).
 pub const MAX_TCG_EVENT_LOG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_ATTESTATION_RPCS: usize = 4;
+const MAX_CONCURRENT_MINT_TPM_PROBES: usize = 8;
 
 /// Metadata header propagated by an attested `oquenad` gateway identifying the mTLS caller SPIFFE ID.
 pub const ATTESTED_CALLER_HEADER: &str = "x-ibitus-attested-caller";
@@ -78,6 +79,7 @@ pub struct AronState {
     pub signer: FactotumSigner,
     bundle_seq: Mutex<(Option<[u8; 32]>, u64)>,
     attestation_sem: Arc<Semaphore>,
+    mint_tpm_sem: Arc<Semaphore>,
 }
 
 impl AronState {
@@ -142,6 +144,7 @@ impl AronState {
             signer,
             bundle_seq: Mutex::new((None, 0)),
             attestation_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ATTESTATION_RPCS)),
+            mint_tpm_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_MINT_TPM_PROBES)),
         })
     }
 
@@ -556,6 +559,12 @@ impl AronService for ArondServiceImpl {
             ));
         }
 
+        let probe_permit = self
+            .state
+            .mint_tpm_sem
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("TPM probe concurrency limit reached"))?;
         let tpm = Arc::clone(&self.state.tpm);
         let tpm_ok = tokio::task::spawn_blocking(move || tpm.probe_manufacturer().is_ok())
             .await
@@ -563,6 +572,7 @@ impl AronService for ArondServiceImpl {
                 tracing::error!(error = %err, "TPM probe task failed");
                 Status::internal("TPM readiness check failed")
             })?;
+        drop(probe_permit);
         if !tpm_ok {
             return Err(Status::failed_precondition(
                 "TPM resource manager gate blocked JWT-SVID minting (fail-closed)",
@@ -710,7 +720,7 @@ fn validate_cotis_segment(segment: &str) -> Result<(), Status> {
         && segment.len() <= 64
         && segment
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
     {
         Ok(())
     } else {
@@ -959,6 +969,76 @@ mod tests {
         });
         assert_eq!(
             svc.get_attestation_status(att_req)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::ResourceExhausted
+        );
+
+        // Uppercase subject_cotis_id must be rejected to prevent Cedar forbid case bypass.
+        for bad_sub in ["Api-01", "OQUENAD", "bad/seg"] {
+            assert!(validate_cotis_segment(bad_sub).is_err());
+        }
+        let mut upper_req = Request::new(MintJwtSvidRequest {
+            audience: vec!["https://svc.internal".to_owned()],
+            subject_cotis_id: "App-01".to_owned(),
+        });
+        upper_req.extensions_mut().insert(PeerCredentials {
+            uid: 1002,
+            gid: 1002,
+            pid: Some(52),
+            cgroup_path: Some("/system/oquenad".to_owned()),
+        });
+        assert_eq!(
+            svc.mint_jwt_svid(upper_req).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // Exhausted mint TPM probe semaphore returns ResourceExhausted.
+        let healthy_state = Arc::new(
+            AronState::new_with_custody(
+                "n1",
+                "ibitus.internal",
+                &sym_ca,
+                &dir.path().join("mint-sem"),
+                vec![],
+                Arc::new(FailingTpm),
+                Arc::new(FixedClockProbe {
+                    now: 1_750_000_000,
+                    offset_micros: 0,
+                    max_micros: 500_000,
+                }),
+                KeyCustodyPolicy::AllowSoftwareFallback,
+            )
+            .unwrap()
+            .with_attested_gateway_uids(vec![1002]),
+        );
+        let healthy_svc = ArondServiceImpl::new(Arc::clone(&healthy_state));
+        let _mint_permits = healthy_state
+            .mint_tpm_sem
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_MINT_TPM_PROBES as u32)
+            .await
+            .unwrap();
+        let mut mint_sem_req = Request::new(MintJwtSvidRequest {
+            audience: vec!["https://svc.internal".to_owned()],
+            subject_cotis_id: "app-01".to_owned(),
+        });
+        mint_sem_req.extensions_mut().insert(PeerCredentials {
+            uid: 1002,
+            gid: 1002,
+            pid: Some(53),
+            cgroup_path: Some("/system/oquenad".to_owned()),
+        });
+        mint_sem_req.metadata_mut().insert(
+            ATTESTED_CALLER_HEADER,
+            "spiffe://ibitus.internal/role/operator/alice"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            healthy_svc
+                .mint_jwt_svid(mint_sem_req)
                 .await
                 .unwrap_err()
                 .code(),

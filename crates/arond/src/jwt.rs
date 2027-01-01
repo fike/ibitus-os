@@ -31,7 +31,10 @@ pub const MAX_JWT_TTL_SECS: u64 = 3_600;
 pub const MAX_JWT_AUDIENCES: usize = 16;
 /// Hard upper bound on any single JWT-SVID `sub` or `aud` claim string in bytes.
 pub const MAX_JWT_CLAIM_LEN: usize = 1_024;
+/// Hard upper bound on a compact ES256 JWT-SVID token in bytes.
+pub const MAX_JWT_TOKEN_BYTES: usize = 16 * 1024;
 
+const MAX_SECRET_KEY_FILE_BYTES: usize = 64 * 1024;
 const SEALED_ENVELOPE_AAD: &[u8] = b"ibitus-arond-jwt-signer-v1";
 const SEALED_ENVELOPE_MODE: &str = "tpm2-srk-aead";
 static JWKS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -144,58 +147,62 @@ impl FactotumSigner {
         let raw_path = state_dir.join(ibitus_cotis_rt::ARON_JWT_SIGNER_PKCS8_REL);
         let rng = SystemRandom::new();
 
-        let pkcs8_bytes: Zeroizing<Vec<u8>> = if fs::symlink_metadata(&sealed_path).is_ok() {
-            let tpm_ref = tpm.ok_or_else(|| {
-                JwtError::Crypto("jwt-signer.sealed present without TPM backend".to_owned())
-            })?;
-            let raw_env = read_existing_secret_file(&sealed_path)?;
-            unseal_pkcs8_envelope(&raw_env, tpm_ref)?
-        } else if fs::symlink_metadata(&raw_path).is_ok() {
-            if policy == KeyCustodyPolicy::RequireTpm {
+        let pkcs8_bytes: Zeroizing<Vec<u8>> = {
+            if policy == KeyCustodyPolicy::RequireTpm && fs::symlink_metadata(&raw_path).is_ok() {
                 return Err(JwtError::Crypto(
-                    "plaintext jwt-signer.pkcs8 present while TPM key custody is required; migrate or explicitly enable software key custody"
+                    "plaintext jwt-signer.pkcs8 present while TPM key custody is required; remove plaintext key or explicitly enable software key custody"
                         .to_owned(),
                 ));
             }
-            tracing::warn!(
-                path = %raw_path.display(),
-                "loading unencrypted PKCS#8 Factotum key under explicit software custody policy"
-            );
-            read_existing_secret_file(&raw_path)?
-        } else {
-            let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-                .map_err(|e| JwtError::Crypto(e.to_string()))?;
-            let pkcs8 = Zeroizing::new(doc.as_ref().to_vec());
-
-            if let Some(tpm_ref) = tpm {
-                let mut kek = Zeroizing::new([0u8; 32]);
-                rng.fill(&mut *kek)
-                    .map_err(|e| JwtError::Crypto(e.to_string()))?;
-                match tpm_ref.seal_secret(&*kek) {
-                    Ok(sealed_kek) => {
-                        let envelope = build_sealed_envelope(&pkcs8, &kek, &sealed_kek, &rng)?;
-                        write_new_secret_file(&sealed_path, &envelope)?;
-                    }
-                    Err(TpmError::Io(err)) if policy == KeyCustodyPolicy::AllowSoftwareFallback => {
-                        tracing::warn!(
-                            error = %err,
-                            "TPM resource manager unavailable; persisting 0600 PKCS#8 key under explicit software custody opt-in"
-                        );
-                        write_new_secret_file(&raw_path, &pkcs8)?;
-                    }
-                    Err(err) => {
-                        return Err(JwtError::Crypto(format!("TPM SRK seal failed: {err}")));
-                    }
-                }
+            if fs::symlink_metadata(&sealed_path).is_ok() {
+                let tpm_ref = tpm.ok_or_else(|| {
+                    JwtError::Crypto("jwt-signer.sealed present without TPM backend".to_owned())
+                })?;
+                let raw_env = read_existing_secret_file(&sealed_path)?;
+                unseal_pkcs8_envelope(&raw_env, tpm_ref)?
+            } else if fs::symlink_metadata(&raw_path).is_ok() {
+                tracing::warn!(
+                    path = %raw_path.display(),
+                    "loading unencrypted PKCS#8 Factotum key under explicit software custody policy"
+                );
+                read_existing_secret_file(&raw_path)?
             } else {
-                if policy == KeyCustodyPolicy::RequireTpm {
-                    return Err(JwtError::Crypto(
-                        "TPM backend missing while TPM key custody is required".to_owned(),
-                    ));
+                let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+                    .map_err(|e| JwtError::Crypto(e.to_string()))?;
+                let pkcs8 = Zeroizing::new(doc.as_ref().to_vec());
+
+                if let Some(tpm_ref) = tpm {
+                    let mut kek = Zeroizing::new([0u8; 32]);
+                    rng.fill(&mut *kek)
+                        .map_err(|e| JwtError::Crypto(e.to_string()))?;
+                    match tpm_ref.seal_secret(&*kek) {
+                        Ok(sealed_kek) => {
+                            let envelope = build_sealed_envelope(&pkcs8, &kek, &sealed_kek, &rng)?;
+                            write_new_secret_file(&sealed_path, &envelope)?;
+                        }
+                        Err(TpmError::Io(err))
+                            if policy == KeyCustodyPolicy::AllowSoftwareFallback =>
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "TPM resource manager unavailable; persisting 0600 PKCS#8 key under explicit software custody opt-in"
+                            );
+                            write_new_secret_file(&raw_path, &pkcs8)?;
+                        }
+                        Err(err) => {
+                            return Err(JwtError::Crypto(format!("TPM SRK seal failed: {err}")));
+                        }
+                    }
+                } else {
+                    if policy == KeyCustodyPolicy::RequireTpm {
+                        return Err(JwtError::Crypto(
+                            "TPM backend missing while TPM key custody is required".to_owned(),
+                        ));
+                    }
+                    write_new_secret_file(&raw_path, &pkcs8)?;
                 }
-                write_new_secret_file(&raw_path, &pkcs8)?;
+                pkcs8
             }
-            pkcs8
         };
 
         let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8_bytes)
@@ -265,7 +272,7 @@ impl FactotumSigner {
                 .write(true)
                 .create_new(true)
                 .mode(0o644)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&tmp_path)
                 .map_err(|e| JwtError::Io(e.to_string()))?;
             f.write_all(body.as_bytes())
@@ -351,6 +358,11 @@ pub fn verify_es256_jwt(
     public_key_bytes: &[u8],
     params: &JwtValidationParams<'_>,
 ) -> Result<VerifiedJwtClaims, JwtError> {
+    if token.len() > MAX_JWT_TOKEN_BYTES {
+        return Err(JwtError::InvalidClaim(format!(
+            "JWT token length exceeds {MAX_JWT_TOKEN_BYTES} bytes"
+        )));
+    }
     let mut parts = token.split('.');
     let (Some(hdr_b64), Some(payload_b64), Some(sig_b64), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -382,7 +394,7 @@ pub fn verify_es256_jwt(
             hdr.typ
         )));
     }
-    if hdr.crit.as_ref().is_some_and(|c| !c.is_empty()) {
+    if hdr.crit.is_some() {
         return Err(JwtError::Crypto(
             "unsupported JWT crit header extensions".to_owned(),
         ));
@@ -532,7 +544,7 @@ fn write_new_secret_file(path: &Path, bytes: &[u8]) -> Result<(), JwtError> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| JwtError::Io(e.to_string()))?;
     f.write_all(bytes)
@@ -544,7 +556,7 @@ fn write_new_secret_file(path: &Path, bytes: &[u8]) -> Result<(), JwtError> {
 fn read_existing_secret_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, JwtError> {
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| JwtError::Io(e.to_string()))?;
     let meta = file.metadata().map_err(|e| JwtError::Io(e.to_string()))?;
@@ -566,9 +578,24 @@ fn read_existing_secret_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, JwtError
             path.display()
         )));
     }
+    let max_u64 = u64::try_from(MAX_SECRET_KEY_FILE_BYTES).unwrap_or(u64::MAX);
+    if meta.len() > max_u64 {
+        return Err(JwtError::Io(format!(
+            "secret key '{}' exceeds {MAX_SECRET_KEY_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
     let mut bytes = Zeroizing::new(Vec::new());
-    file.read_to_end(&mut bytes)
+    std::io::Read::by_ref(&mut file)
+        .take(max_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|e| JwtError::Io(e.to_string()))?;
+    if bytes.len() > MAX_SECRET_KEY_FILE_BYTES {
+        return Err(JwtError::Io(format!(
+            "secret key '{}' exceeded {MAX_SECRET_KEY_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
     Ok(bytes)
 }
 
@@ -822,6 +849,13 @@ mod tests {
         assert!(
             verify_es256_jwt(&parts.join("."), reloaded.public_key_bytes(), &ok_params).is_err()
         );
+        let empty_crit_hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"JWT","crit":[]}"#);
+        parts[0] = &empty_crit_hdr;
+        assert!(
+            verify_es256_jwt(&parts.join("."), reloaded.public_key_bytes(), &ok_params).is_err()
+        );
+        let oversized = "a".repeat(MAX_JWT_TOKEN_BYTES + 1);
+        assert!(verify_es256_jwt(&oversized, reloaded.public_key_bytes(), &ok_params).is_err());
         let none_hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
         parts[0] = &none_hdr;
         assert!(
@@ -871,6 +905,15 @@ mod tests {
             tpm_signer.public_key_bytes(),
             tpm_reloaded.public_key_bytes()
         );
+        // RequireTpm must fail closed if leftover plaintext jwt-signer.pkcs8 coexists with sealed file.
+        write_new_secret_file(&tpm_dir.path().join("aron/jwt-signer.pkcs8"), b"leftover").unwrap();
+        assert!(FactotumSigner::load_or_generate_with_tpm(tpm_dir.path(), &tpm).is_err());
+        fs::remove_file(tpm_dir.path().join("aron/jwt-signer.pkcs8")).unwrap();
+        // Oversized secret file is rejected.
+        let big_secret = dir.path().join("aron/oversized.pkcs8");
+        fs::write(&big_secret, vec![b'x'; MAX_SECRET_KEY_FILE_BYTES + 1]).unwrap();
+        fs::set_permissions(&big_secret, Permissions::from_mode(0o600)).unwrap();
+        assert!(read_existing_secret_file(&big_secret).is_err());
         assert!(
             unseal_pkcs8_envelope(
                 br#"{"version":2,"mode":"tpm2-srk-aead","sealed_kek_b64":"AA","nonce_b64":"AA","ciphertext_b64":"AA"}"#,
