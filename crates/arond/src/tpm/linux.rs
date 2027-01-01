@@ -142,7 +142,7 @@ impl LinuxTpmrmDevice {
         } else {
             let pcr_read_cmd = build_pcr_read_cmd(&pcrs)?;
             let pcr_read_resp = transport.transact(&pcr_read_cmd)?;
-            let pcr_digest = parse_pcr_read_digest(&pcr_read_resp, pcrs.len())?;
+            let pcr_digest = parse_pcr_read_digest_for_indices(&pcr_read_resp, &pcrs)?;
 
             let mut nonce = [0u8; 16];
             rng.fill(&mut nonce)

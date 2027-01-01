@@ -73,6 +73,15 @@ pub fn parse_pcr_read_digest(resp: &[u8], expected_count: usize) -> Result<[u8; 
     tpm2::parse_pcr_read_digest(resp, expected_count).map_err(map_wire_err)
 }
 
+/// Parses a `TPM2_PCR_Read` response verifying the echoed `pcrSelectionOut` bank/bitmap matches
+/// `expected_indices`, every digest is 32 bytes, and there are no trailing bytes.
+pub fn parse_pcr_read_digest_for_indices(
+    resp: &[u8],
+    expected_indices: &[u8],
+) -> Result<[u8; 32], TpmError> {
+    tpm2::parse_pcr_read_digest_for_indices(resp, expected_indices).map_err(map_wire_err)
+}
+
 /// Encodes a `TPM2_StartAuthSession` command (`TPM_SE_TRIAL` or `TPM_SE_POLICY`, unsalted/unbound).
 #[must_use]
 pub fn build_start_auth_session_cmd(session_type: u8, nonce_caller: &[u8; 16]) -> Vec<u8> {

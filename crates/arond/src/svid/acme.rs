@@ -28,16 +28,15 @@ impl AcmeEndpoint {
     /// Parses an ACME authority endpoint (`https://host[:port][/base]` or `unix:///path/to.sock`).
     /// Rejects plaintext `http://` TCP endpoints and `..` path traversal.
     pub fn parse(raw: &str) -> Result<Self, SvidError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || raw.bytes().any(|b| b.is_ascii_control())
-            || trimmed.contains("..")
-            || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+        if raw.is_empty()
+            || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+            || raw.contains("..")
         {
             return Err(SvidError::InvalidConfig(format!(
                 "invalid ACME endpoint '{raw}'"
             )));
         }
+        let trimmed = raw;
         if trimmed.starts_with("http://") {
             return Err(SvidError::InvalidConfig(
                 "plaintext http:// ACME authority rejected; use https:// (PQ-TLS 1.3 mTLS) or unix://"
@@ -500,13 +499,15 @@ impl SvidAuthority for AcmeMtlsAuthority {
         let req_json = serde_json::to_vec(&req_payload)
             .map_err(|e| SvidError::Authority(format!("serialize ACME renew request: {e}")))?;
 
+        let quote_headers = self
+            .tpm_quote_provider
+            .as_ref()
+            .and_then(|provider| provider(&nonce));
         let mut extra_headers_owned: Vec<(&str, String)> = vec![
             ("Replay-Nonce", nonce),
             ("X-Ibitus-Spiffe-Id", spiffe_str.clone()),
         ];
-        if let Some(provider) = &self.tpm_quote_provider
-            && let Some((quote_b64, quote_nonce_hex)) = provider()
-        {
+        if let Some((quote_b64, quote_nonce_hex)) = quote_headers {
             extra_headers_owned.push(("X-Ibitus-Tpm-Quote", quote_b64));
             extra_headers_owned.push(("X-Ibitus-Nonce", quote_nonce_hex));
         }
@@ -571,9 +572,11 @@ pub(super) fn parse_host_port(
     authority: &str,
     default_port: u16,
 ) -> Result<(String, u16), SvidError> {
-    if authority
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(SvidError::InvalidConfig(format!(
             "invalid host '{authority}'"
@@ -593,7 +596,9 @@ pub(super) fn parse_host_port(
         } else if let Some(p_str) = after.strip_prefix(':') {
             p_str
                 .parse::<u16>()
-                .map_err(|_| SvidError::InvalidConfig(format!("invalid port '{authority}'")))?
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| SvidError::InvalidConfig(format!("invalid port '{authority}'")))?
         } else {
             return Err(SvidError::InvalidConfig(format!(
                 "invalid host '{authority}'"
@@ -609,21 +614,22 @@ pub(super) fn parse_host_port(
         }
         let port = p_str
             .parse::<u16>()
-            .map_err(|_| SvidError::InvalidConfig(format!("invalid port '{authority}'")))?;
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| SvidError::InvalidConfig(format!("invalid port '{authority}'")))?;
         return Ok((h.to_owned(), port));
     }
     Ok((authority.to_owned(), default_port))
 }
 
 pub(super) fn normalize_endpoint_path(raw: &str, base_path: &str) -> Result<String, SvidError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || raw.bytes().any(|b| b.is_ascii_control())
-        || trimmed.contains("..")
-        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+    if raw.is_empty()
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw.contains("..")
     {
         return Err(SvidError::Authority(format!("unsafe ACME path '{raw}'")));
     }
+    let trimmed = raw;
     if let Some(rest) = trimmed.strip_prefix("https://") {
         let path = match rest.split_once('/') {
             Some((_, p)) => format!("/{p}"),

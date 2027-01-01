@@ -331,29 +331,55 @@ pub(super) fn parse_pcr_read_values_with_counter(
     parse_tpm_header(resp, TPM_ST_NO_SESSIONS)?;
     let update_counter = read_u32_be(resp, 10, "pcrUpdateCounter")?;
     let mut pos = 14usize; // 10-byte header + 4-byte pcrUpdateCounter
+    let expected_bitmap = encode_pcr_selection(expected_indices)?;
     let sel_count = usize::try_from(read_u32_be(resp, pos, "pcrSelectionOut.count")?)
         .map_err(|_| TpmError::MalformedResponse("pcrSelectionOut.count overflow".to_owned()))?;
+    if sel_count != 1 {
+        return Err(TpmError::MalformedResponse(format!(
+            "pcrSelectionOut.count {sel_count} != 1"
+        )));
+    }
     pos = pos
         .checked_add(4)
         .ok_or_else(|| TpmError::MalformedResponse("pcrSelectionOut offset overflow".to_owned()))?;
-    for _ in 0..sel_count {
-        let sizeof_select = usize::from(
-            *read_slice(
-                resp,
-                pos.checked_add(2).ok_or_else(|| {
-                    TpmError::MalformedResponse("selection offset overflow".to_owned())
-                })?,
-                1,
-                "sizeofSelect",
-            )?
-            .first()
-            .ok_or_else(|| TpmError::MalformedResponse("sizeofSelect missing".to_owned()))?,
-        );
-        pos = pos
-            .checked_add(3)
-            .and_then(|v| v.checked_add(sizeof_select))
-            .ok_or_else(|| TpmError::MalformedResponse("selection entry overflow".to_owned()))?;
+    let hash_alg = read_u16_be(resp, pos, "pcrSelectionOut.hash")?;
+    if hash_alg != TPM_ALG_SHA256 {
+        return Err(TpmError::MalformedResponse(format!(
+            "pcrSelectionOut.hash 0x{hash_alg:04x} != TPM_ALG_SHA256"
+        )));
     }
+    let sizeof_select = usize::from(
+        *read_slice(
+            resp,
+            pos.checked_add(2).ok_or_else(|| {
+                TpmError::MalformedResponse("selection offset overflow".to_owned())
+            })?,
+            1,
+            "sizeofSelect",
+        )?
+        .first()
+        .ok_or_else(|| TpmError::MalformedResponse("sizeofSelect missing".to_owned()))?,
+    );
+    if sizeof_select != 3 {
+        return Err(TpmError::MalformedResponse(format!(
+            "pcrSelectionOut.sizeofSelect {sizeof_select} != 3"
+        )));
+    }
+    let select_bytes = read_slice(
+        resp,
+        pos.checked_add(3)
+            .ok_or_else(|| TpmError::MalformedResponse("pcrSelect offset overflow".to_owned()))?,
+        3,
+        "pcrSelect",
+    )?;
+    if [select_bytes[0], select_bytes[1], select_bytes[2]] != expected_bitmap {
+        return Err(TpmError::MalformedResponse(format!(
+            "pcrSelectionOut bitmap {select_bytes:?} != expected {expected_bitmap:?}"
+        )));
+    }
+    pos = pos
+        .checked_add(6)
+        .ok_or_else(|| TpmError::MalformedResponse("selection entry overflow".to_owned()))?;
     let digest_count = usize::try_from(read_u32_be(resp, pos, "pcrValues.count")?)
         .map_err(|_| TpmError::MalformedResponse("pcrValues.count overflow".to_owned()))?;
     if digest_count != expected_indices.len() {
@@ -382,6 +408,12 @@ pub(super) fn parse_pcr_read_values_with_counter(
         pos = pos
             .checked_add(d_len)
             .ok_or_else(|| TpmError::MalformedResponse("pcrDigest advance overflow".to_owned()))?;
+    }
+    if pos != resp.len() {
+        return Err(TpmError::MalformedResponse(format!(
+            "TPM2_PCR_Read response has {} trailing byte(s)",
+            resp.len().saturating_sub(pos)
+        )));
     }
     Ok((update_counter, out))
 }
@@ -486,17 +518,63 @@ pub(super) fn save_ak_blob_atomic(
     pub_blob: &[u8],
     priv_blob: &[u8],
 ) -> Result<(), TpmError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.exists()
-    {
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder
-            .recursive(true)
-            .create(parent)
-            .map_err(|e| TpmError::Io(format!("create AK dir {}: {e}", parent.display())))?;
+    use std::os::fd::AsFd;
+    use std::path::Component;
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .components()
+        .next_back()
+        .and_then(|c| match c {
+            Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .ok_or_else(|| TpmError::Io(format!("invalid AK blob path '{}'", path.display())))?;
+    match fs::symlink_metadata(parent) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            return Err(TpmError::Io(format!(
+                "refusing symlink or non-directory AK parent '{}'",
+                parent.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+                .recursive(true)
+                .create(parent)
+                .map_err(|e| TpmError::Io(format!("create AK dir {}: {e}", parent.display())))?;
+        }
+        Err(err) => {
+            return Err(TpmError::Io(format!(
+                "stat AK dir {}: {err}",
+                parent.display()
+            )));
+        }
     }
+    let dir_fd = ibitus_cotis_rt::dirfs::open_dir_nofollow(parent)
+        .map_err(|e| TpmError::Io(format!("open AK dir {}: {e}", parent.display())))?;
+    match ibitus_cotis_rt::dirfs::statat_nofollow(dir_fd.as_fd(), file_name) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
+            return Err(TpmError::Io(format!(
+                "refusing symlink or non-regular AK blob target '{}'",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(TpmError::Io(format!(
+                "stat AK blob {}: {err}",
+                path.display()
+            )));
+        }
+    }
+
     let pub_len = u16::try_from(pub_blob.len())
         .map_err(|_| TpmError::MalformedResponse("AK pub blob overflow".to_owned()))?;
     let priv_len = u16::try_from(priv_blob.len())
@@ -522,39 +600,52 @@ pub(super) fn save_ak_blob_atomic(
     for b in suffix {
         let _ = write!(hex_suffix, "{b:02x}");
     }
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".{}.{hex_suffix}.tmp", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_os);
+    let tmp_name = format!(
+        ".{}.{}.{hex_suffix}.tmp",
+        file_name.to_string_lossy(),
+        std::process::id()
+    );
 
     let mode = Mode::from_raw_mode(0o600);
-    let fd = open(
-        &tmp_path,
+    let fd = rustix::fs::openat(
+        dir_fd.as_fd(),
+        tmp_name.as_str(),
         OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         mode,
     )
     .map_err(|e| TpmError::Io(format!("create AK tmp: {e}")))?;
-    let _ = fchmod(&fd, mode);
+    if let Err(err) = fchmod(&fd, mode) {
+        drop(fd);
+        let _ = ibitus_cotis_rt::dirfs::unlinkat_in_dir(
+            dir_fd.as_fd(),
+            std::ffi::OsStr::new(&tmp_name),
+            false,
+        );
+        return Err(TpmError::Io(format!("fchmod AK tmp: {err}")));
+    }
     let mut f = File::from(fd);
     if let Err(err) = f.write_all(&encoded).and_then(|()| f.sync_all()) {
         drop(f);
-        let _ = fs::remove_file(&tmp_path);
+        let _ = ibitus_cotis_rt::dirfs::unlinkat_in_dir(
+            dir_fd.as_fd(),
+            std::ffi::OsStr::new(&tmp_name),
+            false,
+        );
         return Err(TpmError::Io(format!("write AK tmp: {err}")));
     }
     drop(f);
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(err) =
+        rustix::fs::renameat(dir_fd.as_fd(), tmp_name.as_str(), dir_fd.as_fd(), file_name)
+    {
+        let _ = ibitus_cotis_rt::dirfs::unlinkat_in_dir(
+            dir_fd.as_fd(),
+            std::ffi::OsStr::new(&tmp_name),
+            false,
+        );
         return Err(TpmError::Io(format!("rename AK blob: {err}")));
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Ok(dir_fd) = open(
-            parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-    {
-        let _ = File::from(dir_fd).sync_all();
-    }
+    ibitus_cotis_rt::dirfs::fsync_dir(dir_fd.as_fd())
+        .map_err(|e| TpmError::Io(format!("fsync AK dir: {e}")))?;
     Ok(())
 }
 
@@ -656,6 +747,7 @@ pub(super) fn read_ak_blob_fd(
         ));
     }
     let priv_blob = read_slice(&raw, pos, priv_len, "AK priv blob")?.to_vec();
+    validate_ak_object_attributes(&pub_blob)?;
     Ok((pub_blob, priv_blob))
 }
 
@@ -696,6 +788,12 @@ pub fn build_tpms_attest_quote(
 /// Offline verifier validating an attestation quote's AK fingerprint, ECDSA P-256 signature,
 /// `TPMS_ATTEST` magic/type, `qualifiedSigner`, replay nonce, `TPMS_CLOCK_INFO.safe`, PCR mask,
 /// trailing bytes, SHA-256 `pcrDigest`, and optional pinned PCRs.
+///
+/// # Security Note (TOFU)
+/// This convenience wrapper passes **no** AK key-ID allowlist and **no** expected
+/// `qualifiedSigner`, so it provides Trust-On-First-Use (TOFU) verification only. Production
+/// verifiers MUST prefer [`verify_attestation_quote_with_pins`] with pinned
+/// `trusted_ak_key_ids` and `expected_qualified_signer`.
 pub fn verify_attestation_quote(
     quote: &AttestationQuote,
     expected_nonce: &[u8],

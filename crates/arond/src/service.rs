@@ -261,7 +261,7 @@ pub fn authorize_mint_caller(
         let path = parsed.path();
         let is_operator = path
             .strip_prefix("/role/operator/")
-            .is_some_and(|subj| !subj.is_empty());
+            .is_some_and(|subj| !subj.is_empty() && !subj.contains('/'));
         let is_matching_workload = path
             .strip_prefix("/workload/")
             .is_some_and(|wl_id| wl_id == subject_cotis_id);
@@ -385,13 +385,43 @@ async fn probe_spire_endpoint(ep: &str, now_ms: u64) -> SpireEndpointHealth {
             .await
             .is_ok_and(|res| res.is_ok())
     } else {
-        let target = trimmed
-            .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))
-            .unwrap_or(trimmed);
-        tokio::time::timeout(timeout, TcpStream::connect(target))
-            .await
-            .is_ok_and(|res| res.is_ok())
+        let (scheme_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+            (Some(443u16), r)
+        } else if let Some(r) = trimmed.strip_prefix("http://") {
+            (Some(80u16), r)
+        } else {
+            (None, trimmed)
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty()
+            || authority
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            false
+        } else {
+            let connect_target = if let Some(after_bracket) = authority.strip_prefix('[') {
+                if let Some((ip, tail)) = after_bracket.split_once(']') {
+                    if tail.is_empty() {
+                        scheme_port.map(|p| format!("[{ip}]:{p}"))
+                    } else {
+                        Some(authority.to_owned())
+                    }
+                } else {
+                    None
+                }
+            } else if authority.contains(':') {
+                Some(authority.to_owned())
+            } else {
+                scheme_port.map(|p| format!("{authority}:{p}"))
+            };
+            match connect_target {
+                Some(target) => tokio::time::timeout(timeout, TcpStream::connect(target))
+                    .await
+                    .is_ok_and(|res| res.is_ok()),
+                None => false,
+            }
+        }
     };
 
     SpireEndpointHealth {
@@ -1055,5 +1085,43 @@ mod tests {
             .code(),
             tonic::Code::FailedPrecondition
         );
+
+        // Reject multi-segment operator SPIFFE IDs (`/role/operator/a/b` and trailing slash).
+        for bad_op in [
+            "spiffe://ibitus.internal/role/operator/a/b",
+            "spiffe://ibitus.internal/role/operator/alice/",
+        ] {
+            let mut req = Request::new(MintJwtSvidRequest {
+                audience: vec!["https://svc.internal".to_owned()],
+                subject_cotis_id: "app-01".to_owned(),
+            });
+            req.extensions_mut().insert(PeerCredentials {
+                uid: 1002,
+                gid: 1002,
+                pid: Some(53),
+                cgroup_path: Some("/system/oquenad".to_owned()),
+            });
+            req.metadata_mut()
+                .insert(ATTESTED_CALLER_HEADER, bad_op.parse().unwrap());
+            assert_eq!(
+                healthy_svc.mint_jwt_svid(req).await.unwrap_err().code(),
+                tonic::Code::PermissionDenied,
+                "expected denial for {bad_op}"
+            );
+        }
+
+        // probe_spire_endpoint strips /path, ?query, and #fragment before TCP connect.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ep_url = format!("https://127.0.0.1:{port}/api/v1?x=1#frag");
+        let health = probe_spire_endpoint(&ep_url, 1234).await;
+        assert!(health.reachable, "expected reachability for {ep_url}");
+        assert_eq!(health.last_sync_unix_ms, 1234);
+        assert!(
+            !probe_spire_endpoint("https://bad host:1/a", 1234)
+                .await
+                .reachable
+        );
+        assert!(!probe_spire_endpoint("https://[::1/a", 1234).await.reachable);
     }
 }

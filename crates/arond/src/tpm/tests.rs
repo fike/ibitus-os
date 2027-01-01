@@ -1735,3 +1735,70 @@ fn live_swtpm_salted_encrypted_create_unseal_and_quote_interop() {
     .unwrap();
     assert_eq!(verified.ak_key_id, quote.ak_key_id);
 }
+
+#[test]
+fn validates_pcr_selection_out_ak_blob_symlink_and_reloaded_ak_attributes() {
+    // Valid single-PCR SHA-256 TPM2_PCR_Read response for PCR 7.
+    let mut valid_read = Vec::new();
+    valid_read.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+    valid_read.extend_from_slice(&0u32.to_be_bytes());
+    valid_read.extend_from_slice(&0u32.to_be_bytes()); // RC = 0
+    valid_read.extend_from_slice(&1u32.to_be_bytes()); // pcrUpdateCounter
+    valid_read.extend_from_slice(&1u32.to_be_bytes()); // sel_count = 1
+    valid_read.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+    valid_read.push(3);
+    valid_read.extend_from_slice(&encode_pcr_selection(&[7]).unwrap());
+    valid_read.extend_from_slice(&1u32.to_be_bytes()); // digest count = 1
+    valid_read.extend_from_slice(&32u16.to_be_bytes());
+    valid_read.extend_from_slice(&[0x11u8; 32]);
+    let total_len = u32::try_from(valid_read.len()).unwrap();
+    valid_read[2..6].copy_from_slice(&total_len.to_be_bytes());
+
+    assert!(parse_pcr_read_digest_for_indices(&valid_read, &[7]).is_ok());
+    assert!(parse_pcr_read_digest_for_indices(&valid_read, &[8]).is_err());
+    assert!(parse_pcr_read_values_with_counter(&valid_read, &[7]).is_ok());
+    assert!(parse_pcr_read_values_with_counter(&valid_read, &[8]).is_err());
+
+    // Wrong hash algorithm (SHA-1) rejected.
+    let mut bad_hash = valid_read.clone();
+    bad_hash[18..20].copy_from_slice(&0x0004u16.to_be_bytes());
+    assert!(parse_pcr_read_digest_for_indices(&bad_hash, &[7]).is_err());
+    assert!(parse_pcr_read_values_with_counter(&bad_hash, &[7]).is_err());
+
+    // Trailing byte rejected.
+    let mut trailing = valid_read.clone();
+    trailing.push(0xAA);
+    let t_len = u32::try_from(trailing.len()).unwrap();
+    trailing[2..6].copy_from_slice(&t_len.to_be_bytes());
+    assert!(parse_pcr_read_digest_for_indices(&trailing, &[7]).is_err());
+    assert!(parse_pcr_read_values_with_counter(&trailing, &[7]).is_err());
+
+    // Non-32-byte digest rejected in ibitus-tpm2-wire.
+    let mut bad_dlen = valid_read.clone();
+    bad_dlen[28..30].copy_from_slice(&20u16.to_be_bytes());
+    bad_dlen.truncate(valid_read.len() - 12);
+    let b_len = u32::try_from(bad_dlen.len()).unwrap();
+    bad_dlen[2..6].copy_from_slice(&b_len.to_be_bytes());
+    assert!(parse_pcr_read_digest(&bad_dlen, 1).is_err());
+
+    // save_ak_blob_atomic refuses symlink parent and symlink target.
+    let dir = tempfile::tempdir().unwrap();
+    let real_dir = dir.path().join("real");
+    fs::create_dir_all(&real_dir).unwrap();
+    let sym_dir = dir.path().join("symdir");
+    std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+    assert!(save_ak_blob_atomic(&sym_dir.join("ak.blob"), &[0u8; 32], &[1u8; 16]).is_err());
+    let sym_target = real_dir.join("ak.blob");
+    std::os::unix::fs::symlink(dir.path().join("victim"), &sym_target).unwrap();
+    assert!(save_ak_blob_atomic(&sym_target, &[0u8; 32], &[1u8; 16]).is_err());
+
+    // Reloading an AK blob with stripped RESTRICTED attribute fails closed in read_ak_blob_fd.
+    let weak_ak = dir.path().join("weak-ak.blob");
+    let mut weak_pub = Vec::new();
+    weak_pub.extend_from_slice(&0x0023u16.to_be_bytes()); // TPM_ALG_ECC
+    weak_pub.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+    weak_pub.extend_from_slice(&TPM_OBJ_ATTR_SIGN_ENCRYPT.to_be_bytes()); // missing RESTRICTED/FIXED_TPM
+    weak_pub.extend_from_slice(&[0u8; 16]);
+    save_ak_blob_atomic(&weak_ak, &weak_pub, &[0x22u8; 16]).unwrap();
+    assert!(load_ak_blob(&weak_ak).is_err());
+}
