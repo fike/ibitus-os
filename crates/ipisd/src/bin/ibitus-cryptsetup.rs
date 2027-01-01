@@ -365,6 +365,24 @@ fn cmd_luks_add_key(args: &[String]) -> Result<(), String> {
                     args.get(i).ok_or("--key-file requires a path")?,
                 ));
             }
+            "--pbkdf" => {
+                i += 1;
+                let pbkdf = args.get(i).ok_or("--pbkdf requires a value")?;
+                if pbkdf != "pbkdf2" {
+                    return Err(format!(
+                        "unsupported --pbkdf '{pbkdf}' (only 'pbkdf2' is supported)"
+                    ));
+                }
+            }
+            "--hash" => {
+                i += 1;
+                let hash = args.get(i).ok_or("--hash requires a value")?;
+                if hash != "sha256" {
+                    return Err(format!(
+                        "unsupported --hash '{hash}' (only 'sha256' is supported)"
+                    ));
+                }
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown luksAddKey flag '{other}'"));
             }
@@ -1419,6 +1437,61 @@ mod tests {
                 bundle_out.to_str().unwrap().to_owned(),
             ])
             .is_err()
+        );
+
+        // cmd_luks_add_key accepts --pbkdf pbkdf2 --hash sha256 and rejects others fail-closed.
+        let missing_dev = dir.path().join("no-such.luks");
+        let missing_dev_s = missing_dev.to_str().unwrap().to_owned();
+        let accepted_err = cmd_luks_add_key(&[
+            s("--batch-mode"),
+            s("--key-slot"),
+            s("1"),
+            s("--pbkdf"),
+            s("pbkdf2"),
+            s("--hash"),
+            s("sha256"),
+            s("--key-file"),
+            kf.to_str().unwrap().to_owned(),
+            s("--"),
+            missing_dev_s.clone(),
+            s("-"),
+        ])
+        .unwrap_err();
+        assert!(
+            !accepted_err.contains("unknown luksAddKey flag")
+                && !accepted_err.contains("unsupported --pbkdf")
+                && !accepted_err.contains("unsupported --hash"),
+            "unexpected arg error: {accepted_err}"
+        );
+        assert!(
+            cmd_luks_add_key(&[
+                s("--key-slot"),
+                s("1"),
+                s("--pbkdf"),
+                s("argon2id"),
+                s("--key-file"),
+                kf.to_str().unwrap().to_owned(),
+                s("--"),
+                missing_dev_s.clone(),
+                s("-"),
+            ])
+            .unwrap_err()
+            .contains("unsupported --pbkdf")
+        );
+        assert!(
+            cmd_luks_add_key(&[
+                s("--key-slot"),
+                s("1"),
+                s("--hash"),
+                s("sha512"),
+                s("--key-file"),
+                kf.to_str().unwrap().to_owned(),
+                s("--"),
+                missing_dev_s,
+                s("-"),
+            ])
+            .unwrap_err()
+            .contains("unsupported --hash")
         );
     }
 }

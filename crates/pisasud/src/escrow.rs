@@ -216,6 +216,10 @@ impl RecoveryKeyEnroller for LinuxLuksKeyslotEnroller {
             "--batch-mode",
             "--key-slot",
             &slot_str,
+            "--pbkdf",
+            "pbkdf2",
+            "--hash",
+            "sha256",
             "--key-file",
             &kf_proc,
             "--",
@@ -714,6 +718,10 @@ exit 0\n",
         let args_text = std::fs::read_to_string(&args_out).unwrap();
         let args: Vec<&str> = args_text.lines().collect();
         assert!(!args.contains(&"--disable-udev"));
+        let pbkdf_idx = args.iter().position(|&a| a == "--pbkdf").unwrap();
+        assert_eq!(args.get(pbkdf_idx + 1), Some(&"pbkdf2"));
+        let hash_idx = args.iter().position(|&a| a == "--hash").unwrap();
+        assert_eq!(args.get(hash_idx + 1), Some(&"sha256"));
         let kf_idx = args.iter().position(|&a| a == "--key-file").unwrap();
         assert!(args[kf_idx + 1].starts_with("/proc/self/fd/"));
         let dd_idx = args.iter().position(|&a| a == "--").unwrap();

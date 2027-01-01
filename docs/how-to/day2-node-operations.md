@@ -1,8 +1,8 @@
-# How to Perform Day-2 Node Operations (`v0.2.0`)
+# How to Perform Day-2 Node Operations (`v0.3.0`)
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-Once an IbitusOS node is booted and answering PQ-TLS 1.3 mTLS calls on `:7443`, every routine Day-2 task runs remotely via `ibctl`—never over SSH. New to IbitusOS terminology? Skim [IbitusOS in 5 Minutes](../tutorials/ibitusos-in-5-minutes.md) or [Lifecycle, Trust Chain & Operations Model](../explanation/lifecycle-trust-and-operations-model.md) first.
+Once an IbitusOS node is booted and answering PQ-TLS 1.3 mTLS calls on `:7443`, every routine Day-2 task runs remotely via `ibctl`—never over SSH. New to IbitusOS terminology? Skim [IbitusOS in 5 Minutes](../tutorials/ibitusos-in-5-minutes.md) or [Lifecycle, Trust Chain & Operations Model](../explanation/lifecycle-trust-and-operations-model.md) first. For Day-0 provisioning, cross-version `v0.2.0 <-> v0.3.0` A/B rollback, offline LUKS2 `IBESC1\0` disaster recovery, and `ResetNode` procedures, see [Day-0, A/B Rollback, LUKS2 Escrow DR & ResetNode Runbooks](./day0-dr-and-reset-runbooks.md) and [Production PKI Bootstrap & Offline-Expired X.509-SVID Recovery](./pki-bootstrap-and-svid-recovery.md).
 
 ---
 

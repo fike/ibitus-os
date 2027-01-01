@@ -22,7 +22,8 @@ Welcome to the canonical **IbitusOS** engineering documentation: an immutable, z
 
 ## How-To Guides (Task-Oriented)
 
-- [Day-2 Node Operations (`v0.2.0`)](./how-to/day2-node-operations.md): Contexts, fleet fan-out, `ibctl doctor`, `NodeConfig`, `SignedPolicyBundle`, M-of-N break-glass, TPM attestation quotes, LUKS2 escrow, `ResetNode`, streaming OTA, `sysext`, and interactive Debug PTY sessions.
+- [Day-2 Node Operations (`v0.3.0`)](./how-to/day2-node-operations.md): Contexts, fleet fan-out, `ibctl doctor`, `NodeConfig`, `SignedPolicyBundle`, M-of-N break-glass, TPM attestation quotes, LUKS2 escrow, `ResetNode`, streaming OTA, `sysext`, and interactive Debug PTY sessions.
+- [Day-0, A/B Rollback, LUKS2 DR & ResetNode Runbooks](./how-to/day0-dr-and-reset-runbooks.md): Day-0 seed and Maintenance Mode bootstrap, `v0.2.0 <-> v0.3.0` A/B rollback and `tecus` migrations, offline `IBESC1\0` LUKS2 disaster recovery, and cryptographic `ResetNode` decommissioning.
 
 - [Authorize Workload & Operator Calls with PQ-mTLS and Cedar](./how-to/cedar-spiffe-authorization.md): Issue SPIFFE X.509-SVID certificates, understand `oquenad`'s single-SAN extractor, and extend `default-deny.cedar`.
 - [Build Reproducible Signed UKI + EROFS + dm-verity Images](./how-to/reproducible-uki-erofs-images.md): Run `monangar`'s deterministic kernel, EROFS, `dm-verity`, and rootless GPT assembly scripts.

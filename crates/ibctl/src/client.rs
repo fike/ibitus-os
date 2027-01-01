@@ -22,15 +22,18 @@ use quatiara::v0::{
     FreeCotisRequest, FreeCotisResponse, FreezeCotisRequest, FreezeCotisResponse,
     GenerateSupportBundleRequest, GetAttestationStatusRequest, GetAttestationStatusResponse,
     GetCgroupStatsRequest, GetCgroupStatsResponse, GetClockReadinessRequest,
-    GetClockReadinessResponse, GetCotisRequest, GetCotisResponse, GetDatapathStatsRequest,
-    GetDatapathStatsResponse, GetDay0SeedStatusRequest, GetDay0SeedStatusResponse,
-    GetHardwareHealthRequest, GetHardwareHealthResponse, GetHealthRequest, GetHealthResponse,
-    GetMeshStatusRequest, GetMeshStatusResponse, GetNodeInfoRequest, GetNodeInfoResponse,
-    GetSagaStatusRequest, GetSagaStatusResponse, GetSlotStatusRequest, GetSlotStatusResponse,
-    GetStatePartitionStatusRequest, GetStatePartitionStatusResponse,
-    GetTelemetryExportConfigRequest, GetTelemetryExportConfigResponse, GetTrustBundleRequest,
-    GetTrustBundleResponse, HotplugResourcesRequest, HotplugResourcesResponse,
-    InstallPolicyBundleRequest, InstallPolicyBundleResponse, ListCotesRequest, ListCotesResponse,
+    GetClockReadinessResponse, GetCotisRequest, GetCotisResponse, GetCotisStatsRequest,
+    GetCotisStatsResponse, GetDatapathStatsRequest, GetDatapathStatsResponse,
+    GetDay0SeedStatusRequest, GetDay0SeedStatusResponse, GetHardwareHealthRequest,
+    GetHardwareHealthResponse, GetHardwareInventoryRequest, GetHardwareInventoryResponse,
+    GetHealthRequest, GetHealthResponse, GetMeshStatusRequest, GetMeshStatusResponse,
+    GetNodeInfoRequest, GetNodeInfoResponse, GetSagaStatusRequest, GetSagaStatusResponse,
+    GetSlotStatusRequest, GetSlotStatusResponse, GetStatePartitionStatusRequest,
+    GetStatePartitionStatusResponse, GetStorageDiskUsageRequest, GetStorageDiskUsageResponse,
+    GetTelemetryExportConfigRequest, GetTelemetryExportConfigResponse, GetTopologyRequest,
+    GetTopologyResponse, GetTrustBundleRequest, GetTrustBundleResponse, HotplugResourcesRequest,
+    HotplugResourcesResponse, InstallPolicyBundleRequest, InstallPolicyBundleResponse,
+    ListCotesRequest, ListCotesResponse, ListCotisStatsRequest, ListCotisStatsResponse,
     ListImagesRequest, ListImagesResponse, ListInterfacesRequest, ListInterfacesResponse,
     ListProcessesRequest, ListProcessesResponse, ListSystemCotesRequest, ListSystemCotesResponse,
     ListVolumesRequest, ListVolumesResponse, LogEntry, LsmEvent, MintJwtSvidRequest,
@@ -221,6 +224,22 @@ impl IbitusClient {
             .into_inner())
     }
 
+    /// Queries `NodeService.GetHardwareInventory` (`v0.3.0`).
+    pub async fn hardware_inventory(&self) -> Result<GetHardwareInventoryResponse, ClientError> {
+        Ok(NodeServiceClient::new(self.channel.clone())
+            .get_hardware_inventory(GetHardwareInventoryRequest {})
+            .await?
+            .into_inner())
+    }
+
+    /// Queries `NodeService.GetTopology` (`v0.3.0`).
+    pub async fn topology(&self) -> Result<GetTopologyResponse, ClientError> {
+        Ok(NodeServiceClient::new(self.channel.clone())
+            .get_topology(GetTopologyRequest {})
+            .await?
+            .into_inner())
+    }
+
     /// Invokes `NodeService.Reboot`.
     pub async fn reboot(&self, reason: String, force: bool) -> Result<RebootResponse, ClientError> {
         Ok(NodeServiceClient::new(self.channel.clone())
@@ -373,6 +392,14 @@ impl IbitusClient {
     pub async fn storage_status(&self) -> Result<GetStatePartitionStatusResponse, ClientError> {
         Ok(StorageServiceClient::new(self.channel.clone())
             .get_state_partition_status(GetStatePartitionStatusRequest {})
+            .await?
+            .into_inner())
+    }
+
+    /// Queries `StorageService.GetStorageDiskUsage` (`v0.3.0`).
+    pub async fn storage_disk_usage(&self) -> Result<GetStorageDiskUsageResponse, ClientError> {
+        Ok(StorageServiceClient::new(self.channel.clone())
+            .get_storage_disk_usage(GetStorageDiskUsageRequest {})
             .await?
             .into_inner())
     }
@@ -722,6 +749,25 @@ impl IbitusClient {
     pub async fn list_cotes(&self) -> Result<ListCotesResponse, ClientError> {
         Ok(CotisServiceClient::new(self.channel.clone())
             .list_cotes(ListCotesRequest {})
+            .await?
+            .into_inner())
+    }
+
+    /// Queries `CotisService.GetCotisStats` (`v0.3.0`).
+    pub async fn cotis_stats(
+        &self,
+        cotis_id: String,
+    ) -> Result<GetCotisStatsResponse, ClientError> {
+        Ok(CotisServiceClient::new(self.channel.clone())
+            .get_cotis_stats(GetCotisStatsRequest { cotis_id })
+            .await?
+            .into_inner())
+    }
+
+    /// Queries `CotisService.ListCotisStats` (`v0.3.0`).
+    pub async fn list_cotis_stats(&self) -> Result<ListCotisStatsResponse, ClientError> {
+        Ok(CotisServiceClient::new(self.channel.clone())
+            .list_cotis_stats(ListCotisStatsRequest {})
             .await?
             .into_inner())
     }

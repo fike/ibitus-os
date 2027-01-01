@@ -34,6 +34,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 hyper-util = { workspace = true }
+ipisd = { path = "../ipisd" }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true }

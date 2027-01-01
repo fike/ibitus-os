@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use aws_lc_rs::digest;
 use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::{ImageRecord, SlotId, SlotMetadata, VolumeRecord};
-use rustix::fs::{Mode, OFlags, fchmod, open, statvfs};
+use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, open, statvfs};
 use serde::{Deserialize, Serialize};
 use tecus::{
     RecoveryReport, SagaError, SagaRunner, SagaStep, SnapshotFileEntry, StateSnapshotManifest,
@@ -33,7 +33,7 @@ use ulid::Ulid;
 
 use crate::migrations::{
     IMAGES_SCHEMA_VERSION, RollbackMigrationReport, SLOTS_SCHEMA_VERSION, VOLUME_SCHEMA_VERSION,
-    images_registry, registry_for_store, slots_registry, volume_registry,
+    images_registry, node_config_registry, registry_for_store, slots_registry, volume_registry,
 };
 
 pub use image_gc::{ImagePruneOptions, ImagePruneOutcome, build_image_records};
@@ -614,6 +614,65 @@ impl PisasuState {
                         )
                         .map_err(|e| StateError::Io(e.to_string()))?,
                     );
+                }
+            }
+
+            let nc_path = self.state_dir.join("oquenad/node-config.json");
+            match open(
+                &nc_path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => {
+                    let st = fstat(&fd).map_err(|e| {
+                        StateError::Io(
+                            std::io::Error::from_raw_os_error(e.raw_os_error()).to_string(),
+                        )
+                    })?;
+                    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                        return Err(StateError::InvalidIdentifier(
+                            "oquenad/node-config.json must be a regular file".to_owned(),
+                        ));
+                    }
+                    const MAX_NODE_CONFIG_SNAPSHOT_BYTES: u64 = 512 * 1024;
+                    let mut buf = Vec::new();
+                    let mut file = File::from(fd);
+                    Read::by_ref(&mut file)
+                        .take(MAX_NODE_CONFIG_SNAPSHOT_BYTES + 1)
+                        .read_to_end(&mut buf)
+                        .map_err(|e| StateError::Io(e.to_string()))?;
+                    if buf.len() as u64 > MAX_NODE_CONFIG_SNAPSHOT_BYTES {
+                        return Err(StateError::PreconditionFailed(
+                            "oquenad/node-config.json exceeds 512 KiB snapshot limit".to_owned(),
+                        ));
+                    }
+                    let doc: serde_json::Value =
+                        serde_json::from_slice(&buf).map_err(|e| StateError::Io(e.to_string()))?;
+                    let ver = node_config_registry()
+                        .read_schema_version(&doc)
+                        .map_err(|e| StateError::Io(e.to_string()))?;
+                    files.push(
+                        SnapshotFileEntry::from_payload(
+                            "oquenad/node-config.json",
+                            "node_config",
+                            ver,
+                            doc,
+                        )
+                        .map_err(|e| StateError::Io(e.to_string()))?,
+                    );
+                }
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(err @ (rustix::io::Errno::ACCESS | rustix::io::Errno::PERM)) => {
+                    tracing::warn!(
+                        path = %nc_path.display(),
+                        error = %std::io::Error::from_raw_os_error(err.raw_os_error()),
+                        "skipping unreadable oquenad/node-config.json during pre-upgrade snapshot"
+                    );
+                }
+                Err(err) => {
+                    return Err(StateError::Io(
+                        std::io::Error::from_raw_os_error(err.raw_os_error()).to_string(),
+                    ));
                 }
             }
         }
