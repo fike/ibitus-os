@@ -1164,6 +1164,60 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
         Code::PermissionDenied
     );
 
+    // Wave 5 Batch 2: Nested Cotis allocation RBAC through oquenad -> ocad.
+    let nested_child_spec = |id: &str, parent: &str| quatiara::v0::CotisSpec {
+        cotis_id: id.to_owned(),
+        parent_cotis_id: parent.to_owned(),
+        tier: quatiara::v0::CotisTier::Oci as i32,
+        image_ref: "oci://local/child".to_owned(),
+        command: vec!["/usr/libexec/ibitus/ibitus-cotis-probe".to_owned()],
+        trusted_workload: true,
+        limits: Some(quatiara::v0::ResourceLimits {
+            memory_max_bytes: 8 * 1024 * 1024,
+            cpu_quota_micros: 20_000,
+            cpu_period_micros: 100_000,
+            pids_max: 4,
+            io_weight: 50,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        cotis
+            .allocate_cotis(quatiara::v0::AllocateCotisRequest {
+                spec: Some(nested_child_spec("gw-child-bad", "oquenad")),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        aud_cotis
+            .allocate_cotis(quatiara::v0::AllocateCotisRequest {
+                spec: Some(nested_child_spec("gw-child-aud", "gw-app")),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let nested_resp = cotis
+        .allocate_cotis(quatiara::v0::AllocateCotisRequest {
+            spec: Some(nested_child_spec("gw-child-ok", "gw-app")),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .cotis
+        .unwrap();
+    assert_eq!(nested_resp.spec.unwrap().parent_cotis_id, "gw-app");
+    cotis
+        .free_cotis(quatiara::v0::FreeCotisRequest {
+            cotis_id: "gw-child-ok".to_owned(),
+        })
+        .await
+        .unwrap();
+
     h_gw.shutdown().await.unwrap();
     h_maian.shutdown().await.unwrap();
     h_oca.shutdown().await.unwrap();

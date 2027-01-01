@@ -83,6 +83,9 @@ pub enum PolicyValidationError {
     /// Invalid or reserved Cotis identifier.
     #[error("invalid or reserved cotis_id '{0}'")]
     InvalidCotisId(String),
+    /// Invalid, reserved, or self-referential parent Cotis identifier.
+    #[error("invalid or reserved parent_cotis_id '{0}'")]
+    InvalidParentCotis(String),
     /// Tier was left unspecified or invalid.
     #[error("invalid or unspecified CotisTier value {0}")]
     InvalidTier(i32),
@@ -649,6 +652,17 @@ pub fn validate_cotis_spec_with_policy(
     if !is_valid_cotis_id(&spec.cotis_id) || SYSTEM_COTIS_NAMES.contains(&normalized_id.as_str()) {
         return Err(PolicyValidationError::InvalidCotisId(spec.cotis_id.clone()));
     }
+    if !spec.parent_cotis_id.is_empty() {
+        let normalized_parent = spec.parent_cotis_id.to_ascii_lowercase();
+        if !is_valid_cotis_id(&spec.parent_cotis_id)
+            || SYSTEM_COTIS_NAMES.contains(&normalized_parent.as_str())
+            || spec.parent_cotis_id == spec.cotis_id
+        {
+            return Err(PolicyValidationError::InvalidParentCotis(
+                spec.parent_cotis_id.clone(),
+            ));
+        }
+    }
 
     let tier = CotisTier::try_from(spec.tier)
         .map_err(|_| PolicyValidationError::InvalidTier(spec.tier))?;
@@ -1058,6 +1072,22 @@ mod tests {
             );
         }
         assert!(validate_debug_request("app-01", "oci://dbg", 901).is_err());
+
+        // parent_cotis_id validation rejects system/reserved, traversal, and self-parenting.
+        let mut valid_nested = valid_oci_spec();
+        valid_nested.parent_cotis_id = "sandbox-01".to_owned();
+        assert!(validate_cotis_spec(&valid_nested).is_ok());
+        for bad_parent in ["oquenad", "init.scope", "workloads", "../x", "app-01"] {
+            let mut bp = valid_oci_spec();
+            bp.parent_cotis_id = bad_parent.to_owned();
+            assert!(
+                matches!(
+                    validate_cotis_spec(&bp),
+                    Err(PolicyValidationError::InvalidParentCotis(_))
+                ),
+                "parent_cotis_id '{bad_parent}' must be rejected"
+            );
+        }
 
         // validate_resource_limits bounds checks (quatiara enforces MIN_MEMORY_MAX_BYTES = 4 MiB).
         let min_mem = 4 * 1024 * 1024;

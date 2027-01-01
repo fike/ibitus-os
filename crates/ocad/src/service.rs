@@ -83,6 +83,40 @@ impl Drop for TransitionGuard {
     }
 }
 
+struct MultiTransitionGuard {
+    runtime: Arc<OcadRuntime>,
+    cotis_ids: Vec<String>,
+    armed: bool,
+}
+
+impl MultiTransitionGuard {
+    fn new(runtime: Arc<OcadRuntime>, cotis_ids: Vec<String>) -> Self {
+        Self {
+            runtime,
+            cotis_ids,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for MultiTransitionGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut map) = self.runtime.workloads.lock()
+        {
+            for id in &self.cotis_ids {
+                if let Some(entry) = map.get_mut(id) {
+                    entry.starting = false;
+                }
+            }
+        }
+    }
+}
+
 fn ensure_not_transitioning(entry: &ManagedWorkload, cotis_id: &str) -> Result<(), Status> {
     if entry.starting {
         return Err(Status::failed_precondition(format!(
@@ -160,6 +194,17 @@ impl CotisService for OcadServiceImpl {
                     "Cotis '{cotis_id}' is already allocated"
                 )));
             }
+            if let Err(err) = crate::nested::validate_nested_allocation(&spec, &map) {
+                append_audit_event(
+                    self.runtime.audit_log_path.as_deref(),
+                    &spec.cotis_id,
+                    "ocad.nested",
+                    "AllocateCotis",
+                    false,
+                    &err.to_string(),
+                );
+                return Err(err.to_status());
+            }
             let (log_broadcast, _) = tokio::sync::broadcast::channel(256);
             map.insert(
                 cotis_id.clone(),
@@ -174,6 +219,8 @@ impl CotisService for OcadServiceImpl {
                     log_broadcast,
                 },
             );
+            self.runtime
+                .register_parent_link(&cotis_id, &spec.parent_cotis_id);
         }
 
         struct PersistMetaStep {
@@ -222,6 +269,7 @@ impl CotisService for OcadServiceImpl {
                     map.remove(&cid);
                 }
                 rt.cleanup_disk_artifacts(&cid);
+                rt.unregister_parent_link(&cid);
                 let _ = tx.send(Err(Status::internal(err.to_string())));
                 return;
             }
@@ -231,6 +279,7 @@ impl CotisService for OcadServiceImpl {
                     map.remove(&cid);
                 }
                 rt.cleanup_disk_artifacts(&cid);
+                rt.unregister_parent_link(&cid);
                 return;
             }
             let outcome = {
@@ -249,6 +298,7 @@ impl CotisService for OcadServiceImpl {
             };
             if outcome.is_err() {
                 rt.cleanup_disk_artifacts(&cid);
+                rt.unregister_parent_link(&cid);
             }
             let _ = tx.send(outcome);
         });
@@ -414,45 +464,112 @@ impl CotisService for OcadServiceImpl {
         let req = request.into_inner();
         let cotis_id = req.cotis_id;
         let grace_seconds = req.grace_seconds;
-        let (pid, pidfd, child) = {
+        let (all_ids, targets) = {
             let mut map = self
                 .runtime
                 .workloads
                 .lock()
                 .map_err(|e| Status::internal(e.to_string()))?;
-            let entry = map
-                .get_mut(&cotis_id)
-                .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
-            OcadRuntime::refresh_liveness(entry);
-            ensure_not_transitioning(entry, &cotis_id)?;
-            entry.starting = true;
-            (entry.pid.take(), entry.pidfd.take(), entry.child.take())
+            if !map.contains_key(&cotis_id) {
+                return Err(Status::not_found(format!("unknown Cotis '{cotis_id}'")));
+            }
+            let mut ids = crate::nested::descendants_post_order(&map, &cotis_id);
+            ids.push(cotis_id.clone());
+            for id in &ids {
+                if let Some(entry) = map.get_mut(id) {
+                    OcadRuntime::refresh_liveness(entry);
+                    ensure_not_transitioning(entry, id)?;
+                }
+            }
+            let mut collected = Vec::with_capacity(ids.len());
+            for id in &ids {
+                if let Some(entry) = map.get_mut(id) {
+                    entry.starting = true;
+                    collected.push((
+                        id.clone(),
+                        entry.pid.take(),
+                        entry.pidfd.take(),
+                        entry.child.take(),
+                    ));
+                }
+            }
+            (ids, collected)
         };
 
         let rt = Arc::clone(&self.runtime);
         let cid = cotis_id.clone();
         let stop_task = tokio::spawn(async move {
-            let mut guard = TransitionGuard::new(Arc::clone(&rt), cid.clone());
-            let stop_res = rt
-                .stop_workload_async(&cid, pid, pidfd, child, grace_seconds)
-                .await;
+            let mut guard = MultiTransitionGuard::new(Arc::clone(&rt), all_ids.clone());
+            for (_, pid, pidfd, _) in &targets {
+                if let Some(fd) = pidfd {
+                    let _ = rustix::process::pidfd_send_signal(fd, rustix::process::Signal::TERM);
+                } else if let Some(raw_pid) = pid
+                    && let Ok(raw) = i32::try_from(*raw_pid)
+                    && let Some(p) = rustix::process::Pid::from_raw(raw)
+                {
+                    let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+                }
+            }
+            let mut targets = targets;
+            if grace_seconds > 0
+                && targets
+                    .iter()
+                    .any(|(_, pid, _, ch)| ch.is_some() || pid.is_some())
+            {
+                let now = tokio::time::Instant::now();
+                let grace = Duration::from_secs(u64::from(grace_seconds)).min(rt.max_stop_grace);
+                let deadline = now.checked_add(grace).unwrap_or(now);
+                loop {
+                    let mut any_alive = false;
+                    for (_, pid, _, ch_opt) in &mut targets {
+                        if let Some(ch) = ch_opt.as_mut() {
+                            match ch.try_wait() {
+                                Ok(Some(_)) | Err(_) => *ch_opt = None,
+                                Ok(None) => any_alive = true,
+                            }
+                        } else if let Some(raw_pid) = pid
+                            && std::path::Path::new(&format!("/proc/{raw_pid}")).exists()
+                        {
+                            any_alive = true;
+                        }
+                    }
+                    if !any_alive || tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            // Teardown strictly deepest-first so nested child cgroups disappear before parent.
+            for (id, _, _, mut ch_opt) in targets {
+                rt.kill_workload_cgroup(&id);
+                if let Some(mut ch) = ch_opt.take() {
+                    let _ = ch.kill();
+                    let _ = tokio::task::spawn_blocking(move || ch.wait()).await;
+                }
+                rt.join_log_drainer_async(&id).await;
+                crate::nested::remove_cgroup_leaf_dir(
+                    &rt.cgroup_root,
+                    &rt.workload_cgroup_dir(&id),
+                );
+            }
 
             let Ok(mut map) = rt.workloads.lock() else {
                 return Err(Status::internal("workloads lock poisoned"));
             };
-            let entry = map
-                .get_mut(&cid)
-                .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cid}'")))?;
-            entry.starting = false;
-            guard.disarm();
-            if let Err(err) = stop_res {
-                return Err(Status::internal(err));
+            for id in &all_ids {
+                if let Some(entry) = map.get_mut(id) {
+                    entry.pid = None;
+                    entry.pidfd = None;
+                    entry.child = None;
+                    entry.state = CotisState::Stopped;
+                    entry.starting = false;
+                }
             }
-            entry.pid = None;
-            entry.pidfd = None;
-            entry.child = None;
-            entry.state = CotisState::Stopped;
-            Ok(entry.to_proto())
+            guard.disarm();
+            let parent = map
+                .get(&cid)
+                .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cid}'")))?;
+            Ok(parent.to_proto())
         });
 
         let proto = stop_task
@@ -471,22 +588,49 @@ impl CotisService for OcadServiceImpl {
             .workloads
             .lock()
             .map_err(|e| Status::internal(e.to_string()))?;
-        let entry = map
-            .get_mut(&cotis_id)
-            .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
-        OcadRuntime::refresh_liveness(entry);
-        ensure_not_transitioning(entry, &cotis_id)?;
-        if entry.state != CotisState::Running {
-            return Err(Status::failed_precondition(format!(
-                "Cotis '{cotis_id}' must be Running before freezing"
-            )));
+        if !map.contains_key(&cotis_id) {
+            return Err(Status::not_found(format!("unknown Cotis '{cotis_id}'")));
         }
-        self.runtime
-            .set_frozen(&cotis_id, entry.pid, entry.pidfd.as_ref(), true)
-            .map_err(Status::internal)?;
-        entry.state = CotisState::Frozen;
+        let descendants = crate::nested::descendants_post_order(&map, &cotis_id);
+        for id in &descendants {
+            if let Some(entry) = map.get_mut(id) {
+                OcadRuntime::refresh_liveness(entry);
+                ensure_not_transitioning(entry, id)?;
+            }
+        }
+        let (pid, pidfd) = {
+            let entry = map
+                .get_mut(&cotis_id)
+                .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
+            OcadRuntime::refresh_liveness(entry);
+            ensure_not_transitioning(entry, &cotis_id)?;
+            if entry.state != CotisState::Running {
+                return Err(Status::failed_precondition(format!(
+                    "Cotis '{cotis_id}' must be Running before freezing"
+                )));
+            }
+            self.runtime
+                .set_frozen(&cotis_id, entry.pid, entry.pidfd.as_ref(), true)
+                .map_err(Status::internal)?;
+            entry.state = CotisState::Frozen;
+            (entry.pid, entry.pidfd.is_some())
+        };
+        let _ = (pid, pidfd);
+        for id in &descendants {
+            if let Some(entry) = map.get_mut(id)
+                && entry.state == CotisState::Running
+            {
+                let _ = self
+                    .runtime
+                    .set_frozen(id, entry.pid, entry.pidfd.as_ref(), true);
+                entry.state = CotisState::Frozen;
+            }
+        }
+        let parent = map
+            .get(&cotis_id)
+            .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
         Ok(Response::new(FreezeCotisResponse {
-            cotis: Some(entry.to_proto()),
+            cotis: Some(parent.to_proto()),
         }))
     }
 
@@ -500,22 +644,47 @@ impl CotisService for OcadServiceImpl {
             .workloads
             .lock()
             .map_err(|e| Status::internal(e.to_string()))?;
-        let entry = map
-            .get_mut(&cotis_id)
-            .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
-        OcadRuntime::refresh_liveness(entry);
-        ensure_not_transitioning(entry, &cotis_id)?;
-        if entry.state != CotisState::Frozen {
-            return Err(Status::failed_precondition(format!(
-                "Cotis '{cotis_id}' must be Frozen before thawing"
-            )));
+        if !map.contains_key(&cotis_id) {
+            return Err(Status::not_found(format!("unknown Cotis '{cotis_id}'")));
         }
-        self.runtime
-            .set_frozen(&cotis_id, entry.pid, entry.pidfd.as_ref(), false)
-            .map_err(Status::internal)?;
-        entry.state = CotisState::Running;
+        let descendants = crate::nested::descendants_post_order(&map, &cotis_id);
+        for id in &descendants {
+            if let Some(entry) = map.get_mut(id) {
+                OcadRuntime::refresh_liveness(entry);
+                ensure_not_transitioning(entry, id)?;
+            }
+        }
+        {
+            let entry = map
+                .get_mut(&cotis_id)
+                .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
+            OcadRuntime::refresh_liveness(entry);
+            ensure_not_transitioning(entry, &cotis_id)?;
+            if entry.state != CotisState::Frozen {
+                return Err(Status::failed_precondition(format!(
+                    "Cotis '{cotis_id}' must be Frozen before thawing"
+                )));
+            }
+            self.runtime
+                .set_frozen(&cotis_id, entry.pid, entry.pidfd.as_ref(), false)
+                .map_err(Status::internal)?;
+            entry.state = CotisState::Running;
+        }
+        for id in &descendants {
+            if let Some(entry) = map.get_mut(id)
+                && entry.state == CotisState::Frozen
+            {
+                let _ = self
+                    .runtime
+                    .set_frozen(id, entry.pid, entry.pidfd.as_ref(), false);
+                entry.state = CotisState::Running;
+            }
+        }
+        let parent = map
+            .get(&cotis_id)
+            .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
         Ok(Response::new(ThawCotisResponse {
-            cotis: Some(entry.to_proto()),
+            cotis: Some(parent.to_proto()),
         }))
     }
 
@@ -524,27 +693,39 @@ impl CotisService for OcadServiceImpl {
         request: Request<FreeCotisRequest>,
     ) -> Result<Response<FreeCotisResponse>, Status> {
         let cotis_id = request.into_inner().cotis_id;
-        {
+        let all_ids = {
             let mut map = self
                 .runtime
                 .workloads
                 .lock()
                 .map_err(|e| Status::internal(e.to_string()))?;
-            let entry = map
-                .get_mut(&cotis_id)
-                .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
-            OcadRuntime::refresh_liveness(entry);
-            ensure_not_transitioning(entry, &cotis_id)?;
-            if matches!(entry.state, CotisState::Running | CotisState::Frozen) {
-                return Err(Status::failed_precondition(format!(
-                    "cannot free active Cotis '{cotis_id}'; call StopCotis first"
-                )));
+            if !map.contains_key(&cotis_id) {
+                return Err(Status::not_found(format!("unknown Cotis '{cotis_id}'")));
             }
-            map.remove(&cotis_id);
+            let mut ids = crate::nested::descendants_post_order(&map, &cotis_id);
+            ids.push(cotis_id.clone());
+            for id in &ids {
+                if let Some(entry) = map.get_mut(id) {
+                    OcadRuntime::refresh_liveness(entry);
+                    ensure_not_transitioning(entry, id)?;
+                    if matches!(entry.state, CotisState::Running | CotisState::Frozen) {
+                        return Err(Status::failed_precondition(format!(
+                            "cannot free active Cotis '{id}'; call StopCotis first"
+                        )));
+                    }
+                }
+            }
+            for id in &ids {
+                map.remove(id);
+            }
+            ids
+        };
+        for id in &all_ids {
+            self.runtime.revoke_debug_sessions_for(id);
+            self.runtime.join_log_drainer_async(id).await;
+            self.runtime.cleanup_disk_artifacts(id);
+            self.runtime.unregister_parent_link(id);
         }
-        self.runtime.revoke_debug_sessions_for(&cotis_id);
-        self.runtime.join_log_drainer_async(&cotis_id).await;
-        self.runtime.cleanup_disk_artifacts(&cotis_id);
         Ok(Response::new(FreeCotisResponse { removed: true }))
     }
 
@@ -681,6 +862,11 @@ impl CotisService for OcadServiceImpl {
             };
             validate_resource_limits(&merged)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            crate::nested::validate_hotplug_hierarchy(&req.cotis_id, &merged, &map)
+                .map_err(|e| e.to_status())?;
+            let entry = map
+                .get_mut(&req.cotis_id)
+                .ok_or_else(|| Status::not_found(format!("unknown Cotis '{}'", req.cotis_id)))?;
             entry.starting = true;
             let mut next_spec = entry.spec.clone();
             next_spec.limits = Some(merged);

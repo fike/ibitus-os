@@ -1250,6 +1250,43 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
     assert_eq!(alloc["cpu_quota_micros"], 150_000);
     assert_eq!(alloc["io_weight"], 250);
 
+    // Nested Cotis allocation forwarding --parent-cotis-id reaches ocad cleanly.
+    let child_alloc: serde_json::Value = serde_json::from_str(
+        &run(&[
+            "--output",
+            "json",
+            "cotis",
+            "allocate",
+            "--id",
+            "c1-child",
+            "--parent-cotis-id",
+            "c1",
+            "--tier",
+            "oci",
+            "--trusted",
+            "--image",
+            "oci://p",
+            "--memory-mb",
+            "8",
+            "--cpu-quota-micros",
+            "50000",
+            "--pids-max",
+            "8",
+            "--io-weight",
+            "100",
+            "--cmd",
+            "/usr/libexec/ibitus/ibitus-cotis-probe",
+        ])
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(child_alloc["cotis_id"], "c1-child");
+    assert_eq!(child_alloc["state"], "ALLOCATED");
+    run(&["cotis", "free", "--yes", "--id", "c1-child"])
+        .await
+        .unwrap();
+
     let c_list: serde_json::Value =
         serde_json::from_str(&run(&["--output", "json", "cotis", "list"]).await.unwrap()).unwrap();
     assert_eq!(c_list.as_array().unwrap()[0]["cotis_id"], "c1");

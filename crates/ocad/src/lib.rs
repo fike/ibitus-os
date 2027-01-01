@@ -5,6 +5,7 @@
 
 pub mod cri_streaming;
 pub mod debug_session;
+pub mod nested;
 pub mod policy;
 pub mod runtime;
 pub mod server;

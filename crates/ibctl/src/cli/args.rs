@@ -920,6 +920,9 @@ pub struct CotisAllocateArgs {
         help = "Optional workload SPIFFE identity (spiffe://<trust_domain>/<path>)."
     )]
     pub workload_spiffe_id: Option<String>,
+    /// Optional parent Cotis ID for hierarchical Nested Cotes via cgroup v2 delegation.
+    #[arg(long)]
+    pub parent_cotis_id: Option<String>,
     /// Mark workload as trusted first-party (required for Tier 1 OCI).
     #[arg(long, default_value_t = false)]
     pub trusted: bool,

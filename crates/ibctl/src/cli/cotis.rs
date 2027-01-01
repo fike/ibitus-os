@@ -631,6 +631,7 @@ pub(super) async fn exec_cotis(
                 mounts,
                 disk_cache_mode,
                 workload_spiffe_id,
+                parent_cotis_id,
                 trusted,
                 io_uring,
                 memory_mb,
@@ -694,7 +695,7 @@ pub(super) async fn exec_cotis(
                     disk_cache_mode: resolved_cache_mode,
                     workload_spiffe_id: spiffe,
                     trust_attestation: Vec::new(),
-                    ..Default::default()
+                    parent_cotis_id: parent_cotis_id.unwrap_or_default(),
                 })
                 .await?
                 .cotis
