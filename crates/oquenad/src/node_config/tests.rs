@@ -76,6 +76,21 @@ fn sysctl_allowlist_permits_bounded_keys_and_rejects_security_critical_and_symli
         validate_sysctl_entry("net.ipv4.ip_forward", "1").unwrap(),
         1
     );
+    assert_eq!(
+        validate_sysctl_entry("net.ipv4.conf.all.rp_filter", "2").unwrap(),
+        2
+    );
+    assert!(validate_sysctl_entry("net.ipv4.conf.all.rp_filter", "3").is_err());
+    assert_eq!(
+        validate_sysctl_entry("net.bridge.bridge-nf-call-iptables", "1").unwrap(),
+        1
+    );
+    assert!(validate_sysctl_entry("net.bridge.bridge-nf-call-iptables", "2").is_err());
+    assert_eq!(
+        validate_sysctl_entry("net.bridge.bridge-nf-call-ip6tables", "1").unwrap(),
+        1
+    );
+    assert!(validate_sysctl_entry("net.bridge.bridge-nf-call-ip6tables", "2").is_err());
     assert_eq!(validate_sysctl_entry("vm.swappiness", "10").unwrap(), 10);
     assert_eq!(
         validate_sysctl_entry("vm.max_map_count", "262144").unwrap(),

@@ -19,29 +19,29 @@ const NLMSG_NOOP: u16 = 1;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 
-const NLM_F_REQUEST: u16 = 0x0001;
-const NLM_F_ACK: u16 = 0x0004;
+pub(crate) const NLM_F_REQUEST: u16 = 0x0001;
+pub(crate) const NLM_F_ACK: u16 = 0x0004;
 const NLM_F_REPLACE: u16 = 0x0100;
-const NLM_F_EXCL: u16 = 0x0200;
-const NLM_F_CREATE: u16 = 0x0400;
+pub(crate) const NLM_F_EXCL: u16 = 0x0200;
+pub(crate) const NLM_F_CREATE: u16 = 0x0400;
 const NLM_F_DUMP: u16 = 0x0300;
 const NLA_F_NESTED: u16 = 0x8000;
 
-const RTM_NEWLINK: u16 = 16;
+pub(crate) const RTM_NEWLINK: u16 = 16;
 const RTM_GETLINK: u16 = 18;
-const RTM_SETLINK: u16 = 19;
+pub(crate) const RTM_SETLINK: u16 = 19;
 const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 
-const IFLA_IFNAME: u16 = 3;
+pub(crate) const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
 const IFLA_LINK: u16 = 5;
-const IFLA_LINKINFO: u16 = 18;
-const IFLA_INFO_KIND: u16 = 1;
-const IFLA_INFO_DATA: u16 = 2;
+pub(crate) const IFLA_LINKINFO: u16 = 18;
+pub(crate) const IFLA_INFO_KIND: u16 = 1;
+pub(crate) const IFLA_INFO_DATA: u16 = 2;
 const IFLA_VLAN_ID: u16 = 1;
 
 const IFA_ADDRESS: u16 = 1;
@@ -57,7 +57,7 @@ const RTPROT_STATIC: u8 = 4;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RTN_UNICAST: u8 = 1;
 
-const AF_UNSPEC: u8 = 0;
+pub(crate) const AF_UNSPEC: u8 = 0;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 const NETLINK_RECV_TIMEOUT: Duration = Duration::from_secs(5);
@@ -137,6 +137,58 @@ pub trait NetlinkDriver: Send + Sync {
 
     /// Creates (or ensures) a WireGuard link named `iface_name` and returns its kernel `ifindex`.
     fn create_wireguard_link(&self, iface_name: &str) -> Result<u32, NetlinkError>;
+
+    /// Creates (or ensures) a Linux `bonding` link and returns its kernel `ifindex`.
+    fn create_bond_link(
+        &self,
+        _name: &str,
+        _config: &crate::datacenter::BondConfig,
+    ) -> Result<u32, NetlinkError> {
+        Err(NetlinkError::Malformed(
+            "bond link creation not supported by this netlink driver".to_owned(),
+        ))
+    }
+
+    /// Creates (or ensures) a Linux `bridge` link and returns its kernel `ifindex`.
+    fn create_bridge_link(
+        &self,
+        _name: &str,
+        _config: &crate::datacenter::BridgeConfig,
+    ) -> Result<u32, NetlinkError> {
+        Err(NetlinkError::Malformed(
+            "bridge link creation not supported by this netlink driver".to_owned(),
+        ))
+    }
+
+    /// Creates (or ensures) a Linux `vrf` link and returns its kernel `ifindex`.
+    fn create_vrf_link(
+        &self,
+        _name: &str,
+        _config: &crate::datacenter::VrfConfig,
+    ) -> Result<u32, NetlinkError> {
+        Err(NetlinkError::Malformed(
+            "VRF link creation not supported by this netlink driver".to_owned(),
+        ))
+    }
+
+    /// Enslaves `slave_ifindex` to `master_ifindex` (or unenslaves when `master_ifindex == 0`).
+    fn enslave_link(
+        &self,
+        _slave_ifindex: u32,
+        _master_ifindex: u32,
+        _down_before_enslave: bool,
+    ) -> Result<(), NetlinkError> {
+        Err(NetlinkError::Malformed(
+            "link enslavement not supported by this netlink driver".to_owned(),
+        ))
+    }
+
+    /// Deletes the link identified by `ifindex` (ignoring `ENODEV`).
+    fn delete_link(&self, _ifindex: u32) -> Result<(), NetlinkError> {
+        Err(NetlinkError::Malformed(
+            "link deletion not supported by this netlink driver".to_owned(),
+        ))
+    }
 
     /// Queries a link by `iface_name` via `RTM_GETLINK`, returning `(ifindex, IFLA_INFO_KIND)`.
     fn get_link_info(
@@ -352,6 +404,43 @@ impl NetlinkDriver for LinuxNetlinkDriver {
         Ok(ifindex)
     }
 
+    fn create_bond_link(
+        &self,
+        name: &str,
+        config: &crate::datacenter::BondConfig,
+    ) -> Result<u32, NetlinkError> {
+        crate::datacenter::linux_create_bond_link(self, name, config)
+    }
+
+    fn create_bridge_link(
+        &self,
+        name: &str,
+        config: &crate::datacenter::BridgeConfig,
+    ) -> Result<u32, NetlinkError> {
+        crate::datacenter::linux_create_bridge_link(self, name, config)
+    }
+
+    fn create_vrf_link(
+        &self,
+        name: &str,
+        config: &crate::datacenter::VrfConfig,
+    ) -> Result<u32, NetlinkError> {
+        crate::datacenter::linux_create_vrf_link(self, name, config)
+    }
+
+    fn enslave_link(
+        &self,
+        slave_ifindex: u32,
+        master_ifindex: u32,
+        down_before_enslave: bool,
+    ) -> Result<(), NetlinkError> {
+        crate::datacenter::linux_enslave_link(slave_ifindex, master_ifindex, down_before_enslave)
+    }
+
+    fn delete_link(&self, ifindex: u32) -> Result<(), NetlinkError> {
+        crate::datacenter::linux_delete_link(ifindex)
+    }
+
     fn get_link_info(
         &self,
         iface_name: &str,
@@ -539,6 +628,16 @@ pub struct RecordingNetlinkDriver {
     pub routes: Mutex<Vec<RecordedRoute>>,
     /// Created WireGuard links (`iface_name -> ifindex`).
     pub wg_links: Mutex<HashMap<String, u32>>,
+    /// Created bond links (`iface_name -> (ifindex, config)`).
+    pub bonds: Mutex<HashMap<String, (u32, crate::datacenter::BondConfig)>>,
+    /// Created bridge links (`iface_name -> (ifindex, config)`).
+    pub bridges: Mutex<HashMap<String, (u32, crate::datacenter::BridgeConfig)>>,
+    /// Created VRF links (`iface_name -> (ifindex, config)`).
+    pub vrfs: Mutex<HashMap<String, (u32, crate::datacenter::VrfConfig)>>,
+    /// Recorded `(slave_ifindex, master_ifindex, down_before_enslave)` calls.
+    pub enslavements: Mutex<Vec<(u32, u32, bool)>>,
+    /// Recorded `delete_link(ifindex)` calls.
+    pub deleted_links: Mutex<Vec<u32>>,
 }
 
 impl NetlinkDriver for RecordingNetlinkDriver {
@@ -704,6 +803,137 @@ impl NetlinkDriver for RecordingNetlinkDriver {
         Ok(next_idx)
     }
 
+    fn create_bond_link(
+        &self,
+        name: &str,
+        config: &crate::datacenter::BondConfig,
+    ) -> Result<u32, NetlinkError> {
+        validate_netlink_ifname(name)?;
+        config.validate()?;
+        let mut bonds = self
+            .bonds
+            .lock()
+            .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+        if let Some((idx, _)) = bonds.get(name) {
+            return Ok(*idx);
+        }
+        let mut addrs = self
+            .addrs
+            .lock()
+            .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+        let next_idx = addrs
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(3000)
+            .max(3000)
+            .saturating_add(1);
+        addrs.entry(next_idx).or_default();
+        bonds.insert(name.to_owned(), (next_idx, config.clone()));
+        Ok(next_idx)
+    }
+
+    fn create_bridge_link(
+        &self,
+        name: &str,
+        config: &crate::datacenter::BridgeConfig,
+    ) -> Result<u32, NetlinkError> {
+        validate_netlink_ifname(name)?;
+        let mut bridges = self
+            .bridges
+            .lock()
+            .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+        if let Some((idx, _)) = bridges.get(name) {
+            return Ok(*idx);
+        }
+        let mut addrs = self
+            .addrs
+            .lock()
+            .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+        let next_idx = addrs
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(4000)
+            .max(4000)
+            .saturating_add(1);
+        addrs.entry(next_idx).or_default();
+        bridges.insert(name.to_owned(), (next_idx, config.clone()));
+        Ok(next_idx)
+    }
+
+    fn create_vrf_link(
+        &self,
+        name: &str,
+        config: &crate::datacenter::VrfConfig,
+    ) -> Result<u32, NetlinkError> {
+        validate_netlink_ifname(name)?;
+        config.validate()?;
+        let mut vrfs = self
+            .vrfs
+            .lock()
+            .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+        if let Some((idx, _)) = vrfs.get(name) {
+            return Ok(*idx);
+        }
+        let mut addrs = self
+            .addrs
+            .lock()
+            .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+        let next_idx = addrs
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(5000)
+            .max(5000)
+            .saturating_add(1);
+        addrs.entry(next_idx).or_default();
+        vrfs.insert(name.to_owned(), (next_idx, config.clone()));
+        Ok(next_idx)
+    }
+
+    fn enslave_link(
+        &self,
+        slave_ifindex: u32,
+        master_ifindex: u32,
+        down_before_enslave: bool,
+    ) -> Result<(), NetlinkError> {
+        let _ = validate_ifindex(slave_ifindex)?;
+        if master_ifindex != 0 {
+            let _ = validate_ifindex(master_ifindex)?;
+            if slave_ifindex == master_ifindex {
+                return Err(NetlinkError::Malformed(format!(
+                    "ifindex {slave_ifindex} cannot be its own master"
+                )));
+            }
+        }
+        self.enslavements
+            .lock()
+            .map_err(|e| NetlinkError::Socket(e.to_string()))?
+            .push((slave_ifindex, master_ifindex, down_before_enslave));
+        Ok(())
+    }
+
+    fn delete_link(&self, ifindex: u32) -> Result<(), NetlinkError> {
+        let _ = validate_ifindex(ifindex)?;
+        if let Ok(mut deleted) = self.deleted_links.lock() {
+            deleted.push(ifindex);
+        }
+        if let Ok(mut bonds) = self.bonds.lock() {
+            bonds.retain(|_, (idx, _)| *idx != ifindex);
+        }
+        if let Ok(mut bridges) = self.bridges.lock() {
+            bridges.retain(|_, (idx, _)| *idx != ifindex);
+        }
+        if let Ok(mut vrfs) = self.vrfs.lock() {
+            vrfs.retain(|_, (idx, _)| *idx != ifindex);
+        }
+        if let Ok(mut vlans) = self.vlans.lock() {
+            vlans.retain(|v| v.ifindex != ifindex);
+        }
+        Ok(())
+    }
+
     fn get_link_info(
         &self,
         iface_name: &str,
@@ -717,6 +947,21 @@ impl NetlinkDriver for RecordingNetlinkDriver {
             && let Some(idx) = wg.get(iface_name)
         {
             return Ok(Some((*idx, Some("wireguard".to_owned()))));
+        }
+        if let Ok(bonds) = self.bonds.lock()
+            && let Some((idx, _)) = bonds.get(iface_name)
+        {
+            return Ok(Some((*idx, Some("bond".to_owned()))));
+        }
+        if let Ok(bridges) = self.bridges.lock()
+            && let Some((idx, _)) = bridges.get(iface_name)
+        {
+            return Ok(Some((*idx, Some("bridge".to_owned()))));
+        }
+        if let Ok(vrfs) = self.vrfs.lock()
+            && let Some((idx, _)) = vrfs.get(iface_name)
+        {
+            return Ok(Some((*idx, Some("vrf".to_owned()))));
         }
         Ok(None)
     }
@@ -742,6 +987,14 @@ impl NetlinkDriver for RecordingNetlinkDriver {
                 vlan_id: None,
             }));
         }
+        if let Some((ifindex, kind)) = self.get_link_info(iface_name)? {
+            return Ok(Some(LinkDetails {
+                ifindex,
+                kind,
+                parent_ifindex: None,
+                vlan_id: None,
+            }));
+        }
         Ok(None)
     }
 
@@ -750,7 +1003,7 @@ impl NetlinkDriver for RecordingNetlinkDriver {
     }
 }
 
-fn open_route_socket() -> Result<rustix::fd::OwnedFd, NetlinkError> {
+pub(crate) fn open_route_socket() -> Result<rustix::fd::OwnedFd, NetlinkError> {
     // Per `rustix::net::netlink` docs (1.1+), `None` selects `NETLINK_ROUTE` (protocol 0).
     let fd = socket_with(
         AddressFamily::NETLINK,
@@ -806,7 +1059,7 @@ fn is_kernel_netlink_sender(addr: Option<SocketAddrAny>) -> bool {
         .is_some_and(|nl| nl.pid() == 0)
 }
 
-fn send_and_expect_ack(
+pub(crate) fn send_and_expect_ack(
     fd: &rustix::fd::OwnedFd,
     req: &[u8],
     expected_seq: u32,
@@ -829,7 +1082,7 @@ fn send_and_expect_ack(
     ))
 }
 
-fn validate_ifindex(ifindex: u32) -> Result<i32, NetlinkError> {
+pub(crate) fn validate_ifindex(ifindex: u32) -> Result<i32, NetlinkError> {
     if ifindex == 0 {
         return Err(NetlinkError::Malformed(
             "ifindex must be strictly positive".to_owned(),
@@ -839,7 +1092,7 @@ fn validate_ifindex(ifindex: u32) -> Result<i32, NetlinkError> {
         .map_err(|_| NetlinkError::Malformed(format!("ifindex {ifindex} exceeds i32::MAX")))
 }
 
-fn validate_netlink_ifname(name: &str) -> Result<(), NetlinkError> {
+pub(crate) fn validate_netlink_ifname(name: &str) -> Result<(), NetlinkError> {
     if name.is_empty()
         || name.len() > 15
         || name == "."
@@ -1529,7 +1782,7 @@ fn parse_ifaddrmsg_attrs(family: u8, prefix: u8, mut attrs: &[u8]) -> Option<Str
         .map(|ip| format!("{ip}/{prefix}"))
 }
 
-fn push_nlmsghdr(pkt: &mut Vec<u8>, len: u32, msg_type: u16, flags: u16, seq: u32) {
+pub(crate) fn push_nlmsghdr(pkt: &mut Vec<u8>, len: u32, msg_type: u16, flags: u16, seq: u32) {
     pkt.extend_from_slice(&len.to_ne_bytes());
     pkt.extend_from_slice(&msg_type.to_ne_bytes());
     pkt.extend_from_slice(&flags.to_ne_bytes());
@@ -1537,14 +1790,18 @@ fn push_nlmsghdr(pkt: &mut Vec<u8>, len: u32, msg_type: u16, flags: u16, seq: u3
     pkt.extend_from_slice(&0u32.to_ne_bytes());
 }
 
-fn patch_nlmsg_len(pkt: &mut [u8]) -> Result<(), NetlinkError> {
+pub(crate) fn patch_nlmsg_len(pkt: &mut [u8]) -> Result<(), NetlinkError> {
     let len = u32::try_from(pkt.len())
         .map_err(|_| NetlinkError::Malformed("netlink message length overflow".to_owned()))?;
     pkt[0..4].copy_from_slice(&len.to_ne_bytes());
     Ok(())
 }
 
-fn push_rtattr(pkt: &mut Vec<u8>, attr_type: u16, payload: &[u8]) -> Result<(), NetlinkError> {
+pub(crate) fn push_rtattr(
+    pkt: &mut Vec<u8>,
+    attr_type: u16,
+    payload: &[u8],
+) -> Result<(), NetlinkError> {
     let raw_len = 4usize
         .checked_add(payload.len())
         .ok_or_else(|| NetlinkError::Malformed("rtattr length overflow".to_owned()))?;
@@ -1560,7 +1817,11 @@ fn push_rtattr(pkt: &mut Vec<u8>, attr_type: u16, payload: &[u8]) -> Result<(), 
     Ok(())
 }
 
-fn push_rtattr_nested<F>(pkt: &mut Vec<u8>, attr_type: u16, build: F) -> Result<(), NetlinkError>
+pub(crate) fn push_rtattr_nested<F>(
+    pkt: &mut Vec<u8>,
+    attr_type: u16,
+    build: F,
+) -> Result<(), NetlinkError>
 where
     F: FnOnce(&mut Vec<u8>) -> Result<(), NetlinkError>,
 {

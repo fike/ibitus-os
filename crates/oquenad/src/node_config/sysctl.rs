@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Strict 11-key runtime sysctl allowlist and symlink-safe sysroot I/O.
+//! Strict 14-key runtime sysctl allowlist and symlink-safe sysroot I/O.
 
 use super::*;
 
@@ -19,6 +19,21 @@ pub(super) const SYSCTL_ALLOWLIST: &[SysctlSpec] = &[
     },
     SysctlSpec {
         key: "net.ipv6.conf.all.forwarding",
+        min: 0,
+        max: 1,
+    },
+    SysctlSpec {
+        key: "net.ipv4.conf.all.rp_filter",
+        min: 0,
+        max: 2,
+    },
+    SysctlSpec {
+        key: "net.bridge.bridge-nf-call-iptables",
+        min: 0,
+        max: 1,
+    },
+    SysctlSpec {
+        key: "net.bridge.bridge-nf-call-ip6tables",
         min: 0,
         max: 1,
     },
