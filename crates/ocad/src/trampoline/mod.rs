@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Safe self-re-exec Tier 1 workload isolation trampoline (`#![forbid(unsafe_code)]`).
 
+mod landlock;
 mod mount;
 mod privs;
 mod seccomp;
@@ -46,6 +47,10 @@ use crate::policy::{
     ALLOWED_MOUNT_SOURCE_PREFIXES, validate_executable_path_with_policy, validate_private_mount,
 };
 
+pub use landlock::{
+    LandlockEnforcementStatus, Tier1LandlockPolicy, apply_tier1_landlock,
+    derive_tier1_landlock_policy, evaluate_landlock_negotiation,
+};
 pub(crate) use mount::setup_isolated_debug_rootfs_and_pivot;
 pub use mount::{
     prepare_and_open_bind_target_fd, resolve_bind_source_fd, split_allowed_bind_source,
@@ -56,7 +61,10 @@ pub use privs::{
     ExecValidationPolicy, audit_cloexec_fds_in, open_and_validate_workload_exec,
     open_and_validate_workload_exec_with_policy,
 };
-pub use seccomp::{blocked_tier1_syscalls, build_debug_seccomp_filter, build_tier1_seccomp_filter};
+pub use seccomp::{
+    allowed_tier1_syscalls, blocked_tier1_syscalls, build_debug_seccomp_filter,
+    build_tier1_seccomp_filter,
+};
 pub(crate) use stage::{ensure_clean_preisolation_env, unshare_tier1_namespaces};
 pub use stage::{run_trampoline_main, run_trampoline_stage2_main};
 
@@ -125,6 +133,12 @@ pub struct TrampolineConfig {
     pub bind_mounts: Vec<TrampolineBindMount>,
     /// Workload environment variables applied *only* immediately before final workload `execve`.
     pub env: BTreeMap<String, String>,
+    /// Optional TCP bind port allowlist enforced via Landlock ABI v4+ (`AccessNet::BindTcp`).
+    #[serde(default)]
+    pub landlock_tcp_bind_ports: Vec<u16>,
+    /// Optional TCP connect port allowlist enforced via Landlock ABI v4+ (`AccessNet::ConnectTcp`).
+    #[serde(default)]
+    pub landlock_tcp_connect_ports: Vec<u16>,
     /// Validated executable path + arguments.
     pub command: Vec<String>,
 }

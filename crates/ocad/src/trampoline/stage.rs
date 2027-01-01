@@ -236,9 +236,6 @@ pub(super) fn execute_stage2(cfg: &TrampolineConfig) -> Result<(), String> {
     drop_privileges_and_capabilities(cfg)?;
     set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
 
-    let bpf = build_tier1_seccomp_filter()?;
-    seccompiler::apply_filter(&bpf).map_err(|e| format!("apply seccomp filter: {e}"))?;
-
     let dev_null = OpenOptions::new()
         .read(true)
         .open("/dev/null")
@@ -265,6 +262,13 @@ pub(super) fn execute_stage2(cfg: &TrampolineConfig) -> Result<(), String> {
             &[exec_fd.as_raw_fd()],
         )?;
     }
+
+    // Apply Landlock before installing default-deny seccomp (which blocks landlock_* syscalls).
+    let landlock_policy = derive_tier1_landlock_policy(cfg);
+    apply_tier1_landlock(&landlock_policy)?;
+
+    let bpf = build_tier1_seccomp_filter()?;
+    seccompiler::apply_filter(&bpf).map_err(|e| format!("apply seccomp filter: {e}"))?;
 
     let fd_path = format!("/proc/self/fd/{}", exec_fd.as_raw_fd());
     let mut exec_cmd = Command::new(fd_path);
