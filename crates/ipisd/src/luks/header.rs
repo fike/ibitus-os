@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Synchronous LUKS2 primary binary header and JSON metadata validation.
+
+use super::*;
+
+/// Parses and SHA-256-verifies a LUKS2 primary binary header and JSON metadata area.
+pub fn parse_luks2_header(raw: &[u8]) -> Result<Luks2HeaderInfo, LuksError> {
+    if raw.len() < LUKS2_BINARY_HEADER_LEN {
+        return Err(LuksError::InvalidHeader(
+            "header shorter than 4096 bytes".to_owned(),
+        ));
+    }
+    let magic = raw
+        .get(0..6)
+        .ok_or_else(|| LuksError::InvalidHeader("missing magic".to_owned()))?;
+    if magic != LUKS2_MAGIC {
+        return Err(LuksError::InvalidHeader("bad LUKS2 magic".to_owned()));
+    }
+    let version = read_u16_be(raw, 6).ok_or_else(|| LuksError::InvalidHeader("version".into()))?;
+    if version != 2 {
+        return Err(LuksError::InvalidHeader(format!(
+            "unsupported LUKS version {version} (expected 2)"
+        )));
+    }
+    let hdr_size_u64 =
+        read_u64_be(raw, 8).ok_or_else(|| LuksError::InvalidHeader("hdr_size".into()))?;
+    let max_u64 = u64::try_from(MAX_LUKS2_HEADER_BYTES).unwrap_or(u64::MAX);
+    let min_u64 = u64::try_from(MIN_LUKS2_HEADER_BYTES).unwrap_or(16_384);
+    if hdr_size_u64 < min_u64 || hdr_size_u64 > max_u64 || !hdr_size_u64.is_power_of_two() {
+        return Err(LuksError::InvalidHeader(format!(
+            "invalid LUKS2 hdr_size {hdr_size_u64}"
+        )));
+    }
+    let hdr_size = usize::try_from(hdr_size_u64)
+        .map_err(|_| LuksError::InvalidHeader("hdr_size overflow".to_owned()))?;
+    if raw.len() < hdr_size {
+        return Err(LuksError::InvalidHeader(format!(
+            "header buffer ({}) smaller than declared hdr_size ({hdr_size})",
+            raw.len()
+        )));
+    }
+
+    let csum_alg = read_nul_ascii(raw, 72, 104)?;
+    if csum_alg != "sha256" {
+        return Err(LuksError::InvalidHeader(format!(
+            "unsupported LUKS2 csum_alg '{csum_alg}' (expected 'sha256')"
+        )));
+    }
+
+    let stored_csum = raw
+        .get(448..480)
+        .ok_or_else(|| LuksError::InvalidHeader("missing checksum field".to_owned()))?;
+    let prefix = raw
+        .get(..448)
+        .ok_or_else(|| LuksError::InvalidHeader("missing header prefix".to_owned()))?;
+    let suffix = raw
+        .get(512..hdr_size)
+        .ok_or_else(|| LuksError::InvalidHeader("missing header suffix".to_owned()))?;
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    ctx.update(prefix);
+    for _ in 0..64u8 {
+        ctx.update(&[0u8]);
+    }
+    ctx.update(suffix);
+    let computed = ctx.finish();
+    if computed.as_ref() != stored_csum {
+        return Err(LuksError::InvalidHeader(
+            "LUKS2 SHA-256 header checksum mismatch".to_owned(),
+        ));
+    }
+
+    let label = read_nul_ascii(raw, 24, 72)?;
+    let uuid = read_nul_ascii(raw, 168, 208)?;
+    if uuid.is_empty() {
+        return Err(LuksError::InvalidHeader("missing LUKS2 UUID".to_owned()));
+    }
+
+    let json_area = raw
+        .get(LUKS2_BINARY_HEADER_LEN..hdr_size)
+        .ok_or_else(|| LuksError::InvalidHeader("missing JSON metadata area".to_owned()))?;
+    let trimmed_end = json_area
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(json_area.len());
+    let json_slice = json_area
+        .get(..trimmed_end)
+        .ok_or_else(|| LuksError::InvalidHeader("JSON trim out of bounds".to_owned()))?;
+    let meta: serde_json::Value = serde_json::from_slice(json_slice)
+        .map_err(|e| LuksError::InvalidHeader(format!("invalid JSON area: {e}")))?;
+
+    let cipher = meta
+        .get("segments")
+        .and_then(|s| s.get("0"))
+        .and_then(|s0| s0.get("encryption"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if cipher != EXPECTED_LUKS2_CIPHER {
+        return Err(LuksError::InvalidHeader(format!(
+            "unsupported LUKS2 cipher '{cipher}' (expected '{EXPECTED_LUKS2_CIPHER}')"
+        )));
+    }
+
+    let mut active_keyslots = Vec::new();
+    if let Some(slots) = meta.get("keyslots").and_then(serde_json::Value::as_object) {
+        for slot_name in slots.keys() {
+            if let Ok(idx) = slot_name.parse::<u32>() {
+                active_keyslots.push(idx);
+            }
+        }
+        active_keyslots.sort_unstable();
+    }
+
+    let mut tpm2_pcrs = Vec::new();
+    if let Some(tokens) = meta.get("tokens").and_then(serde_json::Value::as_object) {
+        for val in tokens.values() {
+            if val.get("type").and_then(serde_json::Value::as_str) == Some("ibitus-tpm2")
+                && let Some(arr) = val.get("pcr_indices").and_then(serde_json::Value::as_array)
+            {
+                for item in arr {
+                    if let Some(n) = item.as_u64()
+                        && let Ok(p) = u8::try_from(n)
+                        && p < 24
+                        && !tpm2_pcrs.contains(&p)
+                    {
+                        tpm2_pcrs.push(p);
+                    }
+                }
+                tpm2_pcrs.sort_unstable();
+                break;
+            }
+        }
+    }
+
+    Ok(Luks2HeaderInfo {
+        uuid,
+        label,
+        hdr_size: hdr_size_u64,
+        cipher,
+        active_keyslots,
+        tpm2_pcrs,
+    })
+}
+
+/// Returns `true` when `path` begins with the LUKS2 magic and version 2 marker.
+pub fn is_luks2_device(path: &Path) -> Result<bool, LuksError> {
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| LuksError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::from(e),
+    })?;
+    let st = fstat(&fd).map_err(|e| LuksError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::from(e),
+    })?;
+    let ft = FileType::from_raw_mode(st.st_mode);
+    if ft != FileType::RegularFile && ft != FileType::BlockDevice {
+        return Err(LuksError::InvalidHeader(format!(
+            "LUKS2 target '{}' is neither regular file nor block device",
+            path.display()
+        )));
+    }
+    let mut file = File::from(fd);
+    let mut prefix = Vec::with_capacity(8);
+    io::Read::by_ref(&mut file)
+        .take(8)
+        .read_to_end(&mut prefix)
+        .map_err(|source| LuksError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(prefix.len() == 8
+        && prefix.get(0..6) == Some(LUKS2_MAGIC.as_slice())
+        && read_u16_be(&prefix, 6) == Some(2))
+}
+
+/// Reads the LUKS2 primary header from a device or image file (bounded to [`MAX_LUKS2_HEADER_BYTES`]).
+pub fn read_luks2_header_from_path(path: &Path) -> Result<Luks2HeaderInfo, LuksError> {
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| LuksError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::from(e),
+    })?;
+    let st = fstat(&fd).map_err(|e| LuksError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::from(e),
+    })?;
+    let ft = FileType::from_raw_mode(st.st_mode);
+    if ft != FileType::RegularFile && ft != FileType::BlockDevice {
+        return Err(LuksError::InvalidHeader(format!(
+            "LUKS2 target '{}' is neither regular file nor block device",
+            path.display()
+        )));
+    }
+    let mut file = File::from(fd);
+    let mut buf = Vec::with_capacity(LUKS2_BINARY_HEADER_LEN);
+    io::Read::by_ref(&mut file)
+        .take(u64::try_from(LUKS2_BINARY_HEADER_LEN).unwrap_or(4_096))
+        .read_to_end(&mut buf)
+        .map_err(|source| LuksError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if buf.len() < LUKS2_BINARY_HEADER_LEN {
+        return Err(LuksError::InvalidHeader(
+            "device shorter than LUKS2 binary header".to_owned(),
+        ));
+    }
+    let hdr_size_u64 =
+        read_u64_be(&buf, 8).ok_or_else(|| LuksError::InvalidHeader("hdr_size".into()))?;
+    let max_u64 = u64::try_from(MAX_LUKS2_HEADER_BYTES).unwrap_or(u64::MAX);
+    let min_u64 = u64::try_from(MIN_LUKS2_HEADER_BYTES).unwrap_or(16_384);
+    if hdr_size_u64 < min_u64 || hdr_size_u64 > max_u64 || !hdr_size_u64.is_power_of_two() {
+        return Err(LuksError::InvalidHeader(format!(
+            "invalid LUKS2 hdr_size {hdr_size_u64}"
+        )));
+    }
+    let remaining = hdr_size_u64.saturating_sub(u64::try_from(buf.len()).unwrap_or(4_096));
+    let mut rest = Vec::with_capacity(usize::try_from(remaining).unwrap_or(0));
+    io::Read::by_ref(&mut file)
+        .take(remaining)
+        .read_to_end(&mut rest)
+        .map_err(|source| LuksError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    buf.extend_from_slice(&rest);
+    parse_luks2_header(&buf)
+}
+
+pub(super) fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_be_bytes([*slice.first()?, *slice.get(1)?]))
+}
+
+pub(super) fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_be_bytes([
+        *slice.first()?,
+        *slice.get(1)?,
+        *slice.get(2)?,
+        *slice.get(3)?,
+    ]))
+}
+
+pub(super) fn read_u64_be(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice = bytes.get(offset..offset.checked_add(8)?)?;
+    Some(u64::from_be_bytes([
+        *slice.first()?,
+        *slice.get(1)?,
+        *slice.get(2)?,
+        *slice.get(3)?,
+        *slice.get(4)?,
+        *slice.get(5)?,
+        *slice.get(6)?,
+        *slice.get(7)?,
+    ]))
+}
+
+pub(super) fn read_nul_ascii(bytes: &[u8], start: usize, end: usize) -> Result<String, LuksError> {
+    let slice = bytes
+        .get(start..end)
+        .ok_or_else(|| LuksError::InvalidHeader("truncated ASCII header field".to_owned()))?;
+    let nul_pos = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let text = slice
+        .get(..nul_pos)
+        .ok_or_else(|| LuksError::InvalidHeader("header field trim failed".to_owned()))?;
+    std::str::from_utf8(text)
+        .map(str::to_owned)
+        .map_err(|_| LuksError::InvalidHeader("non-UTF8 LUKS2 header field".to_owned()))
+}
