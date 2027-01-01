@@ -241,47 +241,50 @@ fn covers_sysext_signature_and_verity_superblock_error_branches() {
 
     // Exhaustive dm-verity superblock validation failures.
     let vpath = root.join("bad.verity");
+    let rng = SystemRandom::new();
+    let salt_rand: aws_lc_rs::rand::Random<[u8; 16]> = aws_lc_rs::rand::generate(&rng).unwrap();
+    let salt = salt_rand.expose();
     let check_bad = |bytes: Vec<u8>| {
         fs::write(&vpath, bytes).unwrap();
         assert!(verify_detached_verity_tree(&img, &vpath, &root_hash).is_err());
     };
     check_bad(vec![0u8; 100]);
     check_bad(vec![0u8; 512]);
-    let mut bad = valid_sb(1, b"salt");
+    let mut bad = valid_sb(1, &salt);
     bad[8] = 2; // version != 1
     check_bad(bad);
-    let mut bad = valid_sb(1, b"salt");
+    let mut bad = valid_sb(1, &salt);
     bad[12] = 0; // hash_type != 1
     check_bad(bad);
-    let mut bad = valid_sb(1, b"salt");
+    let mut bad = valid_sb(1, &salt);
     bad[32..38].copy_from_slice(b"sha512");
     check_bad(bad);
-    let mut bad = valid_sb(1, b"salt");
+    let mut bad = valid_sb(1, &salt);
     bad[64..68].copy_from_slice(&3000u32.to_le_bytes()); // non-pow2 data_block_size
     check_bad(bad);
-    let bad = valid_sb(0, b"salt"); // data_blocks == 0
+    let bad = valid_sb(0, &salt); // data_blocks == 0
     check_bad(bad);
-    let mut bad = valid_sb(1, b"salt");
+    let mut bad = valid_sb(1, &salt);
     bad[80..82].copy_from_slice(&300u16.to_le_bytes()); // salt_size > 256
     check_bad(bad);
-    let mut bad = valid_sb(1, b"salt");
+    let mut bad = valid_sb(1, &salt);
     bad[82] = 1; // non-zero reserved padding
     check_bad(bad);
-    let mut bad = valid_sb(1, b"salt");
+    let mut bad = valid_sb(1, &salt);
     bad[600] = 1; // non-zero tail padding
     check_bad(bad);
-    check_bad(valid_sb(2, b"salt")); // erofs size mismatch (1 block vs 2)
-    let mut bad = valid_sb(1, b"salt");
+    check_bad(valid_sb(2, &salt)); // erofs size mismatch (1 block vs 2)
+    let mut bad = valid_sb(1, &salt);
     bad.extend_from_slice(&[0u8; 4_096]); // single-block verity size mismatch
     check_bad(bad);
-    check_bad(valid_sb(1, b"salt")); // single-block root hash mismatch
+    check_bad(valid_sb(1, &salt)); // single-block root hash mismatch
 
     // Multi-block verity size mismatch, leaf hash mismatch, internal/root mismatch.
     let img2 = root.join("two.erofs");
     fs::write(&img2, make_erofs(2, 0x33)).unwrap();
-    fs::write(&vpath, valid_sb(2, b"s")).unwrap(); // missing hash block
+    fs::write(&vpath, valid_sb(2, &salt)).unwrap(); // missing hash block
     assert!(verify_detached_verity_tree(&img2, &vpath, &root_hash).is_err());
-    let mut two_bad_leaf = valid_sb(2, b"s");
+    let mut two_bad_leaf = valid_sb(2, &salt);
     two_bad_leaf.extend_from_slice(&[0u8; 4_096]);
     fs::write(&vpath, two_bad_leaf).unwrap();
     assert!(verify_detached_verity_tree(&img2, &vpath, &root_hash).is_err());
