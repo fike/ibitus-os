@@ -372,6 +372,7 @@ async fn run_rpc_soak(
         }
     }
     let proc_before = sample_proc_metrics(pid)?;
+    drop(warmup_client);
 
     let next_idx = Arc::new(AtomicU64::new(0));
     let errors = Arc::new(AtomicU64::new(0));
@@ -416,7 +417,14 @@ async fn run_rpc_soak(
         w.await?;
     }
     let elapsed = start.elapsed();
-    let proc_after = sample_proc_metrics(pid)?;
+    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    let mut proc_after = sample_proc_metrics(pid)?;
+    while proc_after.fd_count > proc_before.fd_count.saturating_add(2)
+        && Instant::now() < drain_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        proc_after = sample_proc_metrics(pid)?;
+    }
     let mut all_samples = std::mem::take(&mut *latencies.lock().await);
     let latency = compute_latency_stats(&mut all_samples);
     let err_count = usize::try_from(errors.load(Ordering::Relaxed))?;

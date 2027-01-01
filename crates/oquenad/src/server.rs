@@ -233,6 +233,7 @@ pub fn serve_tcp(
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _)) => {
+                            let _ = stream.set_nodelay(true);
                             match (
                                 Arc::clone(&active_conn_sem).try_acquire_owned(),
                                 Arc::clone(&handshake_sem).try_acquire_owned(),

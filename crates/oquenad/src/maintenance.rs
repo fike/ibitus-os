@@ -635,6 +635,7 @@ where
                                 Arc::clone(&hs).try_acquire_owned(),
                             )
                         {
+                            let _ = stream.set_nodelay(true);
                             spawn_maintenance_handshake(stream, acceptor.clone(), tx.clone(), hp, cp);
                         }
                     }
