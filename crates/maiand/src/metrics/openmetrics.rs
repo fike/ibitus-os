@@ -30,12 +30,11 @@ pub fn encode_openmetrics(snapshot: &MetricsSnapshot) -> String {
     let thermal_zones: &[ThermalZoneReading] =
         &snapshot.thermal_zones[..snapshot.thermal_zones.len().min(MAX_METRICS_THERMAL_ZONES)];
 
-    let mut line = String::new();
-    let _ = writeln!(
-        line,
-        "# HELP ibitus_node_uptime_seconds Uptime of maiand observability daemon in seconds.\n# TYPE ibitus_node_uptime_seconds gauge\nibitus_node_uptime_seconds{{node_id=\"{node_lbl}\",trust_domain=\"{td_lbl}\"}} {:.3}",
-        snapshot.uptime_seconds
+    let line = format!(
+        "# HELP ibitus_node_uptime_seconds Uptime of maiand observability daemon in seconds.\n# TYPE ibitus_node_uptime_seconds gauge\nibitus_node_uptime_seconds{{node_id=\"{node_lbl}\",trust_domain=\"{td_lbl}\"}} {}\n",
+        format_om_f64(snapshot.uptime_seconds, 3)
     );
+    let mut line = line;
     let _ = push_bounded_line(&mut out, &line);
 
     line.clear();
@@ -146,7 +145,8 @@ pub fn encode_openmetrics(snapshot: &MetricsSnapshot) -> String {
                     line.clear();
                     let _ = writeln!(
                         line,
-                        "ibitus_cotis_cpu_usage_seconds_total{{cotis_id=\"{lbl}\"}} {secs:.6}"
+                        "ibitus_cotis_cpu_usage_seconds_total{{cotis_id=\"{lbl}\"}} {}",
+                        format_om_f64(secs, 6)
                     );
                     full = push_bounded_line(&mut out, &line);
                 }
@@ -350,7 +350,8 @@ pub fn encode_openmetrics(snapshot: &MetricsSnapshot) -> String {
             line.clear();
             let _ = writeln!(
                 line,
-                "ibitus_thermal_zone_temperature_celsius{{zone=\"{lbl}\"}} {deg_c:.3}"
+                "ibitus_thermal_zone_temperature_celsius{{zone=\"{lbl}\"}} {}",
+                format_om_f64(deg_c, 3)
             );
             full = push_bounded_line(&mut out, &line);
         }
@@ -358,6 +359,20 @@ pub fn encode_openmetrics(snapshot: &MetricsSnapshot) -> String {
 
     out.push_str("# EOF\n");
     out
+}
+
+pub(super) fn format_om_f64(val: f64, precision: usize) -> String {
+    if val.is_nan() {
+        "NaN".to_owned()
+    } else if val.is_infinite() {
+        if val.is_sign_positive() {
+            "+Inf".to_owned()
+        } else {
+            "-Inf".to_owned()
+        }
+    } else {
+        format!("{val:.precision$}")
+    }
 }
 
 pub(super) fn escape_om_label(raw: &str) -> String {

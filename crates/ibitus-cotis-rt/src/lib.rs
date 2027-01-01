@@ -12,7 +12,7 @@ pub mod http1;
 
 use std::fs::{self, OpenOptions, Permissions};
 use std::future::Future;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -21,7 +21,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::{FlockOperation, flock};
+use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, geteuid, pidfd_open};
 use thiserror::Error;
@@ -213,11 +213,34 @@ pub fn parse_socket_mode(raw: &str) -> Result<(u32, u32), CotisRuntimeError> {
     }
 }
 
+const MAX_PROC_FILE_BYTES: u64 = 64 * 1024;
+
+fn read_proc_file_bounded(path: &Path) -> Option<String> {
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = fs::File::from(fd);
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_PROC_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_PROC_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 /// Reads the cgroup v2 unified (`0::`) path for `pid` under a custom `proc_root`.
 /// Fails closed (returns `None`) when only legacy cgroup v1 entries are present.
 #[must_use]
 pub fn read_pid_cgroup_from(proc_root: &Path, pid: i32) -> Option<String> {
-    let raw = fs::read_to_string(proc_root.join(pid.to_string()).join("cgroup")).ok()?;
+    let raw = read_proc_file_bounded(&proc_root.join(pid.to_string()).join("cgroup"))?;
     raw.lines().find_map(|line| {
         let path = line.strip_prefix("0::")?.trim();
         path.starts_with('/').then(|| path.to_owned())
@@ -227,7 +250,7 @@ pub fn read_pid_cgroup_from(proc_root: &Path, pid: i32) -> Option<String> {
 /// Reads the effective UID (second column of `Uid:`) from `<proc_root>/<pid>/status`.
 #[must_use]
 pub fn read_pid_euid_from(proc_root: &Path, pid: i32) -> Option<u32> {
-    let raw = fs::read_to_string(proc_root.join(pid.to_string()).join("status")).ok()?;
+    let raw = read_proc_file_bounded(&proc_root.join(pid.to_string()).join("status"))?;
     raw.lines().find_map(|line| {
         let rest = line.strip_prefix("Uid:")?;
         rest.split_whitespace().nth(1)?.parse::<u32>().ok()
@@ -242,6 +265,12 @@ pub fn read_pid_cgroup(pid: i32) -> Option<String> {
 
 /// Reads and verifies `pid`'s cgroup v2 path using a pinned `pidfd` and effective UID match to
 /// mitigate PID-reuse races between `SO_PEERCRED` and `/proc/<pid>/cgroup`.
+///
+/// NOTE: Kernel `SO_PEERPIDFD` eliminates the `SO_PEERCRED` -> `pidfd_open` window directly, but
+/// `rustix` 1.1.6 does not yet expose `SO_PEERPIDFD`. Because this crate enforces
+/// `#![forbid(unsafe_code)]` and avoids adding `nix` to keep `Cargo.lock` unchanged, we keep
+/// `pidfd_open` + bounded `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` procfs reads + `poll` liveness
+/// verification until `rustix` adds `SO_PEERPIDFD`.
 #[must_use]
 pub fn read_verified_peer_cgroup(pid: i32, expected_uid: u32) -> Option<String> {
     let rustix_pid = Pid::from_raw(pid)?;

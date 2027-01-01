@@ -4,17 +4,110 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
+use ibitus_cotis_rt::dirfs::open_dir_nofollow;
 use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::{EdacEccHealth, GetHardwareHealthResponse, NvmeHealth, ThermalZoneReading};
-use rustix::fs::{Mode, OFlags, open};
+use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
 use serde::Deserialize;
 
 use crate::pstore::list_archived_pstore_crashes;
 
 const MAX_SYSFS_FILE_BYTES: u64 = 64 * 1024;
 const MAX_SYSFS_ENTRIES: usize = 256;
+const MAX_SYSFS_TOTAL_OPENS: usize = 2048;
+const MAX_HW_LABEL_BYTES: usize = 64;
+
+struct SysfsWalkCtx {
+    canon_root: PathBuf,
+    remaining_opens: usize,
+}
+
+impl SysfsWalkCtx {
+    fn new(sys_root: &Path) -> Option<Self> {
+        Some(Self {
+            canon_root: fs::canonicalize(sys_root).ok()?,
+            remaining_opens: MAX_SYSFS_TOTAL_OPENS,
+        })
+    }
+
+    fn take_open(&mut self) -> bool {
+        if self.remaining_opens == 0 {
+            return false;
+        }
+        self.remaining_opens = self.remaining_opens.saturating_sub(1);
+        true
+    }
+}
+
+fn is_valid_nvme_ctrl_name(name: &str) -> bool {
+    name.strip_prefix("nvme").is_some_and(|rest| {
+        !rest.is_empty() && rest.len() <= 8 && rest.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn is_valid_nvme_ns_name(ctrl_name: &str, ns_name: &str) -> bool {
+    ns_name
+        .strip_prefix(ctrl_name)
+        .and_then(|s| s.strip_prefix('n'))
+        .is_some_and(|rest| {
+            !rest.is_empty() && rest.len() <= 8 && rest.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+fn is_valid_nvme_device_path(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("/dev/nvme") else {
+        return false;
+    };
+    let (ctrl_digits, after_ctrl) = split_leading_digits(rest);
+    if ctrl_digits.is_empty() || ctrl_digits.len() > 8 {
+        return false;
+    }
+    if after_ctrl.is_empty() {
+        return true;
+    }
+    let Some(after_n) = after_ctrl.strip_prefix('n') else {
+        return false;
+    };
+    let (ns_digits, after_ns) = split_leading_digits(after_n);
+    if ns_digits.is_empty() || ns_digits.len() > 8 {
+        return false;
+    }
+    if after_ns.is_empty() {
+        return true;
+    }
+    let Some(after_p) = after_ns.strip_prefix('p') else {
+        return false;
+    };
+    let (part_digits, tail) = split_leading_digits(after_p);
+    !part_digits.is_empty() && part_digits.len() <= 8 && tail.is_empty()
+}
+
+fn split_leading_digits(s: &str) -> (&str, &str) {
+    let idx = s
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(s.len());
+    s.split_at(idx)
+}
+
+fn format_hw_label(dir_name: &str, raw_label: Option<String>) -> String {
+    let Some(clean) = raw_label
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_HW_LABEL_BYTES)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty() && s != dir_name)
+    else {
+        return dir_name.to_owned();
+    };
+    format!("{dir_name}:{clean}")
+}
 
 const fn default_available_spare_percent() -> u64 {
     100
@@ -66,12 +159,24 @@ pub trait NvmeProbe: Send + Sync {
 /// `hwmon*/temp*_input`, and optional [`NvmeProbe`].
 #[must_use]
 pub fn read_nvme_health(sys_root: &Path, probe: Option<&dyn NvmeProbe>) -> Vec<NvmeHealth> {
-    let mut json_sidecars = read_nvme_smart_sidecars(sys_root);
+    let Some(mut ctx) = SysfsWalkCtx::new(sys_root) else {
+        return Vec::new();
+    };
+    read_nvme_health_with_ctx(&mut ctx, probe)
+}
+
+fn read_nvme_health_with_ctx(
+    ctx: &mut SysfsWalkCtx,
+    probe: Option<&dyn NvmeProbe>,
+) -> Vec<NvmeHealth> {
+    let mut json_sidecars = read_nvme_smart_sidecars(ctx);
     let mut controllers: BTreeMap<String, Option<PathBuf>> = BTreeMap::new();
 
-    if let Some(nvme_class_dir) = resolve_confined_dir(sys_root, &["class", "nvme"]) {
-        for (name, dir) in list_confined_subdirs(&nvme_class_dir, sys_root, "nvme") {
-            controllers.insert(name, Some(dir));
+    if let Some(nvme_class_dir) = resolve_confined_dir(&ctx.canon_root, &["class", "nvme"]) {
+        for (name, dir) in list_confined_subdirs(&nvme_class_dir, &ctx.canon_root, "nvme") {
+            if is_valid_nvme_ctrl_name(&name) {
+                controllers.insert(name, Some(dir));
+            }
         }
     }
     for name in json_sidecars.keys() {
@@ -86,34 +191,42 @@ pub fn read_nvme_health(sys_root: &Path, probe: Option<&dyn NvmeProbe>) -> Vec<N
 
         let mut device_path = smart
             .as_ref()
-            .and_then(|s| s.device_path.clone())
-            .filter(|p| !p.trim().is_empty())
+            .and_then(|s| s.device_path.as_deref())
+            .map(str::trim)
+            .filter(|p| is_valid_nvme_device_path(p))
+            .map(str::to_owned)
             .unwrap_or_else(|| format!("/dev/{ctrl_name}"));
 
         let mut critical_warning = smart.as_ref().is_some_and(|s| s.critical_warning);
         let mut temp_c = smart.as_ref().and_then(|s| s.temperature_celsius);
 
         if let Some(ctrl_dir) = ctrl_dir_opt.as_deref() {
-            if smart
+            if !smart
                 .as_ref()
-                .and_then(|s| s.device_path.as_ref())
-                .is_none()
-                && let Some(ns) = find_first_namespace(ctrl_dir, sys_root, &ctrl_name)
+                .and_then(|s| s.device_path.as_deref())
+                .map(str::trim)
+                .is_some_and(is_valid_nvme_device_path)
+                && let Some(ns) = find_first_namespace(ctrl_dir, &ctx.canon_root, &ctrl_name)
             {
                 device_path = format!("/dev/{ns}");
             }
-            if let Some(state) = read_sysfs_string(&ctrl_dir.join("state"))
+            if let Ok(ctrl_fd) = open_dir_nofollow(ctrl_dir)
+                && let Some(state) = read_sysfs_string_at(ctx, ctrl_fd.as_fd(), "state")
                 && state.trim() != "live"
             {
                 critical_warning = true;
             }
             if temp_c.is_none() {
-                temp_c = read_nvme_hwmon_temp_c(ctrl_dir, sys_root);
+                temp_c = read_nvme_hwmon_temp_c(ctx, ctrl_dir);
             }
         }
 
         let (percentage_used, media_errors, available_spare_percent) = match smart {
-            Some(s) => (s.percentage_used, s.media_errors, s.available_spare_percent),
+            Some(s) => (
+                s.percentage_used.min(255),
+                s.media_errors,
+                s.available_spare_percent.min(100),
+            ),
             None => (0, 0, 100),
         };
 
@@ -134,17 +247,26 @@ pub fn read_nvme_health(sys_root: &Path, probe: Option<&dyn NvmeProbe>) -> Vec<N
 /// Reads EDAC memory controller ECC error counters from `<sys_root>/devices/system/edac/mc/mc*`.
 #[must_use]
 pub fn read_edac_health(sys_root: &Path) -> Vec<EdacEccHealth> {
-    let Some(mc_root) = resolve_confined_dir(sys_root, &["devices", "system", "edac", "mc"]) else {
+    let Some(mut ctx) = SysfsWalkCtx::new(sys_root) else {
+        return Vec::new();
+    };
+    read_edac_health_with_ctx(&mut ctx)
+}
+
+fn read_edac_health_with_ctx(ctx: &mut SysfsWalkCtx) -> Vec<EdacEccHealth> {
+    let Some(mc_root) = resolve_confined_dir(&ctx.canon_root, &["devices", "system", "edac", "mc"])
+    else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for (dir_name, mc_dir) in list_confined_subdirs(&mc_root, sys_root, "mc") {
-        let controller_name = read_sysfs_string(&mc_dir.join("mc_name"))
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(dir_name);
-        let corrected_errors = read_sysfs_u64(&mc_dir.join("ce_count")).unwrap_or(0);
-        let uncorrected_errors = read_sysfs_u64(&mc_dir.join("ue_count")).unwrap_or(0);
+    for (dir_name, mc_dir) in list_confined_subdirs(&mc_root, &ctx.canon_root, "mc") {
+        let Ok(mc_fd) = open_dir_nofollow(&mc_dir) else {
+            continue;
+        };
+        let label = read_sysfs_string_at(ctx, mc_fd.as_fd(), "mc_name");
+        let controller_name = format_hw_label(&dir_name, label);
+        let corrected_errors = read_sysfs_u64_at(ctx, mc_fd.as_fd(), "ce_count").unwrap_or(0);
+        let uncorrected_errors = read_sysfs_u64_at(ctx, mc_fd.as_fd(), "ue_count").unwrap_or(0);
         out.push(EdacEccHealth {
             controller_name,
             corrected_errors,
@@ -158,17 +280,28 @@ pub fn read_edac_health(sys_root: &Path) -> Vec<EdacEccHealth> {
 /// Reads thermal zone temperatures and critical trip points from `<sys_root>/class/thermal/thermal_zone*`.
 #[must_use]
 pub fn read_thermal_zones(sys_root: &Path) -> Vec<ThermalZoneReading> {
-    let Some(thermal_root) = resolve_confined_dir(sys_root, &["class", "thermal"]) else {
+    let Some(mut ctx) = SysfsWalkCtx::new(sys_root) else {
+        return Vec::new();
+    };
+    read_thermal_zones_with_ctx(&mut ctx)
+}
+
+fn read_thermal_zones_with_ctx(ctx: &mut SysfsWalkCtx) -> Vec<ThermalZoneReading> {
+    let Some(thermal_root) = resolve_confined_dir(&ctx.canon_root, &["class", "thermal"]) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for (dir_name, zone_dir) in list_confined_subdirs(&thermal_root, sys_root, "thermal_zone") {
-        let zone_name = read_sysfs_string(&zone_dir.join("type"))
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(dir_name);
-        let temperature_millicelsius = read_sysfs_i32(&zone_dir.join("temp")).unwrap_or(0);
-        let critical_trip_millicelsius = read_critical_trip_millicelsius(&zone_dir);
+    for (dir_name, zone_dir) in
+        list_confined_subdirs(&thermal_root, &ctx.canon_root, "thermal_zone")
+    {
+        let Ok(zone_fd) = open_dir_nofollow(&zone_dir) else {
+            continue;
+        };
+        let label = read_sysfs_string_at(ctx, zone_fd.as_fd(), "type");
+        let zone_name = format_hw_label(&dir_name, label);
+        let temperature_millicelsius = read_sysfs_i32_at(ctx, zone_fd.as_fd(), "temp").unwrap_or(0);
+        let critical_trip_millicelsius =
+            read_critical_trip_millicelsius(ctx, &zone_dir, zone_fd.as_fd());
         out.push(ThermalZoneReading {
             zone_name,
             temperature_millicelsius,
@@ -187,10 +320,18 @@ pub fn collect_hardware_health(
     state_dir: &Path,
     probe: Option<&dyn NvmeProbe>,
 ) -> GetHardwareHealthResponse {
-    let nvme_devices = read_nvme_health(sys_root, probe);
-    let edac_controllers = read_edac_health(sys_root);
-    let thermal_zones = read_thermal_zones(sys_root);
-    let pstore_entries = list_archived_pstore_crashes(state_dir).unwrap_or_default();
+    let (nvme_devices, edac_controllers, thermal_zones) = match SysfsWalkCtx::new(sys_root) {
+        Some(mut ctx) => (
+            read_nvme_health_with_ctx(&mut ctx, probe),
+            read_edac_health_with_ctx(&mut ctx),
+            read_thermal_zones_with_ctx(&mut ctx),
+        ),
+        None => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    let pstore_entries = list_archived_pstore_crashes(state_dir).unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "failed listing archived pstore crashes");
+        Vec::new()
+    });
     GetHardwareHealthResponse {
         nvme_devices,
         edac_controllers,
@@ -200,9 +341,13 @@ pub fn collect_hardware_health(
     }
 }
 
-fn read_nvme_smart_sidecars(sys_root: &Path) -> BTreeMap<String, NvmeSmartTelemetry> {
+fn read_nvme_smart_sidecars(ctx: &mut SysfsWalkCtx) -> BTreeMap<String, NvmeSmartTelemetry> {
     let mut map = BTreeMap::new();
-    let Some(smart_dir) = resolve_confined_dir(sys_root, &["run", "ibitus", "nvme-smart"]) else {
+    let Some(smart_dir) = resolve_confined_dir(&ctx.canon_root, &["run", "ibitus", "nvme-smart"])
+    else {
+        return map;
+    };
+    let Ok(smart_fd) = open_dir_nofollow(&smart_dir) else {
         return map;
     };
     let Ok(entries) = fs::read_dir(&smart_dir) else {
@@ -222,30 +367,54 @@ fn read_nvme_smart_sidecars(sys_root: &Path) -> BTreeMap<String, NvmeSmartTeleme
         let Some(stem) = fname.strip_suffix(".json") else {
             continue;
         };
-        if stem.is_empty() || stem.starts_with('.') {
+        if !is_valid_nvme_ctrl_name(stem) {
             continue;
         }
-        let path = smart_dir.join(&fname);
-        let Some(raw) = read_sysfs_string(&path) else {
+        let Some(raw) = read_sysfs_string_at(ctx, smart_fd.as_fd(), &fname) else {
             continue;
         };
         if let Ok(parsed) = serde_json::from_str::<NvmeSmartTelemetry>(&raw) {
+            if parsed.percentage_used > 255 || parsed.available_spare_percent > 100 {
+                tracing::warn!(
+                    controller = %stem,
+                    percentage_used = parsed.percentage_used,
+                    available_spare_percent = parsed.available_spare_percent,
+                    "ignoring out-of-range NVMe SMART sidecar percentages"
+                );
+                continue;
+            }
             map.insert(stem.to_owned(), parsed);
         }
     }
     map
 }
 
-fn find_first_namespace(ctrl_dir: &Path, sys_root: &Path, ctrl_name: &str) -> Option<String> {
+fn find_first_namespace(ctrl_dir: &Path, canon_root: &Path, ctrl_name: &str) -> Option<String> {
     let ns_prefix = format!("{ctrl_name}n");
-    let mut candidates = list_confined_subdirs(ctrl_dir, sys_root, &ns_prefix);
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
-    candidates.into_iter().next().map(|(name, _)| name)
+    let mut candidates: Vec<(u32, String)> =
+        list_confined_subdirs(ctrl_dir, canon_root, &ns_prefix)
+            .into_iter()
+            .filter_map(|(name, _)| {
+                if !is_valid_nvme_ns_name(ctrl_name, &name) {
+                    return None;
+                }
+                let num = name.strip_prefix(&ns_prefix)?.parse::<u32>().ok()?;
+                Some((num, name))
+            })
+            .collect();
+    candidates.sort_by_key(|(num, _)| *num);
+    candidates.into_iter().next().map(|(_, name)| name)
 }
 
-fn read_nvme_hwmon_temp_c(ctrl_dir: &Path, sys_root: &Path) -> Option<i32> {
-    let hwmons = list_confined_subdirs(ctrl_dir, sys_root, "hwmon");
+fn read_nvme_hwmon_temp_c(ctx: &mut SysfsWalkCtx, ctrl_dir: &Path) -> Option<i32> {
+    let hwmons = list_confined_subdirs(ctrl_dir, &ctx.canon_root, "hwmon");
     for (_, hwmon_dir) in hwmons {
+        if ctx.remaining_opens == 0 {
+            return None;
+        }
+        let Ok(hwmon_fd) = open_dir_nofollow(&hwmon_dir) else {
+            continue;
+        };
         let Ok(entries) = fs::read_dir(&hwmon_dir) else {
             continue;
         };
@@ -260,7 +429,10 @@ fn read_nvme_hwmon_temp_c(ctrl_dir: &Path, sys_root: &Path) -> Option<i32> {
         }
         temp_files.sort();
         for fname in temp_files {
-            if let Some(milli) = read_sysfs_i32(&hwmon_dir.join(fname)) {
+            if ctx.remaining_opens == 0 {
+                return None;
+            }
+            if let Some(milli) = read_sysfs_i32_at(ctx, hwmon_fd.as_fd(), &fname) {
                 return Some(milli / 1000);
             }
         }
@@ -268,11 +440,15 @@ fn read_nvme_hwmon_temp_c(ctrl_dir: &Path, sys_root: &Path) -> Option<i32> {
     None
 }
 
-fn read_critical_trip_millicelsius(zone_dir: &Path) -> i32 {
+fn read_critical_trip_millicelsius(
+    ctx: &mut SysfsWalkCtx,
+    zone_dir: &Path,
+    zone_fd: std::os::fd::BorrowedFd<'_>,
+) -> i32 {
     let Ok(entries) = fs::read_dir(zone_dir) else {
         return 0;
     };
-    let mut trip_indices = Vec::new();
+    let mut trip_indices: Vec<u32> = Vec::new();
     for entry in entries.flatten().take(MAX_SYSFS_ENTRIES) {
         let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
@@ -281,18 +457,22 @@ fn read_critical_trip_millicelsius(zone_dir: &Path) -> i32 {
             && let Some(idx) = rest.strip_suffix("_type")
             && !idx.is_empty()
             && idx.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(num) = idx.parse::<u32>()
         {
-            trip_indices.push(idx.to_owned());
+            trip_indices.push(num);
         }
     }
-    trip_indices.sort();
+    trip_indices.sort_unstable();
     for idx in trip_indices {
-        let type_path = zone_dir.join(format!("trip_point_{idx}_type"));
-        if let Some(tp_type) = read_sysfs_string(&type_path)
+        if ctx.remaining_opens == 0 {
+            return 0;
+        }
+        let type_name = format!("trip_point_{idx}_type");
+        if let Some(tp_type) = read_sysfs_string_at(ctx, zone_fd, &type_name)
             && tp_type.trim() == "critical"
         {
-            let temp_path = zone_dir.join(format!("trip_point_{idx}_temp"));
-            if let Some(temp) = read_sysfs_i32(&temp_path) {
+            let temp_name = format!("trip_point_{idx}_temp");
+            if let Some(temp) = read_sysfs_i32_at(ctx, zone_fd, &temp_name) {
                 return temp;
             }
         }
@@ -300,9 +480,8 @@ fn read_critical_trip_millicelsius(zone_dir: &Path) -> i32 {
     0
 }
 
-fn resolve_confined_dir(sys_root: &Path, segments: &[&str]) -> Option<PathBuf> {
-    let canon_root = fs::canonicalize(sys_root).ok()?;
-    let mut cur = canon_root.clone();
+fn resolve_confined_dir(canon_root: &Path, segments: &[&str]) -> Option<PathBuf> {
+    let mut cur = canon_root.to_path_buf();
     for seg in segments {
         if seg.is_empty()
             || *seg == "."
@@ -315,7 +494,7 @@ fn resolve_confined_dir(sys_root: &Path, segments: &[&str]) -> Option<PathBuf> {
         }
         cur.push(seg);
         let canon = fs::canonicalize(&cur).ok()?;
-        if !canon.starts_with(&canon_root) || !canon.is_dir() {
+        if !canon.starts_with(canon_root) || !canon.is_dir() {
             return None;
         }
         cur = canon;
@@ -323,10 +502,7 @@ fn resolve_confined_dir(sys_root: &Path, segments: &[&str]) -> Option<PathBuf> {
     Some(cur)
 }
 
-fn list_confined_subdirs(parent: &Path, sys_root: &Path, prefix: &str) -> Vec<(String, PathBuf)> {
-    let Ok(canon_root) = fs::canonicalize(sys_root) else {
-        return Vec::new();
-    };
+fn list_confined_subdirs(parent: &Path, canon_root: &Path, prefix: &str) -> Vec<(String, PathBuf)> {
     let Ok(entries) = fs::read_dir(parent) else {
         return Vec::new();
     };
@@ -341,7 +517,7 @@ fn list_confined_subdirs(parent: &Path, sys_root: &Path, prefix: &str) -> Vec<(S
         let Ok(canon) = fs::canonicalize(entry.path()) else {
             continue;
         };
-        if !canon.starts_with(&canon_root) || !canon.is_dir() {
+        if !canon.starts_with(canon_root) || !canon.is_dir() {
             continue;
         }
         out.push((name, canon));
@@ -350,30 +526,53 @@ fn list_confined_subdirs(parent: &Path, sys_root: &Path, prefix: &str) -> Vec<(S
     out
 }
 
-fn read_sysfs_string(path: &Path) -> Option<String> {
-    let fd = open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+fn read_sysfs_string_at(
+    ctx: &mut SysfsWalkCtx,
+    dirfd: std::os::fd::BorrowedFd<'_>,
+    name: &str,
+) -> Option<String> {
+    if !ctx.take_open() {
+        return None;
+    }
+    let fd = openat(
+        dirfd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .ok()?;
-    let file = File::from(fd);
-    if !file.metadata().ok()?.file_type().is_file() {
+    let st = fstat(&fd).ok()?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return None;
     }
     let mut raw = String::new();
-    file.take(MAX_SYSFS_FILE_BYTES)
+    File::from(fd)
+        .take(MAX_SYSFS_FILE_BYTES)
         .read_to_string(&mut raw)
         .ok()?;
     Some(raw)
 }
 
-fn read_sysfs_u64(path: &Path) -> Option<u64> {
-    read_sysfs_string(path)?.trim().parse::<u64>().ok()
+fn read_sysfs_u64_at(
+    ctx: &mut SysfsWalkCtx,
+    dirfd: std::os::fd::BorrowedFd<'_>,
+    name: &str,
+) -> Option<u64> {
+    read_sysfs_string_at(ctx, dirfd, name)?
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
-fn read_sysfs_i32(path: &Path) -> Option<i32> {
-    read_sysfs_string(path)?.trim().parse::<i32>().ok()
+fn read_sysfs_i32_at(
+    ctx: &mut SysfsWalkCtx,
+    dirfd: std::os::fd::BorrowedFd<'_>,
+    name: &str,
+) -> Option<i32> {
+    read_sysfs_string_at(ctx, dirfd, name)?
+        .trim()
+        .parse::<i32>()
+        .ok()
 }
 
 #[cfg(test)]
@@ -494,7 +693,7 @@ mod tests {
         assert_eq!(d2.available_spare_percent, 100);
 
         assert_eq!(health.edac_controllers.len(), 1);
-        assert_eq!(health.edac_controllers[0].controller_name, "imc0");
+        assert_eq!(health.edac_controllers[0].controller_name, "mc0:imc0");
         assert_eq!(health.edac_controllers[0].corrected_errors, 4);
         assert_eq!(health.edac_controllers[0].uncorrected_errors, 1);
 
@@ -502,15 +701,45 @@ mod tests {
         let z0 = health
             .thermal_zones
             .iter()
-            .find(|z| z.zone_name == "x86_pkg_temp")
+            .find(|z| z.zone_name == "thermal_zone0:x86_pkg_temp")
             .unwrap();
         assert_eq!(z0.temperature_millicelsius, 62_500);
         assert_eq!(z0.critical_trip_millicelsius, 105_000);
         let z1 = health
             .thermal_zones
             .iter()
-            .find(|z| z.zone_name == "pch")
+            .find(|z| z.zone_name == "thermal_zone1:pch")
             .unwrap();
         assert_eq!(z1.temperature_millicelsius, 0);
+
+        // Numeric trip_point sorting (2 before 10), invalid sidecar rejection, and percentage caps.
+        let tz2 = sys_root.join("class/thermal/thermal_zone2");
+        fs::create_dir_all(&tz2).unwrap();
+        fs::write(tz2.join("type"), "nvme_zone\n").unwrap();
+        fs::write(tz2.join("temp"), "50000\n").unwrap();
+        fs::write(tz2.join("trip_point_10_type"), "critical\n").unwrap();
+        fs::write(tz2.join("trip_point_10_temp"), "99000\n").unwrap();
+        fs::write(tz2.join("trip_point_2_type"), "critical\n").unwrap();
+        fs::write(tz2.join("trip_point_2_temp"), "88000\n").unwrap();
+        let zones = read_thermal_zones(&sys_root);
+        let z2 = zones
+            .iter()
+            .find(|z| z.zone_name == "thermal_zone2:nvme_zone")
+            .unwrap();
+        assert_eq!(z2.critical_trip_millicelsius, 88_000);
+
+        fs::write(
+            sys_root.join("run/ibitus/nvme-smart/bad_stem.json"),
+            r#"{"percentage_used":10}"#,
+        )
+        .unwrap();
+        fs::write(
+            sys_root.join("run/ibitus/nvme-smart/nvme9.json"),
+            r#"{"percentage_used":300,"available_spare_percent":100}"#,
+        )
+        .unwrap();
+        let nvmes = read_nvme_health(&sys_root, None);
+        assert!(!nvmes.iter().any(|n| n.device_path.contains("bad_stem")));
+        assert!(!nvmes.iter().any(|n| n.device_path.contains("nvme9")));
     }
 }

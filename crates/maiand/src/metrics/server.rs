@@ -58,9 +58,10 @@ where
 
     let ca_pem = read_bounded_pem(ca_path, "CA cert")?;
     let cert_pem = read_bounded_pem(cert_path, "server cert")?;
-    let key_pem = Zeroizing::new(read_bounded_pem(key_path, "server key")?);
+    let key_pem = read_bounded_secret_pem(key_path, "server key")?;
 
     let tls_cfg = build_pq_mtls_server_config(&ca_pem, &cert_pem, &key_pem)?;
+    let initial_fp = read_tls_bundle_fingerprint(ca_path, cert_path, key_path);
     let baseline = Arc::new(
         PolicyEvaluator::for_trust_domain(&cfg.trust_domain)
             .map_err(|e| MetricsError::Policy(e.to_string()))?,
@@ -75,12 +76,17 @@ where
         cached: Mutex::new(None),
     });
 
-    let acceptor = TlsAcceptor::from(tls_cfg);
+    let tls_cache = Arc::new(TlsAcceptorCache {
+        ca_path: ca_path.to_path_buf(),
+        cert_path: cert_path.to_path_buf(),
+        key_path: key_path.to_path_buf(),
+        state: RwLock::new((TlsAcceptor::from(tls_cfg), initial_fp)),
+    });
     let handshake_sem = Arc::new(Semaphore::new(MAX_OPENMETRICS_HANDSHAKES));
     let active_sem = Arc::new(Semaphore::new(MAX_OPENMETRICS_CONNECTIONS));
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let ctx = Arc::new(OpenMetricsConnCtx {
-        acceptor,
+        tls_cache: Arc::clone(&tls_cache),
         policy,
         cfg,
         started_at,
@@ -90,10 +96,16 @@ where
     let join_handle = tokio::spawn(async move {
         tokio::pin!(shutdown);
         tokio::pin!(shutdown_rx);
+        let mut reload_tick = tokio::time::interval(Duration::from_secs(1));
+        reload_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
                 _ = &mut shutdown_rx => break,
+                _ = reload_tick.tick() => {
+                    let cache = Arc::clone(&tls_cache);
+                    let _ = tokio::task::spawn_blocking(move || cache.refresh_if_changed()).await;
+                }
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _peer)) => {
@@ -245,8 +257,104 @@ impl DynamicPolicyCache {
     }
 }
 
+type TlsFileFp = (u64, u64, u64, i64, i64, i64, i64);
+type TlsBundleFingerprint = Option<(TlsFileFp, TlsFileFp, TlsFileFp)>;
+
+fn stat_tls_file_fp(path: &Path) -> Option<TlsFileFp> {
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let meta = std::fs::File::from(fd).metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    Some((
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    ))
+}
+
+fn read_tls_bundle_fingerprint(
+    ca_path: &Path,
+    cert_path: &Path,
+    key_path: &Path,
+) -> TlsBundleFingerprint {
+    Some((
+        stat_tls_file_fp(ca_path)?,
+        stat_tls_file_fp(cert_path)?,
+        stat_tls_file_fp(key_path)?,
+    ))
+}
+
+pub(super) struct TlsAcceptorCache {
+    ca_path: PathBuf,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    state: RwLock<(TlsAcceptor, TlsBundleFingerprint)>,
+}
+
+impl TlsAcceptorCache {
+    fn current(&self) -> TlsAcceptor {
+        match self.state.read() {
+            Ok(g) => g.0.clone(),
+            Err(poisoned) => poisoned.into_inner().0.clone(),
+        }
+    }
+
+    fn refresh_if_changed(&self) {
+        let Some(next_fp) =
+            read_tls_bundle_fingerprint(&self.ca_path, &self.cert_path, &self.key_path)
+        else {
+            return;
+        };
+        let unchanged = match self.state.read() {
+            Ok(g) => g.1 == Some(next_fp),
+            Err(poisoned) => poisoned.into_inner().1 == Some(next_fp),
+        };
+        if unchanged {
+            return;
+        }
+        let reloaded = (|| -> Result<TlsAcceptor, MetricsError> {
+            let ca_pem = read_bounded_pem(&self.ca_path, "CA cert")?;
+            let cert_pem = read_bounded_pem(&self.cert_path, "server cert")?;
+            let key_pem = read_bounded_secret_pem(&self.key_path, "server key")?;
+            let cfg = build_pq_mtls_server_config(&ca_pem, &cert_pem, &key_pem)?;
+            Ok(TlsAcceptor::from(cfg))
+        })();
+        match reloaded {
+            Ok(acceptor) => {
+                let mut guard = match self.state.write() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                *guard = (acceptor, Some(next_fp));
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "keeping last good OpenMetrics TLS config after reload failure");
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FixedCertResolver(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for FixedCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
 pub(super) struct OpenMetricsConnCtx {
-    acceptor: TlsAcceptor,
+    tls_cache: Arc<TlsAcceptorCache>,
     policy: Arc<DynamicPolicyCache>,
     cfg: Arc<MaiandConfig>,
     started_at: Instant,
@@ -259,8 +367,11 @@ pub(super) async fn handle_openmetrics_conn(
     hs_permit: OwnedSemaphorePermit,
     _conn_permit: OwnedSemaphorePermit,
 ) {
+    let cache = Arc::clone(&ctx.tls_cache);
+    let _ = tokio::task::spawn_blocking(move || cache.refresh_if_changed()).await;
+    let acceptor = ctx.tls_cache.current();
     let tls_res =
-        tokio::time::timeout(OPENMETRICS_HANDSHAKE_TIMEOUT, ctx.acceptor.accept(stream)).await;
+        tokio::time::timeout(OPENMETRICS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
     drop(hs_permit);
     let Ok(Ok(mut tls_stream)) = tls_res else {
         return;
@@ -271,7 +382,7 @@ pub(super) async fn handle_openmetrics_conn(
         .1
         .peer_certificates()
         .and_then(|certs| certs.first())
-        .map(|leaf| extract_single_spiffe_id(leaf.as_ref()))
+        .map(|leaf| extract_single_spiffe_san(leaf.as_ref()))
     {
         Some(Ok(id)) => id,
         _ => return,
@@ -317,6 +428,18 @@ pub(super) async fn handle_openmetrics_conn(
     } else {
         false
     };
+
+    if !authorized {
+        let body = b"forbidden: Cedar InspectRead denied\n";
+        let _ = write_http_response(
+            &mut tls_stream,
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            body,
+        )
+        .await;
+        return;
+    }
 
     let mut req_buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -367,18 +490,6 @@ pub(super) async fn handle_openmetrics_conn(
         .await;
         return;
     };
-
-    if !authorized {
-        let body = b"forbidden: Cedar InspectRead denied\n";
-        let _ = write_http_response(
-            &mut tls_stream,
-            "403 Forbidden",
-            "text/plain; charset=utf-8",
-            body,
-        )
-        .await;
-        return;
-    }
 
     let req_text = String::from_utf8_lossy(&req_buf[..end]);
     let first_line = req_text.lines().next().unwrap_or("");
@@ -534,8 +645,7 @@ pub(super) fn build_pq_mtls_server_config(
         .with_protocol_versions(&[&TLS13])
         .map_err(|e| MetricsError::Tls(e.to_string()))?
         .with_client_cert_verifier(client_verifier)
-        .with_single_cert(certified.cert, key_der_reparse(server_key_pem)?)
-        .map_err(|e| MetricsError::Tls(e.to_string()))?;
+        .with_cert_resolver(Arc::new(FixedCertResolver(Arc::new(certified))));
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     cfg.session_storage = Arc::new(NoServerSessionStorage {});
     cfg.send_tls13_tickets = 0;
@@ -544,14 +654,14 @@ pub(super) fn build_pq_mtls_server_config(
     Ok(Arc::new(cfg))
 }
 
-pub(super) fn key_der_reparse(pem_bytes: &[u8]) -> Result<PrivateKeyDer<'static>, MetricsError> {
-    PrivateKeyDer::from_pem_slice(pem_bytes)
-        .map_err(|e| MetricsError::Tls(format!("invalid server key PEM: {e}")))
-}
-
 pub(super) fn validate_server_leaf_eku(cert_der: &[u8]) -> Result<(), MetricsError> {
-    let (_, cert) =
+    let (rem, cert) =
         parse_x509_certificate(cert_der).map_err(|e| MetricsError::Tls(e.to_string()))?;
+    if !rem.is_empty() {
+        return Err(MetricsError::Tls(
+            "server certificate DER has trailing bytes".to_owned(),
+        ));
+    }
     let eku = cert
         .extended_key_usage()
         .map_err(|e| MetricsError::Tls(e.to_string()))?
@@ -564,37 +674,10 @@ pub(super) fn validate_server_leaf_eku(cert_der: &[u8]) -> Result<(), MetricsErr
     Ok(())
 }
 
-pub(super) fn extract_single_spiffe_id(cert_der: &[u8]) -> Result<SpiffeId, MetricsError> {
-    let (_, cert) =
-        parse_x509_certificate(cert_der).map_err(|e| MetricsError::Tls(e.to_string()))?;
-    let san = cert
-        .subject_alternative_name()
-        .map_err(|e| MetricsError::Tls(e.to_string()))?
-        .ok_or_else(|| MetricsError::Tls("client cert missing SAN".to_owned()))?;
-    let mut uris = san.value.general_names.iter().filter_map(|gn| match gn {
-        GeneralName::URI(uri) => Some(*uri),
-        _ => None,
-    });
-    let first = uris
-        .next()
-        .ok_or_else(|| MetricsError::Tls("client cert missing SPIFFE URI SAN".to_owned()))?;
-    if uris.next().is_some() {
-        return Err(MetricsError::Tls(
-            "client cert contains multiple URI SAN entries".to_owned(),
-        ));
-    }
-    if !first.starts_with("spiffe://") {
-        return Err(MetricsError::Tls(
-            "client cert URI SAN must use spiffe:// scheme".to_owned(),
-        ));
-    }
-    SpiffeId::parse(first).map_err(|e| MetricsError::Tls(e.to_string()))
-}
-
 pub(super) fn read_bounded_pem(path: &Path, label: &str) -> Result<Vec<u8>, MetricsError> {
     let fd = open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| MetricsError::Tls(format!("open {label} '{}': {e}", path.display())))?;
@@ -606,7 +689,51 @@ pub(super) fn read_bounded_pem(path: &Path, label: &str) -> Result<Vec<u8>, Metr
             path.display()
         )));
     }
-    let mut buf = Vec::new();
+    if meta.len() > MAX_PEM_BYTES {
+        return Err(MetricsError::Tls(format!(
+            "{label} '{}' exceeds {MAX_PEM_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(MAX_PEM_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_PEM_BYTES {
+        return Err(MetricsError::Tls(format!(
+            "{label} '{}' exceeds {MAX_PEM_BYTES} bytes",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+pub(super) fn read_bounded_secret_pem(
+    path: &Path,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, MetricsError> {
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| MetricsError::Tls(format!("open {label} '{}': {e}", path.display())))?;
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(MetricsError::Tls(format!(
+            "{label} '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_PEM_BYTES {
+        return Err(MetricsError::Tls(format!(
+            "{label} '{}' exceeds {MAX_PEM_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(0);
+    let mut buf = Zeroizing::new(Vec::with_capacity(cap));
     file.take(MAX_PEM_BYTES.saturating_add(1))
         .read_to_end(&mut buf)?;
     if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_PEM_BYTES {

@@ -2,6 +2,10 @@
 //! Pure-Rust POSIX ustar forensic support bundle builder and single-pass secret redaction (`maiand`).
 
 use aws_lc_rs::digest;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use quatiara::v0::BundleChunk;
+use tokio::sync::mpsc;
+use tonic::Status;
 
 /// Maximum payload bytes emitted per gRPC `BundleChunk`.
 pub const CHUNK_SIZE_BYTES: usize = 32 * 1024;
@@ -52,6 +56,74 @@ pub struct UstarArchiveBuilder {
     buf: Vec<u8>,
 }
 
+fn validate_ustar_entry(name: &str, data_len: usize) -> Result<(&str, usize), String> {
+    let trimmed = name.trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed
+            .split(['/', '\\'])
+            .any(|seg| seg == ".." || seg == ".")
+    {
+        return Err(format!("invalid archive entry name '{name}'"));
+    }
+    if trimmed.len() > MAX_USTAR_NAME_BYTES {
+        return Err(format!(
+            "archive entry name '{trimmed}' exceeds ustar {MAX_USTAR_NAME_BYTES}-byte limit"
+        ));
+    }
+    let size_u64 = u64::try_from(data_len).unwrap_or(u64::MAX);
+    if size_u64 > MAX_USTAR_FILE_SIZE {
+        return Err(format!(
+            "archive entry '{trimmed}' size {size_u64} exceeds ustar 8 GiB limit"
+        ));
+    }
+    let rem = data_len & 511;
+    let pad = if rem == 0 {
+        0
+    } else {
+        512usize.saturating_sub(rem)
+    };
+    Ok((trimmed, pad))
+}
+
+fn encode_ustar_header(trimmed: &str, data_len: usize) -> [u8; 512] {
+    let mut hdr = [0u8; 512];
+    let name_bytes = trimmed.as_bytes();
+    hdr[0..name_bytes.len()].copy_from_slice(name_bytes);
+
+    hdr[100..108].copy_from_slice(b"0000644\0");
+    hdr[108..116].copy_from_slice(b"0000000\0");
+    hdr[116..124].copy_from_slice(b"0000000\0");
+
+    let size_field = format!("{data_len:011o}\0");
+    hdr[124..136].copy_from_slice(&size_field.as_bytes()[..12]);
+    hdr[136..148].copy_from_slice(b"00000000000\0");
+    hdr[148..156].fill(b' ');
+    hdr[156] = b'0';
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+
+    let sum = hdr
+        .iter()
+        .fold(0u32, |acc, b| acc.saturating_add(u32::from(*b)));
+    let cksum = format!("{sum:06o}\0 ");
+    hdr[148..156].copy_from_slice(&cksum.as_bytes()[..8]);
+    hdr
+}
+
+/// Generates a CSPRNG support-bundle identifier formatted as `bundle-<16 lowercase hex chars>`.
+pub fn generate_bundle_id() -> Result<String, String> {
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; 8];
+    rng.fill(&mut bytes)
+        .map_err(|_| "CSPRNG failure generating bundle_id".to_owned())?;
+    let mut hex = String::with_capacity(16);
+    for b in bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(format!("bundle-{hex}"))
+}
+
 impl UstarArchiveBuilder {
     /// Creates an empty tar builder.
     #[must_use]
@@ -61,33 +133,7 @@ impl UstarArchiveBuilder {
 
     /// Appends a regular file `name` (up to 99 UTF-8 bytes) containing `data` to the tar stream.
     pub fn add_file(&mut self, name: &str, data: &[u8]) -> Result<(), String> {
-        let trimmed = name.trim_start_matches('/');
-        if trimmed.is_empty()
-            || trimmed.contains('\0')
-            || trimmed
-                .split(['/', '\\'])
-                .any(|seg| seg == ".." || seg == ".")
-        {
-            return Err(format!("invalid archive entry name '{name}'"));
-        }
-        if trimmed.len() > MAX_USTAR_NAME_BYTES {
-            return Err(format!(
-                "archive entry name '{trimmed}' exceeds ustar {MAX_USTAR_NAME_BYTES}-byte limit"
-            ));
-        }
-        let size_u64 = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        if size_u64 > MAX_USTAR_FILE_SIZE {
-            return Err(format!(
-                "archive entry '{trimmed}' size {size_u64} exceeds ustar 8 GiB limit"
-            ));
-        }
-
-        let rem = data.len() & 511;
-        let pad = if rem == 0 {
-            0
-        } else {
-            512usize.saturating_sub(rem)
-        };
+        let (trimmed, pad) = validate_ustar_entry(name, data.len())?;
         let within_cap = 512usize
             .checked_add(data.len())
             .and_then(|n| n.checked_add(pad))
@@ -100,28 +146,7 @@ impl UstarArchiveBuilder {
             ));
         }
 
-        let mut hdr = [0u8; 512];
-        let name_bytes = trimmed.as_bytes();
-        hdr[0..name_bytes.len()].copy_from_slice(name_bytes);
-
-        hdr[100..108].copy_from_slice(b"0000644\0");
-        hdr[108..116].copy_from_slice(b"0000000\0");
-        hdr[116..124].copy_from_slice(b"0000000\0");
-
-        let size_field = format!("{:011o}\0", data.len());
-        hdr[124..136].copy_from_slice(&size_field.as_bytes()[..12]);
-        hdr[136..148].copy_from_slice(b"00000000000\0");
-        hdr[148..156].fill(b' ');
-        hdr[156] = b'0';
-        hdr[257..263].copy_from_slice(b"ustar\0");
-        hdr[263..265].copy_from_slice(b"00");
-
-        let sum = hdr
-            .iter()
-            .fold(0u32, |acc, b| acc.saturating_add(u32::from(*b)));
-        let cksum = format!("{sum:06o}\0 ");
-        hdr[148..156].copy_from_slice(&cksum.as_bytes()[..8]);
-
+        let hdr = encode_ustar_header(trimmed, data.len());
         self.buf.extend_from_slice(&hdr);
         self.buf.extend_from_slice(data);
 
@@ -136,6 +161,128 @@ impl UstarArchiveBuilder {
     pub fn finish(mut self) -> Vec<u8> {
         self.buf.resize(self.buf.len().saturating_add(1024), 0);
         self.buf
+    }
+}
+
+/// Streaming POSIX `ustar` tar writer emitting bounded [`BundleChunk`] frames directly onto an
+/// `mpsc::Sender` without buffering the full archive in memory (`#![forbid(unsafe_code)]`).
+pub struct UstarStreamWriter {
+    tx: mpsc::Sender<Result<BundleChunk, Status>>,
+    bundle_id: String,
+    buf: Vec<u8>,
+    bytes_written: usize,
+    offset: u64,
+    closed: bool,
+}
+
+impl UstarStreamWriter {
+    /// Creates a new streaming tar writer using an upfront constant `bundle_id`.
+    #[must_use]
+    pub fn new(tx: mpsc::Sender<Result<BundleChunk, Status>>, bundle_id: String) -> Self {
+        Self {
+            tx,
+            bundle_id,
+            buf: Vec::with_capacity(CHUNK_SIZE_BYTES),
+            bytes_written: 0,
+            offset: 0,
+            closed: false,
+        }
+    }
+
+    /// Returns `true` if the downstream chunk receiver has been dropped.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed || self.tx.is_closed()
+    }
+
+    /// Returns maximum file payload bytes that can still fit in a single entry (accounting for
+    /// one 512-byte header and the 1024-byte EOF trailer, rounded down to 512-byte alignment).
+    #[must_use]
+    pub fn remaining_file_budget(&self) -> usize {
+        let usable = MAX_ARCHIVE_BYTES
+            .saturating_sub(self.bytes_written)
+            .saturating_sub(1024)
+            .saturating_sub(512);
+        usable & !511
+    }
+
+    /// Streams a regular file `name` containing `data`, flushing full `CHUNK_SIZE_BYTES` chunks.
+    pub fn add_file(&mut self, name: &str, data: &[u8]) -> Result<(), String> {
+        if self.is_closed() {
+            self.closed = true;
+            return Ok(());
+        }
+        let (trimmed, pad) = validate_ustar_entry(name, data.len())?;
+        let entry_total = 512usize
+            .checked_add(data.len())
+            .and_then(|n| n.checked_add(pad))
+            .ok_or_else(|| "support bundle size overflow".to_owned())?;
+        let within_cap = self
+            .bytes_written
+            .checked_add(entry_total)
+            .and_then(|n| n.checked_add(1024))
+            .is_some_and(|total| total <= MAX_ARCHIVE_BYTES);
+        if !within_cap {
+            return Err(format!(
+                "support bundle exceeds {MAX_ARCHIVE_BYTES} byte archive cap"
+            ));
+        }
+
+        let hdr = encode_ustar_header(trimmed, data.len());
+        self.write_bytes(&hdr);
+        self.write_bytes(data);
+        if pad != 0 {
+            let zeros = [0u8; 512];
+            self.write_bytes(&zeros[..pad]);
+        }
+        self.bytes_written = self.bytes_written.saturating_add(entry_total);
+        Ok(())
+    }
+
+    /// Writes the two zero-filled 512-byte EOF blocks and emits the single final `eof: true` chunk.
+    pub fn finish(mut self) {
+        if self.is_closed() {
+            return;
+        }
+        let eof_blocks = [0u8; 1024];
+        self.buf.extend_from_slice(&eof_blocks);
+        while self.buf.len() > CHUNK_SIZE_BYTES {
+            let chunk: Vec<u8> = self.buf.drain(..CHUNK_SIZE_BYTES).collect();
+            if !self.send_chunk(chunk, false) {
+                return;
+            }
+        }
+        let final_chunk = std::mem::take(&mut self.buf);
+        let _ = self.send_chunk(final_chunk, true);
+    }
+
+    fn write_bytes(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() && !self.closed {
+            let space = CHUNK_SIZE_BYTES.saturating_sub(self.buf.len());
+            let take = bytes.len().min(space);
+            self.buf.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.buf.len() == CHUNK_SIZE_BYTES {
+                let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK_SIZE_BYTES));
+                let _ = self.send_chunk(chunk, false);
+            }
+        }
+    }
+
+    fn send_chunk(&mut self, data: Vec<u8>, eof: bool) -> bool {
+        let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let chunk = BundleChunk {
+            bundle_id: self.bundle_id.clone(),
+            offset: self.offset,
+            data,
+            eof,
+        };
+        if self.tx.blocking_send(Ok(chunk)).is_err() {
+            self.closed = true;
+            return false;
+        }
+        self.offset = self.offset.saturating_add(len);
+        true
     }
 }
 
@@ -1275,5 +1422,56 @@ jwt= eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJhIn0.sigbytes\n";
         );
         assert_eq!(truncate_utf8("abé", 3), "ab");
         assert_eq!(truncate_utf8("abé", 4), "abé");
+    }
+
+    #[test]
+    fn ustar_stream_writer_matches_in_memory_builder_with_constant_bundle_id() {
+        let payload_a = b"alpha-entry\n";
+        let payload_b = vec![b'B'; CHUNK_SIZE_BYTES + 333];
+
+        let mut builder = UstarArchiveBuilder::new();
+        builder.add_file("ibitus-bundle/a.txt", payload_a).unwrap();
+        builder.add_file("ibitus-bundle/b.bin", &payload_b).unwrap();
+        let expected = builder.finish();
+
+        let bundle_id = generate_bundle_id().unwrap();
+        assert!(bundle_id.starts_with("bundle-"));
+        assert_eq!(bundle_id.len(), "bundle-".len() + 16);
+        assert!(
+            bundle_id["bundle-".len()..]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        );
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut writer = UstarStreamWriter::new(tx, bundle_id.clone());
+        writer.add_file("ibitus-bundle/a.txt", payload_a).unwrap();
+        writer.add_file("ibitus-bundle/b.bin", &payload_b).unwrap();
+        writer.finish();
+
+        let mut streamed = Vec::new();
+        let mut expected_offset = 0u64;
+        let mut eof_count = 0usize;
+        while let Ok(item) = rx.try_recv() {
+            let chunk = item.unwrap();
+            assert_eq!(chunk.bundle_id, bundle_id);
+            assert_eq!(chunk.offset, expected_offset);
+            expected_offset = expected_offset.saturating_add(chunk.data.len() as u64);
+            if chunk.eof {
+                eof_count += 1;
+            }
+            streamed.extend_from_slice(&chunk.data);
+        }
+        assert_eq!(eof_count, 1);
+        assert_eq!(streamed, expected);
+
+        let (tx_cap, _rx_cap) = mpsc::channel(4);
+        let mut cap_writer = UstarStreamWriter::new(tx_cap, bundle_id);
+        let oversized = vec![0u8; MAX_ARCHIVE_BYTES];
+        assert!(
+            cap_writer
+                .add_file("ibitus-bundle/too-big.bin", &oversized)
+                .is_err()
+        );
     }
 }

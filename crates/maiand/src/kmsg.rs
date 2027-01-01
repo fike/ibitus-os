@@ -279,7 +279,11 @@ pub(crate) fn read_audit_events_with_redaction(
     redact_detail: bool,
 ) -> Vec<LsmEvent> {
     let mut events = VecDeque::new();
-    let rotated = PathBuf::from(format!("{}.1", path.display()));
+    let rotated = {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".1");
+        PathBuf::from(os)
+    };
     read_single_audit_file(
         &rotated,
         cotis_filter,

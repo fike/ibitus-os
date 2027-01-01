@@ -16,7 +16,7 @@ use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use ibitus_cotis_rt::now_unix_ms;
@@ -25,7 +25,7 @@ use quatiara::policy::{Action, PolicyEvaluator, RequestContext, TargetResource};
 use quatiara::spiffe::SpiffeId;
 use quatiara::transport::{
     GatewayEndpoint, MtlsClientMaterials, TransportTimeouts, build_mtls_client_config,
-    connect_mtls_channel,
+    connect_mtls_channel, extract_single_spiffe_san,
 };
 use quatiara::v0::{
     EdacEccHealth, NvmeHealth, TelemetryExportDescriptor, TelemetryFormat, ThermalZoneReading,
@@ -34,7 +34,9 @@ use rustix::fs::{Mode, OFlags, open};
 use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
+use rustls::server::{
+    ClientHello, NoServerSessionStorage, ResolvesServerCert, WebPkiClientVerifier,
+};
 use rustls::sign::CertifiedKey;
 use rustls::version::TLS13;
 use rustls::{RootCertStore, ServerConfig};
@@ -47,11 +49,10 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tonic::Status;
 use tonic::codec::{BufferSettings, Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
-use x509_parser::extensions::GeneralName;
 use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
-use crate::bundle::truncate_utf8;
+use crate::bundle::{sanitize_single_line, truncate_utf8};
 use crate::hardware::{NvmeProbe, collect_hardware_health};
 use crate::procfs::{list_processes, read_cgroup_stats};
 use crate::service::MaiandConfig;
