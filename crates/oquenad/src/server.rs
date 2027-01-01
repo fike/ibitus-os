@@ -300,6 +300,11 @@ fn spawn_tls_handshake<IO>(
             };
         drop(handshake_permit);
 
+        if tls_stream.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
+            warn!("rejected TLS client without negotiated h2 ALPN");
+            return;
+        }
+
         let spiffe_res = tls_stream
             .get_ref()
             .1

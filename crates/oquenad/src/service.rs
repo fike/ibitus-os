@@ -235,7 +235,8 @@ impl RuntimeTelemetry {
 
         let dm_verity_enforced = fs::read_to_string(root.join("proc/mounts"))
             .ok()
-            .is_some_and(|mounts| parse_proc_mounts_dm_verity(&mounts))
+            .and_then(|mounts| parse_proc_mounts_root_dm_name(&mounts).map(str::to_owned))
+            .is_some_and(|dm_name| sysfs_dm_name_is_verity(&root.join("sys/block"), &dm_name))
             || fs::read_to_string(root.join("proc/self/mountinfo"))
                 .ok()
                 .and_then(|info| parse_mountinfo_root_erofs_dev(&info))
@@ -265,22 +266,32 @@ impl RuntimeTelemetry {
     }
 }
 
-/// Parses `/proc/mounts` content and returns `true` if `/` is mounted read-only on `erofs`
-/// backed by a device-mapper device (`/dev/dm-*`).
+/// Parses `/proc/mounts` content and returns the device-mapper block name (e.g. `dm-0`)
+/// when `/` is mounted read-only on `erofs` backed by `/dev/dm-*`.
 #[must_use]
-pub fn parse_proc_mounts_dm_verity(mounts: &str) -> bool {
-    mounts.lines().any(|line| {
+pub fn parse_proc_mounts_root_dm_name(mounts: &str) -> Option<&str> {
+    mounts.lines().find_map(|line| {
         let mut cols = line.split_whitespace();
         let (Some(source), Some(mountpoint), Some(fstype), Some(options)) =
             (cols.next(), cols.next(), cols.next(), cols.next())
         else {
-            return false;
+            return None;
         };
-        source.starts_with("/dev/dm-")
+        let dm_name = source.strip_prefix("/dev/")?;
+        (dm_name.starts_with("dm-")
+            && !dm_name.contains('/')
             && mountpoint == "/"
             && fstype == "erofs"
-            && options.split(',').any(|opt| opt == "ro")
+            && options.split(',').any(|opt| opt == "ro"))
+        .then_some(dm_name)
     })
+}
+
+/// Parses `/proc/mounts` content and returns `true` if `/` is mounted read-only on `erofs`
+/// backed by a device-mapper device (`/dev/dm-*`).
+#[must_use]
+pub fn parse_proc_mounts_dm_verity(mounts: &str) -> bool {
+    parse_proc_mounts_root_dm_name(mounts).is_some()
 }
 
 /// Parses `/proc/self/mountinfo` and returns `major:minor` for a read-only `erofs` mount at `/`.
@@ -317,6 +328,32 @@ pub fn parse_mountinfo_root_erofs_dev(mountinfo: &str) -> Option<String> {
     None
 }
 
+fn dm_sysfs_dir_is_verity(dir: &Path) -> bool {
+    let ro_enforced = fs::read_to_string(dir.join("ro"))
+        .ok()
+        .is_some_and(|v| v.trim() == "1");
+    if !ro_enforced {
+        return false;
+    }
+    let dm_uuid = fs::read_to_string(dir.join("dm/uuid"))
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_default();
+    if !dm_uuid.is_empty() {
+        return dm_uuid.starts_with("CRYPT-VERITY") || dm_uuid.starts_with("VERITY-");
+    }
+    fs::read_to_string(dir.join("dm/name"))
+        .ok()
+        .is_some_and(|v| v.trim() == "verity-root")
+}
+
+fn sysfs_dm_name_is_verity(sys_block_dir: &Path, dm_name: &str) -> bool {
+    if !dm_name.starts_with("dm-") || dm_name.contains('/') || dm_name.contains("..") {
+        return false;
+    }
+    dm_sysfs_dir_is_verity(&sys_block_dir.join(dm_name))
+}
+
 fn sysfs_has_dm_verity_device(sys_block_dir: &Path, expected_dev: &str) -> bool {
     let Ok(entries) = fs::read_dir(sys_block_dir) else {
         return false;
@@ -332,19 +369,7 @@ fn sysfs_has_dm_verity_device(sys_block_dir: &Path, expected_dev: &str) -> bool 
         let dev_matches = fs::read_to_string(dir.join("dev"))
             .ok()
             .is_some_and(|v| v.trim() == expected_dev);
-        let ro_enforced = fs::read_to_string(dir.join("ro"))
-            .ok()
-            .is_some_and(|v| v.trim() == "1");
-        let uuid_is_verity = fs::read_to_string(dir.join("dm/uuid"))
-            .ok()
-            .is_some_and(|v| {
-                let u = v.trim();
-                u.starts_with("CRYPT-VERITY") || u.starts_with("VERITY-")
-            });
-        let name_is_verity_root = fs::read_to_string(dir.join("dm/name"))
-            .ok()
-            .is_some_and(|v| v.trim() == "verity-root");
-        if dev_matches && ro_enforced && (uuid_is_verity || name_is_verity_root) {
+        if dev_matches && dm_sysfs_dir_is_verity(&dir) {
             return true;
         }
     }
@@ -1493,6 +1518,23 @@ impl PisasuService for OquenadPisasuService {
     ) -> Result<Response<StageUpdateResponse>, Status> {
         self.state
             .authorize_node(request.extensions(), Action::PisasuUpdate)?;
+        let req = request.into_inner();
+        let target = req.tuf_target.trim();
+        if target.is_empty()
+            || target.len() > 2_048
+            || req.tuf_target != target
+            || target
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(Status::invalid_argument(
+                "tuf_target must be a non-empty URI/target without whitespace or control chars (<= 2048 B)",
+            ));
+        }
+        if !req.expected_verity_root_hash.is_empty() {
+            quatiara::validation::validate_sha256_hex(&req.expected_verity_root_hash)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        }
         if self.state.backends.pisasud.is_some() {
             let ch = self
                 .state
@@ -1500,7 +1542,7 @@ impl PisasuService for OquenadPisasuService {
                 .channel(&self.state.backends.pisasud, "pisasud")?;
             return PisasuServiceClient::new(ch)
                 .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-                .stage_update(request.into_inner())
+                .stage_update(req)
                 .await;
         }
         Err(Status::unimplemented(
@@ -1609,6 +1651,13 @@ impl PisasuService for OquenadPisasuService {
     ) -> Result<Response<GetSagaStatusResponse>, Status> {
         self.state
             .authorize_node(request.extensions(), Action::PisasuRead)?;
+        let can_read_all_sagas = crate::auth::authorize_request(
+            &self.state.active_evaluator(),
+            request.extensions(),
+            Action::NodeAdmin,
+            &TargetResource::node(&self.state.node_id, &self.state.trust_domain),
+        )
+        .is_ok();
         let req = request.into_inner();
         let saga_id = tecus::SagaId::from_string(req.saga_id.clone());
         if let Some(record) = self
@@ -1621,11 +1670,23 @@ impl PisasuService for OquenadPisasuService {
                 Status::internal("failed querying saga status")
             })?
         {
+            let is_pisasu_op = matches!(
+                record.saga_name.as_str(),
+                "confirm_boot_health" | "stage_update" | "commit_update" | "rollback_update"
+            );
+            if !is_pisasu_op && !can_read_all_sagas {
+                return Err(Status::not_found(format!("unknown saga_id '{saga_id}'")));
+            }
+            let last_error = match record.last_error {
+                Some(err) if can_read_all_sagas => err,
+                Some(_) => "saga failed".to_owned(),
+                None => String::new(),
+            };
             return Ok(Response::new(GetSagaStatusResponse {
                 saga_id: record.saga_id.to_string(),
                 state: record.state.to_string(),
                 completed_steps: record.completed_steps,
-                last_error: record.last_error.unwrap_or_default(),
+                last_error,
             }));
         }
 
@@ -1665,13 +1726,37 @@ impl PisasuService for OquenadPisasuService {
     ) -> Result<Response<MountSysextResponse>, Status> {
         self.state
             .authorize_node(request.extensions(), Action::PisasuSysextManage)?;
+        let req = request.into_inner();
+        if req.name.is_empty()
+            || req.name.len() > 64
+            || req.name.contains("..")
+            || !req
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(Status::invalid_argument(
+                "sysext name must be 1..=64 ASCII [A-Za-z0-9._-] without '..'",
+            ));
+        }
+        if !req.image_path.starts_with('/')
+            || req.image_path.len() > 1_024
+            || req.image_path.contains("..")
+            || req.image_path.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(Status::invalid_argument(
+                "sysext image_path must be an absolute path <= 1024 B without '..' or control chars",
+            ));
+        }
+        quatiara::validation::validate_sha256_hex(&req.expected_verity_root_hash)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let ch = self
             .state
             .backend_pool
             .channel(&self.state.backends.pisasud, "pisasud")?;
         PisasuServiceClient::new(ch)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .mount_sysext(request.into_inner())
+            .mount_sysext(req)
             .await
     }
 
@@ -1770,6 +1855,9 @@ tmpfs /run tmpfs rw,nosuid,nodev,mode=0755 0 0\n";
         )
         .unwrap();
 
+        fs::create_dir_all(root.join("sys/block/dm-0/dm")).unwrap();
+        fs::write(root.join("sys/block/dm-0/ro"), "1\n").unwrap();
+        fs::write(root.join("sys/block/dm-0/dm/uuid"), "CRYPT-VERITY-boot\n").unwrap();
         let probed = RuntimeTelemetry::probe_from_sysroot(root);
         assert_eq!(probed.kernel_release, "6.12.121-ibitus");
         assert!(probed.tpm_ready);
@@ -2257,5 +2345,171 @@ tmpfs /run tmpfs rw,nosuid,nodev,mode=0755 0 0\n";
             .position(|&s| s == "crypto_erase_state");
         assert!(pos_maint.is_some() && pos_tpm.is_some() && pos_wipe.is_some());
         assert!(pos_maint < pos_tpm && pos_tpm < pos_wipe);
+    }
+
+    #[tokio::test]
+    async fn enforces_l1_verity_uuid_l4_saga_scoping_and_m8_pisasu_validation() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("proc")).unwrap();
+        fs::write(
+            root.join("proc/mounts"),
+            "/dev/dm-0 / erofs ro,relatime 0 0\n",
+        )
+        .unwrap();
+        let dm0 = root.join("sys/block/dm-0");
+        fs::create_dir_all(dm0.join("dm")).unwrap();
+        fs::write(dm0.join("ro"), "1\n").unwrap();
+        // L1: non-verity dm/uuid (e.g. LUKS2) must report dm_verity_enforced = false.
+        fs::write(dm0.join("dm/uuid"), "CRYPT-LUKS2-9999\n").unwrap();
+        fs::write(dm0.join("dm/name"), "verity-root\n").unwrap();
+        assert!(!RuntimeTelemetry::probe_from_sysroot(root).dm_verity_enforced);
+        // Empty dm/uuid with arbitrary name must fail; verity-root passes.
+        fs::write(dm0.join("dm/uuid"), "").unwrap();
+        fs::write(dm0.join("dm/name"), "other-dm\n").unwrap();
+        assert!(!RuntimeTelemetry::probe_from_sysroot(root).dm_verity_enforced);
+        fs::write(dm0.join("dm/name"), "verity-root\n").unwrap();
+        assert!(RuntimeTelemetry::probe_from_sysroot(root).dm_verity_enforced);
+        // VERITY- prefix passes even with different name.
+        fs::write(dm0.join("dm/name"), "custom-ro\n").unwrap();
+        fs::write(dm0.join("dm/uuid"), "VERITY-abcd\n").unwrap();
+        assert!(RuntimeTelemetry::probe_from_sysroot(root).dm_verity_enforced);
+
+        // L4: get_saga_status hides non-Pisasu sagas and redacts last_error for updater role.
+        struct FailStep;
+        impl SagaStep<()> for FailStep {
+            fn name(&self) -> &'static str {
+                "fail_step"
+            }
+            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+                Err("secret-internal-path:/var/lib/ibitus/key".to_owned())
+            }
+            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let store = Arc::new(tecus::InMemorySagaStore::new());
+        let runner = SagaRunner::new(store);
+        let non_pisasu = runner
+            .execute("apply_node_config", &[&FailStep], &mut ())
+            .unwrap();
+        let pisasu_fail = runner
+            .execute("stage_update", &[&FailStep], &mut ())
+            .unwrap();
+        let state = Arc::new(
+            NodeState::with_backends(
+                "node-l4",
+                "ibitus.internal",
+                runner,
+                TelemetryMode::Synthetic,
+                BackendEndpoints {
+                    pisasud: Some(dir.path().join("pisasud.sock")),
+                    ..BackendEndpoints::empty()
+                },
+            )
+            .unwrap(),
+        );
+        let svc = OquenadPisasuService::new(state);
+        let mk_req = |role_path: &str, saga_id: String| {
+            let mut r = Request::new(GetSagaStatusRequest { saga_id });
+            r.extensions_mut()
+                .insert(crate::PeerIdentity::from_spiffe_id(
+                    quatiara::spiffe::SpiffeId::parse(&format!(
+                        "spiffe://ibitus.internal{role_path}"
+                    ))
+                    .unwrap(),
+                ));
+            r
+        };
+
+        assert_eq!(
+            svc.get_saga_status(mk_req("/role/updater/ci", non_pisasu.saga_id.to_string(),))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+        let op_view = svc
+            .get_saga_status(mk_req(
+                "/role/operator/alice",
+                non_pisasu.saga_id.to_string(),
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(op_view.last_error.contains("secret-internal-path"));
+        let upd_pisasu = svc
+            .get_saga_status(mk_req("/role/updater/ci", pisasu_fail.saga_id.to_string()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(upd_pisasu.last_error, "saga failed");
+
+        // M8: stage_update and mount_sysext reject malformed inputs before touching pisasud.
+        let mk_stage = |tuf_target: &str, hash: &str| {
+            let mut r = Request::new(StageUpdateRequest {
+                tuf_target: tuf_target.to_owned(),
+                expected_verity_root_hash: hash.to_owned(),
+                dry_run: true,
+            });
+            r.extensions_mut()
+                .insert(crate::PeerIdentity::from_spiffe_id(
+                    quatiara::spiffe::SpiffeId::parse("spiffe://ibitus.internal/role/updater/ci")
+                        .unwrap(),
+                ));
+            r
+        };
+        assert_eq!(
+            svc.stage_update(mk_stage("bad target", ""))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            svc.stage_update(mk_stage("https://ok/m.json", "not-hex"))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        let mk_mount = |name: &str, path: &str, hash: &str| {
+            let mut r = Request::new(MountSysextRequest {
+                name: name.to_owned(),
+                image_path: path.to_owned(),
+                expected_verity_root_hash: hash.to_owned(),
+                signature: Vec::new(),
+            });
+            r.extensions_mut()
+                .insert(crate::PeerIdentity::from_spiffe_id(
+                    quatiara::spiffe::SpiffeId::parse(
+                        "spiffe://ibitus.internal/role/operator/alice",
+                    )
+                    .unwrap(),
+                ));
+            r
+        };
+        let good_hash = "a".repeat(64);
+        assert_eq!(
+            svc.mount_sysext(mk_mount("../bad", "/var/lib/ibitus/ext.erofs", &good_hash))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            svc.mount_sysext(mk_mount("good-ext", "relative/ext.erofs", &good_hash))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            svc.mount_sysext(mk_mount("good-ext", "/var/lib/ibitus/ext.erofs", "bad"))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
     }
 }

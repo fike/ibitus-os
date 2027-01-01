@@ -137,12 +137,12 @@ async fn connect_mtls(
     let certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(cert_pem).collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_slice(key_pem)?;
-    let cfg = Arc::new(
-        ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&TLS13])?
-            .with_root_certificates(roots)
-            .with_client_auth_cert(certs, key)?,
-    );
+    let mut client_cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certs, key)?;
+    client_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let cfg = Arc::new(client_cfg);
     let connector = TlsConnector::from(cfg);
 
     let ch = Endpoint::from_shared(format!("https://{addr}"))?
@@ -579,8 +579,26 @@ async fn diff_apply_dry_run_convergence_rollback_and_policy_hotswap_work_end_to_
     let anchors = PolicyTrustAnchors::from_keyrings(
         BTreeMap::from([("pol-root".to_owned(), pub_pol)]),
         BTreeMap::from([
-            ("op-alice".to_owned(), pub_bg1),
-            ("op-bob".to_owned(), pub_bg2),
+            (
+                "op-alice".to_owned(),
+                oquenad::BreakGlassApproverKey {
+                    spiffe_id: quatiara::spiffe::SpiffeId::parse(
+                        "spiffe://ibitus.internal/role/operator/alice",
+                    )
+                    .unwrap(),
+                    public_key: pub_bg1,
+                },
+            ),
+            (
+                "op-bob".to_owned(),
+                oquenad::BreakGlassApproverKey {
+                    spiffe_id: quatiara::spiffe::SpiffeId::parse(
+                        "spiffe://ibitus.internal/role/operator/bob",
+                    )
+                    .unwrap(),
+                    public_key: pub_bg2,
+                },
+            ),
         ]),
     );
 

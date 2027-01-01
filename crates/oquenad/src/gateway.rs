@@ -239,7 +239,27 @@ impl StorageService for OquenadStorageService {
         request: Request<PullImageRequest>,
     ) -> Result<Response<PullImageResponse>, Status> {
         authz_node(&self.state, request.extensions(), Action::StorageManage)?;
-        self.client().await?.pull_image(request.into_inner()).await
+        let req = request.into_inner();
+        if req.image_ref.is_empty()
+            || req.image_ref.len() > 1_024
+            || req
+                .image_ref
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(Status::invalid_argument(
+                "image_ref must be 1..=1024 bytes without whitespace or control chars",
+            ));
+        }
+        if !req.expected_digest_sha256.is_empty() {
+            let hex = req
+                .expected_digest_sha256
+                .strip_prefix("sha256:")
+                .unwrap_or(&req.expected_digest_sha256);
+            quatiara::validation::validate_sha256_hex(hex)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        }
+        self.client().await?.pull_image(req).await
     }
 
     async fn list_images(
@@ -353,10 +373,30 @@ impl PisanService for OquenadPisanService {
         request: Request<ConfigureInterfaceRequest>,
     ) -> Result<Response<ConfigureInterfaceResponse>, Status> {
         authz_node(&self.state, request.extensions(), Action::PisanManage)?;
-        self.client()
-            .await?
-            .configure_interface(request.into_inner())
-            .await
+        let req = request.into_inner();
+        crate::node_config::validate_iface_name(&req.name).map_err(Status::invalid_argument)?;
+        quatiara::validation::validate_mtu(req.mtu)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        quatiara::validation::validate_vlan_id(req.vlan_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if req.cidr_addrs.len() > 32 {
+            return Err(Status::invalid_argument(
+                "cidr_addrs count exceeds maximum 32",
+            ));
+        }
+        for cidr in &req.cidr_addrs {
+            crate::node_config::validate_cidr(cidr).map_err(Status::invalid_argument)?;
+        }
+        if req.dns_servers.len() > 16 {
+            return Err(Status::invalid_argument(
+                "dns_servers count exceeds maximum 16",
+            ));
+        }
+        for dns in &req.dns_servers {
+            dns.parse::<std::net::IpAddr>()
+                .map_err(|_| Status::invalid_argument(format!("invalid DNS server IP '{dns}'")))?;
+        }
+        self.client().await?.configure_interface(req).await
     }
 
     async fn configure_wire_guard_peer(
@@ -589,6 +629,41 @@ impl CotisService for OquenadCotisService {
             RequestContext::none(),
         )?;
 
+        if spec.image_ref.is_empty()
+            || spec.image_ref.len() > 1_024
+            || spec
+                .image_ref
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(Status::invalid_argument(
+                "image_ref must be 1..=1024 bytes without whitespace or control chars",
+            ));
+        }
+        if !spec.command.is_empty() {
+            quatiara::validation::validate_workload_command(&spec.command)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        }
+        if !spec.env.is_empty() {
+            quatiara::validation::validate_workload_env(
+                spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        }
+        if let Some(ref limits) = spec.limits {
+            quatiara::validation::validate_resource_limits(limits)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        }
+        if !spec.mounts.is_empty() {
+            let is_microvm = matches!(
+                spec.tier,
+                x if x == quatiara::v0::CotisTier::MicrovmEphemeral as i32
+                    || x == quatiara::v0::CotisTier::MicrovmStateful as i32
+            );
+            quatiara::validation::validate_private_mounts(&spec.mounts, is_microvm)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        }
+
         if let Some(proto_spiffe) = spec.workload_spiffe_id.as_ref() {
             let spiffe = SpiffeId::try_from(proto_spiffe).map_err(|e| {
                 Status::invalid_argument(format!("invalid workload_spiffe_id: {e}"))
@@ -639,7 +714,10 @@ impl CotisService for OquenadCotisService {
             &request.get_ref().cotis_id,
             RequestContext::none(),
         )?;
-        self.client().await?.stop_cotis(request.into_inner()).await
+        let req = request.into_inner();
+        quatiara::validation::validate_grace_seconds(req.grace_seconds)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        self.client().await?.stop_cotis(req).await
     }
 
     async fn freeze_cotis(
@@ -754,10 +832,40 @@ impl CotisService for OquenadCotisService {
             &request.get_ref().cotis_id,
             RequestContext::none(),
         )?;
-        self.client()
-            .await?
-            .hotplug_resources(request.into_inner())
-            .await
+        let req = request.into_inner();
+        let limits = req.updated_limits.as_ref().ok_or_else(|| {
+            Status::invalid_argument("HotplugResourcesRequest.updated_limits is required")
+        })?;
+        if limits.memory_max_bytes == 0
+            && limits.cpu_quota_micros == 0
+            && limits.cpu_period_micros == 0
+            && limits.pids_max == 0
+            && limits.io_weight == 0
+        {
+            return Err(Status::invalid_argument(
+                "updated_limits must specify at least one positive field",
+            ));
+        }
+        // Validate non-zero patch fields via quatiara::validation::validate_resource_limits
+        // while allowing partial updates (0 = keep existing limit unchanged, matching ocad).
+        let probe = quatiara::v0::ResourceLimits {
+            memory_max_bytes: limits.memory_max_bytes.max(1),
+            pids_max: limits.pids_max.max(1),
+            cpu_quota_micros: if limits.cpu_quota_micros == 0 && limits.cpu_period_micros > 0 {
+                1_000
+            } else {
+                limits.cpu_quota_micros
+            },
+            cpu_period_micros: if limits.cpu_period_micros == 0 && limits.cpu_quota_micros > 0 {
+                100_000
+            } else {
+                limits.cpu_period_micros
+            },
+            io_weight: limits.io_weight,
+        };
+        quatiara::validation::validate_resource_limits(&probe)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        self.client().await?.hotplug_resources(req).await
     }
 
     async fn attach_debug_cotis(
@@ -842,6 +950,17 @@ impl CotisService for OquenadCotisService {
                     msg = in_stream.message() => {
                         match msg {
                             Ok(Some(frame)) => {
+                                if matches!(
+                                    frame.frame,
+                                    Some(debug_session_input::Frame::Open(_))
+                                ) {
+                                    let _ = fwd_tx
+                                        .send(DebugSessionInput {
+                                            frame: Some(debug_session_input::Frame::Close(true)),
+                                        })
+                                        .await;
+                                    break;
+                                }
                                 let is_close = matches!(
                                     frame.frame,
                                     Some(debug_session_input::Frame::Close(true))
@@ -978,6 +1097,11 @@ impl InspectService for OquenadInspectService {
         request: Request<ListProcessesRequest>,
     ) -> Result<Response<ListProcessesResponse>, Status> {
         authz_node(&self.state, request.extensions(), Action::InspectRead)?;
+        authz_workload_cotis_if_scoped(
+            &self.state,
+            request.extensions(),
+            &request.get_ref().cotis_id,
+        )?;
         self.client()
             .await?
             .list_processes(request.into_inner())
@@ -989,6 +1113,11 @@ impl InspectService for OquenadInspectService {
         request: Request<GetCgroupStatsRequest>,
     ) -> Result<Response<GetCgroupStatsResponse>, Status> {
         authz_node(&self.state, request.extensions(), Action::InspectRead)?;
+        authz_workload_cotis_if_scoped(
+            &self.state,
+            request.extensions(),
+            &request.get_ref().cotis_id,
+        )?;
         self.client()
             .await?
             .get_cgroup_stats(request.into_inner())
@@ -1000,11 +1129,10 @@ impl InspectService for OquenadInspectService {
         request: Request<StreamKernelLogsRequest>,
     ) -> Result<Response<Self::StreamKernelLogsStream>, Status> {
         authz_node(&self.state, request.extensions(), Action::InspectRead)?;
-        let resp = self
-            .client()
-            .await?
-            .stream_kernel_logs(request.into_inner())
-            .await?;
+        let req = request.into_inner();
+        quatiara::validation::validate_tail_lines(req.tail_lines)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let resp = self.client().await?.stream_kernel_logs(req).await?;
         Ok(Response::new(proxy_stream(resp.into_inner())))
     }
 
@@ -1013,6 +1141,11 @@ impl InspectService for OquenadInspectService {
         request: Request<StreamLsmEventsRequest>,
     ) -> Result<Response<Self::StreamLsmEventsStream>, Status> {
         authz_node(&self.state, request.extensions(), Action::InspectRead)?;
+        authz_workload_cotis_if_scoped(
+            &self.state,
+            request.extensions(),
+            &request.get_ref().cotis_id,
+        )?;
         let resp = self
             .client()
             .await?
@@ -1184,5 +1317,288 @@ mod tests {
                 "must reject malformed debug_cotis_id '{bad}'"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn enforces_h5_inspect_cotis_authz_and_m8_gateway_validations() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_log = dir.path().join("audit.jsonl");
+        let state = Arc::new(
+            NodeState::with_backends(
+                "node-gw",
+                "ibitus.internal",
+                tecus::SagaRunner::new(Arc::new(tecus::InMemorySagaStore::new())),
+                crate::service::TelemetryMode::Synthetic,
+                crate::backend::BackendEndpoints {
+                    audit_log: Some(audit_log.clone()),
+                    ..crate::backend::BackendEndpoints::empty()
+                },
+            )
+            .unwrap(),
+        );
+        fn mk_req<T>(msg: T, path: &str) -> Request<T> {
+            let mut r = Request::new(msg);
+            r.extensions_mut().insert(PeerIdentity::from_spiffe_id(
+                SpiffeId::parse(&format!("spiffe://ibitus.internal{path}")).unwrap(),
+            ));
+            r
+        }
+
+        // H5: host-root targets denied with audit entries on ListProcesses, GetCgroupStats, StreamLsmEvents.
+        let inspect = OquenadInspectService::new(Arc::clone(&state));
+        for target in ["/", "init.scope", "../root"] {
+            assert_eq!(
+                inspect
+                    .list_processes(mk_req(
+                        ListProcessesRequest {
+                            cotis_id: target.to_owned(),
+                        },
+                        "/role/operator/alice",
+                    ))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                inspect
+                    .get_cgroup_stats(mk_req(
+                        GetCgroupStatsRequest {
+                            cotis_id: target.to_owned(),
+                        },
+                        "/role/operator/alice",
+                    ))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                inspect
+                    .stream_lsm_events(mk_req(
+                        StreamLsmEventsRequest {
+                            cotis_id: target.to_owned(),
+                            denied_only: false,
+                        },
+                        "/role/operator/alice",
+                    ))
+                    .await
+                    .err()
+                    .unwrap()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+        let audit_text = std::fs::read_to_string(&audit_log).unwrap();
+        assert!(audit_text.matches("\"allowed\":false").count() >= 9);
+
+        // M8: stream_kernel_logs tail_lines > 4096.
+        assert_eq!(
+            inspect
+                .stream_kernel_logs(mk_req(
+                    StreamKernelLogsRequest {
+                        follow: false,
+                        tail_lines: 5_000,
+                    },
+                    "/role/operator/alice",
+                ))
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // M8: pull_image whitespace & invalid digest.
+        let storage = OquenadStorageService::new(Arc::clone(&state));
+        assert_eq!(
+            storage
+                .pull_image(mk_req(
+                    PullImageRequest {
+                        image_ref: "bad ref".to_owned(),
+                        expected_digest_sha256: String::new(),
+                        cosign_policy: None,
+                    },
+                    "/role/operator/alice",
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            storage
+                .pull_image(mk_req(
+                    PullImageRequest {
+                        image_ref: "registry.internal/app:1".to_owned(),
+                        expected_digest_sha256: "sha256:nothex".to_owned(),
+                        cosign_policy: None,
+                    },
+                    "/role/operator/alice",
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // M8: configure_interface bad MTU/VLAN/CIDR/DNS/caps.
+        let pisan = OquenadPisanService::new(Arc::clone(&state));
+        assert_eq!(
+            pisan
+                .configure_interface(mk_req(
+                    ConfigureInterfaceRequest {
+                        name: "eth0".to_owned(),
+                        mtu: 100,
+                        cidr_addrs: vec![],
+                        vlan_id: 0,
+                        dhcp_v4: false,
+                        slaac_v6: false,
+                        dns_servers: vec![],
+                        static_routes: vec![],
+                    },
+                    "/role/operator/alice",
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            pisan
+                .configure_interface(mk_req(
+                    ConfigureInterfaceRequest {
+                        name: "eth0".to_owned(),
+                        mtu: 1500,
+                        cidr_addrs: vec!["10.0.0.1/24".to_owned(); 33],
+                        vlan_id: 0,
+                        dhcp_v4: false,
+                        slaac_v6: false,
+                        dns_servers: vec![],
+                        static_routes: vec![],
+                    },
+                    "/role/operator/alice",
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // M8: stop_cotis grace_seconds > 300, hotplug_resources None, allocate_cotis bad image_ref.
+        let cotis = OquenadCotisService::new(Arc::clone(&state));
+        assert_eq!(
+            cotis
+                .stop_cotis(mk_req(
+                    StopCotisRequest {
+                        cotis_id: "app-01".to_owned(),
+                        grace_seconds: 301,
+                    },
+                    "/role/operator/alice",
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            cotis
+                .hotplug_resources(mk_req(
+                    HotplugResourcesRequest {
+                        cotis_id: "app-01".to_owned(),
+                        updated_limits: None,
+                    },
+                    "/role/operator/alice",
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            cotis
+                .hotplug_resources(mk_req(
+                    HotplugResourcesRequest {
+                        cotis_id: "app-01".to_owned(),
+                        updated_limits: Some(quatiara::v0::ResourceLimits::default()),
+                    },
+                    "/role/operator/alice",
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            cotis
+                .hotplug_resources(mk_req(
+                    HotplugResourcesRequest {
+                        cotis_id: "app-01".to_owned(),
+                        updated_limits: Some(quatiara::v0::ResourceLimits {
+                            io_weight: 20_000,
+                            ..Default::default()
+                        }),
+                    },
+                    "/role/operator/alice",
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            cotis
+                .hotplug_resources(mk_req(
+                    HotplugResourcesRequest {
+                        cotis_id: "app-01".to_owned(),
+                        updated_limits: Some(quatiara::v0::ResourceLimits {
+                            cpu_quota_micros: 500,
+                            ..Default::default()
+                        }),
+                    },
+                    "/role/operator/alice",
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        // Valid single-field partial patch passes validation and hits unconfigured backend.
+        assert_eq!(
+            cotis
+                .hotplug_resources(mk_req(
+                    HotplugResourcesRequest {
+                        cotis_id: "app-01".to_owned(),
+                        updated_limits: Some(quatiara::v0::ResourceLimits {
+                            memory_max_bytes: 64 * 1024 * 1024,
+                            ..Default::default()
+                        }),
+                    },
+                    "/role/operator/alice",
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unavailable
+        );
+        assert_eq!(
+            cotis
+                .allocate_cotis(mk_req(
+                    AllocateCotisRequest {
+                        spec: Some(quatiara::v0::CotisSpec {
+                            cotis_id: "app-01".to_owned(),
+                            tier: quatiara::v0::CotisTier::Oci as i32,
+                            image_ref: "bad image".to_owned(),
+                            trusted_workload: true,
+                            ..Default::default()
+                        }),
+                    },
+                    "/role/operator/alice",
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
     }
 }

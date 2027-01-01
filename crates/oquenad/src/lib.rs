@@ -19,8 +19,9 @@ pub mod tls;
 pub use auth::{authorize_request, authorize_request_with_context};
 pub use backend::BackendEndpoints;
 pub use node_config::{
-    BreakGlassSigningInput, PolicyTrustAnchors, canonical_break_glass_signing_message,
-    canonical_policy_bundle_signing_message, validate_sysctl_entry,
+    BreakGlassApproverKey, BreakGlassSigningInput, PolicyTrustAnchors,
+    canonical_break_glass_signing_message, canonical_policy_bundle_signing_message,
+    validate_sysctl_entry,
 };
 pub use reset::{
     DEFAULT_MAINTENANCE_MARKER_PATH, DEFAULT_STATE_DIR, DEFAULT_TPM_SEALED_BLOB_PATH, ResetConfig,

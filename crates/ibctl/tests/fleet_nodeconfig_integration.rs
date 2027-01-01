@@ -408,6 +408,9 @@ async fn ibctl_doctor_passes_when_all_seven_healthy_and_prints_report_before_fai
     let sysroot = dir.path().join("sysroot");
     fs::create_dir_all(sysroot.join("proc")).unwrap();
     fs::write(sysroot.join("proc/mounts"), "/dev/dm-0 / erofs ro 0 0\n").unwrap();
+    fs::create_dir_all(sysroot.join("sys/block/dm-0/dm")).unwrap();
+    fs::write(sysroot.join("sys/block/dm-0/ro"), "1\n").unwrap();
+    fs::write(sysroot.join("sys/block/dm-0/dm/uuid"), "CRYPT-VERITY-doc\n").unwrap();
     fs::create_dir_all(sysroot.join("run/ibitus")).unwrap();
     let now_ms = now_unix_secs() * 1000;
     fs::write(
