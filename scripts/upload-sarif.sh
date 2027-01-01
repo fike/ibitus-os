@@ -7,7 +7,33 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-DEFAULT_REPO="fike/ibitus-os"
+OWNER_REPO="$(python3 - "$ROOT_DIR" <<'PY'
+import json, os, re, subprocess, sys
+root = sys.argv[1]
+try:
+    url = subprocess.check_output(
+        ["git", "-C", root, "remote", "get-url", "origin"],
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).strip()
+    m = re.search(r"(?:github\.com[:/])([^/]+/[^/]+?)(?:\.git)?$", url)
+    if m:
+        print(m.group(1))
+        raise SystemExit(0)
+except Exception:
+    pass
+repo_id = ""
+harness = os.path.join(root, ".agents", "harness.json")
+if os.path.isfile(harness):
+    with open(harness, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    repo_id = str(data.get("repo") or "").strip()
+if not repo_id:
+    repo_id = os.path.basename(root)
+print(f"fike/{repo_id}")
+PY
+)"
+DEFAULT_REPO="${OWNER_REPO}"
 SARIF_PATH=""
 REPO="${SUMEX_GITHUB_REPO:-${DEFAULT_REPO}}"
 GIT_REF="${SUMEX_GIT_REF:-refs/heads/main}"

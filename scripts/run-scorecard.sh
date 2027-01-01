@@ -9,7 +9,33 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-DEFAULT_REPO="github.com/fike/ibitus-os"
+OWNER_REPO="$(python3 - "$ROOT_DIR" <<'PY'
+import json, os, re, subprocess, sys
+root = sys.argv[1]
+try:
+    url = subprocess.check_output(
+        ["git", "-C", root, "remote", "get-url", "origin"],
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).strip()
+    m = re.search(r"(?:github\.com[:/])([^/]+/[^/]+?)(?:\.git)?$", url)
+    if m:
+        print(m.group(1))
+        raise SystemExit(0)
+except Exception:
+    pass
+repo_id = ""
+harness = os.path.join(root, ".agents", "harness.json")
+if os.path.isfile(harness):
+    with open(harness, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    repo_id = str(data.get("repo") or "").strip()
+if not repo_id:
+    repo_id = os.path.basename(root)
+print(f"fike/{repo_id}")
+PY
+)"
+DEFAULT_REPO="github.com/${OWNER_REPO}"
 # Pinned upstream Scorecard CLI container digest; .github/workflows/scorecard.yml
 # pins ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 (v2.6.0).
 SCORECARD_IMAGE="${SCORECARD_IMAGE:-ghcr.io/ossf/scorecard@sha256:70b14bcf41b0a1dda48742257a95bf284f81a6dca866e5c96e3f533bb102666f}"

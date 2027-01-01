@@ -12,12 +12,13 @@ SKIP_VERIFY=0
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [--tag vX.Y.Z] [--allow-dirty] [--skip-verify] [-h|--help]
+Usage: $(basename "$0") [--tag vX.Y.Z] [--allow-dirty] [--skip-verify|--reuse-results] [-h|--help]
 
 Runs pre-release OpenSSF, workflow, DCO, link, coverage, and SARIF/SBOM parity checks.
-  --tag vX.Y.Z   Verify SemVer format, CHANGELOG.md entry, and Cargo.toml version/MSRV parity.
-  --allow-dirty  Forward --allow-dirty to ibitus-os bootstrap-github-repos.sh --dry-run checks.
-  --skip-verify  Skip Step 1 (verify.sh --strict) when invoked inside a CI DAG that already ran it.
+  --tag vX.Y.Z                 Verify SemVer format, CHANGELOG.md entry, and Cargo.toml version/MSRV parity.
+  --allow-dirty                Forward --allow-dirty to ibitus-os bootstrap-github-repos.sh --dry-run checks.
+  --skip-verify, --reuse-results
+                               Skip Step 1 (verify.sh --strict) when invoked inside a CI DAG that already ran it.
 EOF
 }
 
@@ -35,7 +36,7 @@ while [[ $# -gt 0 ]]; do
       ALLOW_DIRTY=1
       shift
       ;;
-    --skip-verify)
+    --skip-verify|--reuse-results)
       SKIP_VERIFY=1
       shift
       ;;
@@ -54,7 +55,7 @@ done
 cd "$REPO_ROOT"
 
 REPO_ID="$(python3 - "$REPO_ROOT" <<'PY'
-import json, os, sys
+import json, os, re, subprocess, sys
 root = sys.argv[1]
 harness = os.path.join(root, ".agents", "harness.json")
 if os.path.isfile(harness):
@@ -63,6 +64,18 @@ if os.path.isfile(harness):
     if data.get("repo"):
         print(data["repo"])
         raise SystemExit(0)
+try:
+    url = subprocess.check_output(
+        ["git", "-C", root, "remote", "get-url", "origin"],
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).strip()
+    m = re.search(r"[:/]([^/]+?)(?:\.git)?$", url)
+    if m:
+        print(m.group(1))
+        raise SystemExit(0)
+except Exception:
+    pass
 print(os.path.basename(root))
 PY
 )"
@@ -333,7 +346,11 @@ PY
 
 echo "==> [${REPO_ID}] Step 3/5: Statement coverage floor (>= 80% on Rust crates)"
 if [[ -f Cargo.toml ]]; then
-  cargo llvm-cov --workspace --summary-only --fail-under-lines 80
+  if [[ "$REPO_ID" == "quatiara" ]]; then
+    cargo llvm-cov --workspace --all-features --summary-only --fail-under-lines 80
+  else
+    cargo llvm-cov --workspace --summary-only --fail-under-lines 80
+  fi
 else
   echo "[info] non-Cargo repository (${REPO_ID}); skipped llvm-cov"
 fi
