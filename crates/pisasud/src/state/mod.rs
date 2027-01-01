@@ -748,9 +748,11 @@ impl PisasuState {
 
     /// Reconciles persisted `slots.json` against the actual kernel-booted `booted_slot`.
     ///
-    /// When `next_boot_slot` pointed to the other slot yet the bootloader fell back to
-    /// `active_slot` (e.g. after 3 failed boots), this automatically downgrades persisted state
-    /// files (including `slots.json`) back to `rollback_schema_target` (default `1`).
+    /// Covers both pre-first-boot fallback (`next_boot_slot == Some(other)`) and post-first-boot
+    /// fallback (`next_boot_slot == None && booted_slot != active_slot`, e.g. when a newly booted
+    /// unconfirmed slot later fails 3 boots and UEFI falls back to the previous slot). Automatically
+    /// downgrades persisted state files (including `slots.json`) back to `rollback_schema_target`
+    /// (default `1`) whenever falling back from a pending or unconfirmed boot.
     pub fn reconcile_booted_slot(
         &self,
         booted_slot: i32,
@@ -769,38 +771,43 @@ impl PisasuState {
             .slots
             .lock()
             .map_err(|e| StateError::Io(e.to_string()))?;
-        let Some(expected_next) = guard.next_boot_slot else {
-            return Ok(None);
-        };
-        if expected_next == booted_slot {
-            guard.active_slot = booted_slot;
-            guard.next_boot_slot = None;
-            guard.boot_confirmed = false;
-            for entry in &mut guard.slots {
-                entry.active = entry.slot == booted_slot;
+        let (failed_slot, should_downgrade) = match guard.next_boot_slot {
+            Some(expected_next) if expected_next == booted_slot => {
+                guard.active_slot = booted_slot;
+                guard.next_boot_slot = None;
+                guard.boot_confirmed = false;
+                for entry in &mut guard.slots {
+                    entry.active = entry.slot == booted_slot;
+                }
+                atomic_write_json(&self.slots_path(), &*guard)?;
+                return Ok(None);
             }
-            atomic_write_json(&self.slots_path(), &*guard)?;
-            return Ok(None);
-        }
-        if booted_slot != guard.active_slot {
-            return Err(StateError::PreconditionFailed(format!(
-                "booted_slot {booted_slot} matches neither active_slot {} nor next_boot_slot {expected_next}",
-                guard.active_slot
-            )));
-        }
+            Some(expected_next) => {
+                if booted_slot != guard.active_slot {
+                    return Err(StateError::PreconditionFailed(format!(
+                        "booted_slot {booted_slot} matches neither active_slot {} nor next_boot_slot {expected_next}",
+                        guard.active_slot
+                    )));
+                }
+                (expected_next, true)
+            }
+            None if booted_slot == guard.active_slot => return Ok(None),
+            None => (guard.active_slot, !guard.boot_confirmed),
+        };
 
         let mut updated_slots = guard.clone();
-        let failed_idx = usize::from(expected_next == slot_b);
+        let failed_idx = usize::from(failed_slot == slot_b);
         updated_slots.slots[failed_idx].boot_attempts_remaining = 0;
         updated_slots.slots[failed_idx].active = false;
         let booted_idx = usize::from(booted_slot == slot_b);
         updated_slots.slots[booted_idx].active = true;
+        updated_slots.active_slot = booted_slot;
         updated_slots.next_boot_slot = None;
         updated_slots.boot_confirmed = false;
         let snap_id_opt = updated_slots.state_snapshot_id.take();
         let target_ver = updated_slots.rollback_schema_target.take().unwrap_or(1);
 
-        if let Some(snap_id) = snap_id_opt {
+        if should_downgrade && let Some(snap_id) = snap_id_opt {
             let mut report = self.apply_backward_migration_for_rollback(&snap_id, target_ver)?;
             updated_slots.state_snapshot_id = None;
             updated_slots.rollback_schema_target = None;
