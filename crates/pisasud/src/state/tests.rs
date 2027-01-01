@@ -1022,3 +1022,102 @@ fn delete_volume_refuses_symlinks_unlinks_meta_first_and_recovery_cleans_orphane
     assert!(report.failed.is_empty());
     assert!(!orphan_uki.exists());
 }
+
+#[test]
+fn reconciles_post_first_boot_unconfirmed_and_confirmed_fallback_to_previous_slot() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(InMemorySagaStore::new());
+    let state =
+        PisasuState::open(dir.path(), SagaRunner::new(store), "0.2.0", &"a".repeat(64)).unwrap();
+
+    // Case 1: unconfirmed post-first-boot fallback (next_boot_slot cleared on first Slot B boot,
+    // then 3 failed subsequent boots cause UEFI fallback to Slot A).
+    let snap_id = state
+        .capture_pre_upgrade_snapshot(SlotId::B as i32)
+        .unwrap();
+    {
+        let mut guard = state.slots.lock().unwrap();
+        guard.slots[1].bootable = true;
+        guard.slots[1].os_version = "0.3.0".to_owned();
+        guard.slots[1].verity_root_hash = "b".repeat(64);
+        guard.slots[1].boot_attempts_remaining = 3;
+        guard.next_boot_slot = Some(SlotId::B as i32);
+        guard.state_snapshot_id = Some(snap_id.clone());
+        guard.rollback_schema_target = Some(1);
+        atomic_write_json(&state.slots_path(), &*guard).unwrap();
+    }
+
+    assert!(
+        state
+            .reconcile_booted_slot(SlotId::B as i32)
+            .unwrap()
+            .is_none()
+    );
+    {
+        let guard = state.slots.lock().unwrap();
+        assert_eq!(guard.active_slot, SlotId::B as i32);
+        assert!(guard.next_boot_slot.is_none());
+        assert!(!guard.boot_confirmed);
+        assert_eq!(guard.state_snapshot_id.as_deref(), Some(snap_id.as_str()));
+    }
+
+    let report = state
+        .reconcile_booted_slot(SlotId::A as i32)
+        .unwrap()
+        .expect("unconfirmed post-first-boot fallback must run backward migration");
+    assert_eq!(report.snapshot_id, snap_id);
+    assert!(
+        report
+            .downgraded_files
+            .contains(&"pisasu/slots.json".to_owned())
+    );
+    {
+        let guard = state.slots.lock().unwrap();
+        assert_eq!(guard.active_slot, SlotId::A as i32);
+        assert!(guard.slots[0].active);
+        assert!(!guard.slots[1].active);
+        assert_eq!(guard.slots[1].boot_attempts_remaining, 0);
+        assert!(!guard.boot_confirmed);
+        assert!(guard.state_snapshot_id.is_none());
+    }
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(state.slots_path()).unwrap()).unwrap();
+    assert_eq!(on_disk["active_slot"], SlotId::A as i32);
+    assert_eq!(on_disk["schema_version"], 1);
+
+    // Case 2: confirmed steady-state fallback (next_boot_slot == None, boot_confirmed == true)
+    // reconciles active_slot without running backward migration.
+    let snap2 = state
+        .capture_pre_upgrade_snapshot(SlotId::B as i32)
+        .unwrap();
+    {
+        let mut guard = state.slots.lock().unwrap();
+        guard.schema_version = SLOTS_SCHEMA_VERSION;
+        guard.active_slot = SlotId::B as i32;
+        guard.next_boot_slot = None;
+        guard.boot_confirmed = true;
+        guard.slots[0].active = false;
+        guard.slots[1].active = true;
+        guard.slots[1].boot_attempts_remaining = 3;
+        guard.state_snapshot_id = Some(snap2);
+        guard.rollback_schema_target = Some(1);
+        atomic_write_json(&state.slots_path(), &*guard).unwrap();
+    }
+
+    assert!(
+        state
+            .reconcile_booted_slot(SlotId::A as i32)
+            .unwrap()
+            .is_none()
+    );
+    {
+        let guard = state.slots.lock().unwrap();
+        assert_eq!(guard.active_slot, SlotId::A as i32);
+        assert!(guard.slots[0].active);
+        assert!(!guard.slots[1].active);
+        assert_eq!(guard.slots[1].boot_attempts_remaining, 0);
+        assert!(!guard.boot_confirmed);
+        assert!(guard.state_snapshot_id.is_none());
+        assert_eq!(guard.schema_version, SLOTS_SCHEMA_VERSION);
+    }
+}
