@@ -709,5 +709,78 @@ async fn debug_session_enforces_creator_spiffe_single_attach_revocation_and_stdi
     assert!(!audit_text.contains("topsecret999"));
     assert!(audit_text.contains("stdin_audit_rate_limited=true"));
 
+    // #97.3: attach_debug_cotis rejects forbidden shell entrypoint BEFORE creating session.
+    let mut bad_attach_req = tonic::Request::new(AttachDebugCotisRequest {
+        target_cotis_id: "app-sec-01".to_owned(),
+        debug_image_ref: "/bin/sh".to_owned(),
+        ttl_seconds: 60,
+        ebpf_profiles: vec![],
+    });
+    bad_attach_req.metadata_mut().insert(
+        "x-ibitus-attested-caller",
+        "spiffe://ibitus.internal/role/debugger/alice"
+            .parse()
+            .unwrap(),
+    );
+    let bad_attach = client.attach_debug_cotis(bad_attach_req).await.unwrap_err();
+    assert_eq!(bad_attach.code(), Code::InvalidArgument);
+    assert!(runtime.debug_sessions.lock().unwrap().is_empty());
+
+    // #97.3: OpenDebugSession spawn failure logs allowed=false and NEVER allowed=true.
+    let now_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    runtime.debug_sessions.lock().unwrap().insert(
+        "dbg-missing-bin".to_owned(),
+        ocad::runtime::DebugSession {
+            debug_cotis_id: "dbg-missing-bin".to_owned(),
+            target_cotis_id: "app-sec-01".to_owned(),
+            debug_image_ref: "exec:///nonexistent/ocad-diag-missing".to_owned(),
+            expires_unix_ms: now_ms + 60_000,
+            creator_spiffe_id: Some("spiffe://ibitus.internal/role/debugger/alice".to_owned()),
+            attached: false,
+        },
+    );
+    let mut fail_open = tonic::Request::new(tokio_stream::iter(vec![open_frame(
+        "dbg-missing-bin",
+        60,
+        80,
+        24,
+    )]));
+    fail_open.metadata_mut().insert(
+        "x-ibitus-attested-caller",
+        "spiffe://ibitus.internal/role/debugger/alice"
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(
+        client
+            .open_debug_session(fail_open)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    let audit_after = fs::read_to_string(&audit_log).unwrap();
+    assert!(
+        audit_after
+            .lines()
+            .any(|l| l.contains("AttachDebugCotis") && l.contains("\"allowed\":false"))
+    );
+    assert!(
+        audit_after
+            .lines()
+            .any(|l| l.contains("OpenDebugSession") && l.contains("\"allowed\":false"))
+    );
+    assert!(
+        !audit_after
+            .lines()
+            .any(|l| l.contains("dbg-missing-bin") && l.contains("\"allowed\":true"))
+    );
+
     handle.shutdown().await.unwrap();
 }

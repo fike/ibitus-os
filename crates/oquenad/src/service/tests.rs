@@ -729,3 +729,18 @@ async fn enforces_l1_verity_uuid_l4_saga_scoping_and_m8_pisasu_validation() {
         tonic::Code::InvalidArgument
     );
 }
+
+#[test]
+fn probe_system_cotes_reads_ocad_from_workloads_leaf_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let wl_ocad = dir.path().join("sys/fs/cgroup/workloads/ocad");
+    std::fs::create_dir_all(&wl_ocad).unwrap();
+    std::fs::write(wl_ocad.join("cgroup.procs"), "4242\n").unwrap();
+    std::fs::write(wl_ocad.join("memory.current"), "123456\n").unwrap();
+
+    let cotes = probe_system_cotes_from_sysroot(dir.path());
+    let ocad = cotes.iter().find(|c| c.name == "ocad").unwrap();
+    assert!(ocad.running);
+    assert_eq!(ocad.pid, 4242);
+    assert_eq!(ocad.memory_current_bytes, 123_456);
+}

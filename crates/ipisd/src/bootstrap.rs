@@ -784,6 +784,31 @@ pub fn ensure_runtime_dirs(run_root: &Path, state_root: &Path) -> Result<(), Boo
     Ok(())
 }
 
+fn apply_ocad_cgroup_delegation<F>(
+    cgroup_root: &Path,
+    ocad_uid: u32,
+    ocad_gid: u32,
+    ipc_gid: u32,
+    mut chown_fn: F,
+) -> Result<(), BootError>
+where
+    F: FnMut(&Path, u32, u32, Option<u32>) -> Result<(), BootError>,
+{
+    // SR-10: Keep delegation strictly under `<cgroup_root>/workloads`; root `cgroup.procs`
+    // remains `0644 root:root` because `ocad` runs inside sibling leaf `workloads/ocad`.
+    let workloads_cg = cgroup_root.join("workloads");
+    if workloads_cg.exists() {
+        chown_fn(&workloads_cg, ocad_uid, ipc_gid, Some(0o0750))?;
+        for node in ["cgroup.procs", "cgroup.subtree_control", "cgroup.threads"] {
+            let p = workloads_cg.join(node);
+            if p.exists() {
+                chown_fn(&p, ocad_uid, ocad_gid, None)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Provisions per-Cotis runtime directories (`audit` `02770`, `power` `0700`, `<name>` `02750`
 /// for non-root Cotes, `state/oquenad` `0700`) and applies least-privilege ownership when running
 /// as root with non-root System Cotes configured.
@@ -982,20 +1007,7 @@ pub fn prepare_cotis_runtime_ownership(
                 if cotes_dir.exists() {
                     do_chown(&cotes_dir, u, g, Some(0o0750))?;
                 }
-                let root_procs = cgroup_root.join("cgroup.procs");
-                if root_procs.exists() {
-                    do_chown(&root_procs, 0, g, Some(0o0664))?;
-                }
-                let workloads_cg = cgroup_root.join("workloads");
-                if workloads_cg.exists() {
-                    do_chown(&workloads_cg, u, ipc_gid, Some(0o0750))?;
-                    for node in ["cgroup.procs", "cgroup.subtree_control", "cgroup.threads"] {
-                        let p = workloads_cg.join(node);
-                        if p.exists() {
-                            do_chown(&p, u, g, None)?;
-                        }
-                    }
-                }
+                apply_ocad_cgroup_delegation(cgroup_root, u, g, ipc_gid, do_chown)?;
             }
             _ => {}
         }
@@ -1544,6 +1556,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mode_of(&run_root.join("ibitus/ntpd-rs")), 0o2750);
+
+        // SR-10: root cgroup.procs must never be touched; only workloads/ and its 3 control files.
+        let sr10_cg = dir.path().join("sr10-cgroup");
+        let sr10_wl = sr10_cg.join("workloads");
+        fs::create_dir_all(&sr10_wl).unwrap();
+        fs::write(sr10_cg.join("cgroup.procs"), "").unwrap();
+        for node in ["cgroup.procs", "cgroup.subtree_control", "cgroup.threads"] {
+            fs::write(sr10_wl.join(node), "").unwrap();
+        }
+        let mut recorded = Vec::new();
+        apply_ocad_cgroup_delegation(&sr10_cg, 1006, 1006, 1000, |path, u, g, mode| {
+            recorded.push((path.to_path_buf(), u, g, mode));
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(p, ..)| p == &sr10_cg.join("cgroup.procs"))
+        );
+        assert_eq!(
+            recorded,
+            vec![
+                (sr10_wl.clone(), 1006, 1000, Some(0o0750)),
+                (sr10_wl.join("cgroup.procs"), 1006, 1006, None),
+                (sr10_wl.join("cgroup.subtree_control"), 1006, 1006, None),
+                (sr10_wl.join("cgroup.threads"), 1006, 1006, None),
+            ]
+        );
     }
 
     #[test]

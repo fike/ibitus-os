@@ -443,14 +443,30 @@ pub fn probe_system_cotes_from_sysroot(root: &Path) -> Vec<SystemCotisStatus> {
     names
         .into_iter()
         .map(|name| {
-            let cg_dir = system_cg_root.join(&name);
-            let pid = fs::read_to_string(cg_dir.join("cgroup.procs"))
-                .ok()
-                .and_then(|s| {
-                    s.lines()
-                        .filter_map(|line| line.trim().parse::<u32>().ok())
-                        .find(|p| *p > 0)
-                })
+            let sys_cg_dir = system_cg_root.join(&name);
+            let read_pid = |dir: &Path| {
+                fs::read_to_string(dir.join("cgroup.procs"))
+                    .ok()
+                    .and_then(|s| {
+                        s.lines()
+                            .filter_map(|line| line.trim().parse::<u32>().ok())
+                            .find(|p| *p > 0)
+                    })
+            };
+            let (cg_dir, mut pid) = (sys_cg_dir.clone(), read_pid(&sys_cg_dir));
+            let cg_dir = if pid.is_none() && name == "ocad" {
+                let wl_ocad = root.join("sys/fs/cgroup/workloads/ocad");
+                let wl_pid = read_pid(&wl_ocad);
+                if wl_pid.is_some() {
+                    pid = wl_pid;
+                    wl_ocad
+                } else {
+                    cg_dir
+                }
+            } else {
+                cg_dir
+            };
+            let pid = pid
                 .or_else(|| (name == "oquenad").then(std::process::id))
                 .unwrap_or(0);
             let memory_current_bytes = fs::read_to_string(cg_dir.join("memory.current"))

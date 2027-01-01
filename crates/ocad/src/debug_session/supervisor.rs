@@ -247,7 +247,7 @@ pub async fn handle_open_debug_session(
 
     let (stdin_eof_read_pipe, stdin_eof_write_pipe) =
         std::io::pipe().map_err(|e| Status::internal(format!("create stdin eof pipe: {e}")))?;
-    let stdin_eof_read = File::from(OwnedFd::from(stdin_eof_read_pipe));
+    let mut stdin_eof_read = Some(File::from(OwnedFd::from(stdin_eof_read_pipe)));
     let (cancel_read_pipe, cancel_write_pipe) =
         std::io::pipe().map_err(|e| Status::internal(format!("create cancel pipe: {e}")))?;
     let cancel_read = File::from(OwnedFd::from(cancel_read_pipe));
@@ -262,65 +262,57 @@ pub async fn handle_open_debug_session(
 
     let (out_tx, out_rx) = mpsc::channel::<Result<DebugSessionOutput, Status>>(64);
 
-    let open_event_id = record_debug_audit(
-        runtime.audit_log_path.as_deref(),
-        &validated.target_cotis_id,
-        caller_spiffe.as_deref(),
-        "OpenDebugSession",
-        true,
-        &format!(
-            "debug_cotis_id={} image={} backend={} size={}x{} effective_ttl_ms={}",
-            validated.open.debug_cotis_id,
-            validated.debug_image_ref,
-            terminal.kind().as_str(),
-            init_cols,
-            init_rows,
-            validated.effective_ttl.as_millis()
-        ),
-    );
-    let _ = out_tx
-        .send(Ok(DebugSessionOutput {
-            frame: Some(debug_session_output::Frame::AuditEventId(open_event_id)),
-        }))
-        .await;
-
     let peer_read = io_pair.peer_read;
     let peer_write = io_pair.peer_write;
     let host_read = io_pair.host_read;
     let host_write = io_pair.host_write;
 
-    let worker_handle = match &validated.entrypoint {
-        DebugEntrypoint::BuiltInProcessor => {
-            let diag = BuiltInDiagSession {
+    // Prepare/spawn worker BEFORE emitting `allowed: true` audit so spawn failures never log a
+    // false success event.
+    enum PreparedWorker {
+        BuiltIn {
+            diag: BuiltInDiagSession,
+            peer_read: File,
+            peer_write: File,
+        },
+        Child {
+            child: Child,
+            rootfs_dir: Option<PathBuf>,
+        },
+    }
+    let prepared_worker = match &validated.entrypoint {
+        DebugEntrypoint::BuiltInProcessor => PreparedWorker::BuiltIn {
+            diag: BuiltInDiagSession {
                 runtime: Arc::clone(&runtime),
                 debug_cotis_id: validated.open.debug_cotis_id.clone(),
                 target_cotis_id: validated.target_cotis_id.clone(),
                 debug_image_ref: validated.debug_image_ref.clone(),
                 expires_unix_ms: validated.expires_unix_ms,
                 terminal: terminal.clone(),
-            };
-            let w_flags = flags.clone();
-            tokio::task::spawn_blocking(move || {
-                run_builtin_diag_loop(
-                    diag,
-                    peer_read,
-                    peer_write,
-                    stdin_eof_read,
-                    cancel_read,
-                    w_flags,
-                )
-            })
-        }
+            },
+            peer_read,
+            peer_write,
+        },
         DebugEntrypoint::ApprovedBinary(bin_path) => {
-            drop(stdin_eof_read);
+            drop(stdin_eof_read.take());
             let cg_dir = runtime.workload_cgroup_dir(&validated.target_cotis_id);
             let rootfs_dir = if runtime.isolate_namespaces {
                 let dir = runtime
                     .state_dir
                     .join("debug-roots")
                     .join(ulid::Ulid::generate().to_string());
-                fs::create_dir_all(&dir)
-                    .map_err(|e| Status::internal(format!("create debug rootfs dir: {e}")))?;
+                if let Err(e) = fs::create_dir_all(&dir) {
+                    let msg = format!("create debug rootfs dir: {e}");
+                    record_debug_audit(
+                        runtime.audit_log_path.as_deref(),
+                        &validated.target_cotis_id,
+                        caller_spiffe.as_deref(),
+                        "OpenDebugSession",
+                        false,
+                        &msg,
+                    );
+                    return Err(Status::internal(msg));
+                }
                 Some(dir)
             } else {
                 None
@@ -339,9 +331,58 @@ pub async fn handle_open_debug_session(
                     if let Some(dir) = &rootfs_dir {
                         let _ = fs::remove_dir_all(dir);
                     }
+                    record_debug_audit(
+                        runtime.audit_log_path.as_deref(),
+                        &validated.target_cotis_id,
+                        caller_spiffe.as_deref(),
+                        "OpenDebugSession",
+                        false,
+                        &err,
+                    );
                     return Err(Status::invalid_argument(err));
                 }
             };
+            PreparedWorker::Child { child, rootfs_dir }
+        }
+    };
+
+    let open_event_id = record_debug_audit(
+        runtime.audit_log_path.as_deref(),
+        &validated.target_cotis_id,
+        caller_spiffe.as_deref(),
+        "OpenDebugSession",
+        true,
+        &format!(
+            "debug_cotis_id={} image={} backend={} size={}x{} effective_ttl_ms={}",
+            validated.open.debug_cotis_id,
+            validated.debug_image_ref,
+            terminal.kind().as_str(),
+            init_cols,
+            init_rows,
+            validated.effective_ttl.as_millis()
+        ),
+    );
+    // Fresh 64-slot channel: `try_send` guarantees zero `.await` points after spawning `child`
+    // and keeps `AuditEventId` strictly as the first frame on `out_stream`.
+    let _ = out_tx.try_send(Ok(DebugSessionOutput {
+        frame: Some(debug_session_output::Frame::AuditEventId(open_event_id)),
+    }));
+
+    let worker_handle = match prepared_worker {
+        PreparedWorker::BuiltIn {
+            diag,
+            peer_read,
+            peer_write,
+        } => {
+            let w_flags = flags.clone();
+            let eof_rd = stdin_eof_read.take().ok_or_else(|| {
+                Status::internal("missing stdin EOF pipe for built-in debug session")
+            })?;
+            tokio::task::spawn_blocking(move || {
+                run_builtin_diag_loop(diag, peer_read, peer_write, eof_rd, cancel_read, w_flags)
+            })
+        }
+        PreparedWorker::Child { child, rootfs_dir } => {
             let w_flags = flags.clone();
             tokio::task::spawn_blocking(move || {
                 let code = wait_or_kill_approved_child(child, cancel_read, &w_flags);

@@ -145,15 +145,15 @@ impl CgroupV2Manager {
         Ok(())
     }
 
-    /// Provisions `<root>/system/<name>` with hard `memory.max` and `pids.max` caps.
+    /// Provisions `<root>/workloads/ocad` (for `ocad` SR-10 delegation) or `<root>/system/<name>`
+    /// with hard `memory.max` and `pids.max` caps.
     pub fn provision_cotis(
         &self,
         name: &str,
         memory_max_bytes: u64,
         pids_max: u32,
     ) -> Result<PathBuf, CgroupError> {
-        validate_segment(name)?;
-        let cotis_dir = self.root.join("system").join(name);
+        let cotis_dir = cotis_cgroup_dir(&self.root, name)?;
         create_dir(&cotis_dir)?;
 
         write_file(
@@ -165,31 +165,27 @@ impl CgroupV2Manager {
         Ok(cotis_dir)
     }
 
-    /// Attaches a running child PID into `<root>/system/<name>/cgroup.procs`.
+    /// Attaches a running child PID into the Cotis `cgroup.procs`.
     pub fn attach_pid(&self, name: &str, pid: u32) -> Result<(), CgroupError> {
-        validate_segment(name)?;
-        let procs = self.root.join("system").join(name).join("cgroup.procs");
+        let procs = cotis_cgroup_procs_path(&self.root, name)?;
         write_file(&procs, format!("{pid}\n"))
     }
 
-    /// Returns the path to `<root>/system/<name>/cgroup.procs`.
+    /// Returns the path to the Cotis `cgroup.procs` (`workloads/ocad` for `ocad`, `system/<name>` otherwise).
     pub fn cotis_procs_path(&self, name: &str) -> Result<PathBuf, CgroupError> {
-        validate_segment(name)?;
-        Ok(self.root.join("system").join(name).join("cgroup.procs"))
+        cotis_cgroup_procs_path(&self.root, name)
     }
 
-    /// Atomically terminates all processes in `<root>/system/<name>` via `cgroup.kill`.
+    /// Atomically terminates all processes in the Cotis cgroup via `cgroup.kill`.
     pub fn kill_cotis(&self, name: &str) -> Result<(), CgroupError> {
-        validate_segment(name)?;
-        let kill_file = self.root.join("system").join(name).join("cgroup.kill");
+        let kill_file = cotis_cgroup_dir(&self.root, name)?.join("cgroup.kill");
         write_file(&kill_file, "1\n")
     }
 
-    /// Returns `true` when `<root>/system/<name>/cgroup.events` reports `populated 1`.
+    /// Returns `true` when the Cotis `cgroup.events` reports `populated 1`.
     /// Returns `Ok(false)` when `cgroup.events` is absent (e.g. tempdir unit tests).
     pub fn is_cotis_populated(&self, name: &str) -> Result<bool, CgroupError> {
-        validate_segment(name)?;
-        let events_file = self.root.join("system").join(name).join("cgroup.events");
+        let events_file = cotis_cgroup_dir(&self.root, name)?.join("cgroup.events");
         match fs::read_to_string(&events_file) {
             Ok(contents) => Ok(contents.lines().any(|line| line.trim() == "populated 1")),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
@@ -199,6 +195,22 @@ impl CgroupV2Manager {
             }),
         }
     }
+}
+
+/// Resolves the cgroup v2 directory for a System Cotis: `ocad` lives in `<root>/workloads/ocad`
+/// so its delegated common ancestor with workload children is `/workloads` (`SR-10`).
+pub fn cotis_cgroup_dir(cgroup_root: &Path, name: &str) -> Result<PathBuf, CgroupError> {
+    validate_segment(name)?;
+    if name == "ocad" {
+        Ok(cgroup_root.join("workloads").join("ocad"))
+    } else {
+        Ok(cgroup_root.join("system").join(name))
+    }
+}
+
+/// Resolves the `cgroup.procs` path for a System Cotis (`workloads/ocad/cgroup.procs` for `ocad`).
+pub fn cotis_cgroup_procs_path(cgroup_root: &Path, name: &str) -> Result<PathBuf, CgroupError> {
+    Ok(cotis_cgroup_dir(cgroup_root, name)?.join("cgroup.procs"))
 }
 
 /// Returns `true` when `<proc_root>/<pid>/status` reports `Kthread: 1` (Linux kernel thread).
@@ -320,6 +332,24 @@ mod tests {
         mgr.kill_cotis("oquenad").unwrap();
         assert_eq!(
             fs::read_to_string(cotis_dir.join("cgroup.kill")).unwrap(),
+            "1\n"
+        );
+
+        // SR-10: ocad lives under workloads/ocad rather than system/ocad.
+        let ocad_dir = mgr.provision_cotis("ocad", 67_108_864, 64).unwrap();
+        assert_eq!(ocad_dir, dir.path().join("workloads/ocad"));
+        mgr.attach_pid("ocad", 5150).unwrap();
+        assert_eq!(
+            fs::read_to_string(ocad_dir.join("cgroup.procs")).unwrap(),
+            "5150\n"
+        );
+        assert_eq!(
+            mgr.cotis_procs_path("ocad").unwrap(),
+            dir.path().join("workloads/ocad/cgroup.procs")
+        );
+        mgr.kill_cotis("ocad").unwrap();
+        assert_eq!(
+            fs::read_to_string(ocad_dir.join("cgroup.kill")).unwrap(),
             "1\n"
         );
     }

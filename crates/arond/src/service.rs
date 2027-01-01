@@ -347,7 +347,7 @@ fn extract_workload_cgroup_id(cg: &str) -> Option<&str> {
     let normalized = cg.strip_prefix("0::").unwrap_or(cg);
     let rest = normalized.strip_prefix("/workloads/")?;
     let id = rest.split('/').next().unwrap_or("");
-    if validate_cotis_segment(id).is_ok() {
+    if validate_cotis_segment(id).is_ok() && !RESERVED_SYSTEM_SUBJECTS.contains(&id) {
         Some(id)
     } else {
         None
@@ -774,6 +774,7 @@ mod tests {
         // Unanchored spoofed path must be rejected.
         assert_eq!(extract_workload_cgroup_id("/evil/workloads/victim"), None);
         assert_eq!(extract_workload_cgroup_id("0::/system/oquenad"), None);
+        assert_eq!(extract_workload_cgroup_id("0::/workloads/ocad"), None);
 
         let gw_creds = PeerCredentials {
             uid: 1002,

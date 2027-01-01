@@ -76,3 +76,44 @@ fn binary_exits_nonzero_on_unknown_flag() {
         "unexpected stderr={stderr}"
     );
 }
+
+#[test]
+fn binary_supports_help_version_and_closed_stdout_pipe() {
+    let bin = env!("CARGO_BIN_EXE_ipisd");
+
+    for flag in ["--help", "-h"] {
+        let out = Command::new(bin).arg(flag).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "flag={flag}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Usage:"), "flag={flag} stdout={stdout}");
+        assert!(stdout.contains("--manifest"));
+        assert!(stdout.contains("--cotis-exec"));
+        assert!(out.stderr.is_empty());
+    }
+
+    for flag in ["--version", "-V"] {
+        let out = Command::new(bin).arg(flag).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "flag={flag}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.starts_with("ipisd "), "flag={flag} stdout={stdout}");
+        assert!(out.stderr.is_empty());
+    }
+
+    for flag in ["--help", "--version"] {
+        let (rx, tx) = std::io::pipe().unwrap();
+        drop(rx);
+        let out = Command::new(bin)
+            .arg(flag)
+            .stdout(tx)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "closed pipe flag={flag} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty());
+    }
+}

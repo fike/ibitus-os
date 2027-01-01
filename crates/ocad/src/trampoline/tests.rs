@@ -222,8 +222,10 @@ fn validates_trampoline_json_seccomp_vm_and_mountinfo_submounts() {
     let mut new_blocked = vec![
         libc::SYS_personality,
         libc::SYS_pidfd_getfd,
+        libc::SYS_pidfd_send_signal,
         libc::SYS_name_to_handle_at,
         libc::SYS_quotactl,
+        libc::SYS_quotactl_fd,
         libc::SYS_kcmp,
         libc::SYS_sethostname,
         libc::SYS_setdomainname,
@@ -231,12 +233,31 @@ fn validates_trampoline_json_seccomp_vm_and_mountinfo_submounts() {
         libc::SYS_ptrace,
         libc::SYS_mount,
         libc::SYS_unshare,
+        libc::SYS_memfd_create,
+        libc::SYS_memfd_secret,
+        libc::SYS_vmsplice,
+        libc::SYS_fanotify_init,
+        libc::SYS_fanotify_mark,
+        libc::SYS_lookup_dcookie,
+        libc::SYS_process_madvise,
+        libc::SYS_process_mrelease,
+        libc::SYS_mbind,
+        libc::SYS_set_mempolicy,
+        libc::SYS_get_mempolicy,
+        libc::SYS_migrate_pages,
+        libc::SYS_move_pages,
+        libc::SYS_set_mempolicy_home_node,
     ];
     #[cfg(target_arch = "x86_64")]
-    new_blocked.extend_from_slice(&[libc::SYS_iopl, libc::SYS_ioperm, libc::SYS_modify_ldt]);
-    for nr in new_blocked {
+    new_blocked.extend_from_slice(&[
+        libc::SYS_iopl,
+        libc::SYS_ioperm,
+        libc::SYS_modify_ldt,
+        libc::SYS_uselib,
+    ]);
+    for nr in &new_blocked {
         assert_eq!(
-            eval_seccomp_bpf(&bpf, u32::try_from(nr).unwrap(), arch, [0; 6]),
+            eval_seccomp_bpf(&bpf, u32::try_from(*nr).unwrap(), arch, [0; 6]),
             eperm_ret,
             "blocked syscall {nr} must return EPERM"
         );
@@ -248,7 +269,97 @@ fn validates_trampoline_json_seccomp_vm_and_mountinfo_submounts() {
         );
     }
 
-    // Fail-closed cgroup attach: missing cgroup.procs rejects before namespaces/exec.
+    // Socket domain restrictions on both Tier 1 and Debug allowlist BPF filters.
+    let dbg_bpf = build_debug_seccomp_filter().unwrap();
+    for prog in [&bpf, &dbg_bpf] {
+        for ok_dom in [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6] {
+            assert_eq!(
+                eval_seccomp_bpf(
+                    prog,
+                    u32::try_from(libc::SYS_socket).unwrap(),
+                    arch,
+                    [u64::from(ok_dom.cast_unsigned()), 0, 0, 0, 0, 0]
+                ),
+                allow_ret
+            );
+        }
+        for bad_dom in [libc::AF_NETLINK, libc::AF_PACKET, libc::AF_VSOCK] {
+            assert_eq!(
+                eval_seccomp_bpf(
+                    prog,
+                    u32::try_from(libc::SYS_socket).unwrap(),
+                    arch,
+                    [u64::from(bad_dom.cast_unsigned()), 0, 0, 0, 0, 0]
+                ),
+                eperm_ret
+            );
+        }
+        assert_eq!(
+            eval_seccomp_bpf(
+                prog,
+                u32::try_from(libc::SYS_socketpair).unwrap(),
+                arch,
+                [u64::from(libc::AF_UNIX.cast_unsigned()), 0, 0, 0, 0, 0]
+            ),
+            allow_ret
+        );
+        assert_eq!(
+            eval_seccomp_bpf(
+                prog,
+                u32::try_from(libc::SYS_socketpair).unwrap(),
+                arch,
+                [u64::from(libc::AF_INET.cast_unsigned()), 0, 0, 0, 0, 0]
+            ),
+            eperm_ret
+        );
+    }
+    // Debug filter is default-deny: unknown syscalls, blocked syscalls, and CLONE_NEW* return EPERM.
+    assert_eq!(eval_seccomp_bpf(&dbg_bpf, 999, arch, [0; 6]), eperm_ret);
+    for nr in &new_blocked {
+        assert_eq!(
+            eval_seccomp_bpf(&dbg_bpf, u32::try_from(*nr).unwrap(), arch, [0; 6]),
+            eperm_ret,
+            "debug filter must deny syscall {nr}"
+        );
+    }
+    assert_eq!(
+        eval_seccomp_bpf(
+            &dbg_bpf,
+            u32::try_from(libc::SYS_clone).unwrap(),
+            arch,
+            [thread_flags, 0, 0, 0, 0, 0]
+        ),
+        allow_ret
+    );
+    assert_eq!(
+        eval_seccomp_bpf(
+            &dbg_bpf,
+            u32::try_from(libc::SYS_clone).unwrap(),
+            arch,
+            [
+                u64::from(libc::CLONE_NEWUSER.cast_unsigned()),
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
+        ),
+        eperm_ret
+    );
+    for allowed_nr in [
+        libc::SYS_read,
+        libc::SYS_write,
+        libc::SYS_openat,
+        libc::SYS_execve,
+    ] {
+        assert_eq!(
+            eval_seccomp_bpf(&dbg_bpf, u32::try_from(allowed_nr).unwrap(), arch, [0; 6]),
+            allow_ret
+        );
+    }
+
+    // Fail-closed cgroup attach: missing cgroup.procs rejects before namespaces/exec, and symlinks fail.
     let dir = tempfile::tempdir().unwrap();
     let mut missing_cg = valid_config();
     missing_cg.isolate_namespaces = false;
@@ -256,6 +367,18 @@ fn validates_trampoline_json_seccomp_vm_and_mountinfo_submounts() {
     let err =
         run_trampoline_stage1_from_bytes(&serde_json::to_vec(&missing_cg).unwrap()).unwrap_err();
     assert!(err.contains("attach cgroup fail-closed"));
+
+    let sym_cg_dir = dir.path().join("sym-cg");
+    fs::create_dir_all(&sym_cg_dir).unwrap();
+    let victim = dir.path().join("victim");
+    fs::write(&victim, "").unwrap();
+    std::os::unix::fs::symlink(&victim, sym_cg_dir.join("cgroup.procs")).unwrap();
+    let mut sym_cfg = valid_config();
+    sym_cfg.isolate_namespaces = false;
+    sym_cfg.cgroup_dir = Some(sym_cg_dir);
+    let sym_err =
+        run_trampoline_stage1_from_bytes(&serde_json::to_vec(&sym_cfg).unwrap()).unwrap_err();
+    assert!(sym_err.contains("attach cgroup fail-closed"));
 }
 
 #[test]

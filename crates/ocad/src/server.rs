@@ -169,10 +169,13 @@ pub async fn run_cli(args: OcadArgs) -> Result<(), String> {
         }
     }
 
+    let runtime_shutdown = Arc::clone(&runtime);
     let handle = serve_uds_with_policy(listener, runtime, policy, shutdown_signal());
     tracing::info!(uds = %args.uds.display(), socket_mode = %args.socket_mode, "ocad ready");
     println!("ocad: ready (uds={})", args.uds.display());
-    handle.wait().await.map_err(|e| e.to_string())
+    let wait_res = handle.wait().await.map_err(|e| e.to_string());
+    runtime_shutdown.join_all_log_drainers_async().await;
+    wait_res
 }
 
 #[cfg(test)]
