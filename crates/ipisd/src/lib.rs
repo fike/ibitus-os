@@ -32,8 +32,9 @@ pub use bootstrap::{
 pub use cgroup::{CgroupError, CgroupV2Manager};
 pub use confinement::{
     CotisLandlockProfile, LandlockMode, LandlockOutcome, apply_cotis_landlock, apply_cotis_seccomp,
-    blocked_cotis_syscalls, build_cotis_seccomp_filter, derive_cotis_landlock_profile,
-    infer_cotis_name,
+    apply_cotis_seccomp_for_cotis, blocked_cotis_syscalls, blocked_cotis_syscalls_for_cotis,
+    build_cotis_seccomp_filter, build_cotis_seccomp_filter_for_cotis,
+    derive_cotis_landlock_profile, infer_cotis_name,
 };
 pub use day0::{
     DAY0_SIGNING_DOMAIN, DEFAULT_DAY0_BOOTSTRAP_PATH, DEFAULT_DAY0_CONSUMED_MARKER_PATH,
