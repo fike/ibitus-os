@@ -233,6 +233,47 @@ pub fn validate_snapshot_id(name: &str) -> Result<(), StateError> {
     Ok(())
 }
 
+/// Unlinks a regular non-symlink file anchored to its parent `dirfd` and `fsync`s the parent.
+///
+/// Missing parent directories or files are treated as idempotent no-ops (`Ok(())`). Non-regular
+/// entries (including symlinks) fail closed without unlinking.
+pub(crate) fn remove_regular_file_and_fsync_parent(path: &Path) -> Result<(), StateError> {
+    use ibitus_cotis_rt::dirfs::{
+        EntryKind, fsync_dir, open_dir_nofollow, statat_kind_nofollow, unlinkat_in_dir,
+    };
+    use std::io::ErrorKind;
+
+    let Some(file_name) = path.file_name() else {
+        return Err(StateError::InvalidIdentifier(path.display().to_string()));
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dirfd = match open_dir_nofollow(parent) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(StateError::Io(err.to_string())),
+    };
+    match statat_kind_nofollow(dirfd.as_fd(), file_name) {
+        Ok(EntryKind::RegularFile) => {}
+        Ok(_) => {
+            return Err(StateError::InvalidIdentifier(format!(
+                "refusing to unlink non-regular file '{}'",
+                path.display()
+            )));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(StateError::Io(err.to_string())),
+    }
+    match unlinkat_in_dir(dirfd.as_fd(), file_name, false) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(StateError::Io(err.to_string())),
+    }
+    fsync_dir(dirfd.as_fd()).map_err(|e| StateError::Io(e.to_string()))
+}
+
 pub(super) fn validate_snapshot_relative_path(rel: &str) -> Result<(), StateError> {
     if rel == "images/registry.json" {
         return Ok(());

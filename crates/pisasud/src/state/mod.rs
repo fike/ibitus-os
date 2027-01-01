@@ -12,8 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::digest;
@@ -34,6 +36,7 @@ use crate::migrations::{
 };
 
 pub use recovery::RollbackEspRecoveryRecord;
+pub(crate) use validation::remove_regular_file_and_fsync_parent;
 pub use validation::{
     atomic_write_bytes, atomic_write_json, detect_mount_for_path, detect_mount_for_path_with_sysfs,
     validate_identifier, validate_prefixed_digest, validate_slot_state, validate_snapshot_id,
@@ -327,6 +330,8 @@ pub struct PisasuState {
     pub recovery_key_enroller: Arc<dyn crate::escrow::RecoveryKeyEnroller>,
     /// Daemon-pinned Fulcio CA bundle, Rekor keys, and minimum Cosign policy.
     pub cosign_trust: crate::oci::CosignTrustConfig,
+    /// Detected kernel-booted `SlotId` (`0` = unset, `1` = Slot A, `2` = Slot B).
+    booted_slot: AtomicI32,
 }
 
 impl PisasuState {
@@ -424,6 +429,7 @@ impl PisasuState {
             sysext_mounter: Arc::new(crate::sysext::LinuxSysextMounter::default()),
             recovery_key_enroller: Arc::new(crate::escrow::LinuxLuksKeyslotEnroller::unconfigured()),
             cosign_trust: crate::oci::CosignTrustConfig::default(),
+            booted_slot: AtomicI32::new(0),
         })
     }
 
@@ -484,6 +490,29 @@ impl PisasuState {
     pub fn with_cosign_trust(mut self, trust: crate::oci::CosignTrustConfig) -> Self {
         self.cosign_trust = trust;
         self
+    }
+
+    /// Configures the detected kernel-booted A/B slot (`SlotId::A` or `SlotId::B`).
+    #[must_use]
+    pub fn with_booted_slot(self, slot: i32) -> Self {
+        self.set_booted_slot(slot);
+        self
+    }
+
+    /// Records the detected kernel-booted A/B slot (`SlotId::A` or `SlotId::B`).
+    pub fn set_booted_slot(&self, slot: i32) {
+        if slot == SlotId::A as i32 || slot == SlotId::B as i32 {
+            self.booted_slot.store(slot, Ordering::SeqCst);
+        }
+    }
+
+    /// Returns the detected kernel-booted A/B slot when known (`SlotId::A` or `SlotId::B`).
+    #[must_use]
+    pub fn booted_slot(&self) -> Option<i32> {
+        match self.booted_slot.load(Ordering::SeqCst) {
+            s if s == SlotId::A as i32 || s == SlotId::B as i32 => Some(s),
+            _ => None,
+        }
     }
 
     /// Returns the filesystem path of `slots.json`.
@@ -663,6 +692,7 @@ impl PisasuState {
                 "invalid booted_slot {booted_slot}"
             )));
         }
+        self.set_booted_slot(booted_slot);
 
         // Hold `slots` lock continuously across migration, write, and in-memory update (acyclic: slots -> storage_lock).
         let mut guard = self

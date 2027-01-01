@@ -939,3 +939,82 @@ fn recovers_incomplete_sysext_mount_and_unmount_sagas() {
     assert!(!staged_img.exists());
     assert!(!staged_ver.exists());
 }
+
+#[test]
+fn delete_volume_refuses_symlinks_unlinks_meta_first_and_recovery_cleans_orphaned_staged_uki() {
+    use tecus::{SagaEvent, SagaEventKind, SagaId, SagaStore};
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(InMemorySagaStore::new());
+    let state = PisasuState::open(
+        dir.path(),
+        SagaRunner::new(store.clone()),
+        "0.1.0",
+        &"1".repeat(64),
+    )
+    .unwrap();
+
+    // Symlinked metadata JSON must be rejected without touching the volume directory or target.
+    let victim = dir.path().join("victim.json");
+    fs::write(&victim, b"{}").unwrap();
+    fs::create_dir_all(dir.path().join("volumes/sym-meta")).unwrap();
+    std::os::unix::fs::symlink(&victim, dir.path().join("volumes/sym-meta.json")).unwrap();
+    assert!(matches!(
+        state.delete_volume("sym-meta"),
+        Err(StateError::InvalidIdentifier(_))
+    ));
+    assert!(victim.exists());
+    assert!(dir.path().join("volumes/sym-meta").is_dir());
+
+    // Symlinked data directory must be rejected without unlinking the metadata JSON or target.
+    let outside_dir = dir.path().join("outside-data");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(dir.path().join("volumes/sym-dir.json"), b"{}").unwrap();
+    std::os::unix::fs::symlink(&outside_dir, dir.path().join("volumes/sym-dir")).unwrap();
+    assert!(matches!(
+        state.delete_volume("sym-dir"),
+        Err(StateError::InvalidIdentifier(_))
+    ));
+    assert!(outside_dir.is_dir());
+    assert!(dir.path().join("volumes/sym-dir.json").is_file());
+
+    // Normal volume creation + deletion removes both metadata and directory cleanly.
+    let vol = state.create_volume("real-vol", 4_096).unwrap();
+    assert_eq!(vol.volume_id, "real-vol");
+    assert!(state.delete_volume("real-vol").unwrap());
+    assert!(!dir.path().join("volumes/real-vol.json").exists());
+    assert!(!dir.path().join("volumes/real-vol").exists());
+
+    // Orphaned staged UKI is deleted when recovering an incomplete write_staged_slot_metadata saga.
+    let staging_dir = dir.path().join("pisasu/ota-staging");
+    fs::create_dir_all(&staging_dir).unwrap();
+    let orphan_uki = crate::ota::staged_uki_path(&staging_dir, SlotId::B as i32).unwrap();
+    fs::write(&orphan_uki, b"orphan-uki").unwrap();
+    let orig_slots = state.slots.lock().unwrap().clone();
+    let snapshot = serde_json::to_value(&orig_slots).unwrap();
+
+    let saga_id = SagaId::from_string("PISASU-STAGE-ORPHAN-1");
+    store
+        .append(SagaEvent::new(
+            saga_id.clone(),
+            1,
+            SagaEventKind::Started {
+                saga_name: "stage_update".to_owned(),
+            },
+        ))
+        .unwrap();
+    store
+        .append(SagaEvent::new(
+            saga_id.clone(),
+            2,
+            SagaEventKind::StepStarted {
+                step: "write_staged_slot_metadata".to_owned(),
+                context: Some(snapshot),
+            },
+        ))
+        .unwrap();
+    let report = state.recover_incomplete_sagas().unwrap();
+    assert_eq!(report.recovered, vec![saga_id]);
+    assert!(report.failed.is_empty());
+    assert!(!orphan_uki.exists());
+}

@@ -391,7 +391,13 @@ pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
     let ota_cfg = build_ota_config(&args);
     let http_client = build_oci_http_client(&args)?;
     let sysext_anchors = match &args.sysext_trust_anchors {
-        Some(p) => crate::ota::load_ota_trust_anchors(p).map_err(|e| e.to_string())?,
+        Some(p) => {
+            let p = p.clone();
+            tokio::task::spawn_blocking(move || crate::ota::load_ota_trust_anchors(&p))
+                .await
+                .map_err(|e| format!("sysext trust anchors task join error: {e}"))?
+                .map_err(|e| e.to_string())?
+        }
         None => crate::ota::OtaTrustAnchors::default(),
     };
     let booted_slot = detect_booted_slot(&args.booted_slot, Path::new("/proc/cmdline"))?;
@@ -419,6 +425,9 @@ pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
         pisasu_state = pisasu_state.with_recovery_key_enroller(Arc::new(
             crate::escrow::LinuxLuksKeyslotEnroller::new(luks_dev.clone(), keyfile.clone()),
         ));
+    }
+    if let Some(slot) = booted_slot {
+        pisasu_state = pisasu_state.with_booted_slot(slot);
     }
     let state = Arc::new(pisasu_state);
     match state.recover_incomplete_sagas() {

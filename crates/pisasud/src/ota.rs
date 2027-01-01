@@ -721,18 +721,15 @@ pub fn confirm_slot_uki_healthy_with_transition(
         let path = entry.path();
         let meta = fs::symlink_metadata(&path).map_err(|e| StateError::Io(e.to_string()))?;
         if meta.file_type().is_file() {
-            candidates.push(path);
+            let priority = parse_counting_uki_name(prefix, name)
+                .map(|(left, done)| (left, std::cmp::Reverse(done)));
+            candidates.push((priority, name.to_owned(), path));
         }
     }
-    candidates.sort();
-    let Some(chosen) = candidates.pop() else {
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let Some((_prio, original_name, chosen)) = candidates.pop() else {
         return Ok(None);
     };
-    let original_name = chosen
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_owned();
     let confirmed_name = format!("{prefix}.efi");
     let confirmed = esp_linux_dir.join(&confirmed_name);
     if let Ok(meta) = fs::symlink_metadata(&confirmed)
@@ -744,7 +741,7 @@ pub fn confirm_slot_uki_healthy_with_transition(
         )));
     }
     fs::rename(&chosen, &confirmed).map_err(|e| StateError::Io(e.to_string()))?;
-    for stale in candidates {
+    for (_prio, _name, stale) in candidates {
         fs::remove_file(stale).map_err(|e| StateError::Io(e.to_string()))?;
     }
     fsync_dir_path(esp_linux_dir)?;
@@ -780,44 +777,68 @@ pub fn revert_confirmed_slot_uki(
     Ok(())
 }
 
+fn parse_counting_uki_name(prefix: &str, name: &str) -> Option<(u32, u32)> {
+    let rest = name
+        .strip_prefix(prefix)?
+        .strip_prefix('+')?
+        .strip_suffix(".efi")?;
+    let parse_digits = |s: &str| -> Option<u32> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u32>().ok()
+    };
+    if let Some((left_s, done_s)) = rest.split_once('-') {
+        Some((parse_digits(left_s)?, parse_digits(done_s)?))
+    } else {
+        Some((parse_digits(rest)?, 0))
+    }
+}
+
 /// Parses `systemd-boot` UKI filenames returning `(tries_left, tries_done)` for `slot`.
+///
+/// Rejects symlinked `esp_linux_dir`, skips non-regular files and symlinks, and selects
+/// deterministically by highest `tries_left`, fewest `tries_done`, then lexicographic name.
 #[must_use]
 pub fn inspect_esp_boot_attempts(esp_linux_dir: &Path, slot: i32) -> Option<(u32, u32)> {
     let prefix = slot_uki_prefix(slot).ok()?;
-    let mut names: Vec<String> = fs::read_dir(esp_linux_dir)
-        .ok()?
-        .flatten()
-        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-        .collect();
-    names.sort();
+    let dir_meta = fs::symlink_metadata(esp_linux_dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return None;
+    }
     let confirmed_name = format!("{prefix}.efi");
-    let counting_prefix = format!("{prefix}+");
     let mut saw_confirmed = false;
-    for name in names {
+    let mut best: Option<(u32, u32, String)> = None;
+    for entry in fs::read_dir(esp_linux_dir).ok()?.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
         if name == confirmed_name {
             saw_confirmed = true;
             continue;
         }
-        if let Some(rest) = name
-            .strip_prefix(&counting_prefix)
-            .and_then(|s| s.strip_suffix(".efi"))
-        {
-            if let Some((left_s, done_s)) = rest.split_once('-') {
-                let Ok(left) = left_s.parse::<u32>() else {
-                    continue;
-                };
-                let Ok(done) = done_s.parse::<u32>() else {
-                    continue;
-                };
-                return Some((left, done));
-            }
-            let Ok(left) = rest.parse::<u32>() else {
-                continue;
+        if let Some((left, done)) = parse_counting_uki_name(prefix, name) {
+            let candidate = (left, done, name.to_owned());
+            let replace = match &best {
+                None => true,
+                Some(cur) => (candidate.0, std::cmp::Reverse(candidate.1), &candidate.2)
+                    .cmp(&(cur.0, std::cmp::Reverse(cur.1), &cur.2))
+                    .is_gt(),
             };
-            return Some((left, 0));
+            if replace {
+                best = Some(candidate);
+            }
         }
     }
-    saw_confirmed.then_some((DEFAULT_BOOT_TRIES, 0))
+    best.map(|(left, done, _)| (left, done))
+        .or_else(|| saw_confirmed.then_some((DEFAULT_BOOT_TRIES, 0)))
 }
 
 fn slot_uki_prefix(slot: i32) -> Result<&'static str, StateError> {
@@ -1417,5 +1438,69 @@ mod tests {
         assert!(stall_err.to_string().contains("idle timeout"));
         assert_eq!(fs::read_dir(&staging_dir).unwrap().count(), 0);
         srv.abort();
+    }
+
+    #[test]
+    fn inspect_and_confirm_esp_boot_attempts_select_deterministically_and_skip_symlinks() {
+        let dir = tempdir().unwrap();
+        let esp_linux = dir.path().join("esp/EFI/Linux");
+        fs::create_dir_all(&esp_linux).unwrap();
+
+        let victim = dir.path().join("victim.efi");
+        fs::write(&victim, b"victim").unwrap();
+        fs::write(esp_linux.join("ibitus-slot-b+0-3.efi"), b"u03").unwrap();
+        fs::write(esp_linux.join("ibitus-slot-b+3.efi"), b"u3").unwrap();
+        assert_eq!(
+            inspect_esp_boot_attempts(&esp_linux, SlotId::B as i32),
+            Some((3, 0))
+        );
+
+        // Numeric priority: +10 beats +3 even though "10" < "3" lexicographically.
+        fs::write(esp_linux.join("ibitus-slot-b+10.efi"), b"u10").unwrap();
+        assert_eq!(
+            inspect_esp_boot_attempts(&esp_linux, SlotId::B as i32),
+            Some((10, 0))
+        );
+
+        // Fewer tries_done wins ties on tries_left.
+        fs::remove_file(esp_linux.join("ibitus-slot-b+10.efi")).unwrap();
+        fs::write(esp_linux.join("ibitus-slot-b+10-2.efi"), b"u10-2").unwrap();
+        fs::write(esp_linux.join("ibitus-slot-b+10-1.efi"), b"u10-1").unwrap();
+        assert_eq!(
+            inspect_esp_boot_attempts(&esp_linux, SlotId::B as i32),
+            Some((10, 1))
+        );
+
+        // Symlinked counting entry is ignored.
+        std::os::unix::fs::symlink(&victim, esp_linux.join("ibitus-slot-b+99.efi")).unwrap();
+        assert_eq!(
+            inspect_esp_boot_attempts(&esp_linux, SlotId::B as i32),
+            Some((10, 1))
+        );
+
+        // Malformed counting filename is ignored.
+        fs::write(esp_linux.join("ibitus-slot-b+bogus.efi"), b"bogus").unwrap();
+        assert_eq!(
+            inspect_esp_boot_attempts(&esp_linux, SlotId::B as i32),
+            Some((10, 1))
+        );
+
+        // Symlinked esp_linux_dir returns None.
+        let esp_link = dir.path().join("esp-link");
+        std::os::unix::fs::symlink(&esp_linux, &esp_link).unwrap();
+        assert_eq!(inspect_esp_boot_attempts(&esp_link, SlotId::B as i32), None);
+
+        // Confirm promotes highest-priority regular file (+10-1 > +10-2 > +3 > +0-3 > bogus).
+        let transition = confirm_slot_uki_healthy_with_transition(&esp_linux, SlotId::B as i32)
+            .unwrap()
+            .unwrap();
+        assert_eq!(transition.original_name, "ibitus-slot-b+10-1.efi");
+        assert_eq!(
+            fs::read(esp_linux.join("ibitus-slot-b.efi")).unwrap(),
+            b"u10-1"
+        );
+        assert!(!esp_linux.join("ibitus-slot-b+3.efi").exists());
+        assert!(!esp_linux.join("ibitus-slot-b+10-2.efi").exists());
+        assert!(!esp_linux.join("ibitus-slot-b+bogus.efi").exists());
     }
 }

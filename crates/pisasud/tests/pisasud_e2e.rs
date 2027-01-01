@@ -1078,3 +1078,141 @@ async fn pisasud_e2e_signed_ota_oci_cosign_and_sysext() {
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn sr9_confirm_boot_health_slot_validation_and_stage_failure_cleans_orphaned_uki() {
+    use tecus::{SagaError, SagaEvent, SagaStore};
+
+    let dir = tempdir().unwrap();
+    let wal = dir.path().join("tecus/pisasud.jsonl");
+    let store = Arc::new(JsonlSagaStore::open(&wal).unwrap());
+    let mut state =
+        PisasuState::open(dir.path(), SagaRunner::new(store), "0.2.0", &"1".repeat(64)).unwrap();
+    let (ota_src, ota_kp) = setup_signed_ota_state(&mut state, dir.path());
+    let esp_linux = state.ota_config.slot_targets.esp_linux_dir.clone();
+    let state = Arc::new(state);
+
+    let uds = dir.path().join("pisasud-sr9.sock");
+    let listener = UnixListener::bind(&uds).unwrap();
+    let handle = serve_uds_with_shutdown(listener, Arc::clone(&state), std::future::pending());
+    let mut pisasu = PisasuServiceClient::new(connect_uds(uds).await);
+
+    // Stage + commit Slot B (epoch 2) while active_slot is still A.
+    let v_hash = "2".repeat(64);
+    let uri_b = write_signed_manifest(&ota_src, &ota_kp, "sr9-b", "0.3.0", &v_hash, 2);
+    let staged = pisasu
+        .stage_update(StageUpdateRequest {
+            tuf_target: uri_b,
+            expected_verity_root_hash: v_hash,
+            dry_run: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let _ = pisasu
+        .commit_update(CommitUpdateRequest {
+            saga_id: staged.saga_id,
+            reboot_immediately: false,
+        })
+        .await
+        .unwrap();
+
+    // ConfirmBootHealth before reboot must fail closed without touching ESP UKI or epoch.
+    fs::write(esp_linux.join("ibitus-slot-a+2-1.efi"), b"slot-a-uki").unwrap();
+    assert_eq!(
+        pisasu
+            .confirm_boot_health(ConfirmBootHealthRequest {
+                notes: "too-early".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert!(esp_linux.join("ibitus-slot-a+2-1.efi").exists());
+    assert_eq!(state.slots.lock().unwrap().min_security_epoch, 0);
+    assert!(!state.slots.lock().unwrap().boot_confirmed);
+
+    // Booted slot mismatch (active_slot=B, booted_slot=A) must fail closed without promoting epoch.
+    {
+        let mut guard = state.slots.lock().unwrap();
+        guard.active_slot = SlotId::B as i32;
+        guard.next_boot_slot = None;
+        guard.slots[0].active = false;
+        guard.slots[1].active = true;
+        guard.slots[1].bootable = true;
+        guard.slots[1].security_epoch = 3;
+    }
+    state.set_booted_slot(SlotId::A as i32);
+    assert_eq!(
+        pisasu
+            .confirm_boot_health(ConfirmBootHealthRequest {
+                notes: "wrong-slot".to_owned(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(state.slots.lock().unwrap().min_security_epoch, 0);
+
+    // Matching booted_slot=B succeeds and promotes min_security_epoch to 3.
+    state.set_booted_slot(SlotId::B as i32);
+    let ok = pisasu
+        .confirm_boot_health(ConfirmBootHealthRequest {
+            notes: "slot-b-healthy".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(ok.confirmed);
+    assert_eq!(ok.confirmed_slot, SlotId::B as i32);
+    assert_eq!(state.slots.lock().unwrap().min_security_epoch, 3);
+    handle.shutdown().await.unwrap();
+
+    // Failing SagaStore during stage_update removes orphaned staged UKI cleanly.
+    struct FailingSagaStore;
+    impl SagaStore for FailingSagaStore {
+        fn append(&self, _event: SagaEvent) -> Result<(), SagaError> {
+            Err(SagaError::Io(std::io::Error::other("injected wal failure")))
+        }
+        fn load_events(&self) -> Result<Vec<SagaEvent>, SagaError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let dir2 = tempdir().unwrap();
+    let mut state2 = PisasuState::open(
+        dir2.path(),
+        SagaRunner::new(Arc::new(FailingSagaStore)),
+        "0.2.0",
+        &"1".repeat(64),
+    )
+    .unwrap();
+    let (ota_src2, ota_kp2) = setup_signed_ota_state(&mut state2, dir2.path());
+    let state2 = Arc::new(state2);
+    let uds2 = dir2.path().join("pisasud-sr9-fail.sock");
+    let listener2 = UnixListener::bind(&uds2).unwrap();
+    let handle2 = serve_uds_with_shutdown(listener2, state2, std::future::pending());
+    let mut pisasu2 = PisasuServiceClient::new(connect_uds(uds2).await);
+
+    let v_hash2 = "4".repeat(64);
+    let uri_fail = write_signed_manifest(&ota_src2, &ota_kp2, "sr9-fail", "0.3.1", &v_hash2, 2);
+    assert_eq!(
+        pisasu2
+            .stage_update(StageUpdateRequest {
+                tuf_target: uri_fail,
+                expected_verity_root_hash: v_hash2,
+                dry_run: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Internal
+    );
+    let orphan_uki =
+        pisasud::ota::staged_uki_path(&dir2.path().join("pisasu/ota-staging"), SlotId::B as i32)
+            .unwrap();
+    assert!(!orphan_uki.exists());
+    handle2.shutdown().await.unwrap();
+}
