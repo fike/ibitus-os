@@ -3,6 +3,9 @@
 //! `AcmeMtlsAuthority`, `SvidRotator`, and `/run/ibitus/arond-svid-status.json` persistence).
 
 mod acme;
+mod reenroll;
+#[cfg(test)]
+mod reenroll_tests;
 mod rotator;
 mod storage;
 #[cfg(test)]
@@ -53,6 +56,11 @@ use zeroize::Zeroizing;
 use crate::clock::ClockProbe;
 
 pub use acme::{AcmeEndpoint, AcmeMtlsAuthority, AcmeTlsMaterials};
+pub use reenroll::{
+    DEFAULT_REENROLL_EXPIRY_GRACE_SECS, REENROLL_QUALIFYING_DOMAIN, ReenrollAwareAuthority,
+    TpmReenrollAttestation, build_tpm_reenroll_attestation, compute_reenroll_qualifying_data,
+    leaf_is_missing_or_expired, verify_tpm_reenroll_attestation,
+};
 pub use rotator::{SvidRotator, SvidRotatorConfig, compute_renewal_deadline_secs};
 pub use storage::{
     atomic_write_file_nofollow, commit_generation_dir_atomic, read_private_key_bounded,

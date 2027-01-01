@@ -13,6 +13,7 @@
 
 - [Day-2 Node Operations (v0.2.0)](how-to/day2-node-operations.md)
 - [PQ-mTLS & Cedar Default-Deny Authorization](how-to/cedar-spiffe-authorization.md)
+- [Production PKI Bootstrap & Offline SVID Recovery](how-to/pki-bootstrap-and-svid-recovery.md)
 - [Reproducible UKI, EROFS & dm-verity Images](how-to/reproducible-uki-erofs-images.md)
 - [Mutation Testing, Fuzzing & Security Gates](how-to/verification-mutation-and-fuzzing.md)
 - [External Orchestrators via Boasaba](how-to/external-orchestrators-boasaba.md)

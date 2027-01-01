@@ -205,6 +205,7 @@ All five backend daemons share `ibitus-cotis-rt` hardened UDS binding and `SO_PE
 | `--svid-cert <PATH>` / `--svid-key <PATH>` | *(none)* | Optional PEM leaf cert/key rotated atomically via `--acme-endpoint` |
 | `--svid-status-path <PATH>` / `--svid-spiffe-id <URI>` / `--svid-renew-before-secs <N>` / `--svid-poll-interval-secs <N>` | `/run/ibitus/arond-svid-status.json` / `spiffe://<trust_domain>/system/oquenad` / `300 s` / `30 s` | Runtime X.509-SVID status JSON and automatic renewal controls |
 | `--acme-endpoint <URL>` / `--acme-peer-uid <UID>` | *(none)* / `[]` *(repeatable)* | Optional ACME-mTLS authority endpoint (`https://` or `unix://`) and allowed peer UIDs |
+| `--acme-reenroll-endpoint <URL>` / `--acme-reenroll-peer-uid <UID>` | *(none)* / `[]` *(repeatable)* | Optional post-expiration re-enrollment endpoint (`unix://` with `SO_PEERCRED` or `https://` using PQ-TLS 1.3 server-auth + live TPM-AK `TPM2_Quote`) and allowed peer UIDs (falls back to `--acme-peer-uid`) |
 | `--state-dir <PATH>` | `/var/lib/ibitus` | Persistent directory storing TPM-sealed Factotum key envelope |
 | `--trust-domain <NAME>` | `ibitus.internal` | Node SPIFFE trust domain |
 | `--node-id <ID>` | `ibitus-node-01` | Sovereign node identifier |
