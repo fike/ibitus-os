@@ -26,8 +26,7 @@ fn status_field(status: &str, key: &str) -> String {
 fn main() {
     let ignore_sigterm = env::args().any(|a| a == "--ignore-sigterm");
     let pid = std::process::id();
-    let uid = geteuid().as_raw();
-    let gid = getegid().as_raw();
+    let non_root = geteuid().as_raw() != 0 && getegid().as_raw() != 0;
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
     let no_new_privs = status_field(&status, "NoNewPrivs:");
     let seccomp = status_field(&status, "Seccomp:");
@@ -76,7 +75,7 @@ fn main() {
     }
 
     println!(
-        "ibitus-cotis-probe: pid={pid} uid={uid} gid={gid} no_new_privs={no_new_privs} seccomp={seccomp} seccomp_filters={seccomp_filters} cap_eff={cap_eff} unshare_blocked={unshare_blocked} landlock_ro_denied={landlock_ro_denied} seccomp_default_deny={seccomp_default_deny} env_sentinel={sentinel} ready"
+        "ibitus-cotis-probe: pid={pid} non_root={non_root} no_new_privs={no_new_privs} seccomp={seccomp} seccomp_filters={seccomp_filters} cap_eff={cap_eff} unshare_blocked={unshare_blocked} landlock_ro_denied={landlock_ro_denied} seccomp_default_deny={seccomp_default_deny} env_sentinel={sentinel} ready"
     );
     let _ = io::stdout().flush();
 

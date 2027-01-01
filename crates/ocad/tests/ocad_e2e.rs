@@ -527,6 +527,7 @@ async fn tier1_cotis_lifecycle_and_security_guards_work_over_uds() {
             && log_output.contains("seccomp=2")
             && log_output.contains("cap_eff=0000000000000000")
             && log_output.contains("unshare_blocked=true")
+            && log_output.contains("non_root=true")
             && log_output.contains("env_sentinel=workload-only")
             && !log_output.contains("uid=0 "),
         "unexpected workload output: {log_output}"
