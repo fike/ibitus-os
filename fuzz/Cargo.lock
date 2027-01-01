@@ -1940,7 +1940,7 @@ dependencies = [
 [[package]]
 name = "quatiara"
 version = "0.2.0"
-source = "git+https://github.com/fike/quatiara?rev=0dbe9f5e247f906315dd93b50504230e1d668f92#0dbe9f5e247f906315dd93b50504230e1d668f92"
+source = "git+https://github.com/fike/quatiara?rev=690894b5f233cbd3df11c7fd2522c992d0291b35#690894b5f233cbd3df11c7fd2522c992d0291b35"
 dependencies = [
  "cedar-policy",
  "hyper-util",

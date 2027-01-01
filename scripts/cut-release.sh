@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Topological 4-repo release readiness & orchestration helper (quatiara -> boasaba -> ibitus-os -> monangar).
+# Topological 4-repo release readiness & orchestration helper (quatiara -> ibitus-os -> boasaba -> monangar).
 # Defaults strictly to --dry-run (read-only); never pushes tags or remotes automatically.
 set -euo pipefail
 
@@ -17,7 +17,7 @@ STRICT_PINS=0
 SKIP_E2E=0
 CHECK_PARITY_ONLY=0
 
-REPOS=(quatiara boasaba ibitus-os monangar)
+REPOS=(quatiara ibitus-os boasaba monangar)
 SHARED_SCRIPTS=(
   verify.sh
   release-check.sh
@@ -33,7 +33,7 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
-Topological release orchestrator across quatiara -> boasaba -> ibitus-os -> monangar.
+Topological release orchestrator across quatiara -> ibitus-os -> boasaba -> monangar.
 Defaults to --dry-run (never mutates files, branches, tags, or remotes).
 
 Options:
@@ -264,10 +264,20 @@ if [[ "$git_fail" -ne 0 ]]; then
 fi
 
 readiness_out="$(python3 - "$WORKSPACE_ROOT" "$TAG" "$SEMVER" <<'PY'
-import os, re, sys, tomllib
+import os, re, subprocess, sys, tomllib
 
 ws, tag, semver = sys.argv[1], sys.argv[2], sys.argv[3]
 pending = 0
+quatiara_tag_sha = None
+q_dir = os.path.join(ws, "quatiara")
+if os.path.isdir(os.path.join(q_dir, ".git")):
+    res = subprocess.run(
+        ["git", "-C", q_dir, "rev-parse", "--verify", f"{tag}^{{commit}}"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode == 0:
+        quatiara_tag_sha = res.stdout.strip()
 
 def report(ok, label, detail):
     global pending
@@ -276,7 +286,7 @@ def report(ok, label, detail):
         pending += 1
     print(f"  [{status}] {label}: {detail}")
 
-for repo in ("quatiara", "boasaba", "ibitus-os", "monangar"):
+for repo in ("quatiara", "ibitus-os", "boasaba", "monangar"):
     root = os.path.join(ws, repo)
     cl_path = os.path.join(root, "CHANGELOG.md")
     has_cl = False
@@ -293,7 +303,7 @@ for repo in ("quatiara", "boasaba", "ibitus-os", "monangar"):
         ver = pkg.get("version", "<missing>")
         report(ver == semver, f"{repo}/Cargo.toml version", f"{ver} (target {semver})")
 
-    if repo in ("boasaba", "ibitus-os"):
+    if repo in ("ibitus-os", "boasaba"):
         for rel in ("Cargo.toml", "fuzz/Cargo.toml"):
             cp = os.path.join(root, rel)
             if not os.path.isfile(cp):
@@ -305,6 +315,8 @@ for repo in ("quatiara", "boasaba", "ibitus-os", "monangar"):
                 continue
             snippet = m.group(0) if m else "<not found>"
             pinned = bool(re.search(rf'tag\s*=\s*"{re.escape(tag)}"', snippet))
+            if not pinned and quatiara_tag_sha:
+                pinned = bool(re.search(rf'rev\s*=\s*"{re.escape(quatiara_tag_sha)}"', snippet))
             report(pinned, f"{repo}/{rel} quatiara pin", snippet)
 
 print(f"PENDING_COUNT={pending}")
@@ -325,7 +337,7 @@ for r in "${REPOS[@]}"; do
   echo "     ./scripts/release-check.sh --tag ${TAG}"
   echo "     ./scripts/package-release.sh --verify --offline --tag ${TAG}"
   if [[ "$r" == "monangar" && "$SKIP_E2E" -eq 0 ]]; then
-    for e2e in run-poc1-functional.sh run-dogfood-e2e.sh run-luks2-e2e.sh run-maintenance-e2e.sh run-installer-e2e.sh run-kernel-caps-e2e.sh run-sysext-e2e.sh; do
+    for e2e in run-poc1-functional.sh run-dogfood-e2e.sh run-v020-substrate-e2e.sh run-luks2-e2e.sh run-maintenance-e2e.sh run-installer-e2e.sh run-kernel-caps-e2e.sh run-sysext-e2e.sh run-prod-profile-e2e.sh run-ab-dr-e2e.sh; do
       echo "     ./scripts/${e2e}"
     done
   fi
@@ -345,7 +357,7 @@ for r in "${REPOS[@]}"; do
     ./scripts/release-check.sh --tag "$TAG"
     ./scripts/package-release.sh --verify --offline --tag "$TAG"
     if [[ "$r" == "monangar" && "$SKIP_E2E" -eq 0 ]]; then
-      for e2e in run-poc1-functional.sh run-dogfood-e2e.sh run-luks2-e2e.sh run-maintenance-e2e.sh run-installer-e2e.sh run-kernel-caps-e2e.sh run-sysext-e2e.sh; do
+      for e2e in run-poc1-functional.sh run-dogfood-e2e.sh run-v020-substrate-e2e.sh run-luks2-e2e.sh run-maintenance-e2e.sh run-installer-e2e.sh run-kernel-caps-e2e.sh run-sysext-e2e.sh run-prod-profile-e2e.sh run-ab-dr-e2e.sh; do
         "./scripts/${e2e}"
       done
     fi

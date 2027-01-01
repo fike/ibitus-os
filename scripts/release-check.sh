@@ -338,6 +338,52 @@ if tag:
             )
             raise SystemExit(1)
 
+    if repo_id in ("boasaba", "ibitus-os"):
+        sibling_sha = None
+        sibling_quatiara = os.path.join(parent_dir, "quatiara")
+        if os.path.isdir(os.path.join(sibling_quatiara, ".git")):
+            res = subprocess.run(
+                ["git", "-C", sibling_quatiara, "rev-parse", "--verify", f"{tag}^{{commit}}"],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0:
+                sibling_sha = res.stdout.strip()
+        observed_pins = []
+        for rel in ("Cargo.toml", "fuzz/Cargo.toml"):
+            cp = os.path.join(root, rel)
+            if not os.path.isfile(cp):
+                continue
+            with open(cp, "r", encoding="utf-8") as fh:
+                txt = fh.read()
+            m = re.search(r"quatiara\s*=\s*\{[^}]*\}", txt)
+            if rel != "Cargo.toml" and m is None:
+                continue
+            if m is None:
+                print(f"ERROR: {rel} missing quatiara git dependency declaration", file=sys.stderr)
+                raise SystemExit(1)
+            snippet = m.group(0)
+            m_tag = re.search(r'tag\s*=\s*"([^"]+)"', snippet)
+            m_rev = re.search(r'rev\s*=\s*"([^"]+)"', snippet)
+            if m_tag and m_tag.group(1) == tag:
+                observed_pins.append((rel, ("tag", m_tag.group(1))))
+            elif m_rev and sibling_sha and m_rev.group(1) == sibling_sha:
+                observed_pins.append((rel, ("rev", m_rev.group(1))))
+            else:
+                expected_hint = f'tag = "{tag}"' + (f' or rev = "{sibling_sha}"' if sibling_sha else "")
+                print(
+                    f"ERROR: {rel} quatiara pin does not match {expected_hint}: {snippet}",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
+        unique_pins = {p for _, p in observed_pins}
+        if len(unique_pins) > 1:
+            print(
+                f"ERROR: inconsistent quatiara pins across manifests: {observed_pins}",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+
 print(
     f"PASS: OpenSSF posture, workflows, {len(commits)} DCO commits, "
     f"{len(md_files)} Markdown files checked" + (f", tag={tag} verified." if tag else ".")
