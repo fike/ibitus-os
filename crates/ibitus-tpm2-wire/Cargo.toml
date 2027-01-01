@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "ibitus-tpm2-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Synchronous, zero-tokio, #![forbid(unsafe_code)] TPM 2.0 wire codec, salted ECDH session crypto, and CRB/swtpm transports shared by ipisd and arond"
+
+[dependencies]
+aws-lc-rs.workspace = true
+rustix.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

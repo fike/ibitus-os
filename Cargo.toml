@@ -4,6 +4,7 @@ resolver = "2"
 members = [
     "crates/tecus",
     "crates/ibitus-cotis-rt",
+    "crates/ibitus-tpm2-wire",
     "crates/ipisd",
     "crates/pisasud",
     "crates/arond",
@@ -41,6 +42,7 @@ todo = "warn"
 [workspace.dependencies]
 quatiara = { git = "https://github.com/fike/quatiara", rev = "292d5ce2d8517112517f311ae133e0d167deea3e", version = "0.2.0", default-features = false, features = ["grpc-transport"] }
 ibitus-cotis-rt = { path = "crates/ibitus-cotis-rt", version = "0.2.0" }
+ibitus-tpm2-wire = { path = "crates/ibitus-tpm2-wire", version = "0.2.0" }
 tecus = { path = "crates/tecus", version = "0.2.0" }
 oquenad = { path = "crates/oquenad", version = "0.2.0" }
 

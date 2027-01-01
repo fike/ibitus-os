@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 510" width="1120" height="510" role="img" aria-labelledby="four-repo-title four-repo-desc">
   <!-- SPDX-License-Identifier: Apache-2.0 -->
   <title id="four-repo-title">Four-Repository Topology &amp; Principle of Least Awareness</title>
-  <desc id="four-repo-desc">Physical Cargo separation across quatiara (contracts, Cedar immutable-forbid, ADRs 0001-0008), boasaba (external CRI/Nomad bridge), ibitus-os (10 sovereign node crates), and monangar (8 GiB GPT A/B, systemd-boot, EROFS, dm-verity, LUKS2, sysext image factory). boasaba communicates with ibitus-os strictly over PQ-mTLS gRPC.</desc>
+  <desc id="four-repo-desc">Physical Cargo separation across quatiara (contracts, Cedar immutable-forbid, ADRs 0001-0008), boasaba (external CRI/Nomad bridge), ibitus-os (11 sovereign node crates), and monangar (8 GiB GPT A/B, systemd-boot, EROFS, dm-verity, LUKS2, sysext image factory). boasaba communicates with ibitus-os strictly over PQ-mTLS gRPC.</desc>
   <style>
     :root {
       --bg: #f4f3ef;

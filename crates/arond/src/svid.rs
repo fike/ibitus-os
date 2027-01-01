@@ -2,7 +2,6 @@
 //! Automatic X.509-SVID rotation (`SvidAuthority`, bounded HTTP/1.1 PQ-TLS 1.3 mTLS
 //! `AcmeMtlsAuthority`, `SvidRotator`, and `/run/ibitus/arond-svid-status.json` persistence).
 
-use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{Read as _, Write as _};
@@ -15,6 +14,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+#[cfg(test)]
+use ibitus_cotis_rt::http1::find_header_end;
+use ibitus_cotis_rt::http1::{Http1Response, exchange_http1_buffered};
 use quatiara::spiffe::SpiffeId;
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, PublicKeyData,
@@ -27,7 +29,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::version::TLS13;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
@@ -49,7 +52,6 @@ pub const DEFAULT_SVID_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 const MAX_PEM_READ_BYTES: usize = 512 * 1024;
 const MAX_STATUS_READ_BYTES: usize = 64 * 1024;
-const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: u64 = 1024 * 1024;
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const LEAF_NOT_BEFORE_SKEW_TOLERANCE_SECS: u64 = 60;
@@ -390,7 +392,7 @@ impl AcmeMtlsAuthority {
         path: &str,
         extra_headers: &[(&str, &str)],
         body: &[u8],
-    ) -> Result<HttpResponse, SvidError> {
+    ) -> Result<Http1Response, SvidError> {
         let host_header = match &self.endpoint {
             AcmeEndpoint::Https { host, port, .. } => format_host_port(host, *port),
             AcmeEndpoint::Unix { .. } => "localhost".to_owned(),
@@ -444,7 +446,15 @@ impl AcmeMtlsAuthority {
                         .map_err(|e| {
                             SvidError::Authority(format!("TLS 1.3 mTLS handshake {addr}: {e}"))
                         })?;
-                exchange_http1(&mut tls_stream, &wire, allow_empty_body, self.timeout).await
+                exchange_http1_buffered(
+                    &mut tls_stream,
+                    &wire,
+                    allow_empty_body,
+                    MAX_HTTP_BODY_BYTES,
+                    self.timeout,
+                )
+                .await
+                .map_err(|e| SvidError::Authority(e.to_string()))
             }
             AcmeEndpoint::Unix { socket_path, .. } => {
                 let mut stream =
@@ -475,7 +485,15 @@ impl AcmeMtlsAuthority {
                         self.allowed_uds_peer_uids
                     )));
                 }
-                exchange_http1(&mut stream, &wire, allow_empty_body, self.timeout).await
+                exchange_http1_buffered(
+                    &mut stream,
+                    &wire,
+                    allow_empty_body,
+                    MAX_HTTP_BODY_BYTES,
+                    self.timeout,
+                )
+                .await
+                .map_err(|e| SvidError::Authority(e.to_string()))
             }
         }
     }
@@ -1629,314 +1647,16 @@ pub fn atomic_write_file_nofollow(path: &Path, bytes: &[u8], mode: u32) -> Resul
     Ok(())
 }
 
-struct HttpResponse {
-    status_code: u16,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
-}
-
-async fn exchange_http1<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    req: &[u8],
-    allow_empty_body: bool,
-    timeout: Duration,
-) -> Result<HttpResponse, SvidError> {
-    tokio::time::timeout(timeout, async {
-        stream
-            .write_all(req)
-            .await
-            .map_err(|e| SvidError::Authority(format!("HTTP write failed: {e}")))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| SvidError::Authority(format!("HTTP flush failed: {e}")))?;
-
-        let mut buf = Vec::with_capacity(4_096);
-        let mut chunk = vec![0u8; 4_096];
-        let header_end = loop {
-            let n = stream
-                .read(&mut chunk)
-                .await
-                .map_err(|e| SvidError::Authority(format!("HTTP read failed: {e}")))?;
-            if n == 0 {
-                return Err(SvidError::Authority(
-                    "unexpected EOF before HTTP response headers".to_owned(),
-                ));
-            }
-            if let Some(s) = chunk.get(..n) {
-                buf.extend_from_slice(s);
-            }
-            if let Some(pos) = find_header_end(&buf) {
-                break pos;
-            }
-            if buf.len() > MAX_HTTP_HEADER_BYTES {
-                return Err(SvidError::Authority(
-                    "HTTP response headers exceeded 16 KiB limit".to_owned(),
-                ));
-            }
-        };
-
-        let header_bytes = buf
-            .get(..header_end)
-            .ok_or_else(|| SvidError::Authority("HTTP header slice out of bounds".to_owned()))?;
-        let header_str = std::str::from_utf8(header_bytes)
-            .map_err(|_| SvidError::Authority("non-UTF-8 HTTP response headers".to_owned()))?;
-        let (status_code, headers) = parse_http_headers(header_str)?;
-
-        let mut body_raw = buf.split_off(header_end.saturating_add(4));
-        if allow_empty_body {
-            return Ok(HttpResponse {
-                status_code,
-                headers,
-                body: Vec::new(),
-            });
-        }
-
-        let is_chunked = match headers.get("transfer-encoding") {
-            Some(te) => {
-                let tokens: Vec<String> = te
-                    .split(',')
-                    .map(|t| t.trim().to_ascii_lowercase())
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                if tokens.as_slice() != ["chunked"] {
-                    return Err(SvidError::Authority(format!(
-                        "unsupported Transfer-Encoding header '{te}'"
-                    )));
-                }
-                true
-            }
-            None => false,
-        };
-        let content_length = headers
-            .get("content-length")
-            .map(|v| {
-                v.parse::<u64>().map_err(|_| {
-                    SvidError::Authority(format!("invalid Content-Length header '{v}'"))
-                })
-            })
-            .transpose()?;
-
-        if is_chunked && content_length.is_some() {
-            return Err(SvidError::Authority(
-                "conflicting Transfer-Encoding and Content-Length headers".to_owned(),
-            ));
-        }
-
-        if let Some(cl) = content_length
-            && cl > MAX_HTTP_BODY_BYTES
-        {
-            return Err(SvidError::Authority(
-                "HTTP response Content-Length exceeds 1 MiB limit".to_owned(),
-            ));
-        }
-
-        let body = loop {
-            if let Some(cl) = content_length
-                && u64::try_from(body_raw.len()).unwrap_or(u64::MAX) >= cl
-            {
-                let cl_usize = usize::try_from(cl).unwrap_or(usize::MAX);
-                body_raw.truncate(cl_usize);
-                break body_raw;
-            }
-            if is_chunked
-                && let ChunkedState::Complete(decoded) =
-                    try_decode_chunked_body(&body_raw, MAX_HTTP_BODY_BYTES)?
-            {
-                break decoded;
-            }
-            let n = stream
-                .read(&mut chunk)
-                .await
-                .map_err(|e| SvidError::Authority(format!("HTTP body read failed: {e}")))?;
-            if n == 0 {
-                if is_chunked {
-                    match try_decode_chunked_body(&body_raw, MAX_HTTP_BODY_BYTES)? {
-                        ChunkedState::Complete(decoded) => break decoded,
-                        ChunkedState::Incomplete => {
-                            return Err(SvidError::Authority(
-                                "truncated chunked HTTP response body".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                if let Some(cl) = content_length
-                    && u64::try_from(body_raw.len()).unwrap_or(u64::MAX) < cl
-                {
-                    return Err(SvidError::Authority(format!(
-                        "truncated HTTP response body: received {} of {cl} bytes",
-                        body_raw.len()
-                    )));
-                }
-                if u64::try_from(body_raw.len()).unwrap_or(u64::MAX) > MAX_HTTP_BODY_BYTES {
-                    return Err(SvidError::Authority(
-                        "HTTP response body exceeded 1 MiB limit".to_owned(),
-                    ));
-                }
-                break body_raw;
-            }
-            if let Some(s) = chunk.get(..n) {
-                body_raw.extend_from_slice(s);
-            }
-            if u64::try_from(body_raw.len()).unwrap_or(u64::MAX)
-                > MAX_HTTP_BODY_BYTES.saturating_add(65_536)
-            {
-                return Err(SvidError::Authority(
-                    "HTTP response body exceeded 1 MiB limit".to_owned(),
-                ));
-            }
-        };
-
-        Ok(HttpResponse {
-            status_code,
-            headers,
-            body,
-        })
-    })
-    .await
-    .map_err(|_| SvidError::Authority("HTTP/1.1 exchange timed out".to_owned()))?
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn parse_http_headers(raw: &str) -> Result<(u16, BTreeMap<String, String>), SvidError> {
-    let mut lines = raw.lines();
-    let status_line = lines
-        .next()
-        .ok_or_else(|| SvidError::Authority("missing HTTP status line".to_owned()))?;
-    let code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| {
-            SvidError::Authority(format!("malformed HTTP status line '{status_line}'"))
-        })?;
-    let mut map = BTreeMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            map.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
-        }
-    }
-    Ok((code, map))
-}
-
-enum ChunkedState {
-    Complete(Vec<u8>),
-    Incomplete,
-}
-
-fn try_decode_chunked_body(raw: &[u8], max_bytes: u64) -> Result<ChunkedState, SvidError> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let Some(rest) = raw.get(pos..) else {
-            return Ok(ChunkedState::Incomplete);
-        };
-        let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
-            return Ok(ChunkedState::Incomplete);
-        };
-        let size_line = std::str::from_utf8(rest.get(..crlf).unwrap_or(&[]))
-            .map_err(|_| SvidError::Authority("invalid chunk size UTF-8".to_owned()))?;
-        let hex = size_line.split(';').next().unwrap_or("").trim();
-        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(SvidError::Authority(format!("invalid chunk size '{hex}'")));
-        }
-        let size = usize::from_str_radix(hex, 16)
-            .map_err(|_| SvidError::Authority(format!("invalid chunk size '{hex}'")))?;
-        pos = pos
-            .checked_add(crlf)
-            .and_then(|v| v.checked_add(2))
-            .ok_or_else(|| SvidError::Authority("chunked offset overflow".to_owned()))?;
-        if size == 0 {
-            let trailer_start = pos;
-            loop {
-                let Some(trailer_rest) = raw.get(pos..) else {
-                    return Ok(ChunkedState::Incomplete);
-                };
-                if trailer_rest.len() > MAX_HTTP_HEADER_BYTES.saturating_add(2) {
-                    return Err(SvidError::Authority(
-                        "chunked trailer section exceeded 16 KiB limit".to_owned(),
-                    ));
-                }
-                if trailer_rest.starts_with(b"\r\n") {
-                    pos = pos.checked_add(2).ok_or_else(|| {
-                        SvidError::Authority("chunked trailer offset overflow".to_owned())
-                    })?;
-                    if pos != raw.len() {
-                        return Err(SvidError::Authority(
-                            "unexpected trailing bytes after chunked body".to_owned(),
-                        ));
-                    }
-                    return Ok(ChunkedState::Complete(out));
-                }
-                let Some(line_end) = trailer_rest.windows(2).position(|w| w == b"\r\n") else {
-                    if trailer_rest.contains(&b'\n') {
-                        return Err(SvidError::Authority(
-                            "invalid bare LF in chunked trailer".to_owned(),
-                        ));
-                    }
-                    return Ok(ChunkedState::Incomplete);
-                };
-                if trailer_rest
-                    .get(..line_end)
-                    .is_some_and(|line| line.contains(&b'\n') || line.contains(&b'\r'))
-                {
-                    return Err(SvidError::Authority(
-                        "invalid bare CR/LF in chunked trailer".to_owned(),
-                    ));
-                }
-                pos = pos
-                    .checked_add(line_end)
-                    .and_then(|v| v.checked_add(2))
-                    .ok_or_else(|| {
-                        SvidError::Authority("chunked trailer offset overflow".to_owned())
-                    })?;
-                if pos.saturating_sub(trailer_start) > MAX_HTTP_HEADER_BYTES {
-                    return Err(SvidError::Authority(
-                        "chunked trailer section exceeded 16 KiB limit".to_owned(),
-                    ));
-                }
-            }
-        }
-        let next_total = out
-            .len()
-            .checked_add(size)
-            .ok_or_else(|| SvidError::Authority("chunked body size overflow".to_owned()))?;
-        if u64::try_from(next_total).unwrap_or(u64::MAX) > max_bytes {
-            return Err(SvidError::Authority(
-                "chunked body exceeded maximum size".to_owned(),
-            ));
-        }
-        let end = pos
-            .checked_add(size)
-            .ok_or_else(|| SvidError::Authority("chunk offset overflow".to_owned()))?;
-        let after_crlf = end
-            .checked_add(2)
-            .ok_or_else(|| SvidError::Authority("chunk CRLF offset overflow".to_owned()))?;
-        if raw.len() < after_crlf {
-            return Ok(ChunkedState::Incomplete);
-        }
-        let chunk = raw
-            .get(pos..end)
-            .ok_or_else(|| SvidError::Authority("truncated chunk payload".to_owned()))?;
-        if raw.get(end..after_crlf) != Some(b"\r\n") {
-            return Err(SvidError::Authority(
-                "chunk payload missing terminating CRLF".to_owned(),
-            ));
-        }
-        out.extend_from_slice(chunk);
-        pos = after_crlf;
-    }
+#[cfg(test)]
+fn parse_http_headers(raw: &str) -> Result<ibitus_cotis_rt::http1::ParsedHttp1Head, SvidError> {
+    ibitus_cotis_rt::http1::parse_http1_head(raw).map_err(|e| SvidError::Authority(e.to_string()))
 }
 
 #[cfg(test)]
-fn decode_chunked_body(raw: &[u8], max_bytes: u64) -> Result<Vec<u8>, SvidError> {
-    match try_decode_chunked_body(raw, max_bytes)? {
-        ChunkedState::Complete(out) => Ok(out),
-        ChunkedState::Incomplete => Err(SvidError::Authority("truncated chunked body".to_owned())),
-    }
+async fn decode_chunked_body(raw: &[u8], max_bytes: u64) -> Result<Vec<u8>, SvidError> {
+    ibitus_cotis_rt::http1::decode_chunked_body(raw, max_bytes)
+        .await
+        .map_err(|e| SvidError::Authority(e.to_string()))
 }
 
 fn format_host_port(host: &str, port: u16) -> String {
@@ -2888,10 +2608,14 @@ mod tests {
         }
 
         // 3. HTTP/1.1 & chunked parser error branches + normalize_endpoint_path.
-        assert!(decode_chunked_body(b"5\r\nhe", 16).is_err());
-        assert!(decode_chunked_body(b"5", 16).is_err());
-        assert!(decode_chunked_body(b"zz\r\n", 16).is_err());
-        assert!(decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\n", 4).is_err());
+        assert!(decode_chunked_body(b"5\r\nhe", 16).await.is_err());
+        assert!(decode_chunked_body(b"5", 16).await.is_err());
+        assert!(decode_chunked_body(b"zz\r\n", 16).await.is_err());
+        assert!(
+            decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\n", 4)
+                .await
+                .is_err()
+        );
         assert!(parse_http_headers("").is_err());
         assert!(parse_http_headers("HTTP/1.1 bad\r\n").is_err());
         assert!(
@@ -3523,11 +3247,27 @@ mod tests {
             .chain(embedded.iter().copied())
             .chain(*b"\r\n0\r\nX-Check: ok\r\n\r\n")
             .collect::<Vec<_>>();
-        assert_eq!(decode_chunked_body(&framed, 1024).unwrap(), embedded);
-        assert!(decode_chunked_body(b"5\r\nhelloXX0\r\n\r\n", 1024).is_err());
-        assert!(decode_chunked_body(b"5\r\nhello\r\n0\r\n", 1024).is_err());
-        assert!(decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\nextra", 1024).is_err());
-        assert!(decode_chunked_body(b"5\r\nhello\r\n0\r\nX-Bad: 1\n\r\n", 1024).is_err());
+        assert_eq!(decode_chunked_body(&framed, 1024).await.unwrap(), embedded);
+        assert!(
+            decode_chunked_body(b"5\r\nhelloXX0\r\n\r\n", 1024)
+                .await
+                .is_err()
+        );
+        assert!(
+            decode_chunked_body(b"5\r\nhello\r\n0\r\n", 1024)
+                .await
+                .is_err()
+        );
+        assert!(
+            decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\nextra", 1024)
+                .await
+                .is_err()
+        );
+        assert!(
+            decode_chunked_body(b"5\r\nhello\r\n0\r\nX-Bad: 1\n\r\n", 1024)
+                .await
+                .is_err()
+        );
 
         // exchange_http1 over duplex verifies embedded 0\r\n\r\n, conflicting TE+CL, unsupported TE, and EOF CL check.
         let (mut cli, mut srv) = tokio::io::duplex(4096);
@@ -3542,10 +3282,11 @@ mod tests {
             srv.write_all(&framed_clone[15..]).await.unwrap();
             let _ = srv.shutdown().await;
         });
-        let resp = exchange_http1(
+        let resp = exchange_http1_buffered(
             &mut cli,
             b"GET / HTTP/1.1\r\n\r\n",
             false,
+            MAX_HTTP_BODY_BYTES,
             Duration::from_secs(2),
         )
         .await
@@ -3569,10 +3310,11 @@ mod tests {
                 let _ = s.shutdown().await;
             });
             assert!(
-                exchange_http1(
+                exchange_http1_buffered(
                     &mut c,
                     b"GET / HTTP/1.1\r\n\r\n",
                     false,
+                    MAX_HTTP_BODY_BYTES,
                     Duration::from_secs(2)
                 )
                 .await
