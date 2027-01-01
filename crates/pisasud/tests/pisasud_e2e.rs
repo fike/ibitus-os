@@ -123,6 +123,7 @@ fn write_signed_manifest(
         rootfs_uri: format!("file://{}", root_src.display()),
         verity_uri: format!("file://{}", verity_src.display()),
         uki_uri: format!("file://{}", uki_src.display()),
+        pcr_policy_entry: None,
     };
     let sig_msg = canonical_ota_signing_message(&manifest).unwrap();
     let sig = kp.sign(&sig_msg);
@@ -758,6 +759,7 @@ async fn pisasud_e2e_signed_ota_oci_cosign_and_sysext() {
         rootfs_uri: format!("file://{}", root_src.display()),
         verity_uri: format!("file://{}", verity_src.display()),
         uki_uri: format!("file://{}", uki_src.display()),
+        pcr_policy_entry: None,
     };
     let sig_msg = canonical_ota_signing_message(&manifest).unwrap();
     let sig = ota_kp.sign(&sig_msg);

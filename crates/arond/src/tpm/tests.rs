@@ -1734,6 +1734,96 @@ fn live_swtpm_salted_encrypted_create_unseal_and_quote_interop() {
     )
     .unwrap();
     assert_eq!(verified.ak_key_id, quote.ak_key_id);
+
+    // 4. IBTPMv3 PolicyAuthorize: seal on Slot A PCR 11, unseal on Slot B, reject tampered PCR 7.
+    let rng = SystemRandom::new();
+    let pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .unwrap();
+    let ext_a = [0x11u8; 32];
+    let ext_b = [0x22u8; 32];
+    let pcr11_a: [u8; 32] = {
+        let mut c = digest::Context::new(&digest::SHA256);
+        c.update(&[0u8; 32]);
+        c.update(&ext_a);
+        c.finish().as_ref().try_into().unwrap()
+    };
+    let pcr11_b: [u8; 32] = {
+        let mut c = digest::Context::new(&digest::SHA256);
+        c.update(&pcr11_a);
+        c.update(&ext_b);
+        c.finish().as_ref().try_into().unwrap()
+    };
+    let (entry_a, px, py) = tpm2::sign_pcr_policy_entry_ecdsa_p256(
+        pkcs8.as_ref(),
+        "slot-a",
+        &[11],
+        &[(11, pcr11_a)],
+        tpm2::DEFAULT_PCR_POLICY_REF,
+    )
+    .unwrap();
+    let (entry_b, _, _) = tpm2::sign_pcr_policy_entry_ecdsa_p256(
+        pkcs8.as_ref(),
+        "slot-b",
+        &[11],
+        &[(11, pcr11_b)],
+        tpm2::DEFAULT_PCR_POLICY_REF,
+    )
+    .unwrap();
+    let hex32 = |b: &[u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let bundle = tpm2::PcrPolicyBundle {
+        version: 1,
+        key_id: "arond-pcr-1".to_owned(),
+        pub_x_hex: hex32(&px),
+        pub_y_hex: hex32(&py),
+        entries: vec![entry_a, entry_b],
+    };
+    let pol_path = dir.path().join("pcr-policy.json");
+    fs::write(&pol_path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+    let dev_v3 = LinuxTpmrmDevice::new("/dev/tpmrm0").with_pcr_policy_path(&pol_path);
+    // Current PCR 11 is zero (unauthorized) -> sealing must fail closed.
+    assert!(
+        dev_v3
+            .seal_secret_with_transport(&mut wire, &secret)
+            .is_err()
+    );
+    // Extend PCR 11 to Slot A -> seal IBTPMv3 OK.
+    parse_tpm_header(
+        &wire
+            .transact(&tpm2::build_pcr_extend_sha256_cmd(11, &ext_a).unwrap())
+            .unwrap(),
+        TPM_ST_SESSIONS,
+    )
+    .unwrap();
+    let sealed_v3 = dev_v3
+        .seal_secret_with_transport(&mut wire, &secret)
+        .unwrap();
+    assert!(tpm2::is_sealed_blob_v3(&sealed_v3));
+    // Extend PCR 11 further to Slot B -> same IBTPMv3 blob still unseals!
+    parse_tpm_header(
+        &wire
+            .transact(&tpm2::build_pcr_extend_sha256_cmd(11, &ext_b).unwrap())
+            .unwrap(),
+        TPM_ST_SESSIONS,
+    )
+    .unwrap();
+    let rec_v3 = dev_v3
+        .unseal_secret_with_transport(&mut wire, &sealed_v3)
+        .unwrap();
+    assert_eq!(rec_v3.as_slice(), secret.as_slice());
+    // Tampering PCR 7 must reject unseal.
+    parse_tpm_header(
+        &wire
+            .transact(&tpm2::build_pcr_extend_sha256_cmd(7, &[0x99u8; 32]).unwrap())
+            .unwrap(),
+        TPM_ST_SESSIONS,
+    )
+    .unwrap();
+    assert!(
+        dev_v3
+            .unseal_secret_with_transport(&mut wire, &sealed_v3)
+            .is_err()
+    );
 }
 
 #[test]

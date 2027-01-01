@@ -10,10 +10,14 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub mod commands;
+pub mod policy_authorize;
+#[cfg(test)]
+mod policy_authorize_tests;
 pub mod session;
 pub mod transport;
 
 pub use commands::*;
+pub use policy_authorize::*;
 pub use session::*;
 pub use transport::*;
 
@@ -35,8 +39,14 @@ pub const TPM_CC_QUOTE: u32 = 0x0000_0158;
 pub const TPM_CC_UNSEAL: u32 = 0x0000_015E;
 /// `TPM2_FlushContext` command code.
 pub const TPM_CC_FLUSH_CONTEXT: u32 = 0x0000_0165;
+/// `TPM2_LoadExternal` command code.
+pub const TPM_CC_LOAD_EXTERNAL: u32 = 0x0000_0167;
+/// `TPM2_PolicyAuthorize` command code.
+pub const TPM_CC_POLICY_AUTHORIZE: u32 = 0x0000_016A;
 /// `TPM2_StartAuthSession` command code.
 pub const TPM_CC_START_AUTH_SESSION: u32 = 0x0000_0176;
+/// `TPM2_VerifySignature` command code.
+pub const TPM_CC_VERIFY_SIGNATURE: u32 = 0x0000_0177;
 /// `TPM2_GetCapability` command code.
 pub const TPM_CC_GET_CAPABILITY: u32 = 0x0000_017A;
 /// `TPM2_GetRandom` command code.
@@ -45,8 +55,12 @@ pub const TPM_CC_GET_RANDOM: u32 = 0x0000_017B;
 pub const TPM_CC_PCR_READ: u32 = 0x0000_017E;
 /// `TPM2_PolicyPCR` command code.
 pub const TPM_CC_POLICY_PCR: u32 = 0x0000_017F;
+/// `TPM2_PCR_Extend` command code.
+pub const TPM_CC_PCR_EXTEND: u32 = 0x0000_0182;
 /// `TPM2_PolicyGetDigest` command code.
 pub const TPM_CC_POLICY_GET_DIGEST: u32 = 0x0000_0189;
+/// `TPMT_TK_VERIFIED` structure tag (`TPM_ST_VERIFIED`).
+pub const TPM_ST_VERIFIED: u16 = 0x8022;
 /// `TPM_CAP_TPM_PROPERTIES` capability selector.
 pub const TPM_CAP_TPM_PROPERTIES: u32 = 0x0000_0006;
 /// `TPM_PT_MANUFACTURER` property selector.
@@ -109,6 +123,20 @@ pub const TPM_OBJ_ATTR_SIGN_ENCRYPT: u32 = 0x0004_0000;
 pub const SEALED_BLOB_MAGIC: &[u8; 8] = b"IBTPMv1\0";
 /// Version 2 PCR-bound sealed blob magic (`IBTPMv2\0`).
 pub const SEALED_BLOB_V2_MAGIC: &[u8; 8] = b"IBTPMv2\0";
+/// Version 3 `TPM2_PolicyAuthorize`-bound sealed blob magic (`IBTPMv3\0`).
+pub const SEALED_BLOB_V3_MAGIC: &[u8; 8] = b"IBTPMv3\0";
+/// Default `policyRef` domain separator bound into `IBTPMv3\0` `TPM2_PolicyAuthorize` blobs.
+pub const DEFAULT_PCR_POLICY_REF: &[u8] = b"ibitus-pcr-auth-v1";
+/// Default SHA-256 PCR indices authorized via signed `PcrPolicyBundle` (`UKI` PCR 11).
+pub const DEFAULT_AUTHORIZED_SEAL_PCRS: &[u8] = &[11];
+/// Default SHA-256 PCR indices pinned verbatim across A/B OTA updates (`Secure Boot`, `cmdline`).
+pub const DEFAULT_PINNED_SEAL_PCRS: &[u8] = &[7, 12];
+/// Maximum `policyRef` length in bytes for `IBTPMv3\0` blobs.
+pub const MAX_PCR_POLICY_REF_BYTES: usize = 64;
+/// Maximum number of authorized PCR entries permitted in a `PcrPolicyBundle`.
+pub const MAX_PCR_POLICY_ENTRIES: usize = 32;
+/// Maximum serialized byte size permitted when reading `pcr-policy.json` (256 KiB).
+pub const MAX_PCR_POLICY_JSON_BYTES: usize = 256 * 1024;
 /// Maximum TPM 2.0 response frame size accepted by transports (4 KiB).
 pub const MAX_TPM_RESPONSE_BYTES: usize = 4_096;
 /// Maximum secret size accepted by sealed object builders (128 bytes).

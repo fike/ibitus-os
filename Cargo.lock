@@ -1035,6 +1035,8 @@ version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "rustix",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "zeroize",
@@ -1780,6 +1782,7 @@ dependencies = [
  "clap",
  "hyper-util",
  "ibitus-cotis-rt",
+ "ibitus-tpm2-wire",
  "quatiara",
  "rcgen",
  "rustix",

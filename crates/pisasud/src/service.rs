@@ -137,13 +137,27 @@ impl SagaStep<CommitContext> for InstallEspUkiStep {
             return Ok(());
         }
         let backup_dir = self.state.state_dir.join("pisasu/esp-backup");
-        let rec = crate::ota::install_staged_uki_to_esp(
+        let mut rec = crate::ota::install_staged_uki_to_esp(
             &self.state.ota_config.slot_targets.esp_linux_dir,
             &staged_uki,
             target_slot,
             &backup_dir,
         )
         .map_err(|e| e.to_string())?;
+        if let Ok(staged_pol) = crate::ota::staged_pcr_policy_path(&staging_dir, target_slot) {
+            rec.pcr_policy_backup = crate::ota::merge_staged_pcr_policy_into_esp(
+                &self.state.ota_config.slot_targets.esp_linux_dir,
+                &staged_pol,
+                &backup_dir,
+            )
+            .map_err(|e| {
+                let _ = crate::ota::restore_esp_uki_from_record(
+                    &self.state.ota_config.slot_targets.esp_linux_dir,
+                    &rec,
+                );
+                e.to_string()
+            })?;
+        }
         fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
         atomic_write_json(&pending_commit_backup_path(&self.state.state_dir), &rec)
             .map_err(|e| e.to_string())?;
@@ -430,6 +444,8 @@ impl PisasuService for PisasudUpdateService {
         }
 
         let staging_dir = self.state.state_dir.join("pisasu/ota-staging");
+        let staged_pol_cleanup =
+            crate::ota::staged_pcr_policy_path(&staging_dir, inactive_slot).ok();
         let staged_uki = crate::ota::stage_ota_bundle_to_slot(
             inactive_slot,
             &signed.manifest,
@@ -474,6 +490,9 @@ impl PisasuService for PisasudUpdateService {
             Err(err) => {
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = remove_regular_file_and_fsync_parent(&staged_uki);
+                    if let Some(p) = staged_pol_cleanup {
+                        let _ = remove_regular_file_and_fsync_parent(&p);
+                    }
                 })
                 .await;
                 return Err(Status::internal(err.to_string()));
@@ -482,6 +501,9 @@ impl PisasuService for PisasudUpdateService {
         if let Some(cause) = outcome.failure_cause {
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = remove_regular_file_and_fsync_parent(&staged_uki);
+                if let Some(p) = staged_pol_cleanup {
+                    let _ = remove_regular_file_and_fsync_parent(&p);
+                }
             })
             .await;
             return Err(Status::failed_precondition(cause));
@@ -573,8 +595,16 @@ impl PisasuService for PisasudUpdateService {
         if let Ok(staged_uki) =
             crate::ota::staged_uki_path(&self.state.state_dir.join("pisasu/ota-staging"), next_slot)
         {
+            let staged_pol = crate::ota::staged_pcr_policy_path(
+                &self.state.state_dir.join("pisasu/ota-staging"),
+                next_slot,
+            )
+            .ok();
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = fs::remove_file(staged_uki);
+                if let Some(p) = staged_pol {
+                    let _ = fs::remove_file(p);
+                }
             })
             .await;
         }
@@ -654,6 +684,12 @@ impl PisasuService for PisasudUpdateService {
                         staged_slot,
                     ) {
                         let _ = fs::remove_file(staged_uki);
+                    }
+                    if let Ok(staged_pol) = crate::ota::staged_pcr_policy_path(
+                        &self.state.state_dir.join("pisasu/ota-staging"),
+                        staged_slot,
+                    ) {
+                        let _ = fs::remove_file(staged_pol);
                     }
                     let removed_backups =
                         crate::ota::remove_slot_ukis_with_backup(esp_dir, staged_slot, &backup_dir)

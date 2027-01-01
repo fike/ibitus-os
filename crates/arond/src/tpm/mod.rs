@@ -4,6 +4,8 @@
 mod linux;
 #[cfg(any(test, feature = "test-mocks"))]
 mod mock;
+#[cfg(test)]
+mod policy_authorize_tests;
 mod quote;
 #[cfg(test)]
 mod tests;

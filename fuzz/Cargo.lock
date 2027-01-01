@@ -981,6 +981,8 @@ version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "rustix",
+ "serde",
+ "serde_json",
  "thiserror",
  "zeroize",
 ]

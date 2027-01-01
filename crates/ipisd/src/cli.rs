@@ -36,7 +36,10 @@ use crate::day0::{
     discover_and_verify_day0_seed_with_replay_guard, now_unix_ms,
 };
 use crate::event_loop::{Pid1EventLoop, SignalAction, compute_next_timer};
-use crate::luks::{DEFAULT_LUKS_SEALED_BLOB_PATH, DEFAULT_STATE_MAPPER_NAME};
+use crate::luks::{
+    DEFAULT_AROND_PCR_POLICY_PATH, DEFAULT_LUKS_SEALED_BLOB_PATH, DEFAULT_PCR_POLICY_PATH,
+    DEFAULT_STATE_MAPPER_NAME, stage_arond_pcr_policy_bundle,
+};
 use crate::manifest::validate_exec_path;
 use crate::reset::{
     DEFAULT_RESET_REQUEST_PATH, HostResetConfig, check_reset_request_owned,
@@ -70,6 +73,7 @@ struct CliConfig {
     require_watchdog: bool,
     require_luks2: bool,
     luks_sealed_blob: PathBuf,
+    pcr_policy: PathBuf,
     pisasud_uid: Option<u32>,
     dry_run: bool,
     allow_ephemeral_state: bool,
@@ -113,6 +117,7 @@ Options:
       --require-watchdog          Fail closed if hardware watchdog cannot be opened
       --require-luks2             Require TPM2-sealed LUKS2 state unlock
       --luks-sealed-blob <PATH>   TPM2-sealed LUKS2 key blob path
+      --pcr-policy <PATH>         Signed PCR policy bundle JSON path (default: /boot/efi/EFI/ibitus/pcr-policy.json)
       --pisasud-uid <UID>         Authorized pisasud UID for power requests
       --dry-run, --validate-manifest
                                   Validate manifest without requiring PID 1
@@ -150,6 +155,7 @@ fn parse_cli_action(args: &[String], primary: &Path, fallback: &Path) -> Result<
     let mut require_watchdog = false;
     let mut require_luks2 = false;
     let mut luks_sealed_blob = PathBuf::from(DEFAULT_LUKS_SEALED_BLOB_PATH);
+    let mut pcr_policy = PathBuf::from(DEFAULT_PCR_POLICY_PATH);
     let mut pisasud_uid: Option<u32> = None;
     let mut dry_run = false;
     let mut allow_ephemeral_state = false;
@@ -168,6 +174,12 @@ fn parse_cli_action(args: &[String], primary: &Path, fallback: &Path) -> Result<
                     .next()
                     .ok_or_else(|| "--luks-sealed-blob requires a file path".to_owned())?;
                 luks_sealed_blob = PathBuf::from(raw);
+            }
+            "--pcr-policy" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--pcr-policy requires a file path".to_owned())?;
+                pcr_policy = PathBuf::from(raw);
             }
             "--manifest" => {
                 let raw = iter
@@ -229,6 +241,7 @@ fn parse_cli_action(args: &[String], primary: &Path, fallback: &Path) -> Result<
         require_watchdog,
         require_luks2,
         luks_sealed_blob,
+        pcr_policy,
         pisasud_uid,
         dry_run,
         allow_ephemeral_state,
@@ -353,7 +366,8 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     }
 
     let state_path = Path::new("/var/lib/ibitus");
-    let luks_opts = LuksMountOptions::with_defaults(cfg.require_luks2, &cfg.luks_sealed_blob);
+    let luks_opts = LuksMountOptions::with_defaults(cfg.require_luks2, &cfg.luks_sealed_blob)
+        .with_pcr_policy_path(&cfg.pcr_policy);
     let state_outcome = mount_state_partition_with_luks(
         &cfg.state_device,
         state_path,
@@ -419,6 +433,17 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
         &manifest.cotes,
     )
     .map_err(|e| e.to_string())?;
+    let arond_spec = manifest.cotes.iter().find(|s| s.name == "arond");
+    match stage_arond_pcr_policy_bundle(
+        &cfg.pcr_policy,
+        Path::new(DEFAULT_AROND_PCR_POLICY_PATH),
+        arond_spec.and_then(|s| s.uid),
+        arond_spec.and_then(|s| s.gid.or(s.uid)),
+    ) {
+        Ok(true) => println!("ipisd: pcr-policy staged for arond"),
+        Ok(false) => {}
+        Err(err) => eprintln!("ipisd warning: failed staging pcr-policy for arond: {err}"),
+    }
     println!("ipisd: cgroup v2 init.scope ready");
 
     let oquenad_power_uids = resolve_single_cotis_power_uids(&manifest.cotes, "oquenad", None);
