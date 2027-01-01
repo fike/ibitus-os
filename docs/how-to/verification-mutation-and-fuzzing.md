@@ -44,7 +44,11 @@ cargo mutants -p oquenad \
   --in-place --no-shuffle --timeout 60
 
 # Durable slot/volume/image state machine (historical v0.1.0: 68 mutants -> 0 missed)
-cargo mutants -p pisasud --file crates/pisasud/src/state.rs --in-place --no-shuffle --timeout 60
+cargo mutants -p pisasud \
+  --file crates/pisasud/src/state/mod.rs \
+  --file crates/pisasud/src/state/storage.rs \
+  --file crates/pisasud/src/state/validation.rs \
+  --in-place --no-shuffle --timeout 60
 
 # CotisSpec validation & audit log (historical v0.1.0: 49 mutants -> 0 missed)
 cargo mutants -p ocad --file crates/ocad/src/policy.rs --in-place --no-shuffle --timeout 60
