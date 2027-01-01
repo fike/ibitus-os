@@ -978,6 +978,9 @@ mod tests {
 
     #[test]
     fn rustix_driver_reaps_exited_child_without_echild_panic_and_restarts() {
+        let _sub_guard = crate::SUBPROCESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let cg = CgroupV2Manager::new(dir.path());
         cg.init_root_leaf("init.scope", 1).unwrap();

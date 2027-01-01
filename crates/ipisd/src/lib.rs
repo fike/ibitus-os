@@ -6,12 +6,17 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+pub(crate) static SUBPROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub mod bootstrap;
 pub mod cgroup;
 pub mod cli;
 pub mod day0;
 pub mod luks;
+pub mod luks2_crypto;
 pub mod manifest;
+pub mod reset;
 pub mod supervisor;
 pub mod watchdog;
 
@@ -33,8 +38,9 @@ pub use luks::{
     DEFAULT_LUKS_STATUS_PATH, DEFAULT_STATE_MAPPER_NAME, DEFAULT_TPM_DEVICE, EXPECTED_LUKS2_CIPHER,
     LUKS2_BINARY_HEADER_LEN, LUKS2_MAGIC, LinuxTpmrmUnsealer, Luks2HeaderInfo, Luks2TokenMetadata,
     LuksActivator, LuksError, LuksUnlockConfig, StateLuksStatus, TpmUnsealBackend,
-    TpmWireTransport, decode_sealed_blob_v2, is_luks2_device, parse_luks2_header,
-    read_luks2_header_from_path, unlock_luks2_state_device, write_luks_token_metadata,
+    TpmWireTransport, UnixSocketTpmTransport, decode_sealed_blob_v2, is_luks2_device,
+    parse_luks2_header, read_luks2_header_from_path, seal_pcr_bound_v2, send_tpm2_startup_clear,
+    unlock_luks2_state_device, write_luks_token_metadata,
 };
 pub use manifest::{ManifestError, SystemCotisSpec, SystemManifest};
 pub use supervisor::{

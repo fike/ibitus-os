@@ -343,6 +343,7 @@ async fn oquenad_routes_all_seven_services_and_records_cedar_denials_in_maiand()
                 maiand: Some(maian_uds),
                 audit_log: Some(audit_log.clone()),
                 power_request_path: power_req.clone(),
+                reset_request_path: None,
                 allow_host_reboot: true,
             },
         )

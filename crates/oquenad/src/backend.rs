@@ -29,6 +29,8 @@ pub struct BackendEndpoints {
     pub audit_log: Option<PathBuf>,
     /// Control file watched by PID 1 (`ipisd`) for controlled reboot/poweroff.
     pub power_request_path: PathBuf,
+    /// Optional privileged reset delegation path monitored by PID 1 (`ipisd`).
+    pub reset_request_path: Option<PathBuf>,
     /// When `true`, `NodeService::{Reboot,Shutdown}` writes to `power_request_path`.
     pub allow_host_reboot: bool,
 }

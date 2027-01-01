@@ -221,6 +221,7 @@ async fn ibctl_inspect_hardware_watch_metrics_and_telemetry_config_over_mtls() {
                 maiand: Some(maian_uds),
                 audit_log: Some(audit_log.clone()),
                 power_request_path: dir.path().join("power.req"),
+                reset_request_path: None,
                 allow_host_reboot: false,
             },
         )

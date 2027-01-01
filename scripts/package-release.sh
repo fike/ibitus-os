@@ -281,6 +281,7 @@ case "$REPO_ID" in
     MUSL_BIN="${TARGET_ROOT}/x86_64-unknown-linux-musl/release"
     cp \
       "${MUSL_BIN}/ipisd" \
+      "${MUSL_BIN}/ibitus-cryptsetup" \
       "${MUSL_BIN}/oquenad" \
       "${MUSL_BIN}/pisasud" \
       "${MUSL_BIN}/arond" \

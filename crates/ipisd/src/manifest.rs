@@ -37,6 +37,7 @@ pub const ALLOWED_CAPABILITIES: &[&str] = &[
     "CAP_CHOWN",
     "CAP_FOWNER",
     "CAP_SYS_TIME",
+    "CAP_MKNOD",
 ];
 
 /// Errors produced when loading or validating a `SystemManifest`.

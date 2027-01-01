@@ -170,26 +170,35 @@ impl RecoveryKeyEnroller for LinuxLuksKeyslotEnroller {
         drop(kf_fd);
 
         let slot_str = keyslot.to_string();
-        let mut child = Command::new(&self.cryptsetup_bin)
-            .args([
-                "luksAddKey",
-                "--batch-mode",
-                "--key-slot",
-                &slot_str,
-                "--key-file",
-            ])
-            .arg(keyfile)
-            .arg("--")
-            .arg(luks_dev)
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+        let mut cmd = Command::new(&self.cryptsetup_bin);
+        cmd.args([
+            "luksAddKey",
+            "--batch-mode",
+            "--disable-udev",
+            "--key-slot",
+            &slot_str,
+            "--key-file",
+        ])
+        .arg(keyfile)
+        .arg("--")
+        .arg(luks_dev)
+        .arg("-")
+        .env_clear()
+        .env("DM_DISABLE_UDEV", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        #[cfg(coverage)]
+        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", profile_file);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| StateError::Io(format!("spawn cryptsetup luksAddKey: {e}")))?;
 
         if let Some(mut stdin) = child.stdin.take() {
             if let Err(err) = stdin.write_all(recovery_key) {
+                drop(stdin);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(StateError::Io(format!("write cryptsetup stdin: {err}")));
@@ -203,14 +212,46 @@ impl RecoveryKeyEnroller for LinuxLuksKeyslotEnroller {
             ));
         }
 
-        let output = child
-            .wait_with_output()
-            .map_err(|e| StateError::Io(format!("wait cryptsetup luksAddKey: {e}")))?;
-        if !output.status.success() {
+        let stderr_handle = child.stderr.take().map(|err_pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = err_pipe.take(16 * 1024).read_to_end(&mut buf);
+                buf
+            })
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(StateError::Io("cryptsetup luksAddKey timed out".to_owned()));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(StateError::Io(format!("wait cryptsetup luksAddKey: {err}")));
+                }
+            }
+        };
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
             return Err(StateError::PreconditionFailed(format!(
                 "cryptsetup luksAddKey exited {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
+                status,
+                String::from_utf8_lossy(&stderr_bytes).trim()
             )));
         }
         Ok(keyslot)

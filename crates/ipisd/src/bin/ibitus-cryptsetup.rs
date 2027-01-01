@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Static musl-compatible LUKS2 activator, keyslot enroller, payload encryptor, and
+//! TPM 2.0 `IBTPMv2\0` PCR-policy sealer for IbitusOS (`#149`).
+
+#![forbid(unsafe_code)]
+
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use ipisd::luks::{
+    DEFAULT_STATE_MAPPER_NAME, FileTpmTransport, UnixSocketTpmTransport, seal_pcr_bound_v2,
+    send_tpm2_startup_clear,
+};
+use ipisd::luks2_crypto::{add_keyslot_pbkdf2, encrypt_payload_into_luks2, recover_volume_key};
+use rustix::fs::{Mode, OFlags, fchmod, fstat, open};
+use zeroize::Zeroizing;
+
+const DEFAULT_DM_CRYPT_BIN: &str = "/usr/sbin/ibitus-dm-crypt";
+const MAX_PASSPHRASE_BYTES: usize = 4_096;
+const MAX_SEAL_SECRET_BYTES: usize = 128;
+const MAX_HELPER_STDERR_BYTES: usize = 16 * 1024;
+const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Err(err) = dispatch(args.get(1..).unwrap_or(&[])) {
+        eprintln!("ibitus-cryptsetup error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn dispatch(args: &[String]) -> Result<(), String> {
+    let Some(sub) = args.first() else {
+        return Err(
+            "missing subcommand (expected open, luksAddKey, close, encrypt-payload, or seal-tpm2)"
+                .to_owned(),
+        );
+    };
+    let rest = args.get(1..).unwrap_or(&[]);
+    match sub.as_str() {
+        "open" => cmd_open(rest),
+        "luksAddKey" => cmd_luks_add_key(rest),
+        "close" => cmd_close(rest),
+        "encrypt-payload" => cmd_encrypt_payload(rest),
+        "seal-tpm2" => cmd_seal_tpm2(rest),
+        "--help" | "-h" => {
+            println!("ibitus-cryptsetup: open | luksAddKey | close | encrypt-payload | seal-tpm2");
+            Ok(())
+        }
+        other => Err(format!("unknown subcommand '{other}'")),
+    }
+}
+
+fn validate_mapper_name(name: &str) -> Result<(), String> {
+    if !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Ok(())
+    } else {
+        Err(format!("invalid mapper name '{name}'"))
+    }
+}
+
+fn read_secret_stdin(max_bytes: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(max_bytes.min(1024) + 1));
+    let limit = u64::try_from(max_bytes).unwrap_or(4_096).saturating_add(1);
+    io::stdin()
+        .take(limit)
+        .read_to_end(buf.as_mut())
+        .map_err(|e| format!("read key from stdin: {e}"))?;
+    if buf.is_empty() {
+        return Err("key read from stdin is empty".to_owned());
+    }
+    if buf.len() > max_bytes {
+        return Err(format!("key read from stdin exceeds {max_bytes} bytes"));
+    }
+    Ok(buf)
+}
+
+fn read_secret_file(path: &Path, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open keyfile '{}': {e}", path.display()))?;
+    let st = fstat(&fd).map_err(|e| format!("fstat keyfile '{}': {e}", path.display()))?;
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(4_096);
+    if st.st_size < 0 || u64::try_from(st.st_size).unwrap_or(u64::MAX) > max_u64 {
+        return Err(format!(
+            "keyfile '{}' exceeds {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(max_bytes.min(1024) + 1));
+    File::from(fd)
+        .take(max_u64.saturating_add(1))
+        .read_to_end(buf.as_mut())
+        .map_err(|e| format!("read keyfile '{}': {e}", path.display()))?;
+    if buf.is_empty() || buf.len() > max_bytes {
+        return Err(format!(
+            "keyfile '{}' must be 1..={max_bytes} bytes",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> Zeroizing<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Zeroizing::new(String::with_capacity(bytes.len().saturating_mul(2)));
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+fn device_total_len(path: &Path) -> Result<u64, String> {
+    use std::io::{Seek, SeekFrom};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open device '{}': {e}", path.display()))?;
+    let mut f = File::from(fd);
+    f.seek(SeekFrom::End(0))
+        .map_err(|e| format!("seek end '{}': {e}", path.display()))
+}
+
+fn run_dm_crypt_helper(
+    helper: &Path,
+    args: &[String],
+    stdin_secret: Option<&[u8]>,
+) -> Result<(), String> {
+    let mut cmd = Command::new(helper);
+    cmd.args(args)
+        .env_clear()
+        .env("DM_DISABLE_UDEV", "1")
+        .stdin(if stdin_secret.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(coverage)]
+    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile_file);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn '{}': {e}", helper.display()))?;
+
+    if let Some(secret) = stdin_secret {
+        if let Some(mut pipe) = child.stdin.take() {
+            if let Err(err) = pipe
+                .write_all(secret)
+                .and_then(|()| pipe.write_all(b"\n"))
+                .and_then(|()| pipe.flush())
+            {
+                drop(pipe);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("write dm-crypt stdin: {err}"));
+            }
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("dm-crypt stdin pipe unavailable".to_owned());
+        }
+    }
+
+    let stderr_handle = child.stderr.take().map(|err_pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err_pipe
+                .take(u64::try_from(MAX_HELPER_STDERR_BYTES).unwrap_or(16_384))
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + HELPER_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("'{}' timed out", helper.display()));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("wait '{}': {err}", helper.display()));
+            }
+        }
+    };
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        return Err(format!(
+            "'{}' exited {status}: {}",
+            helper.display(),
+            String::from_utf8_lossy(&stderr_bytes).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_open(args: &[String]) -> Result<(), String> {
+    let mut dm_crypt_bin = PathBuf::from(DEFAULT_DM_CRYPT_BIN);
+    let mut key_file: Option<String> = None;
+    let mut luks_type: Option<String> = None;
+    let mut positional = Vec::new();
+    let mut i = 0usize;
+    let mut after_sep = false;
+
+    while let Some(arg) = args.get(i) {
+        if !after_sep && arg == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if after_sep {
+            positional.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--disable-udev" => {}
+            "--type" => {
+                i += 1;
+                luks_type = Some(args.get(i).ok_or("--type requires a value")?.clone());
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(args.get(i).ok_or("--key-file requires a value")?.clone());
+            }
+            "--dm-crypt-bin" => {
+                i += 1;
+                dm_crypt_bin = PathBuf::from(args.get(i).ok_or("--dm-crypt-bin requires a path")?);
+            }
+            other if other.starts_with('-') => return Err(format!("unknown open flag '{other}'")),
+            other => positional.push(other.to_owned()),
+        }
+        i += 1;
+    }
+
+    if luks_type.as_deref() != Some("luks2") {
+        return Err("open requires --type luks2".to_owned());
+    }
+    let Some(device_str) = positional.first() else {
+        return Err("open requires <device> <mapper_name>".to_owned());
+    };
+    let mapper_name = positional
+        .get(1)
+        .map(String::as_str)
+        .unwrap_or(DEFAULT_STATE_MAPPER_NAME);
+    if positional.len() != 2 {
+        return Err("open expects exactly <device> <mapper_name>".to_owned());
+    }
+    validate_mapper_name(mapper_name)?;
+    let passphrase = match key_file.as_deref() {
+        Some("-") => read_secret_stdin(MAX_PASSPHRASE_BYTES)?,
+        Some(path) => read_secret_file(Path::new(path), MAX_PASSPHRASE_BYTES)?,
+        None => return Err("open requires --key-file".to_owned()),
+    };
+
+    let device = Path::new(device_str);
+    let recovered = recover_volume_key(device, passphrase.as_slice())?;
+    let total_len = device_total_len(device)?;
+    if total_len < recovered.data_offset {
+        return Err("LUKS2 container shorter than segment data offset".to_owned());
+    }
+    let avail = total_len - recovered.data_offset;
+    let payload_bytes = recovered.data_size.unwrap_or(avail).min(avail);
+    let offset_sectors = recovered.data_offset / 512;
+    let length_sectors = payload_bytes / 512;
+    if length_sectors == 0 {
+        return Err("LUKS2 payload length is zero sectors".to_owned());
+    }
+    let dm_uuid = format!(
+        "CRYPT-LUKS2-{}-{mapper_name}",
+        recovered.uuid.replace('-', "")
+    );
+    let key_hex = hex_encode_lower(recovered.volume_key.as_slice());
+    let helper_args = vec![
+        "create".to_owned(),
+        "--name".to_owned(),
+        mapper_name.to_owned(),
+        "--uuid".to_owned(),
+        dm_uuid,
+        "--device".to_owned(),
+        device_str.clone(),
+        "--offset-sectors".to_owned(),
+        offset_sectors.to_string(),
+        "--length-sectors".to_owned(),
+        length_sectors.to_string(),
+        "--sector-size".to_owned(),
+        recovered.sector_size.to_string(),
+        "--cipher".to_owned(),
+        recovered.cipher,
+        "--iv-offset".to_owned(),
+        recovered.iv_tweak.to_string(),
+    ];
+    run_dm_crypt_helper(&dm_crypt_bin, &helper_args, Some(key_hex.as_bytes()))
+}
+
+fn cmd_luks_add_key(args: &[String]) -> Result<(), String> {
+    let mut target_slot: Option<u32> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut positional = Vec::new();
+    let mut i = 0usize;
+    let mut after_sep = false;
+
+    while let Some(arg) = args.get(i) {
+        if !after_sep && arg == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if after_sep {
+            positional.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--batch-mode" | "--disable-udev" => {}
+            "--key-slot" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--key-slot requires a numeric index")?;
+                target_slot = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --key-slot '{raw}'"))?,
+                );
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(PathBuf::from(
+                    args.get(i).ok_or("--key-file requires a path")?,
+                ));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown luksAddKey flag '{other}'"));
+            }
+            other => positional.push(other.to_owned()),
+        }
+        i += 1;
+    }
+
+    let Some(slot) = target_slot else {
+        return Err("luksAddKey requires --key-slot".to_owned());
+    };
+    let Some(existing_kf) = key_file else {
+        return Err("luksAddKey requires --key-file".to_owned());
+    };
+    let Some(device_str) = positional.first() else {
+        return Err("luksAddKey requires <device> <new_keyfile|->".to_owned());
+    };
+    let new_kf_spec = positional
+        .get(1)
+        .map(String::as_str)
+        .ok_or("luksAddKey requires <new_keyfile|->")?;
+    if positional.len() != 2 {
+        return Err("luksAddKey expects exactly <device> <new_keyfile|->".to_owned());
+    }
+
+    let existing_pass = read_secret_file(&existing_kf, MAX_PASSPHRASE_BYTES)?;
+    let new_pass = if new_kf_spec == "-" {
+        read_secret_stdin(MAX_PASSPHRASE_BYTES)?
+    } else {
+        read_secret_file(Path::new(new_kf_spec), MAX_PASSPHRASE_BYTES)?
+    };
+    add_keyslot_pbkdf2(
+        Path::new(device_str),
+        existing_pass.as_slice(),
+        new_pass.as_slice(),
+        slot,
+    )
+}
+
+fn cmd_close(args: &[String]) -> Result<(), String> {
+    let mut dm_crypt_bin = PathBuf::from(DEFAULT_DM_CRYPT_BIN);
+    let mut positional = Vec::new();
+    let mut i = 0usize;
+    let mut after_sep = false;
+
+    while let Some(arg) = args.get(i) {
+        if !after_sep && arg == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if after_sep {
+            positional.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--disable-udev" => {}
+            "--dm-crypt-bin" => {
+                i += 1;
+                dm_crypt_bin = PathBuf::from(args.get(i).ok_or("--dm-crypt-bin requires a path")?);
+            }
+            other if other.starts_with('-') => return Err(format!("unknown close flag '{other}'")),
+            other => positional.push(other.to_owned()),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 1 {
+        return Err("close expects exactly <mapper_name>".to_owned());
+    }
+    let Some(mapper_name) = positional.first() else {
+        return Err("close requires <mapper_name>".to_owned());
+    };
+    validate_mapper_name(mapper_name)?;
+    let helper_args = vec![
+        "remove".to_owned(),
+        "--name".to_owned(),
+        mapper_name.clone(),
+    ];
+    run_dm_crypt_helper(&dm_crypt_bin, &helper_args, None)
+}
+
+fn cmd_encrypt_payload(args: &[String]) -> Result<(), String> {
+    let mut key_file: Option<PathBuf> = None;
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut i = 0usize;
+
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "--key-file" => {
+                i += 1;
+                key_file = Some(PathBuf::from(
+                    args.get(i).ok_or("--key-file requires a path")?,
+                ));
+            }
+            "--input" => {
+                i += 1;
+                input = Some(PathBuf::from(args.get(i).ok_or("--input requires a path")?));
+            }
+            "--output" => {
+                i += 1;
+                output = Some(PathBuf::from(
+                    args.get(i).ok_or("--output requires a path")?,
+                ));
+            }
+            other => return Err(format!("unknown encrypt-payload flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let kf = key_file.ok_or("encrypt-payload requires --key-file")?;
+    let inp = input.ok_or("encrypt-payload requires --input")?;
+    let out = output.ok_or("encrypt-payload requires --output")?;
+    let pass = read_secret_file(&kf, MAX_PASSPHRASE_BYTES)?;
+    let written = encrypt_payload_into_luks2(&out, &inp, pass.as_slice())?;
+    println!("encrypted {written} bytes into {}", out.display());
+    Ok(())
+}
+
+fn parse_pcr_arg(raw: &str) -> Result<(u8, [u8; 32]), String> {
+    let (idx_str, hex_str) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("invalid --pcr '{raw}' (expected IDX=64HEX)"))?;
+    let idx = idx_str
+        .parse::<u8>()
+        .ok()
+        .filter(|&p| p < 24)
+        .ok_or_else(|| format!("invalid PCR index '{idx_str}'"))?;
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("PCR {idx} value must be 64 hex chars"));
+    }
+    let mut digest = [0u8; 32];
+    for (byte, pair) in digest.iter_mut().zip(trimmed.as_bytes().as_chunks::<2>().0) {
+        let pair_str = std::str::from_utf8(pair).map_err(|_| "non-UTF8 hex".to_owned())?;
+        *byte = u8::from_str_radix(pair_str, 16).map_err(|_| "invalid hex byte".to_owned())?;
+    }
+    Ok((idx, digest))
+}
+
+fn cmd_seal_tpm2(args: &[String]) -> Result<(), String> {
+    let mut tpm_dev: Option<PathBuf> = None;
+    let mut swtpm_sock: Option<PathBuf> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut pcrs: Vec<(u8, [u8; 32])> = Vec::new();
+    let mut i = 0usize;
+
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "--tpm" => {
+                i += 1;
+                tpm_dev = Some(PathBuf::from(args.get(i).ok_or("--tpm requires a path")?));
+            }
+            "--swtpm-sock" => {
+                i += 1;
+                swtpm_sock = Some(PathBuf::from(
+                    args.get(i).ok_or("--swtpm-sock requires a socket path")?,
+                ));
+            }
+            "--pcr" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--pcr requires IDX=64HEX")?;
+                pcrs.push(parse_pcr_arg(raw)?);
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(PathBuf::from(
+                    args.get(i).ok_or("--key-file requires a path")?,
+                ));
+            }
+            "--out" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires a path")?));
+            }
+            other => return Err(format!("unknown seal-tpm2 flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let kf = key_file.ok_or("seal-tpm2 requires --key-file")?;
+    let out = out_path.ok_or("seal-tpm2 requires --out")?;
+    if pcrs.is_empty() {
+        return Err("seal-tpm2 requires at least one --pcr IDX=64HEX".to_owned());
+    }
+    let secret = read_secret_file(&kf, MAX_SEAL_SECRET_BYTES)?;
+
+    let sealed = match (tpm_dev, swtpm_sock) {
+        (Some(dev), None) => {
+            let mut wire = FileTpmTransport::open(&dev).map_err(|e| e.to_string())?;
+            seal_pcr_bound_v2(&mut wire, secret.as_slice(), &pcrs).map_err(|e| e.to_string())?
+        }
+        (None, Some(sock)) => {
+            let mut wire = UnixSocketTpmTransport::connect(&sock).map_err(|e| e.to_string())?;
+            send_tpm2_startup_clear(&mut wire).map_err(|e| e.to_string())?;
+            seal_pcr_bound_v2(&mut wire, secret.as_slice(), &pcrs).map_err(|e| e.to_string())?
+        }
+        _ => return Err("seal-tpm2 requires exactly one of --tpm or --swtpm-sock".to_owned()),
+    };
+
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir '{}': {e}", parent.display()))?;
+    }
+    let fd = open(
+        &out,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| format!("create '{}': {e}", out.display()))?;
+    let _ = fchmod(&fd, Mode::from_raw_mode(0o600));
+    let mut f = File::from(fd);
+    f.write_all(&sealed)
+        .map_err(|e| format!("write '{}': {e}", out.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("sync '{}': {e}", out.display()))?;
+    println!("sealed {} bytes to {}", sealed.len(), out.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn s(v: &str) -> String {
+        v.to_owned()
+    }
+
+    #[test]
+    fn validates_mapper_names_hex_encoding_pcr_args_and_help() {
+        dispatch(&[s("--help")]).unwrap();
+        assert!(dispatch(&[]).is_err());
+        assert!(dispatch(&[s("bogus")]).is_err());
+
+        assert!(validate_mapper_name("ibitus-state_01").is_ok());
+        assert!(validate_mapper_name("").is_err());
+        assert!(validate_mapper_name("../bad").is_err());
+        assert!(validate_mapper_name(&"a".repeat(65)).is_err());
+
+        assert_eq!(
+            hex_encode_lower(&[0x00, 0x0f, 0xa5, 0xff]).as_str(),
+            "000fa5ff"
+        );
+
+        let (idx, dig) = parse_pcr_arg(&format!("7={}", "ab".repeat(32))).unwrap();
+        assert_eq!(idx, 7);
+        assert_eq!(dig, [0xab; 32]);
+        assert!(parse_pcr_arg("7:bad").is_err());
+        assert!(parse_pcr_arg(&format!("24={}", "00".repeat(32))).is_err());
+        assert!(parse_pcr_arg("11=short").is_err());
+        assert!(parse_pcr_arg(&format!("11={}", "zz".repeat(32))).is_err());
+    }
+
+    #[test]
+    fn exercises_close_open_luks_add_key_encrypt_payload_and_seal_validation() {
+        let dir = tempdir().unwrap();
+        let helper = dir.path().join("mock-dm-crypt");
+        let recorded = dir.path().join("dm-args.txt");
+        fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nif [ \"$1\" = \"create\" ]; then IFS= read -r _ || true; fi\nexit 0\n",
+                recorded.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        cmd_close(&[
+            s("--disable-udev"),
+            s("--dm-crypt-bin"),
+            helper.to_str().unwrap().to_owned(),
+            s("--"),
+            s("ibitus-state"),
+        ])
+        .unwrap();
+        assert!(fs::read_to_string(&recorded).unwrap().contains("remove"));
+
+        // Reject invalid flags and missing arguments across subcommands.
+        assert!(cmd_close(&[s("--bad")]).is_err());
+        assert!(cmd_close(&[]).is_err());
+        assert!(cmd_open(&[s("--type"), s("luks1")]).is_err());
+        assert!(cmd_open(&[s("--type"), s("luks2"), s("--bad")]).is_err());
+        assert!(cmd_open(&[s("--type"), s("luks2"), s("dev")]).is_err());
+        assert!(cmd_open(&[s("--type"), s("luks2"), s("dev"), s("name")]).is_err());
+        assert!(cmd_luks_add_key(&[]).is_err());
+        assert!(cmd_luks_add_key(&[s("--key-slot"), s("bad")]).is_err());
+        assert!(cmd_luks_add_key(&[s("--key-slot"), s("1")]).is_err());
+        assert!(cmd_encrypt_payload(&[]).is_err());
+        assert!(cmd_encrypt_payload(&[s("--unknown")]).is_err());
+        assert!(cmd_seal_tpm2(&[]).is_err());
+        assert!(cmd_seal_tpm2(&[s("--unknown")]).is_err());
+
+        // Exercise live cmd_open + cmd_luks_add_key with host cryptsetup when available.
+        let cryptsetup = Path::new("/usr/sbin/cryptsetup");
+        if cryptsetup.is_file() {
+            let img = dir.path().join("cli.luks2");
+            let kf0 = dir.path().join("k0.bin");
+            let kf1 = dir.path().join("k1.bin");
+            fs::write(&kf0, b"11111111111111111111111111111111").unwrap();
+            fs::write(&kf1, b"22222222222222222222222222222222").unwrap();
+            let f = File::create(&img).unwrap();
+            f.set_len(32 * 1024 * 1024).unwrap();
+            drop(f);
+            let st = Command::new(cryptsetup)
+                .args([
+                    "luksFormat",
+                    "--type",
+                    "luks2",
+                    "--batch-mode",
+                    "--cipher",
+                    "aes-xts-plain64",
+                    "--key-size",
+                    "512",
+                    "--hash",
+                    "sha256",
+                    "--pbkdf",
+                    "pbkdf2",
+                    "--pbkdf-force-iterations",
+                    "1000",
+                    "--key-file",
+                ])
+                .arg(&kf0)
+                .arg(&img)
+                .status()
+                .unwrap();
+            assert!(st.success());
+
+            cmd_luks_add_key(&[
+                s("--batch-mode"),
+                s("--disable-udev"),
+                s("--key-slot"),
+                s("1"),
+                s("--key-file"),
+                kf0.to_str().unwrap().to_owned(),
+                s("--"),
+                img.to_str().unwrap().to_owned(),
+                kf1.to_str().unwrap().to_owned(),
+            ])
+            .unwrap();
+
+            cmd_open(&[
+                s("--type"),
+                s("luks2"),
+                s("--disable-udev"),
+                s("--dm-crypt-bin"),
+                helper.to_str().unwrap().to_owned(),
+                s("--key-file"),
+                kf1.to_str().unwrap().to_owned(),
+                s("--"),
+                img.to_str().unwrap().to_owned(),
+                s("ibitus-state"),
+            ])
+            .unwrap();
+            let open_args = fs::read_to_string(&recorded).unwrap();
+            assert!(open_args.contains("create"));
+            assert!(open_args.contains("CRYPT-LUKS2-"));
+
+            let plain = dir.path().join("payload.bin");
+            fs::write(&plain, vec![0x5a; 4096]).unwrap();
+            cmd_encrypt_payload(&[
+                s("--key-file"),
+                kf1.to_str().unwrap().to_owned(),
+                s("--input"),
+                plain.to_str().unwrap().to_owned(),
+                s("--output"),
+                img.to_str().unwrap().to_owned(),
+            ])
+            .unwrap();
+
+            assert!(
+                cmd_seal_tpm2(&[
+                    s("--tpm"),
+                    plain.to_str().unwrap().to_owned(),
+                    s("--pcr"),
+                    format!("7={}", "00".repeat(32)),
+                    s("--key-file"),
+                    kf0.to_str().unwrap().to_owned(),
+                    s("--out"),
+                    dir.path().join("out.sealed").to_str().unwrap().to_owned(),
+                ])
+                .is_err()
+            );
+            assert!(
+                cmd_seal_tpm2(&[
+                    s("--key-file"),
+                    kf0.to_str().unwrap().to_owned(),
+                    s("--pcr"),
+                    format!("7={}", "00".repeat(32)),
+                    s("--out"),
+                    dir.path().join("out.sealed").to_str().unwrap().to_owned(),
+                ])
+                .is_err()
+            );
+        }
+
+        // Keyfile error paths.
+        assert!(read_secret_file(&dir.path().join("absent"), 64).is_err());
+        let empty = dir.path().join("empty");
+        fs::write(&empty, b"").unwrap();
+        assert!(read_secret_file(&empty, 64).is_err());
+        let big = dir.path().join("big");
+        fs::write(&big, vec![b'x'; 65]).unwrap();
+        assert!(read_secret_file(&big, 64).is_err());
+    }
+}

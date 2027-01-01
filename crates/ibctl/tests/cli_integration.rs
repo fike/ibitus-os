@@ -623,6 +623,7 @@ async fn ibctl_drives_all_seven_services_across_table_and_json_formats() {
                 maiand: Some(maian_uds),
                 audit_log: Some(audit_log),
                 power_request_path: dir.path().join("power.req"),
+                reset_request_path: None,
                 allow_host_reboot: true,
             },
         )

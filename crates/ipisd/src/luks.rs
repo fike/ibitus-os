@@ -51,28 +51,38 @@ pub const EXPECTED_LUKS2_CIPHER: &str = "aes-xts-plain64";
 
 const TPM_ST_NO_SESSIONS: u16 = 0x8001;
 const TPM_ST_SESSIONS: u16 = 0x8002;
+const TPM_CC_STARTUP: u32 = 0x0000_0144;
 const TPM_CC_CREATE_PRIMARY: u32 = 0x0000_0131;
+const TPM_CC_CREATE: u32 = 0x0000_0153;
 const TPM_CC_LOAD: u32 = 0x0000_0157;
 const TPM_CC_UNSEAL: u32 = 0x0000_015E;
 const TPM_CC_FLUSH_CONTEXT: u32 = 0x0000_0165;
 const TPM_CC_START_AUTH_SESSION: u32 = 0x0000_0176;
 const TPM_CC_POLICY_PCR: u32 = 0x0000_017F;
+const TPM_CC_POLICY_GET_DIGEST: u32 = 0x0000_0189;
 const TPM_RH_OWNER: u32 = 0x4000_0001;
 const TPM_RH_NULL: u32 = 0x4000_0007;
 const TPM_RH_PW: u32 = 0x4000_0009;
 const TPM_SE_POLICY: u8 = 0x01;
+const TPM_SE_TRIAL: u8 = 0x03;
 const TPM_ALG_AES: u16 = 0x0006;
+const TPM_ALG_KEYEDHASH: u16 = 0x0008;
 const TPM_ALG_SHA256: u16 = 0x000B;
 const TPM_ALG_NULL: u16 = 0x0010;
 const TPM_ALG_ECC: u16 = 0x0023;
 const TPM_ALG_CFB: u16 = 0x0043;
 const TPM_ECC_NIST_P256: u16 = 0x0003;
+const TPM_RC_INITIALIZE: u32 = 0x0000_0100;
 const TPM_RC_POLICY_FAIL: u32 = 0x0000_099D;
 const TPM_RC_POLICY_FAIL_BASE: u32 = 0x0000_009D;
 const MAX_TPM_RESPONSE_BYTES: usize = 4_096;
+const MAX_SEAL_SECRET_BYTES: usize = 128;
+const MAX_CRYPTSETUP_STDERR_BYTES: usize = 16 * 1024;
+const DEFAULT_CRYPTSETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const TPM_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const TPMA_SESSION_CONTINUE: u8 = 0x01;
 const TPMA_SESSION_ENCRYPT: u8 = 0x40;
+const SWTPM_CMD_SEND_COMMAND: u32 = 8;
 
 /// Verified metadata parsed from a LUKS2 primary header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -613,6 +623,267 @@ impl TpmWireTransport for FileTpmTransport {
     }
 }
 
+/// `swtpm` UnixIO (`--server type=unixio`) transport using MSSIM command framing for offline
+/// PCR-policy sealing.
+pub struct UnixSocketTpmTransport {
+    stream: std::os::unix::net::UnixStream,
+    path: PathBuf,
+}
+
+impl UnixSocketTpmTransport {
+    /// Connects to an `swtpm` data Unix domain socket with bounded read/write timeouts.
+    pub fn connect(path: &Path) -> Result<Self, LuksError> {
+        let stream =
+            std::os::unix::net::UnixStream::connect(path).map_err(|source| LuksError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let _ = stream.set_read_timeout(Some(TPM_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(TPM_IO_TIMEOUT));
+        Ok(Self {
+            stream,
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+impl TpmWireTransport for UnixSocketTpmTransport {
+    fn transact(&mut self, cmd: &[u8]) -> Result<Zeroizing<Vec<u8>>, LuksError> {
+        let cmd_len = u32::try_from(cmd.len()).map_err(|_| {
+            LuksError::MalformedTpmResponse("TPM command length overflow".to_owned())
+        })?;
+        let mut frame = Vec::with_capacity(9usize.saturating_add(cmd.len()));
+        frame.extend_from_slice(&SWTPM_CMD_SEND_COMMAND.to_be_bytes());
+        frame.push(0); // locality 0
+        frame.extend_from_slice(&cmd_len.to_be_bytes());
+        frame.extend_from_slice(cmd);
+        self.stream
+            .write_all(&frame)
+            .map_err(|source| LuksError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+        self.stream.flush().map_err(|source| LuksError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+
+        let mut len_buf = [0u8; 4];
+        self.stream
+            .read_exact(&mut len_buf)
+            .map_err(|source| LuksError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+        let resp_len = usize::try_from(u32::from_be_bytes(len_buf)).map_err(|_| {
+            LuksError::MalformedTpmResponse("swtpm response length overflow".to_owned())
+        })?;
+        if !(10..=MAX_TPM_RESPONSE_BYTES).contains(&resp_len) {
+            return Err(LuksError::MalformedTpmResponse(format!(
+                "swtpm response length {resp_len} out of bounds"
+            )));
+        }
+        let mut resp = Zeroizing::new(vec![0u8; resp_len]);
+        self.stream
+            .read_exact(resp.as_mut_slice())
+            .map_err(|source| LuksError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+        let mut ack = [0u8; 4];
+        self.stream
+            .read_exact(&mut ack)
+            .map_err(|source| LuksError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+        Ok(resp)
+    }
+}
+
+/// Sends `TPM2_Startup(TPM_SU_CLEAR)` on `transport`, accepting success or `TPM_RC_INITIALIZE`
+/// (already initialized).
+pub fn send_tpm2_startup_clear(transport: &mut dyn TpmWireTransport) -> Result<(), LuksError> {
+    let mut cmd = Vec::with_capacity(12);
+    cmd.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+    cmd.extend_from_slice(&12u32.to_be_bytes());
+    cmd.extend_from_slice(&TPM_CC_STARTUP.to_be_bytes());
+    cmd.extend_from_slice(&0u16.to_be_bytes()); // TPM_SU_CLEAR
+    let resp = transport.transact(&cmd)?;
+    if resp.len() < 10 {
+        return Err(LuksError::MalformedTpmResponse(
+            "short TPM2_Startup response".to_owned(),
+        ));
+    }
+    let rc = read_u32_be(&resp, 6).unwrap_or(u32::MAX);
+    if rc == 0 || rc == TPM_RC_INITIALIZE {
+        return Ok(());
+    }
+    Err(LuksError::TpmResponseCode(rc))
+}
+
+/// Seals `secret` under the ECC P-256 Storage Root Key bound to explicit SHA-256 `pcr_values`
+/// (`PolicyPCR` via trial session), returning an `IBTPMv2\0` blob accepted by
+/// [`LinuxTpmrmUnsealer::unseal_with_transport`].
+pub fn seal_pcr_bound_v2(
+    transport: &mut dyn TpmWireTransport,
+    secret: &[u8],
+    pcr_values: &[(u8, [u8; 32])],
+) -> Result<Vec<u8>, LuksError> {
+    if secret.is_empty() || secret.len() > MAX_SEAL_SECRET_BYTES {
+        return Err(LuksError::InvalidSealedBlob(format!(
+            "seal secret length must be 1..={MAX_SEAL_SECRET_BYTES} bytes"
+        )));
+    }
+    if pcr_values.is_empty() {
+        return Err(LuksError::InvalidSealedBlob(
+            "at least one PCR value is required".to_owned(),
+        ));
+    }
+    let mut sorted = pcr_values.to_vec();
+    sorted.sort_unstable_by_key(|(idx, _)| *idx);
+    for pair in sorted.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(LuksError::InvalidSealedBlob(format!(
+                "duplicate PCR index {}",
+                pair[0].0
+            )));
+        }
+    }
+    for (idx, _) in &sorted {
+        if *idx >= 24 {
+            return Err(LuksError::InvalidSealedBlob(format!(
+                "PCR index {idx} out of range (0..24)"
+            )));
+        }
+    }
+    let pcr_indices: Vec<u8> = sorted.iter().map(|(idx, _)| *idx).collect();
+    let mut dig_ctx = digest::Context::new(&digest::SHA256);
+    for (_, val) in &sorted {
+        dig_ctx.update(val);
+    }
+    let expected_pcr_digest: [u8; 32] = dig_ctx
+        .finish()
+        .as_ref()
+        .try_into()
+        .map_err(|_| LuksError::MalformedTpmResponse("PCR digest length".to_owned()))?;
+
+    let srk_resp = transport.transact(&build_create_primary_srk_cmd())?;
+    parse_tpm_header(&srk_resp, TPM_ST_SESSIONS)?;
+    let srk_handle = read_u32_be(&srk_resp, 10)
+        .ok_or_else(|| LuksError::MalformedTpmResponse("missing SRK handle".to_owned()))?;
+
+    let seal_res = (|| -> Result<Vec<u8>, LuksError> {
+        let rng = SystemRandom::new();
+        let trial_nonce = aws_lc_rs::rand::generate::<[u8; 16]>(&rng)
+            .map_err(|e| LuksError::MalformedTpmResponse(format!("trial nonce RNG: {e}")))?
+            .expose();
+        let mut trial_cmd = Vec::with_capacity(48);
+        trial_cmd.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+        trial_cmd.extend_from_slice(&0u32.to_be_bytes());
+        trial_cmd.extend_from_slice(&TPM_CC_START_AUTH_SESSION.to_be_bytes());
+        trial_cmd.extend_from_slice(&TPM_RH_NULL.to_be_bytes());
+        trial_cmd.extend_from_slice(&TPM_RH_NULL.to_be_bytes());
+        trial_cmd.extend_from_slice(&16u16.to_be_bytes());
+        trial_cmd.extend_from_slice(&trial_nonce);
+        trial_cmd.extend_from_slice(&0u16.to_be_bytes());
+        trial_cmd.push(TPM_SE_TRIAL);
+        trial_cmd.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
+        trial_cmd.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+        write_cmd_len(&mut trial_cmd)?;
+        let trial_resp = transport.transact(&trial_cmd)?;
+        parse_tpm_header(&trial_resp, TPM_ST_NO_SESSIONS)?;
+        let trial_sess = read_u32_be(&trial_resp, 10).ok_or_else(|| {
+            LuksError::MalformedTpmResponse("missing trial session handle".to_owned())
+        })?;
+
+        let policy_digest = (|| -> Result<Vec<u8>, LuksError> {
+            let pol_cmd =
+                build_policy_pcr_with_digest_cmd(trial_sess, &expected_pcr_digest, &pcr_indices)?;
+            let pol_resp = transport.transact(&pol_cmd)?;
+            parse_tpm_header(&pol_resp, TPM_ST_NO_SESSIONS)?;
+
+            let mut get_dig = Vec::with_capacity(14);
+            get_dig.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+            get_dig.extend_from_slice(&0u32.to_be_bytes());
+            get_dig.extend_from_slice(&TPM_CC_POLICY_GET_DIGEST.to_be_bytes());
+            get_dig.extend_from_slice(&trial_sess.to_be_bytes());
+            write_cmd_len(&mut get_dig)?;
+            let dig_resp = transport.transact(&get_dig)?;
+            parse_tpm_header(&dig_resp, TPM_ST_NO_SESSIONS)?;
+            let mut doff = 10usize;
+            Ok(read_tpm2b(&dig_resp, &mut doff)?.to_vec())
+        })();
+        let _ = transport.transact(&build_flush_context_cmd(trial_sess));
+        let policy_digest = policy_digest?;
+
+        let mut create_cmd = Zeroizing::new(Vec::with_capacity(128 + secret.len()));
+        create_cmd.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
+        create_cmd.extend_from_slice(&0u32.to_be_bytes());
+        create_cmd.extend_from_slice(&TPM_CC_CREATE.to_be_bytes());
+        create_cmd.extend_from_slice(&srk_handle.to_be_bytes());
+        push_auth_session(create_cmd.as_mut(), TPM_RH_PW);
+        let sens_len = u16::try_from(4 + secret.len())
+            .map_err(|_| LuksError::InvalidSealedBlob("secret overflow".to_owned()))?;
+        let data_len = u16::try_from(secret.len())
+            .map_err(|_| LuksError::InvalidSealedBlob("secret overflow".to_owned()))?;
+        create_cmd.extend_from_slice(&sens_len.to_be_bytes());
+        create_cmd.extend_from_slice(&0u16.to_be_bytes()); // userAuth
+        create_cmd.extend_from_slice(&data_len.to_be_bytes());
+        create_cmd.extend_from_slice(secret);
+
+        let pol_len = u16::try_from(policy_digest.len())
+            .map_err(|_| LuksError::MalformedTpmResponse("policy digest overflow".to_owned()))?;
+        let mut pub_area = Vec::with_capacity(16 + policy_digest.len());
+        pub_area.extend_from_slice(&TPM_ALG_KEYEDHASH.to_be_bytes());
+        pub_area.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+        // fixedTPM | fixedParent | adminWithPolicy (strictly NO userWithAuth).
+        pub_area.extend_from_slice(&0x0000_0092u32.to_be_bytes());
+        pub_area.extend_from_slice(&pol_len.to_be_bytes());
+        pub_area.extend_from_slice(&policy_digest);
+        pub_area.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
+        pub_area.extend_from_slice(&0u16.to_be_bytes());
+        let pub_area_len = u16::try_from(pub_area.len())
+            .map_err(|_| LuksError::MalformedTpmResponse("pub area overflow".to_owned()))?;
+        create_cmd.extend_from_slice(&pub_area_len.to_be_bytes());
+        create_cmd.extend_from_slice(&pub_area);
+        create_cmd.extend_from_slice(&0u16.to_be_bytes()); // outsideInfo
+        create_cmd.extend_from_slice(&0u32.to_be_bytes()); // creationPCR
+        write_cmd_len(create_cmd.as_mut_slice())?;
+
+        let create_resp = transport.transact(create_cmd.as_slice())?;
+        parse_tpm_header(&create_resp, TPM_ST_SESSIONS)?;
+        let mut coff = 14usize;
+        let priv_blob = read_tpm2b(&create_resp, &mut coff)?;
+        let pub_blob = read_tpm2b(&create_resp, &mut coff)?;
+        let pcr_count = u8::try_from(pcr_indices.len())
+            .map_err(|_| LuksError::InvalidSealedBlob("PCR count overflow".to_owned()))?;
+        let pub_blob_len = u16::try_from(pub_blob.len())
+            .map_err(|_| LuksError::MalformedTpmResponse("pub_blob overflow".to_owned()))?;
+        let priv_blob_len = u16::try_from(priv_blob.len())
+            .map_err(|_| LuksError::MalformedTpmResponse("priv_blob overflow".to_owned()))?;
+
+        let mut blob = Vec::with_capacity(
+            SEALED_BLOB_V2_MAGIC.len()
+                + 1
+                + pcr_indices.len()
+                + 4
+                + pub_blob.len()
+                + priv_blob.len(),
+        );
+        blob.extend_from_slice(SEALED_BLOB_V2_MAGIC);
+        blob.push(pcr_count);
+        blob.extend_from_slice(&pcr_indices);
+        blob.extend_from_slice(&pub_blob_len.to_be_bytes());
+        blob.extend_from_slice(pub_blob);
+        blob.extend_from_slice(&priv_blob_len.to_be_bytes());
+        blob.extend_from_slice(priv_blob);
+        Ok(blob)
+    })();
+    let _ = transport.transact(&build_flush_context_cmd(srk_handle));
+    seal_res
+}
+
 /// Abstract TPM 2.0 PCR-policy unsealing backend.
 pub trait TpmUnsealBackend {
     /// Unseals an `IBTPMv2\0` blob enforcing `expected_pcrs`.
@@ -760,16 +1031,20 @@ pub trait LuksActivator {
     ) -> Result<PathBuf, LuksError>;
 }
 
-/// Production `cryptsetup` activator forwarding key material exclusively via `Stdio::piped()`.
+/// Production `cryptsetup` activator forwarding key material exclusively via `Stdio::piped()`
+/// with `--disable-udev`, `DM_DISABLE_UDEV=1`, `env_clear()`, bounded stderr, and timeout kill+reap.
 pub struct CryptsetupActivator {
     /// Absolute path to `cryptsetup` binary.
     pub binary: PathBuf,
+    /// Hard upper bound on `cryptsetup open` wall-clock runtime.
+    pub timeout: Duration,
 }
 
 impl Default for CryptsetupActivator {
     fn default() -> Self {
         Self {
             binary: PathBuf::from(DEFAULT_CRYPTSETUP_BIN),
+            timeout: DEFAULT_CRYPTSETUP_TIMEOUT,
         }
     }
 }
@@ -782,13 +1057,28 @@ impl LuksActivator for CryptsetupActivator {
         secret_bytes: &[u8],
     ) -> Result<PathBuf, LuksError> {
         validate_mapper_name(mapper_name)?;
-        let mut child = Command::new(&self.binary)
-            .args(["open", "--type", "luks2", "--key-file", "-", "--"])
-            .arg(device)
-            .arg(mapper_name)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+        let mut cmd = Command::new(&self.binary);
+        cmd.args([
+            "open",
+            "--type",
+            "luks2",
+            "--disable-udev",
+            "--key-file",
+            "-",
+            "--",
+        ])
+        .arg(device)
+        .arg(mapper_name)
+        .env_clear()
+        .env("DM_DISABLE_UDEV", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        #[cfg(coverage)]
+        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", profile_file);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| LuksError::Activation(format!("spawn cryptsetup: {e}")))?;
 
@@ -808,14 +1098,52 @@ impl LuksActivator for CryptsetupActivator {
                 "cryptsetup stdin pipe unavailable".to_owned(),
             ));
         }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| LuksError::Activation(format!("wait cryptsetup: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+
+        let stderr_handle = child.stderr.take().map(|err_pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = err_pipe
+                    .take(u64::try_from(MAX_CRYPTSETUP_STDERR_BYTES).unwrap_or(16_384))
+                    .read_to_end(&mut buf);
+                buf
+            })
+        });
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(LuksError::Activation(format!(
+                        "cryptsetup timed out after {}s",
+                        self.timeout.as_secs()
+                    )));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(LuksError::Activation(format!("wait cryptsetup: {e}")));
+                }
+            }
+        };
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             return Err(LuksError::Activation(format!(
                 "cryptsetup exited with {}: {}",
-                output.status,
+                status,
                 stderr.trim()
             )));
         }
@@ -1359,6 +1687,14 @@ fn parse_start_session_nonce_tpm(resp: &[u8]) -> Result<Vec<u8>, LuksError> {
 }
 
 fn build_policy_pcr_cmd(session_handle: u32, pcr_indices: &[u8]) -> Result<Vec<u8>, LuksError> {
+    build_policy_pcr_with_digest_cmd(session_handle, &[], pcr_indices)
+}
+
+fn build_policy_pcr_with_digest_cmd(
+    session_handle: u32,
+    pcr_digest: &[u8],
+    pcr_indices: &[u8],
+) -> Result<Vec<u8>, LuksError> {
     let mut mask_b0 = 0u8;
     let mut mask_b1 = 0u8;
     let mut mask_b2 = 0u8;
@@ -1374,12 +1710,15 @@ fn build_policy_pcr_cmd(session_handle: u32, pcr_indices: &[u8]) -> Result<Vec<u
             }
         }
     }
-    let mut cmd = Vec::with_capacity(28);
+    let dig_len = u16::try_from(pcr_digest.len())
+        .map_err(|_| LuksError::InvalidSealedBlob("PCR digest overflow".to_owned()))?;
+    let mut cmd = Vec::with_capacity(28usize.saturating_add(pcr_digest.len()));
     cmd.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
     cmd.extend_from_slice(&0u32.to_be_bytes());
     cmd.extend_from_slice(&TPM_CC_POLICY_PCR.to_be_bytes());
     cmd.extend_from_slice(&session_handle.to_be_bytes());
-    cmd.extend_from_slice(&0u16.to_be_bytes());
+    cmd.extend_from_slice(&dig_len.to_be_bytes());
+    cmd.extend_from_slice(pcr_digest);
     cmd.extend_from_slice(&1u32.to_be_bytes());
     cmd.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
     cmd.push(3);
@@ -2041,6 +2380,9 @@ mod tests {
 
     #[test]
     fn live_swtpm_salted_encrypted_policy_pcr_unseal_interop() {
+        let _sub_guard = crate::SUBPROCESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::os::unix::net::UnixStream;
         if !Path::new("/usr/bin/swtpm").exists() {
             return;
@@ -2115,83 +2457,102 @@ mod tests {
         let data = UnixStream::connect(&data_sock).unwrap();
         let mut wire = SwtpmSimTransport(data);
 
-        // Seal a passphrase to PCRs [7, 11, 12] via trial PolicyPCR + PolicyGetDigest + Create.
-        let srk_resp = wire.transact(&build_create_primary_srk_cmd()).unwrap();
-        parse_tpm_header(&srk_resp, TPM_ST_SESSIONS).unwrap();
-        let srk_handle = read_u32_be(&srk_resp, 10).unwrap();
-
-        let rng = SystemRandom::new();
-        let trial_nonce = aws_lc_rs::rand::generate::<[u8; 16]>(&rng)
-            .unwrap()
-            .expose();
-        let mut trial_cmd = Vec::new();
-        trial_cmd.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-        trial_cmd.extend_from_slice(&0u32.to_be_bytes());
-        trial_cmd.extend_from_slice(&TPM_CC_START_AUTH_SESSION.to_be_bytes());
-        trial_cmd.extend_from_slice(&TPM_RH_NULL.to_be_bytes());
-        trial_cmd.extend_from_slice(&TPM_RH_NULL.to_be_bytes());
-        trial_cmd.extend_from_slice(&16u16.to_be_bytes());
-        trial_cmd.extend_from_slice(&trial_nonce);
-        trial_cmd.extend_from_slice(&0u16.to_be_bytes());
-        trial_cmd.push(0x03); // TPM_SE_TRIAL
-        trial_cmd.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
-        trial_cmd.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-        write_cmd_len(&mut trial_cmd).unwrap();
-        let trial_resp = wire.transact(&trial_cmd).unwrap();
-        parse_tpm_header(&trial_resp, TPM_ST_NO_SESSIONS).unwrap();
-        let trial_sess = read_u32_be(&trial_resp, 10).unwrap();
-
-        let pol_cmd = build_policy_pcr_cmd(trial_sess, &[7, 11, 12]).unwrap();
-        parse_tpm_header(&wire.transact(&pol_cmd).unwrap(), TPM_ST_NO_SESSIONS).unwrap();
-
-        let mut get_dig = Vec::new();
-        get_dig.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-        get_dig.extend_from_slice(&0u32.to_be_bytes());
-        get_dig.extend_from_slice(&0x0000_0189u32.to_be_bytes()); // TPM_CC_POLICY_GET_DIGEST
-        get_dig.extend_from_slice(&trial_sess.to_be_bytes());
-        write_cmd_len(&mut get_dig).unwrap();
-        let dig_resp = wire.transact(&get_dig).unwrap();
-        parse_tpm_header(&dig_resp, TPM_ST_NO_SESSIONS).unwrap();
-        let mut doff = 10usize;
-        let policy_digest = read_tpm2b(&dig_resp, &mut doff).unwrap().to_vec();
-        let _ = wire.transact(&build_flush_context_cmd(trial_sess));
-
+        // Exercise send_tpm2_startup_clear and seal_pcr_bound_v2 -> unseal round-trip.
+        send_tpm2_startup_clear(&mut wire).unwrap();
+        let zero_pcr = [0u8; 32];
         let secret = b"swtpm-luks2-interop-passphrase!!";
-        let mut create_cmd = Vec::new();
-        create_cmd.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
-        create_cmd.extend_from_slice(&0u32.to_be_bytes());
-        create_cmd.extend_from_slice(&0x0000_0153u32.to_be_bytes()); // TPM_CC_CREATE
-        create_cmd.extend_from_slice(&srk_handle.to_be_bytes());
-        push_auth_session(&mut create_cmd, TPM_RH_PW);
-        create_cmd.extend_from_slice(&((4 + secret.len()) as u16).to_be_bytes());
-        create_cmd.extend_from_slice(&0u16.to_be_bytes());
-        create_cmd.extend_from_slice(&(secret.len() as u16).to_be_bytes());
-        create_cmd.extend_from_slice(secret);
-        let mut pub_area = Vec::new();
-        pub_area.extend_from_slice(&0x0008u16.to_be_bytes()); // TPM_ALG_KEYEDHASH
-        pub_area.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-        pub_area.extend_from_slice(&0x0000_0092u32.to_be_bytes()); // fixedTPM|fixedParent|adminWithPolicy
-        pub_area.extend_from_slice(&(policy_digest.len() as u16).to_be_bytes());
-        pub_area.extend_from_slice(&policy_digest);
-        pub_area.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
-        pub_area.extend_from_slice(&0u16.to_be_bytes());
-        create_cmd.extend_from_slice(&(pub_area.len() as u16).to_be_bytes());
-        create_cmd.extend_from_slice(&pub_area);
-        create_cmd.extend_from_slice(&0u16.to_be_bytes());
-        create_cmd.extend_from_slice(&0u32.to_be_bytes());
-        write_cmd_len(&mut create_cmd).unwrap();
-        let create_resp = wire.transact(&create_cmd).unwrap();
-        parse_tpm_header(&create_resp, TPM_ST_SESSIONS).unwrap();
-        let mut coff = 14usize;
-        let priv_blob = read_tpm2b(&create_resp, &mut coff).unwrap().to_vec();
-        let pub_blob = read_tpm2b(&create_resp, &mut coff).unwrap().to_vec();
-        let _ = wire.transact(&build_flush_context_cmd(srk_handle));
-
-        let sealed_v2 = build_v2_blob(&[7, 11, 12], &pub_blob, &priv_blob);
+        let sealed_v2 = seal_pcr_bound_v2(
+            &mut wire,
+            secret,
+            &[(7, zero_pcr), (11, zero_pcr), (12, zero_pcr)],
+        )
+        .unwrap();
         let unsealer = LinuxTpmrmUnsealer::new("/dev/tpmrm0");
         let recovered = unsealer
             .unseal_with_transport(&mut wire, &sealed_v2, &[7, 11, 12])
             .unwrap();
         assert_eq!(recovered.as_slice(), secret);
+
+        // Drop the first single-client swtpm connection before reconnecting with UnixSocketTpmTransport.
+        drop(wire);
+        let mut unix_wire = UnixSocketTpmTransport::connect(&data_sock).unwrap();
+        let sealed_unix = seal_pcr_bound_v2(
+            &mut unix_wire,
+            secret,
+            &[(7, zero_pcr), (11, zero_pcr), (12, zero_pcr)],
+        )
+        .unwrap();
+        let rec_unix = unsealer
+            .unseal_with_transport(&mut unix_wire, &sealed_unix, &[7, 11, 12])
+            .unwrap();
+        assert_eq!(rec_unix.as_slice(), secret);
+
+        // Wrong PCR value fails TPM2_PolicyPCR on unseal.
+        let bad_sealed = seal_pcr_bound_v2(
+            &mut unix_wire,
+            secret,
+            &[(7, [0xAA; 32]), (11, zero_pcr), (12, zero_pcr)],
+        )
+        .unwrap();
+        assert!(matches!(
+            unsealer.unseal_with_transport(&mut unix_wire, &bad_sealed, &[7, 11, 12]),
+            Err(LuksError::TpmPolicyRejected(_))
+        ));
+    }
+
+    #[test]
+    fn cryptsetup_activator_disables_udev_clears_env_bounds_stderr_and_times_out() {
+        let _sub_guard = crate::SUBPROCESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let script = dir.path().join("mock-cryptsetup");
+        let args_out = dir.path().join("args.txt");
+        let env_out = dir.path().join("env.txt");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n/usr/bin/env > '{}'\nIFS= read -r _ || true\ni=0\nwhile [ \"$i\" -lt 512 ]; do\n  printf 'EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE' >&2\n  i=$((i + 1))\ndone\nexit 2\n",
+                args_out.display(),
+                env_out.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let activator = CryptsetupActivator {
+            binary: script.clone(),
+            timeout: Duration::from_secs(5),
+        };
+        let err = activator
+            .open_luks2(Path::new("/dev/null"), "ibitus-state", b"secret\n")
+            .unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("exited with"),
+            "unexpected cryptsetup error: {err_msg}"
+        );
+        assert!(err_msg.len() <= MAX_CRYPTSETUP_STDERR_BYTES + 128);
+
+        let recorded_args = fs::read_to_string(&args_out).unwrap();
+        assert!(recorded_args.contains("--disable-udev"));
+        let recorded_env = fs::read_to_string(&env_out).unwrap();
+        assert!(recorded_env.contains("DM_DISABLE_UDEV=1"));
+        assert!(!recorded_env.contains("HOME="));
+
+        // Timeout kills and reaps hung subprocess.
+        let sleeper = dir.path().join("mock-sleep");
+        fs::write(&sleeper, "#!/bin/sh\n/bin/sleep 10\n").unwrap();
+        fs::set_permissions(&sleeper, fs::Permissions::from_mode(0o755)).unwrap();
+        let slow = CryptsetupActivator {
+            binary: sleeper,
+            timeout: Duration::from_millis(120),
+        };
+        let timeout_err = slow
+            .open_luks2(Path::new("/dev/null"), "ibitus-state", b"secret")
+            .unwrap_err();
+        assert!(timeout_err.to_string().contains("timed out"));
     }
 }

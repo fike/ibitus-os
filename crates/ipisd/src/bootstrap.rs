@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustix::fs::{FileType, Mode, OFlags, chown, fstat, major, minor, open, stat};
-use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
+use rustix::mount::{MountFlags, UnmountFlags, mount, mount_remount, unmount};
 use rustix::process::{Gid, Uid, geteuid};
 use rustix::system::{RebootCommand, reboot};
 use thiserror::Error;
@@ -276,7 +276,16 @@ pub fn execute_mounts(plan: &BootPlan) -> Result<(), BootError> {
             flags,
             data_cstr.as_deref(),
         ) {
-            Ok(()) | Err(rustix::io::Errno::BUSY) => {}
+            Ok(()) => {}
+            Err(rustix::io::Errno::BUSY) => {
+                mount_remount(spec.target, flags, spec.options.unwrap_or("")).map_err(|err| {
+                    BootError::Mount {
+                        target: spec.target.to_owned(),
+                        fstype: spec.fstype.to_owned(),
+                        message: format!("remount on EBUSY failed: {err}"),
+                    }
+                })?;
+            }
             Err(err) => {
                 return Err(BootError::Mount {
                     target: spec.target.to_owned(),
@@ -366,6 +375,11 @@ pub fn mount_state_partition_with_luks(
                 Ok(()) => {}
                 Err(rustix::io::Errno::BUSY) => {
                     verify_mount_source(target, &mapper_dev, Path::new("/proc/self/mountinfo"))?;
+                    mount_remount(target, flags, "").map_err(|err| BootError::Mount {
+                        target: target.display().to_string(),
+                        fstype: "ext4".to_owned(),
+                        message: format!("remount on EBUSY failed: {err}"),
+                    })?;
                 }
                 Err(err) => {
                     return Err(BootError::Mount {
@@ -522,11 +536,96 @@ pub fn mount_efivarfs_readonly(target: &Path) -> Result<EfivarMountOutcome, Boot
     }
     let flags = MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
     match mount("efivarfs", target, "efivarfs", flags, None) {
-        Ok(()) | Err(rustix::io::Errno::BUSY) => Ok(EfivarMountOutcome::MountedReadOnly),
+        Ok(()) => Ok(EfivarMountOutcome::MountedReadOnly),
+        Err(rustix::io::Errno::BUSY) => match mount_remount(target, flags, "") {
+            Ok(()) => Ok(EfivarMountOutcome::MountedReadOnly),
+            Err(rustix::io::Errno::NODEV) => Ok(EfivarMountOutcome::Skipped),
+            Err(err) => Err(BootError::Mount {
+                target: target.display().to_string(),
+                fstype: "efivarfs".to_owned(),
+                message: format!("remount on EBUSY failed: {err}"),
+            }),
+        },
         Err(rustix::io::Errno::NODEV) => Ok(EfivarMountOutcome::Skipped),
         Err(err) => Err(BootError::Mount {
             target: target.display().to_string(),
             fstype: "efivarfs".to_owned(),
+            message: err.to_string(),
+        }),
+    }
+}
+
+/// Outcome recorded when mounting the EFI System Partition (`vfat`) onto `/boot/efi`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EspMountOutcome {
+    /// Mounted `vfat` with `nosuid,nodev,noexec,quiet` (enabling `pisasud` OTA commits).
+    Mounted,
+    /// Target directory or block device absent.
+    Skipped,
+}
+
+/// Mounts the EFI System Partition (`vfat`) onto `target` with `nosuid,nodev,noexec,utf8,quiet`
+/// so `ipisd` can read `state-luks.sealed`/`day0-seed.json` and `pisasud` can stage UKIs on FAT32
+/// without `fchmod` returning `EPERM`.
+pub fn mount_esp_partition(
+    device: &Path,
+    target: &Path,
+    owner_uid: Option<u32>,
+    owner_gid: Option<u32>,
+) -> Result<EspMountOutcome, BootError> {
+    if !target.exists() {
+        return Ok(EspMountOutcome::Skipped);
+    }
+    if is_pid_one() && device.starts_with("/dev") {
+        for _ in 0..20u8 {
+            if fs::symlink_metadata(device).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    match fs::symlink_metadata(device) {
+        Ok(meta) => {
+            if !meta.file_type().is_block_device() {
+                return Err(BootError::Mount {
+                    target: target.display().to_string(),
+                    fstype: "vfat".to_owned(),
+                    message: format!("ESP device '{}' is not a block device", device.display()),
+                });
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(EspMountOutcome::Skipped),
+        Err(err) => {
+            return Err(BootError::Mount {
+                target: target.display().to_string(),
+                fstype: "vfat".to_owned(),
+                message: err.to_string(),
+            });
+        }
+    }
+    let opts_str = match (owner_uid, owner_gid) {
+        (Some(u), Some(g)) => format!("uid={u},gid={g},fmask=0027,dmask=0027,utf8,quiet"),
+        _ => "fmask=0077,dmask=0077,utf8,quiet".to_owned(),
+    };
+    let opts = CString::new(opts_str.as_str()).map_err(|e| BootError::Mount {
+        target: target.display().to_string(),
+        fstype: "vfat".to_owned(),
+        message: e.to_string(),
+    })?;
+    let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+    match mount(device, target, "vfat", flags, Some(opts.as_c_str())) {
+        Ok(()) => Ok(EspMountOutcome::Mounted),
+        Err(rustix::io::Errno::BUSY) => {
+            mount_remount(target, flags, opts_str.as_str()).map_err(|err| BootError::Mount {
+                target: target.display().to_string(),
+                fstype: "vfat".to_owned(),
+                message: format!("remount on EBUSY failed: {err}"),
+            })?;
+            Ok(EspMountOutcome::Mounted)
+        }
+        Err(err) => Err(BootError::Mount {
+            target: target.display().to_string(),
+            fstype: "vfat".to_owned(),
             message: err.to_string(),
         }),
     }
@@ -574,7 +673,16 @@ pub fn mount_state_partition(
                 });
             }
             match mount(device, target, "ext4", flags, None) {
-                Ok(()) | Err(rustix::io::Errno::BUSY) => Ok(StateMountOutcome::Ext4),
+                Ok(()) => Ok(StateMountOutcome::Ext4),
+                Err(rustix::io::Errno::BUSY) => {
+                    verify_mount_source(target, device, Path::new("/proc/self/mountinfo"))?;
+                    mount_remount(target, flags, "").map_err(|err| BootError::Mount {
+                        target: target.display().to_string(),
+                        fstype: "ext4".to_owned(),
+                        message: format!("remount on EBUSY failed: {err}"),
+                    })?;
+                    Ok(StateMountOutcome::Ext4)
+                }
                 Err(err) => Err(BootError::Mount {
                     target: target.display().to_string(),
                     fstype: "ext4".to_owned(),
@@ -717,9 +825,11 @@ pub fn prepare_cotis_runtime_ownership(
     let run_ibitus = run_root.join("ibitus");
     let audit_dir = run_ibitus.join("audit");
     let power_dir = run_ibitus.join("power");
+    let power_pisasud_dir = run_ibitus.join("power-pisasud");
     let ntpd_run_dir = run_ibitus.join("ntpd-rs");
     mk_chmod(&audit_dir, 0o2770)?;
     mk_chmod(&power_dir, 0o0700)?;
+    mk_chmod(&power_pisasud_dir, 0o0700)?;
     let has_nonroot_arond = specs.iter().any(|s| s.name == "arond" && s.uid.is_some());
     mk_chmod(
         &ntpd_run_dir,
@@ -744,6 +854,10 @@ pub fn prepare_cotis_runtime_ownership(
         .unwrap_or(1000);
 
     do_chown(&run_ibitus, 0, ipc_gid, Some(0o0750))?;
+    let day0_bootstrap = run_ibitus.join("day0-bootstrap.json");
+    if day0_bootstrap.exists() {
+        do_chown(&day0_bootstrap, 0, ipc_gid, Some(0o0640))?;
+    }
     do_chown(&audit_dir, 0, ipc_gid, Some(0o2770))?;
     if state_root.exists() {
         do_chown(state_root, 0, ipc_gid, Some(0o0750))?;
@@ -786,6 +900,7 @@ pub fn prepare_cotis_runtime_ownership(
                 }
             }
             "pisasud" => {
+                do_chown(&power_pisasud_dir, u, g, Some(0o0700))?;
                 let pisasu_dir = state_root.join("pisasu");
                 if pisasu_dir.exists() {
                     do_chown(&pisasu_dir, u, g, Some(0o0750))?;
@@ -794,6 +909,53 @@ pub fn prepare_cotis_runtime_ownership(
                     let p = state_root.join(sub);
                     if p.exists() {
                         do_chown(&p, u, ipc_gid, Some(0o2750))?;
+                    }
+                }
+                let loop_ctrl = dev_root.join("loop-control");
+                if loop_ctrl.exists() {
+                    do_chown(&loop_ctrl, 0, g, Some(0o0660))?;
+                }
+                if let Ok(entries) = fs::read_dir(dev_root) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name_str = name.to_string_lossy();
+                        if let Some(rest) = name_str.strip_prefix("loop")
+                            && !rest.is_empty()
+                            && rest.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            do_chown(&entry.path(), 0, g, Some(0o0660))?;
+                        }
+                    }
+                }
+                let mapper_dir = dev_root.join("mapper");
+                if mapper_dir.exists() {
+                    do_chown(&mapper_dir, 0, g, Some(0o0770))?;
+                    let mapper_ctrl = mapper_dir.join("control");
+                    if mapper_ctrl.exists() {
+                        do_chown(&mapper_ctrl, 0, g, Some(0o0660))?;
+                    }
+                }
+                for default_slot in ["vda2", "vda3", "vda4", "vda5"] {
+                    let slot_path = dev_root.join(default_slot);
+                    if slot_path.exists() {
+                        do_chown(&slot_path, 0, g, Some(0o0660))?;
+                    }
+                }
+                let mut iter = spec.args.iter();
+                while let Some(arg) = iter.next() {
+                    if matches!(
+                        arg.as_str(),
+                        "--slot-a-root" | "--slot-a-verity" | "--slot-b-root" | "--slot-b-verity"
+                    ) && let Some(raw_target) = iter.next()
+                        && let Some(rel) = Path::new(raw_target)
+                            .strip_prefix("/dev")
+                            .ok()
+                            .filter(|p| !p.as_os_str().is_empty())
+                    {
+                        let mapped = dev_root.join(rel);
+                        if mapped.exists() {
+                            do_chown(&mapped, 0, g, Some(0o0660))?;
+                        }
                     }
                 }
             }
@@ -890,19 +1052,146 @@ pub fn check_power_request_owned(request_path: &Path, allowed_uids: &[u32]) -> O
     }
 }
 
+/// Source metadata used to re-mount a filesystem RW if `reboot()` fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountRecoverySpec {
+    /// Target mountpoint path.
+    pub target: PathBuf,
+    /// Block device or virtual source string (`ext4` device, `tmpfs`, or `vfat` device).
+    pub source: PathBuf,
+    /// Filesystem type string (`ext4`, `tmpfs`, `vfat`).
+    pub fstype: &'static str,
+    /// Optional mount option string.
+    pub options: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeardownState {
+    Unmounted,
+    RemountedReadOnly,
+}
+
+trait PowerMountOps {
+    fn sync_fs(&self);
+    fn unmount_target(&mut self, target: &Path) -> Result<(), rustix::io::Errno>;
+    fn remount_ro(&mut self, spec: &MountRecoverySpec) -> Result<(), String>;
+    fn remount_rw(&mut self, spec: &MountRecoverySpec) -> Result<(), String>;
+    fn mount_rw(&mut self, spec: &MountRecoverySpec) -> Result<(), String>;
+    fn call_reboot(&mut self, action: PowerAction) -> Result<(), String>;
+}
+
+struct RustixPowerMountOps;
+
+impl PowerMountOps for RustixPowerMountOps {
+    fn sync_fs(&self) {
+        rustix::fs::sync();
+    }
+
+    fn unmount_target(&mut self, target: &Path) -> Result<(), rustix::io::Errno> {
+        unmount(target, UnmountFlags::empty())
+    }
+
+    fn remount_ro(&mut self, spec: &MountRecoverySpec) -> Result<(), String> {
+        let flags =
+            MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+        mount_remount(&spec.target, flags, spec.options.as_deref().unwrap_or(""))
+            .map_err(|e| e.to_string())
+    }
+
+    fn remount_rw(&mut self, spec: &MountRecoverySpec) -> Result<(), String> {
+        let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+        mount_remount(&spec.target, flags, spec.options.as_deref().unwrap_or(""))
+            .map_err(|e| e.to_string())
+    }
+
+    fn mount_rw(&mut self, spec: &MountRecoverySpec) -> Result<(), String> {
+        let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+        let opts = spec
+            .options
+            .as_deref()
+            .map(CString::new)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        mount(
+            &spec.source,
+            &spec.target,
+            spec.fstype,
+            flags,
+            opts.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn call_reboot(&mut self, action: PowerAction) -> Result<(), String> {
+        let cmd = match action {
+            PowerAction::Reboot => RebootCommand::Restart,
+            PowerAction::PowerOff => RebootCommand::PowerOff,
+        };
+        reboot(cmd).map_err(|err| err.to_string())
+    }
+}
+
+fn execute_host_power_action_inner(
+    action: PowerAction,
+    mounts: &[MountRecoverySpec],
+    ops: &mut dyn PowerMountOps,
+) -> Result<(), String> {
+    ops.sync_fs();
+    let mut torn_down: Vec<(&MountRecoverySpec, TeardownState)> = Vec::new();
+    for spec in mounts {
+        if !spec.target.exists() {
+            continue;
+        }
+        match ops.unmount_target(&spec.target) {
+            Ok(()) => torn_down.push((spec, TeardownState::Unmounted)),
+            Err(rustix::io::Errno::BUSY) => {
+                if ops.remount_ro(spec).is_ok() {
+                    torn_down.push((spec, TeardownState::RemountedReadOnly));
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    ops.sync_fs();
+
+    let Err(reboot_err) = ops.call_reboot(action) else {
+        return Ok(());
+    };
+
+    for (spec, st) in torn_down.into_iter().rev() {
+        let recovery_res = match st {
+            TeardownState::Unmounted => ops.mount_rw(spec),
+            TeardownState::RemountedReadOnly => ops.remount_rw(spec),
+        };
+        if let Err(err) = recovery_res {
+            eprintln!(
+                "ipisd warning: failed recovering mount '{}' after failed reboot: {err}",
+                spec.target.display()
+            );
+        }
+    }
+    Err(reboot_err)
+}
+
+/// Synchronizes filesystems, unmounts or read-only-remounts each entry in `mounts`, and issues
+/// the kernel reboot syscall. If `reboot()` fails, restores affected mounts to read-write.
+pub fn execute_host_power_action_with_recovery(
+    action: PowerAction,
+    mounts: &[MountRecoverySpec],
+) -> Result<(), String> {
+    let mut ops = RustixPowerMountOps;
+    execute_host_power_action_inner(action, mounts, &mut ops)
+}
+
 /// Synchronizes filesystems, unmounts `state_mount`, and issues the kernel reboot syscall.
 pub fn execute_host_power_action(action: PowerAction, state_mount: &Path) -> Result<(), String> {
-    rustix::fs::sync();
-    if state_mount.exists() {
-        let _ = unmount(state_mount, UnmountFlags::empty());
-    }
-    rustix::fs::sync();
-
-    let cmd = match action {
-        PowerAction::Reboot => RebootCommand::Restart,
-        PowerAction::PowerOff => RebootCommand::PowerOff,
-    };
-    reboot(cmd).map_err(|err| err.to_string())
+    let specs = [MountRecoverySpec {
+        target: state_mount.to_path_buf(),
+        source: PathBuf::from("ext4"),
+        fstype: "ext4",
+        options: None,
+    }];
+    execute_host_power_action_with_recovery(action, &specs)
 }
 
 #[cfg(test)]
@@ -1225,6 +1514,7 @@ mod tests {
         let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode_of(&run_root.join("ibitus/audit")), 0o2770);
         assert_eq!(mode_of(&run_root.join("ibitus/power")), 0o0700);
+        assert_eq!(mode_of(&run_root.join("ibitus/power-pisasud")), 0o0700);
         assert_eq!(mode_of(&run_root.join("ibitus/ntpd-rs")), 0o0750);
         assert_eq!(mode_of(&run_root.join("ibitus/oquenad")), 0o2750);
         assert_eq!(mode_of(&run_root.join("ibitus/rootless-none")), 0o0750);
@@ -1318,6 +1608,116 @@ mod tests {
                 .mode()
                 & 0o777,
             0o700
+        );
+    }
+
+    #[test]
+    fn mount_esp_partition_skips_when_target_or_device_absent() {
+        let dir = tempdir().unwrap();
+        assert_eq!(
+            mount_esp_partition(
+                Path::new("/dev/nonexistent"),
+                &dir.path().join("missing-esp"),
+                None,
+                None
+            )
+            .unwrap(),
+            EspMountOutcome::Skipped
+        );
+        let esp = dir.path().join("esp");
+        fs::create_dir_all(&esp).unwrap();
+        assert_eq!(
+            mount_esp_partition(Path::new("/dev/nonexistent"), &esp, Some(1003), Some(1003))
+                .unwrap(),
+            EspMountOutcome::Skipped
+        );
+        let fake_blk = dir.path().join("fake-vda1");
+        fs::write(&fake_blk, b"not-blk").unwrap();
+        assert!(matches!(
+            mount_esp_partition(&fake_blk, &esp, None, None),
+            Err(BootError::Mount { fstype, .. }) if fstype == "vfat"
+        ));
+    }
+
+    #[test]
+    fn power_action_falls_back_to_ro_on_ebusy_and_restores_rw_on_failed_reboot() {
+        struct MockOps {
+            ebusy_target: Option<PathBuf>,
+            events: Vec<String>,
+        }
+        impl PowerMountOps for MockOps {
+            fn sync_fs(&self) {}
+            fn unmount_target(&mut self, target: &Path) -> Result<(), rustix::io::Errno> {
+                if self.ebusy_target.as_deref() == Some(target) {
+                    self.events
+                        .push(format!("unmount-busy:{}", target.display()));
+                    Err(rustix::io::Errno::BUSY)
+                } else {
+                    self.events.push(format!("unmount-ok:{}", target.display()));
+                    Ok(())
+                }
+            }
+            fn remount_ro(&mut self, spec: &MountRecoverySpec) -> Result<(), String> {
+                self.events
+                    .push(format!("remount-ro:{}", spec.target.display()));
+                Ok(())
+            }
+            fn remount_rw(&mut self, spec: &MountRecoverySpec) -> Result<(), String> {
+                self.events
+                    .push(format!("remount-rw:{}", spec.target.display()));
+                Ok(())
+            }
+            fn mount_rw(&mut self, spec: &MountRecoverySpec) -> Result<(), String> {
+                self.events
+                    .push(format!("mount-rw:{}", spec.target.display()));
+                Ok(())
+            }
+            fn call_reboot(&mut self, _action: PowerAction) -> Result<(), String> {
+                Err("EPERM simulated".to_owned())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let esp_dir = dir.path().join("esp");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&esp_dir).unwrap();
+        let specs = [
+            MountRecoverySpec {
+                target: state_dir.clone(),
+                source: PathBuf::from("/dev/mapper/ibitus-state"),
+                fstype: "ext4",
+                options: None,
+            },
+            MountRecoverySpec {
+                target: esp_dir.clone(),
+                source: PathBuf::from("/dev/vda1"),
+                fstype: "vfat",
+                options: Some("uid=1003,gid=1003,fmask=0027,dmask=0027,utf8,quiet".to_owned()),
+            },
+        ];
+        let mut ops = MockOps {
+            ebusy_target: Some(state_dir.clone()),
+            events: Vec::new(),
+        };
+        let err =
+            execute_host_power_action_inner(PowerAction::Reboot, &specs, &mut ops).unwrap_err();
+        assert!(err.contains("EPERM"));
+        assert!(
+            ops.events
+                .contains(&format!("remount-ro:{}", state_dir.display()))
+        );
+        assert!(
+            ops.events
+                .contains(&format!("remount-rw:{}", state_dir.display()))
+        );
+        assert!(
+            ops.events
+                .contains(&format!("unmount-ok:{}", esp_dir.display()))
+        );
+        assert!(
+            ops.events
+                .contains(&format!("mount-rw:{}", esp_dir.display()))
         );
     }
 }

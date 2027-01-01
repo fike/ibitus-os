@@ -19,18 +19,22 @@ use rustix::thread::{
 };
 
 use crate::bootstrap::{
-    EfivarMountOutcome, LuksMountOptions, PowerAction, StateMountOutcome, apply_sysctls_to_root,
-    check_power_request_owned, ensure_runtime_dirs, execute_host_power_action, execute_mounts,
-    is_pid_one, mount_efivarfs_readonly, mount_state_partition_with_luks,
-    prepare_cotis_runtime_ownership,
+    EfivarMountOutcome, EspMountOutcome, LuksMountOptions, MountRecoverySpec, PowerAction,
+    StateMountOutcome, apply_sysctls_to_root, check_power_request_owned, ensure_runtime_dirs,
+    execute_host_power_action_with_recovery, execute_mounts, is_pid_one, mount_efivarfs_readonly,
+    mount_esp_partition, mount_state_partition_with_luks, prepare_cotis_runtime_ownership,
 };
 use crate::day0::{
     DEFAULT_DAY0_BOOTSTRAP_PATH, DEFAULT_DAY0_CONSUMED_MARKER_PATH, DEFAULT_DAY0_STATUS_PATH,
     DEFAULT_DAY0_TRUST_ANCHORS_PATH, DEFAULT_EFI_DAY0_SEED_PATH, DEFAULT_SMBIOS_OEM_DIR,
     discover_and_verify_day0_seed_with_replay_guard, now_unix_ms,
 };
-use crate::luks::DEFAULT_LUKS_SEALED_BLOB_PATH;
+use crate::luks::{DEFAULT_LUKS_SEALED_BLOB_PATH, DEFAULT_STATE_MAPPER_NAME};
 use crate::manifest::validate_exec_path;
+use crate::reset::{
+    DEFAULT_RESET_REQUEST_PATH, HostResetConfig, check_reset_request_owned,
+    execute_privileged_reset,
+};
 use crate::watchdog::{
     DEFAULT_WATCHDOG_DEVICE, DEFAULT_WATCHDOG_PET_INTERVAL_MS, DEFAULT_WATCHDOG_STATUS_PATH,
     LinuxWatchdog, WatchdogFeeder, write_unavailable_watchdog_status,
@@ -41,6 +45,7 @@ use crate::{
 
 const DEFAULT_MANIFEST_PRIMARY: &str = "/usr/lib/ibitus/system-cotes.toml";
 const DEFAULT_MANIFEST_FALLBACK: &str = "/etc/ibitus/system-cotes.toml";
+const DEFAULT_ESP_DEVICE: &str = "/dev/vda1";
 const DEFAULT_STATE_DEVICE: &str = "/dev/vda6";
 const CAP_LAST_CAP_PATH: &str = "/proc/sys/kernel/cap_last_cap";
 const MAX_CAP_BIT: u32 = 63;
@@ -48,6 +53,7 @@ const MAX_CAP_BIT: u32 = 63;
 #[derive(Debug, PartialEq, Eq)]
 struct CliConfig {
     manifest_path: PathBuf,
+    esp_device: PathBuf,
     state_device: PathBuf,
     day0_seed: PathBuf,
     day0_anchors: PathBuf,
@@ -80,6 +86,7 @@ fn resolve_default_manifest_path(primary: &Path, fallback: &Path) -> PathBuf {
 
 fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<CliConfig, String> {
     let mut manifest_path: Option<PathBuf> = None;
+    let mut esp_device = PathBuf::from(DEFAULT_ESP_DEVICE);
     let mut state_device = PathBuf::from(DEFAULT_STATE_DEVICE);
     let mut day0_seed = PathBuf::from(DEFAULT_EFI_DAY0_SEED_PATH);
     let mut day0_anchors = PathBuf::from(DEFAULT_DAY0_TRUST_ANCHORS_PATH);
@@ -109,6 +116,12 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
                     .next()
                     .ok_or_else(|| "--manifest requires a file path".to_owned())?;
                 manifest_path = Some(PathBuf::from(raw));
+            }
+            "--esp-device" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--esp-device requires a block device path".to_owned())?;
+                esp_device = PathBuf::from(raw);
             }
             "--state-device" => {
                 let raw = iter
@@ -150,6 +163,7 @@ fn parse_cli_args(args: &[String], primary: &Path, fallback: &Path) -> Result<Cl
     Ok(CliConfig {
         manifest_path: manifest_path
             .unwrap_or_else(|| resolve_default_manifest_path(primary, fallback)),
+        esp_device,
         state_device,
         day0_seed,
         day0_anchors,
@@ -205,45 +219,8 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
         Err(err) => eprintln!("ipisd warning: efivarfs mount failed: {err}"),
     }
 
-    let state_path = Path::new("/var/lib/ibitus");
-    let luks_opts = LuksMountOptions::with_defaults(cfg.require_luks2, &cfg.luks_sealed_blob);
-    let state_outcome = mount_state_partition_with_luks(
-        &cfg.state_device,
-        state_path,
-        cfg.allow_ephemeral_state,
-        &luks_opts,
-    )
-    .map_err(|e| e.to_string())?;
-    match state_outcome {
-        StateMountOutcome::Ext4 => println!("ipisd: state partition mounted (ext4)"),
-        StateMountOutcome::Luks2Ext4 => println!("ipisd: state partition mounted (luks2+ext4)"),
-        StateMountOutcome::TmpfsFallback => println!("ipisd: state partition mounted (tmpfs)"),
-        StateMountOutcome::Skipped => {}
-    }
-
-    ensure_runtime_dirs(Path::new("/run"), state_path).map_err(|e| e.to_string())?;
-    let consumed_marker = (state_outcome != StateMountOutcome::Skipped)
-        .then_some(Path::new(DEFAULT_DAY0_CONSUMED_MARKER_PATH));
-    let day0_status = discover_and_verify_day0_seed_with_replay_guard(
-        &cfg.day0_seed,
-        Path::new(DEFAULT_SMBIOS_OEM_DIR),
-        &cfg.day0_anchors,
-        Path::new(DEFAULT_DAY0_STATUS_PATH),
-        Path::new(DEFAULT_DAY0_BOOTSTRAP_PATH),
-        now_unix_ms(),
-        consumed_marker,
-    );
-    if day0_status.signature_verified {
-        println!(
-            "ipisd: day-0 seed verified (key_id={}, trust_domain={})",
-            day0_status.signer_key_id, day0_status.trust_domain
-        );
-    } else if day0_status.seed_present {
-        eprintln!(
-            "ipisd warning: day-0 seed rejected ({})",
-            day0_status.detail
-        );
-    }
+    // Create /run/ibitus early so watchdog status can be persisted before ESP/LUKS2 unlock.
+    let _ = fs::create_dir_all("/run/ibitus");
 
     let mut watchdog = match LinuxWatchdog::open(&cfg.watchdog_device) {
         Ok(wd) => {
@@ -284,6 +261,66 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
         }
     };
 
+    let pisasud_spec = manifest.cotes.iter().find(|s| s.name == "pisasud");
+    let esp_uid = pisasud_spec.and_then(|s| s.uid).or(cfg.pisasud_uid);
+    let esp_gid = pisasud_spec
+        .and_then(|s| s.gid.or(s.uid))
+        .or(cfg.pisasud_uid);
+    let esp_path = Path::new("/boot/efi");
+    let esp_options = match (esp_uid, esp_gid) {
+        (Some(u), Some(g)) => format!("uid={u},gid={g},fmask=0027,dmask=0027,utf8,quiet"),
+        _ => "fmask=0077,dmask=0077,utf8,quiet".to_owned(),
+    };
+    let esp_outcome = mount_esp_partition(&cfg.esp_device, esp_path, esp_uid, esp_gid)
+        .map_err(|e| e.to_string())?;
+    if esp_outcome == EspMountOutcome::Mounted {
+        println!("ipisd: esp mounted (/boot/efi)");
+    }
+
+    let state_path = Path::new("/var/lib/ibitus");
+    let luks_opts = LuksMountOptions::with_defaults(cfg.require_luks2, &cfg.luks_sealed_blob);
+    let state_outcome = mount_state_partition_with_luks(
+        &cfg.state_device,
+        state_path,
+        cfg.allow_ephemeral_state,
+        &luks_opts,
+    )
+    .map_err(|e| e.to_string())?;
+    match state_outcome {
+        StateMountOutcome::Ext4 => println!("ipisd: state partition mounted (ext4)"),
+        StateMountOutcome::Luks2Ext4 => println!("ipisd: state partition mounted (luks2+ext4)"),
+        StateMountOutcome::TmpfsFallback => println!("ipisd: state partition mounted (tmpfs)"),
+        StateMountOutcome::Skipped => {}
+    }
+
+    if let Some(ref mut feeder) = watchdog {
+        let _ = feeder.pet_if_due(std::time::Instant::now(), now_unix_ms());
+    }
+
+    ensure_runtime_dirs(Path::new("/run"), state_path).map_err(|e| e.to_string())?;
+    let consumed_marker = (state_outcome != StateMountOutcome::Skipped)
+        .then_some(Path::new(DEFAULT_DAY0_CONSUMED_MARKER_PATH));
+    let day0_status = discover_and_verify_day0_seed_with_replay_guard(
+        &cfg.day0_seed,
+        Path::new(DEFAULT_SMBIOS_OEM_DIR),
+        &cfg.day0_anchors,
+        Path::new(DEFAULT_DAY0_STATUS_PATH),
+        Path::new(DEFAULT_DAY0_BOOTSTRAP_PATH),
+        now_unix_ms(),
+        consumed_marker,
+    );
+    if day0_status.signature_verified {
+        println!(
+            "ipisd: day-0 seed verified (key_id={}, trust_domain={})",
+            day0_status.signer_key_id, day0_status.trust_domain
+        );
+    } else if day0_status.seed_present {
+        eprintln!(
+            "ipisd warning: day-0 seed rejected ({})",
+            day0_status.detail
+        );
+    }
+
     apply_sysctls_to_root(Path::new("/proc/sys"), &boot_plan.sysctls).map_err(|e| e.to_string())?;
     println!("ipisd: sysctls enforced");
 
@@ -302,7 +339,42 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     println!("ipisd: cgroup v2 init.scope ready");
 
-    let power_allowed_uids = resolve_power_allowed_uids(&manifest.cotes, cfg.pisasud_uid);
+    let oquenad_power_uids = resolve_single_cotis_power_uids(&manifest.cotes, "oquenad", None);
+    let pisasud_power_uids =
+        resolve_single_cotis_power_uids(&manifest.cotes, "pisasud", cfg.pisasud_uid);
+    let legacy_power_uids = resolve_power_allowed_uids(&manifest.cotes, cfg.pisasud_uid);
+    let mut recovery_mounts = Vec::new();
+    match state_outcome {
+        StateMountOutcome::Luks2Ext4 => recovery_mounts.push(MountRecoverySpec {
+            target: state_path.to_path_buf(),
+            source: PathBuf::from("/dev/mapper").join(DEFAULT_STATE_MAPPER_NAME),
+            fstype: "ext4",
+            options: None,
+        }),
+        StateMountOutcome::Ext4 => recovery_mounts.push(MountRecoverySpec {
+            target: state_path.to_path_buf(),
+            source: cfg.state_device.clone(),
+            fstype: "ext4",
+            options: None,
+        }),
+        StateMountOutcome::TmpfsFallback => recovery_mounts.push(MountRecoverySpec {
+            target: state_path.to_path_buf(),
+            source: PathBuf::from("tmpfs"),
+            fstype: "tmpfs",
+            options: Some("mode=0750,size=128m".to_owned()),
+        }),
+        StateMountOutcome::Skipped => {}
+    }
+    if esp_outcome == EspMountOutcome::Mounted {
+        recovery_mounts.push(MountRecoverySpec {
+            target: esp_path.to_path_buf(),
+            source: cfg.esp_device.clone(),
+            fstype: "vfat",
+            options: Some(esp_options),
+        });
+    }
+    let host_reset_cfg =
+        HostResetConfig::with_defaults(cfg.state_device.clone(), cfg.luks_sealed_blob.clone());
 
     let cote_count = manifest.cotes.len();
     let mut supervisor = Supervisor::new(
@@ -315,16 +387,60 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     println!("ipisd: started {cote_count} System Cotes");
 
     let power_request_dir_path = Path::new("/run/ibitus/power/power.request");
+    let power_request_pisasud_path = Path::new("/run/ibitus/power-pisasud/power.request");
     let power_request_path = Path::new("/run/ibitus/power.request");
+    let reset_request_path = Path::new(DEFAULT_RESET_REQUEST_PATH);
     loop {
-        if let Some(action) = check_power_request_owned(power_request_dir_path, &power_allowed_uids)
-            .or_else(|| check_power_request_owned(power_request_path, &power_allowed_uids))
+        if let Some(reset_req) = check_reset_request_owned(reset_request_path, &oquenad_power_uids)
+        {
+            println!("ipisd: executing privileged reset");
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if let Err(err) = supervisor.shutdown_all() {
+                eprintln!("ipisd warning: shutdown_all error before reset: {err}");
+            }
+            if let Some(ref mut feeder) = watchdog {
+                let _ = feeder.pet_if_due(std::time::Instant::now(), now_unix_ms());
+            }
+            let action = match execute_privileged_reset(&reset_req, &host_reset_cfg) {
+                Ok(act) => act,
+                Err(err) => {
+                    eprintln!("ipisd error: privileged reset failed ({err})");
+                    if reset_req.reboot_to_maintenance {
+                        PowerAction::Reboot
+                    } else {
+                        PowerAction::PowerOff
+                    }
+                }
+            };
+            if let Some(ref mut feeder) = watchdog
+                && let Err(err) = feeder.disarm_for_shutdown()
+            {
+                eprintln!("ipisd warning: watchdog magic-close failed: {err}");
+            }
+            if let Err(err) = execute_host_power_action_with_recovery(action, &recovery_mounts) {
+                eprintln!("ipisd error: host power action after reset failed ({err})");
+                if let Some(ref mut feeder) = watchdog
+                    && let Err(rearm_err) =
+                        feeder.rearm_after_failed_shutdown(std::time::Instant::now(), now_unix_ms())
+                {
+                    eprintln!("ipisd warning: watchdog re-arm failed: {rearm_err}");
+                }
+                let _ = supervisor.start_all();
+            }
+        } else if let Some(action) =
+            check_power_request_owned(power_request_dir_path, &oquenad_power_uids)
+                .or_else(|| {
+                    check_power_request_owned(power_request_pisasud_path, &pisasud_power_uids)
+                })
+                .or_else(|| check_power_request_owned(power_request_path, &legacy_power_uids))
         {
             let label = match action {
                 PowerAction::Reboot => "reboot",
                 PowerAction::PowerOff => "poweroff",
             };
             println!("ipisd: executing graceful {label}");
+            // Allow synchronous gRPC responses (e.g. pisasud CommitUpdate) to flush before shutdown.
+            std::thread::sleep(std::time::Duration::from_millis(150));
             if let Err(err) = supervisor.shutdown_all() {
                 eprintln!("ipisd warning: shutdown_all error: {err}");
             }
@@ -333,7 +449,7 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
             {
                 eprintln!("ipisd warning: watchdog magic-close failed: {err}");
             }
-            if let Err(err) = execute_host_power_action(action, state_path) {
+            if let Err(err) = execute_host_power_action_with_recovery(action, &recovery_mounts) {
                 eprintln!("ipisd error: host {label} failed ({err}); restarting System Cotes");
                 if let Some(ref mut feeder) = watchdog
                     && let Err(rearm_err) =
@@ -354,6 +470,25 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+fn resolve_single_cotis_power_uids(
+    cotes: &[crate::SystemCotisSpec],
+    name: &str,
+    explicit_uid: Option<u32>,
+) -> Vec<u32> {
+    let mut allowed = vec![0u32];
+    if let Some(uid) = cotes.iter().find(|s| s.name == name).and_then(|s| s.uid)
+        && !allowed.contains(&uid)
+    {
+        allowed.push(uid);
+    }
+    if let Some(uid) = explicit_uid
+        && !allowed.contains(&uid)
+    {
+        allowed.push(uid);
+    }
+    allowed
 }
 
 fn resolve_power_allowed_uids(
@@ -469,6 +604,7 @@ fn capability_from_name(name: &str) -> Result<CapabilitySet, String> {
         "CAP_CHOWN" => Ok(CapabilitySet::CHOWN),
         "CAP_FOWNER" => Ok(CapabilitySet::FOWNER),
         "CAP_SYS_TIME" => Ok(CapabilitySet::SYS_TIME),
+        "CAP_MKNOD" => Ok(CapabilitySet::MKNOD),
         other => Err(format!("unsupported capability '{other}'")),
     }
 }
@@ -866,6 +1002,7 @@ pids_max = 64
             "CAP_CHOWN",
             "CAP_FOWNER",
             "CAP_SYS_TIME",
+            "CAP_MKNOD",
         ];
         for name in all_allowed {
             assert!(capability_from_name(name).is_ok(), "missing {name}");
