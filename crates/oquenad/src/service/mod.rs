@@ -12,7 +12,7 @@ use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use quatiara::policy::{Action, PolicyEvaluator, RequestContext, TargetResource};
@@ -92,6 +92,8 @@ pub struct NodeState {
     pub telemetry_mode: TelemetryMode,
     /// Sysroot directory probed in `Live` telemetry mode (defaults to `/`).
     pub telemetry_sysroot: PathBuf,
+    boot_telemetry: OnceLock<BootImmutableTelemetry>,
+    boot_telemetry_lock: tokio::sync::Mutex<()>,
     /// Optional local UDS backend sockets and host power control flags.
     pub backends: BackendEndpoints,
     /// Pooled HTTP/2 UDS client channel cache for sibling System Cotes.
@@ -156,6 +158,7 @@ impl NodeState {
     #[must_use]
     pub fn with_sysroot(mut self, root: impl Into<PathBuf>) -> Self {
         self.telemetry_sysroot = root.into();
+        self.boot_telemetry = OnceLock::new();
         self
     }
 
@@ -350,10 +353,59 @@ impl NodeState {
             system_cotes,
             telemetry_mode,
             telemetry_sysroot: PathBuf::from("/"),
+            boot_telemetry: OnceLock::new(),
+            boot_telemetry_lock: tokio::sync::Mutex::new(()),
             backends,
             backend_pool: Arc::new(BackendPool::new()),
             reset_config: ResetConfig::default(),
         })
+    }
+
+    async fn boot_telemetry_async(&self) -> BootImmutableTelemetry {
+        if let Some(boot) = self.boot_telemetry.get() {
+            return boot.clone();
+        }
+        let _guard = self.boot_telemetry_lock.lock().await;
+        if let Some(boot) = self.boot_telemetry.get() {
+            return boot.clone();
+        }
+        let root = self.telemetry_sysroot.clone();
+        match tokio::task::spawn_blocking(move || BootImmutableTelemetry::probe_from_sysroot(&root))
+            .await
+        {
+            Ok(boot) => {
+                let _ = self.boot_telemetry.set(boot.clone());
+                boot
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "boot telemetry probe task failed; failing closed");
+                BootImmutableTelemetry {
+                    kernel_release: std::env::consts::OS.to_owned(),
+                    secure_boot_enabled: false,
+                }
+            }
+        }
+    }
+
+    async fn node_info_telemetry_async(&self) -> (BootImmutableTelemetry, bool) {
+        match self.telemetry_mode {
+            #[cfg(any(test, feature = "synthetic-telemetry"))]
+            TelemetryMode::Synthetic => (
+                BootImmutableTelemetry {
+                    kernel_release: std::env::consts::OS.to_owned(),
+                    secure_boot_enabled: true,
+                },
+                true,
+            ),
+            TelemetryMode::Live => {
+                let boot = self.boot_telemetry_async().await;
+                let root = self.telemetry_sysroot.clone();
+                let tpm_ready = tokio::task::spawn_blocking(move || probe_tpm_ready(&root))
+                    .await
+                    .unwrap_or(false);
+                (boot, tpm_ready)
+            }
+        }
     }
 
     async fn telemetry_async(&self) -> RuntimeTelemetry {
@@ -361,13 +413,14 @@ impl NodeState {
             #[cfg(any(test, feature = "synthetic-telemetry"))]
             TelemetryMode::Synthetic => RuntimeTelemetry::synthetic_default(),
             TelemetryMode::Live => {
+                let boot = self.boot_telemetry_async().await;
                 let root = self.telemetry_sysroot.clone();
                 match tokio::task::spawn_blocking(move || {
-                    RuntimeTelemetry::probe_from_sysroot(&root)
+                    RuntimeTelemetry::probe_dynamic_with_boot(&root, &boot)
                 })
                 .await
                 {
-                    Ok(t) => t,
+                    Ok(snap) => snap,
                     Err(err) => {
                         tracing::error!(error = %err, "live telemetry probe task failed; failing closed");
                         RuntimeTelemetry {

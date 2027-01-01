@@ -17,6 +17,50 @@ pub(super) const MAX_WATCHDOG_STATUS_BYTES: usize = 16 * 1024;
 pub(super) const MAX_WATCHDOG_STALENESS_MS: u64 = 30_000;
 pub(super) const MAX_DAY0_STATUS_BYTES: usize = 64 * 1024;
 
+/// Boot-immutable kernel and Root-of-Trust telemetry probed once per `NodeState` lifetime.
+///
+/// Caching `SecureBoot` avoids repeating synchronous UEFI Runtime Services `GetVariable`
+/// (`efivarfs`) SMI/SMM firmware traps on every `GetNodeInfo` / `GetHealth` RPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BootImmutableTelemetry {
+    pub kernel_release: String,
+    pub secure_boot_enabled: bool,
+}
+
+impl BootImmutableTelemetry {
+    pub(super) fn probe_from_sysroot(root: &Path) -> Self {
+        let kernel_release = fs::read_to_string(root.join("proc/sys/kernel/osrelease"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| std::env::consts::OS.to_owned());
+
+        let secure_boot_enabled = fs::read(
+            root.join("sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"),
+        )
+        .ok()
+        .is_some_and(|bytes| bytes.get(4) == Some(&1));
+
+        Self {
+            kernel_release,
+            secure_boot_enabled,
+        }
+    }
+}
+
+pub(super) fn probe_tpm_ready(root: &Path) -> bool {
+    fs::symlink_metadata(root.join("dev/tpmrm0"))
+        .ok()
+        .is_some_and(|meta| {
+            let ft = meta.file_type();
+            if root == Path::new("/") {
+                ft.is_char_device()
+            } else {
+                ft.is_char_device() || ft.is_file()
+            }
+        })
+}
+
 #[derive(serde::Deserialize)]
 pub(super) struct DiskWatchdogStatus {
     healthy: bool,
@@ -168,31 +212,9 @@ impl RuntimeTelemetry {
         Self::probe_from_sysroot(Path::new("/"))
     }
 
-    /// Probes live telemetry under an arbitrary sysroot directory (allowing deterministic testing).
-    #[must_use]
-    pub fn probe_from_sysroot(root: &Path) -> Self {
-        let kernel_release = fs::read_to_string(root.join("proc/sys/kernel/osrelease"))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| std::env::consts::OS.to_owned());
-
-        let tpm_ready = fs::symlink_metadata(root.join("dev/tpmrm0"))
-            .ok()
-            .is_some_and(|meta| {
-                let ft = meta.file_type();
-                if root == Path::new("/") {
-                    ft.is_char_device()
-                } else {
-                    ft.is_char_device() || ft.is_file()
-                }
-            });
-
-        let secure_boot_enabled = fs::read(
-            root.join("sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"),
-        )
-        .ok()
-        .is_some_and(|bytes| bytes.get(4) == Some(&1));
+    /// Probes dynamic telemetry fields under `root` reusing boot-immutable `boot` fields.
+    pub(super) fn probe_dynamic_with_boot(root: &Path, boot: &BootImmutableTelemetry) -> Self {
+        let tpm_ready = probe_tpm_ready(root);
 
         let dm_verity_enforced = fs::read_to_string(root.join("proc/mounts"))
             .ok()
@@ -216,14 +238,21 @@ impl RuntimeTelemetry {
         let (watchdog_healthy, watchdog_last_pet_unix_ms) = probe_watchdog_status(root);
 
         Self {
-            kernel_release,
-            secure_boot_enabled,
+            kernel_release: boot.kernel_release.clone(),
+            secure_boot_enabled: boot.secure_boot_enabled,
             tpm_ready,
             dm_verity_enforced,
             ipisd_rss_bytes,
             watchdog_healthy,
             watchdog_last_pet_unix_ms,
         }
+    }
+
+    /// Probes live telemetry under an arbitrary sysroot directory (allowing deterministic testing).
+    #[must_use]
+    pub fn probe_from_sysroot(root: &Path) -> Self {
+        let boot = BootImmutableTelemetry::probe_from_sysroot(root);
+        Self::probe_dynamic_with_boot(root, &boot)
     }
 }
 

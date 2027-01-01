@@ -764,3 +764,75 @@ fn write_power_request_atomic_creates_0600_file_and_refuses_symlinks() {
     assert!(write_power_request_atomic(&sym_path, "poweroff").is_err());
     assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
 }
+
+#[tokio::test]
+async fn telemetry_caches_boot_immutable_efivars_while_probing_dynamic_fields_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let osrelease = root.join("proc/sys/kernel/osrelease");
+    let efivar =
+        root.join("sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c");
+    let wd_path = root.join("run/ibitus/watchdog-status.json");
+    fs::create_dir_all(osrelease.parent().unwrap()).unwrap();
+    fs::create_dir_all(efivar.parent().unwrap()).unwrap();
+    fs::create_dir_all(wd_path.parent().unwrap()).unwrap();
+
+    fs::write(&osrelease, "6.12.121\n").unwrap();
+    fs::write(&efivar, [0u8, 0, 0, 0, 1]).unwrap();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    fs::write(
+        &wd_path,
+        serde_json::json!({
+            "healthy": true,
+            "last_pet_unix_ms": now_ms,
+            "disarmed": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let state = NodeState::new_live(
+        "node-cache-test",
+        "ibitus.internal",
+        SagaRunner::new(Arc::new(tecus::InMemorySagaStore::new())),
+    )
+    .unwrap()
+    .with_sysroot(root);
+
+    let (boot1, tpm1) = state.node_info_telemetry_async().await;
+    assert!(boot1.secure_boot_enabled);
+    assert_eq!(boot1.kernel_release, "6.12.121");
+    assert!(!tpm1);
+
+    let first = state.telemetry_async().await;
+    assert!(first.secure_boot_enabled);
+    assert!(first.watchdog_healthy);
+
+    // Remove the efivar, add /dev/tpmrm0, and mark watchdog unhealthy.
+    fs::remove_file(&efivar).unwrap();
+    fs::create_dir_all(root.join("dev")).unwrap();
+    fs::write(root.join("dev/tpmrm0"), b"").unwrap();
+    fs::write(
+        &wd_path,
+        serde_json::json!({
+            "healthy": false,
+            "last_pet_unix_ms": now_ms,
+            "disarmed": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Immediately observes dynamic changes while boot-immutable efivar remains cached.
+    let (boot2, tpm2) = state.node_info_telemetry_async().await;
+    assert!(boot2.secure_boot_enabled);
+    assert!(tpm2);
+
+    let refreshed = state.telemetry_async().await;
+    assert!(refreshed.secure_boot_enabled);
+    assert!(refreshed.tpm_ready);
+    assert!(!refreshed.watchdog_healthy);
+}

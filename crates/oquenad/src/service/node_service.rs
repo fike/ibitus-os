@@ -77,7 +77,7 @@ impl NodeService for OquenadNodeService {
         self.state
             .authorize_node(request.extensions(), Action::NodeRead)?;
 
-        let telemetry = self.state.telemetry_async().await;
+        let (boot_telemetry, tpm_ready) = self.state.node_info_telemetry_async().await;
         let active_slot = if self.state.backends.pisasud.is_some()
             && let Ok(ch) = self
                 .state
@@ -103,12 +103,12 @@ impl NodeService for OquenadNodeService {
             node_id: self.state.node_id.clone(),
             trust_domain: self.state.trust_domain.clone(),
             architecture: std::env::consts::ARCH.to_owned(),
-            kernel_release: telemetry.kernel_release,
+            kernel_release: boot_telemetry.kernel_release,
             os_version: self.state.os_version.clone(),
             active_slot,
             uptime_seconds: self.state.started_at.elapsed().as_secs(),
-            secure_boot_enabled: telemetry.secure_boot_enabled,
-            tpm_ready: telemetry.tpm_ready,
+            secure_boot_enabled: boot_telemetry.secure_boot_enabled,
+            tpm_ready,
         }))
     }
 
