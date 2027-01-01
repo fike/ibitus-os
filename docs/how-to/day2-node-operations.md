@@ -88,7 +88,7 @@ ibctl diff --file node-config.toml
 ibctl apply --file node-config.toml --diff
 ```
 
-Only the **11 allowlisted runtime sysctl keys** (`crates/oquenad/src/node_config.rs`) are accepted (non-negative integers within exact bounds; any other key fails closed):
+Only the **11 allowlisted runtime sysctl keys** (`crates/oquenad/src/node_config/sysctl.rs`) are accepted (non-negative integers within exact bounds; any other key fails closed):
 
 | Sysctl Key | Allowed Range | Sysctl Key | Allowed Range |
 | :--- | :--- | :--- | :--- |

@@ -38,7 +38,9 @@ cargo mutants -p ipisd \
 
 # Gateway service handlers, telemetry parsers & saga steps (historical v0.1.0: 108 mutants -> 0 missed)
 cargo mutants -p oquenad \
-  --file crates/oquenad/src/service.rs \
+  --file crates/oquenad/src/service/node_service.rs \
+  --file crates/oquenad/src/service/pisasu_service.rs \
+  --file crates/oquenad/src/service/telemetry.rs \
   --in-place --no-shuffle --timeout 60
 
 # Durable slot/volume/image state machine (historical v0.1.0: 68 mutants -> 0 missed)
@@ -51,7 +53,8 @@ cargo mutants -p ocad --file crates/ocad/src/policy.rs --in-place --no-shuffle -
 cargo mutants -p arond \
   --file crates/arond/src/clock.rs \
   --file crates/arond/src/jwt.rs \
-  --file crates/arond/src/tpm.rs \
+  --file crates/arond/src/tpm/linux.rs \
+  --file crates/arond/src/tpm/quote.rs \
   --in-place --no-shuffle --timeout 60
 
 # Sysfs/procfs net validation (v0.1.0: 31 -> 0 missed) & ustar bundle/redaction (v0.1.0: 45 -> 0 missed)
