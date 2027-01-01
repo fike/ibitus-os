@@ -36,9 +36,11 @@ use crate::day0::{
     discover_and_verify_day0_seed_with_replay_guard, now_unix_ms,
 };
 use crate::event_loop::{Pid1EventLoop, SignalAction, compute_next_timer};
+use crate::gpt::resolve_gpt_partition_by_name;
 use crate::luks::{
     DEFAULT_AROND_PCR_POLICY_PATH, DEFAULT_LUKS_SEALED_BLOB_PATH, DEFAULT_PCR_POLICY_PATH,
-    DEFAULT_STATE_MAPPER_NAME, stage_arond_pcr_policy_bundle,
+    DEFAULT_STATE_MAPPER_NAME, DEFAULT_TPM_DEVICE, FileTpmTransport, TpmWireTransport,
+    send_tpm2_startup_clear, stage_arond_pcr_policy_bundle,
 };
 use crate::manifest::validate_exec_path;
 use crate::reset::{
@@ -59,6 +61,10 @@ const DEFAULT_MANIFEST_PRIMARY: &str = "/usr/lib/ibitus/system-cotes.toml";
 const DEFAULT_MANIFEST_FALLBACK: &str = "/etc/ibitus/system-cotes.toml";
 const DEFAULT_ESP_DEVICE: &str = "/dev/vda1";
 const DEFAULT_STATE_DEVICE: &str = "/dev/vda6";
+/// Default public TPM 2.0 Endorsement Key JSON exported by `ipisd` (`0644`).
+pub const DEFAULT_TPM_EK_PATH: &str = "/run/ibitus/tpm-ek.json";
+/// Default Day-0 Maintenance Mode marker path inside `oquenad`'s Landlock-writable dir.
+pub const DEFAULT_OQUENAD_MAINTENANCE_MARKER_PATH: &str = "/run/ibitus/oquenad/maintenance.mode";
 const CAP_LAST_CAP_PATH: &str = "/proc/sys/kernel/cap_last_cap";
 const MAX_CAP_BIT: u32 = 63;
 
@@ -66,7 +72,9 @@ const MAX_CAP_BIT: u32 = 63;
 struct CliConfig {
     manifest_path: PathBuf,
     esp_device: PathBuf,
+    esp_device_explicit: bool,
     state_device: PathBuf,
+    state_device_explicit: bool,
     day0_seed: PathBuf,
     day0_anchors: PathBuf,
     watchdog_device: PathBuf,
@@ -75,6 +83,8 @@ struct CliConfig {
     luks_sealed_blob: PathBuf,
     pcr_policy: PathBuf,
     pisasud_uid: Option<u32>,
+    maintenance_if_unprovisioned: bool,
+    maintenance_marker: PathBuf,
     dry_run: bool,
     allow_ephemeral_state: bool,
 }
@@ -119,6 +129,9 @@ Options:
       --luks-sealed-blob <PATH>   TPM2-sealed LUKS2 key blob path
       --pcr-policy <PATH>         Signed PCR policy bundle JSON path (default: /boot/efi/EFI/ibitus/pcr-policy.json)
       --pisasud-uid <UID>         Authorized pisasud UID for power requests
+      --maintenance-if-unprovisioned
+                                  Enter Day-0 Maintenance Mode when unprovisioned without Day-0 seed
+      --maintenance-marker <PATH> Maintenance Mode marker path (default: /run/ibitus/oquenad/maintenance.mode)
       --dry-run, --validate-manifest
                                   Validate manifest without requiring PID 1
   -h, --help                      Print this help message and exit
@@ -148,7 +161,9 @@ fn write_stdout_ignore_broken_pipe(text: &str) -> Result<(), String> {
 fn parse_cli_action(args: &[String], primary: &Path, fallback: &Path) -> Result<CliAction, String> {
     let mut manifest_path: Option<PathBuf> = None;
     let mut esp_device = PathBuf::from(DEFAULT_ESP_DEVICE);
+    let mut esp_device_explicit = false;
     let mut state_device = PathBuf::from(DEFAULT_STATE_DEVICE);
+    let mut state_device_explicit = false;
     let mut day0_seed = PathBuf::from(DEFAULT_EFI_DAY0_SEED_PATH);
     let mut day0_anchors = PathBuf::from(DEFAULT_DAY0_TRUST_ANCHORS_PATH);
     let mut watchdog_device = PathBuf::from(DEFAULT_WATCHDOG_DEVICE);
@@ -157,6 +172,8 @@ fn parse_cli_action(args: &[String], primary: &Path, fallback: &Path) -> Result<
     let mut luks_sealed_blob = PathBuf::from(DEFAULT_LUKS_SEALED_BLOB_PATH);
     let mut pcr_policy = PathBuf::from(DEFAULT_PCR_POLICY_PATH);
     let mut pisasud_uid: Option<u32> = None;
+    let mut maintenance_if_unprovisioned = false;
+    let mut maintenance_marker = PathBuf::from(DEFAULT_OQUENAD_MAINTENANCE_MARKER_PATH);
     let mut dry_run = false;
     let mut allow_ephemeral_state = false;
 
@@ -169,6 +186,13 @@ fn parse_cli_action(args: &[String], primary: &Path, fallback: &Path) -> Result<
             "--allow-ephemeral-state" => allow_ephemeral_state = true,
             "--require-watchdog" => require_watchdog = true,
             "--require-luks2" => require_luks2 = true,
+            "--maintenance-if-unprovisioned" => maintenance_if_unprovisioned = true,
+            "--maintenance-marker" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--maintenance-marker requires a file path".to_owned())?;
+                maintenance_marker = PathBuf::from(raw);
+            }
             "--luks-sealed-blob" => {
                 let raw = iter
                     .next()
@@ -192,12 +216,14 @@ fn parse_cli_action(args: &[String], primary: &Path, fallback: &Path) -> Result<
                     .next()
                     .ok_or_else(|| "--esp-device requires a block device path".to_owned())?;
                 esp_device = PathBuf::from(raw);
+                esp_device_explicit = true;
             }
             "--state-device" => {
                 let raw = iter
                     .next()
                     .ok_or_else(|| "--state-device requires a block device path".to_owned())?;
                 state_device = PathBuf::from(raw);
+                state_device_explicit = true;
             }
             "--day0-seed" => {
                 let raw = iter
@@ -234,7 +260,9 @@ fn parse_cli_action(args: &[String], primary: &Path, fallback: &Path) -> Result<
         manifest_path: manifest_path
             .unwrap_or_else(|| resolve_default_manifest_path(primary, fallback)),
         esp_device,
+        esp_device_explicit,
         state_device,
+        state_device_explicit,
         day0_seed,
         day0_anchors,
         watchdog_device,
@@ -243,6 +271,8 @@ fn parse_cli_action(args: &[String], primary: &Path, fallback: &Path) -> Result<
         luks_sealed_blob,
         pcr_policy,
         pisasud_uid,
+        maintenance_if_unprovisioned,
+        maintenance_marker,
         dry_run,
         allow_ephemeral_state,
     })))
@@ -359,8 +389,11 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
         (Some(u), Some(g)) => format!("uid={u},gid={g},fmask=0027,dmask=0027,utf8,quiet"),
         _ => "fmask=0077,dmask=0077,utf8,quiet".to_owned(),
     };
-    let esp_outcome = mount_esp_partition(&cfg.esp_device, esp_path, esp_uid, esp_gid)
-        .map_err(|e| e.to_string())?;
+    let esp_device = auto_resolve_partition_device(&cfg.esp_device, cfg.esp_device_explicit, "ESP");
+    let state_device =
+        auto_resolve_partition_device(&cfg.state_device, cfg.state_device_explicit, "state");
+    let esp_outcome =
+        mount_esp_partition(&esp_device, esp_path, esp_uid, esp_gid).map_err(|e| e.to_string())?;
     if esp_outcome == EspMountOutcome::Mounted {
         println!("ipisd: esp mounted (/boot/efi)");
     }
@@ -369,7 +402,7 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     let luks_opts = LuksMountOptions::with_defaults(cfg.require_luks2, &cfg.luks_sealed_blob)
         .with_pcr_policy_path(&cfg.pcr_policy);
     let state_outcome = mount_state_partition_with_luks(
-        &cfg.state_device,
+        &state_device,
         state_path,
         cfg.allow_ephemeral_state,
         &luks_opts,
@@ -420,6 +453,17 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     apply_sysctls_to_root(Path::new("/proc/sys"), &boot_plan.sysctls).map_err(|e| e.to_string())?;
     println!("ipisd: sysctls enforced");
 
+    let tpm_ek = match export_tpm_ek_if_available(
+        Path::new(DEFAULT_TPM_DEVICE),
+        Path::new(DEFAULT_TPM_EK_PATH),
+    ) {
+        Ok(ek) => ek,
+        Err(err) => {
+            eprintln!("ipisd warning: failed exporting TPM EK fingerprint: {err}");
+            None
+        }
+    };
+
     let cgroup = CgroupV2Manager::new("/sys/fs/cgroup");
     cgroup
         .init_root_leaf("init.scope", 1)
@@ -433,6 +477,23 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
         &manifest.cotes,
     )
     .map_err(|e| e.to_string())?;
+    if should_enter_maintenance_mode(
+        cfg.maintenance_if_unprovisioned,
+        &manifest.cotes,
+        day0_status.signature_verified,
+        state_path,
+    ) {
+        let oquenad_spec = manifest.cotes.iter().find(|s| s.name == "oquenad");
+        match write_maintenance_mode_marker(
+            &cfg.maintenance_marker,
+            tpm_ek.as_ref().map(|e| e.fingerprint_sha256.as_str()),
+            oquenad_spec.and_then(|s| s.uid),
+            oquenad_spec.and_then(|s| s.gid.or(s.uid)),
+        ) {
+            Ok(()) => println!("ipisd: unprovisioned node; entering Day-0 Maintenance Mode"),
+            Err(err) => eprintln!("ipisd warning: failed writing maintenance marker: {err}"),
+        }
+    }
     let arond_spec = manifest.cotes.iter().find(|s| s.name == "arond");
     match stage_arond_pcr_policy_bundle(
         &cfg.pcr_policy,
@@ -460,7 +521,7 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
         }),
         StateMountOutcome::Ext4 => recovery_mounts.push(MountRecoverySpec {
             target: state_path.to_path_buf(),
-            source: cfg.state_device.clone(),
+            source: state_device.clone(),
             fstype: "ext4",
             options: None,
         }),
@@ -475,13 +536,12 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     if esp_outcome == EspMountOutcome::Mounted {
         recovery_mounts.push(MountRecoverySpec {
             target: esp_path.to_path_buf(),
-            source: cfg.esp_device.clone(),
+            source: esp_device.clone(),
             fstype: "vfat",
             options: Some(esp_options),
         });
     }
-    let host_reset_cfg =
-        HostResetConfig::with_defaults(cfg.state_device.clone(), cfg.luks_sealed_blob.clone());
+    let host_reset_cfg = HostResetConfig::with_defaults(state_device, cfg.luks_sealed_blob.clone());
 
     let watch_dirs = collect_event_watch_dirs(&manifest.cotes);
     let mut event_loop = Pid1EventLoop::new(&watch_dirs)?;
@@ -571,6 +631,130 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
             }
         }
     }
+}
+
+fn auto_resolve_partition_device(configured: &Path, explicit: bool, partname: &str) -> PathBuf {
+    if explicit || configured.exists() {
+        return configured.to_path_buf();
+    }
+    let attempts = if is_pid_one() { 40u8 } else { 1u8 };
+    for _ in 0..attempts {
+        if configured.exists() {
+            return configured.to_path_buf();
+        }
+        if let Some(found) = resolve_gpt_partition_by_name(
+            Path::new("/sys/class/block"),
+            Path::new("/dev"),
+            partname,
+        ) {
+            return found;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    configured.to_path_buf()
+}
+
+struct IpidsWireAdapter<'a>(&'a mut dyn TpmWireTransport);
+
+impl ibitus_tpm2_wire::TpmWireTransport for IpidsWireAdapter<'_> {
+    fn transact(
+        &mut self,
+        cmd: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, ibitus_tpm2_wire::TpmWireError> {
+        self.0
+            .transact(cmd)
+            .map_err(|e| ibitus_tpm2_wire::TpmWireError::Io(e.to_string()))
+    }
+}
+
+/// Reads the public TPM 2.0 ECC P-256 Endorsement Key from `tpm_dev` before `/dev/tpmrm0`
+/// is chowned to `arond`, writes public-only JSON (`0644`) to `out_path`, and logs the
+/// fingerprint on the serial console.
+pub fn export_tpm_ek_if_available(
+    tpm_dev: &Path,
+    out_path: &Path,
+) -> Result<Option<ibitus_tpm2_wire::TpmEkIdentity>, String> {
+    if !tpm_dev.exists() {
+        return Ok(None);
+    }
+    let mut transport = FileTpmTransport::open(tpm_dev).map_err(|e| e.to_string())?;
+    send_tpm2_startup_clear(&mut transport).map_err(|e| e.to_string())?;
+    let ek = {
+        let mut adapter = IpidsWireAdapter(&mut transport);
+        ibitus_tpm2_wire::read_tpm2_ek_fingerprint(&mut adapter).map_err(|e| e.to_string())?
+    };
+    let payload = serde_json::to_vec(&ek).map_err(|e| format!("serialize TPM EK JSON: {e}"))?;
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = out_path.with_extension("json.tmp");
+    fs::write(&tmp, &payload).map_err(|e| format!("write '{}': {e}", tmp.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("chmod '{}': {e}", tmp.display()))?;
+    }
+    fs::rename(&tmp, out_path).map_err(|e| format!("rename '{}': {e}", out_path.display()))?;
+    println!("ipisd: tpm-ek fingerprint=sha256:{}", ek.fingerprint_sha256);
+    Ok(Some(ek))
+}
+
+fn oquenad_allows_maintenance(cotes: &[crate::SystemCotisSpec]) -> bool {
+    cotes
+        .iter()
+        .find(|s| s.name == "oquenad")
+        .is_some_and(|s| s.args.iter().any(|a| a == "--allow-maintenance-mode"))
+}
+
+/// Returns `true` when Day-0 Maintenance Mode should be staged for `oquenad`.
+#[must_use]
+pub fn should_enter_maintenance_mode(
+    flag_enabled: bool,
+    cotes: &[crate::SystemCotisSpec],
+    day0_verified: bool,
+    state_dir: &Path,
+) -> bool {
+    if !(flag_enabled || oquenad_allows_maintenance(cotes)) || day0_verified {
+        return false;
+    }
+    let provisioned = state_dir.join("oquenad/provisioned.json");
+    let node_cfg = state_dir.join("oquenad/node-config.json");
+    !provisioned.exists() && !node_cfg.exists()
+}
+
+/// Atomically writes the Day-0 Maintenance Mode marker file (`0644`), optionally chowning it
+/// to `oquenad`'s UID/GID so `oquenad` can unlink it under Landlock after provisioning.
+pub fn write_maintenance_mode_marker(
+    path: &Path,
+    tpm_ek_fp: Option<&str>,
+    owner_uid: Option<u32>,
+    owner_gid: Option<u32>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir '{}': {e}", parent.display()))?;
+    }
+    let body = serde_json::json!({
+        "mode": "day0_maintenance",
+        "reason": "unprovisioned_node",
+        "tpm_ek_fingerprint": tpm_ek_fp,
+        "created_unix_ms": now_unix_ms(),
+    });
+    let bytes = serde_json::to_vec(&body).map_err(|e| format!("serialize marker: {e}"))?;
+    let tmp = path.with_extension("mode.tmp");
+    fs::write(&tmp, &bytes).map_err(|e| format!("write '{}': {e}", tmp.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("chmod '{}': {e}", tmp.display()))?;
+    }
+    if geteuid().as_raw() == 0
+        && let (Some(u), Some(g)) = (owner_uid, owner_gid)
+    {
+        rustix::fs::chown(&tmp, Some(Uid::from_raw(u)), Some(Gid::from_raw(g)))
+            .map_err(|e| format!("chown '{}': {e}", tmp.display()))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("rename '{}': {e}", path.display()))?;
+    Ok(())
 }
 
 fn collect_event_watch_dirs(cotes: &[crate::SystemCotisSpec]) -> Vec<PathBuf> {
@@ -1324,6 +1508,114 @@ pids_max = 64
             open_and_validate_exec_fd(subdir.to_str().unwrap())
                 .unwrap_err()
                 .contains("not a regular file")
+        );
+    }
+
+    #[test]
+    fn maintenance_mode_flags_truth_table_and_marker_writer() {
+        let dir = tempdir().unwrap();
+        let primary = dir.path().join("primary.toml");
+        let fallback = dir.path().join("fallback.toml");
+        let parsed = parse_cli_args(
+            &[
+                s("ipisd"),
+                s("--maintenance-if-unprovisioned"),
+                s("--maintenance-marker"),
+                s("/tmp/custom-maint.mode"),
+            ],
+            &primary,
+            &fallback,
+        )
+        .unwrap();
+        assert!(parsed.maintenance_if_unprovisioned);
+        assert_eq!(
+            parsed.maintenance_marker,
+            PathBuf::from("/tmp/custom-maint.mode")
+        );
+        assert!(
+            parse_cli_args(
+                &[s("ipisd"), s("--maintenance-marker")],
+                &primary,
+                &fallback
+            )
+            .is_err()
+        );
+
+        let manifest_with_flag = SystemManifest::from_toml_str(
+            r#"
+schema_version = 1
+[[cotes]]
+name = "oquenad"
+exec_path = "/usr/libexec/ibitus/oquenad"
+args = ["--allow-maintenance-mode"]
+memory_max_bytes = 67108864
+pids_max = 64
+"#,
+        )
+        .unwrap();
+        let manifest_no_flag = SystemManifest::from_toml_str(
+            r#"
+schema_version = 1
+[[cotes]]
+name = "oquenad"
+exec_path = "/usr/libexec/ibitus/oquenad"
+memory_max_bytes = 67108864
+pids_max = 64
+"#,
+        )
+        .unwrap();
+
+        let state = dir.path().join("state");
+        fs::create_dir_all(state.join("oquenad")).unwrap();
+        assert!(!should_enter_maintenance_mode(
+            false,
+            &manifest_no_flag.cotes,
+            false,
+            &state
+        ));
+        assert!(should_enter_maintenance_mode(
+            true,
+            &manifest_no_flag.cotes,
+            false,
+            &state
+        ));
+        assert!(should_enter_maintenance_mode(
+            false,
+            &manifest_with_flag.cotes,
+            false,
+            &state
+        ));
+        assert!(!should_enter_maintenance_mode(
+            true,
+            &manifest_with_flag.cotes,
+            true,
+            &state
+        ));
+        fs::write(state.join("oquenad/provisioned.json"), b"{}").unwrap();
+        assert!(!should_enter_maintenance_mode(
+            true,
+            &manifest_with_flag.cotes,
+            false,
+            &state
+        ));
+
+        let marker = dir.path().join("run/oquenad/maintenance.mode");
+        write_maintenance_mode_marker(&marker, Some(&"ab".repeat(32)), None, None).unwrap();
+        let parsed_marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(parsed_marker["mode"].as_str(), Some("day0_maintenance"));
+        assert_eq!(
+            parsed_marker["tpm_ek_fingerprint"].as_str(),
+            Some("ab".repeat(32).as_str())
+        );
+
+        assert!(
+            export_tpm_ek_if_available(
+                &dir.path().join("missing-tpm"),
+                &dir.path().join("ek.json")
+            )
+            .unwrap()
+            .is_none()
         );
     }
 }

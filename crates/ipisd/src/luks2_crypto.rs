@@ -25,20 +25,20 @@ use crate::luks::{
     MIN_LUKS2_HEADER_BYTES,
 };
 
-const LUKS2_SECONDARY_MAGIC: &[u8; 6] = b"SKUL\xba\xbe";
+pub(crate) const LUKS2_SECONDARY_MAGIC: &[u8; 6] = b"SKUL\xba\xbe";
 const AES_BLOCK_BYTES: usize = 16;
 const AES_256_KEY_BYTES: usize = 32;
-const XTS_KEY_BYTES: usize = 64;
-const KEYSLOT_SECTOR_BYTES: usize = 512;
-const DEFAULT_AF_STRIPES: usize = 4_000;
-const MIN_PBKDF2_ITERATIONS: u32 = 1_000;
-const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+pub(crate) const XTS_KEY_BYTES: usize = 64;
+pub(crate) const KEYSLOT_SECTOR_BYTES: usize = 512;
+pub(crate) const DEFAULT_AF_STRIPES: usize = 4_000;
+pub(crate) const MIN_PBKDF2_ITERATIONS: u32 = 1_000;
+pub(crate) const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
 const MAX_AF_STRIPES: usize = 16_384;
 const MAX_KEYSLOT_AREA_BYTES: u64 = 16 * 1024 * 1024;
-const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
-const LUKS2_CSUM_OFFSET: usize = 448;
-const LUKS2_CSUM_END: usize = 480;
-const LUKS2_CSUM_ZERO_END: usize = 512;
+pub(crate) const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+pub(crate) const LUKS2_CSUM_OFFSET: usize = 448;
+pub(crate) const LUKS2_CSUM_END: usize = 480;
+pub(crate) const LUKS2_CSUM_ZERO_END: usize = 512;
 const LUKS2_SALT_OFFSET: usize = 408;
 const LUKS2_SALT_END: usize = 440;
 const LUKS2_SEQID_OFFSET: usize = 16;
@@ -221,7 +221,7 @@ impl Aes256Xts {
     }
 }
 
-fn is_valid_sector_size(size: usize) -> bool {
+pub(crate) fn is_valid_sector_size(size: usize) -> bool {
     (512..=4096).contains(&size) && size.is_power_of_two()
 }
 
@@ -357,7 +357,7 @@ fn parse_json_u64(val: Option<&Value>) -> Option<u64> {
     }
 }
 
-fn compute_header_csum(header: &[u8]) -> Result<[u8; 32], String> {
+pub(crate) fn compute_header_csum(header: &[u8]) -> Result<[u8; 32], String> {
     let prefix = header
         .get(..LUKS2_CSUM_OFFSET)
         .ok_or_else(|| "LUKS2 header prefix truncated".to_owned())?;

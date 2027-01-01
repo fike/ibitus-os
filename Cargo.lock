@@ -1009,6 +1009,7 @@ dependencies = [
  "tokio",
  "toml",
  "tonic",
+ "x509-parser",
  "zeroize",
 ]
 

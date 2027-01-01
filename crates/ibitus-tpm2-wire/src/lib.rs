@@ -10,6 +10,9 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub mod commands;
+pub mod ek;
+#[cfg(test)]
+mod ek_tests;
 pub mod policy_authorize;
 #[cfg(test)]
 mod policy_authorize_tests;
@@ -17,6 +20,7 @@ pub mod session;
 pub mod transport;
 
 pub use commands::*;
+pub use ek::*;
 pub use policy_authorize::*;
 pub use session::*;
 pub use transport::*;
@@ -71,6 +75,8 @@ pub const TPM_RH_OWNER: u32 = 0x4000_0001;
 pub const TPM_RH_NULL: u32 = 0x4000_0007;
 /// Password authorization session handle (`TPM_RH_PW`).
 pub const TPM_RH_PW: u32 = 0x4000_0009;
+/// Endorsement hierarchy permanent handle (`TPM_RH_ENDORSEMENT`).
+pub const TPM_RH_ENDORSEMENT: u32 = 0x4000_000B;
 /// HMAC authorization session type (`TPM_SE_HMAC`).
 pub const TPM_SE_HMAC: u8 = 0x00;
 /// Policy authorization session type (`TPM_SE_POLICY`).
@@ -117,6 +123,8 @@ pub const TPM_OBJ_ATTR_USER_WITH_AUTH: u32 = 0x0000_0040;
 pub const TPM_OBJ_ATTR_ADMIN_WITH_POLICY: u32 = 0x0000_0080;
 /// Object attribute: `restricted`.
 pub const TPM_OBJ_ATTR_RESTRICTED: u32 = 0x0001_0000;
+/// Object attribute: `decrypt`.
+pub const TPM_OBJ_ATTR_DECRYPT: u32 = 0x0002_0000;
 /// Object attribute: `sign` / `decrypt`.
 pub const TPM_OBJ_ATTR_SIGN_ENCRYPT: u32 = 0x0004_0000;
 /// Version 1 sealed blob magic (`IBTPMv1\0`).

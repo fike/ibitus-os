@@ -130,6 +130,14 @@ pub struct OquenadArgs {
     #[arg(long, default_value_t = false)]
     pub allow_host_reboot: bool,
 
+    /// Enter isolated Day-0 Maintenance Mode PQ-TLS 1.3 server when `--maintenance-marker` exists.
+    #[arg(long, default_value_t = false)]
+    pub allow_maintenance_mode: bool,
+
+    /// Path to public TPM 2.0 Endorsement Key JSON exported by `ipisd` (`0644`).
+    #[arg(long, default_value = crate::maintenance::DEFAULT_TPM_EK_PATH)]
+    pub tpm_ek_path: PathBuf,
+
     /// Restrict TLS 1.3 key exchange strictly to hybrid Post-Quantum ML-KEM groups (`X25519MLKEM768`, `SECP256R1MLKEM768`).
     #[arg(
         long,
@@ -357,25 +365,7 @@ pub(crate) async fn reload_tls_from_paths(
         .map(|_| ())
 }
 
-async fn start_listeners(
-    args: &OquenadArgs,
-) -> Result<(Vec<OquenadHandle>, ReloadableTlsHandles, LoadedTlsState), String> {
-    if args.uds.is_none() && args.listen.is_none() {
-        return Err("at least one of --uds or --listen must be provided".to_owned());
-    }
-
-    let (ca_pem, cert_pem, key_pem, initial_tls_state) = read_tls_materials(
-        args.ca_cert.clone(),
-        args.server_cert.clone(),
-        args.server_key.clone(),
-    )
-    .await?;
-
-    let (tls_config, tls_handles) =
-        build_mtls_server_config_reloadable(&ca_pem, &cert_pem, &key_pem, args.require_pq)
-            .map_err(|e| e.to_string())?;
-    drop(key_pem);
-
+async fn build_node_state(args: &OquenadArgs) -> Result<Arc<NodeState>, String> {
     let store = Arc::new(JsonlSagaStore::open(&args.wal_path).map_err(|e| e.to_string())?);
     let runner = SagaRunner::new(store);
     let backends = BackendEndpoints {
@@ -456,6 +446,29 @@ async fn start_listeners(
             ));
         }
     }
+    Ok(state)
+}
+
+async fn start_listeners(
+    args: &OquenadArgs,
+) -> Result<(Vec<OquenadHandle>, ReloadableTlsHandles, LoadedTlsState), String> {
+    if args.uds.is_none() && args.listen.is_none() {
+        return Err("at least one of --uds or --listen must be provided".to_owned());
+    }
+
+    let (ca_pem, cert_pem, key_pem, initial_tls_state) = read_tls_materials(
+        args.ca_cert.clone(),
+        args.server_cert.clone(),
+        args.server_key.clone(),
+    )
+    .await?;
+
+    let (tls_config, tls_handles) =
+        build_mtls_server_config_reloadable(&ca_pem, &cert_pem, &key_pem, args.require_pq)
+            .map_err(|e| e.to_string())?;
+    drop(key_pem);
+
+    let state = build_node_state(args).await?;
 
     let mut handles = Vec::new();
     if let Some(uds_path) = &args.uds {
@@ -501,6 +514,19 @@ pub(crate) async fn run_cli_with_shutdown_and_interval<F>(
 where
     F: std::future::Future<Output = ()>,
 {
+    tokio::pin!(shutdown);
+    if args.allow_maintenance_mode && args.maintenance_marker.is_file() {
+        let maint_state = build_node_state(&args).await?;
+        let outcome =
+            crate::maintenance::serve_maintenance_phase(&args, maint_state, &mut shutdown).await?;
+        if outcome == crate::maintenance::MaintenanceOutcome::Shutdown {
+            return Ok(());
+        }
+        println!(
+            "oquenad: maintenance provisioning complete; transitioning to mandatory PQ-mTLS runtime"
+        );
+    }
+
     let (handles, tls_handles, initial_tls_state) = start_listeners(&args).await?;
     let watch_state = Arc::new(Mutex::new(Some(initial_tls_state)));
 
