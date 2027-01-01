@@ -118,6 +118,10 @@ pub struct OquenadArgs {
     #[arg(long, default_value = "/run/ibitus/power.request")]
     pub power_request_path: PathBuf,
 
+    /// Optional path monitored by `ipisd` (PID 1) for delegated privileged `ResetNode` execution.
+    #[arg(long)]
+    pub reset_request_path: Option<PathBuf>,
+
     /// Enable triggering host reboot/shutdown via `power_request_path`.
     #[arg(long, default_value_t = false)]
     pub allow_host_reboot: bool,
@@ -263,6 +267,7 @@ async fn start_listeners(
         maiand: args.maiand_uds.clone(),
         audit_log: args.audit_log.clone(),
         power_request_path: args.power_request_path.clone(),
+        reset_request_path: args.reset_request_path.clone(),
         allow_host_reboot: args.allow_host_reboot,
     };
     let mut node_state = NodeState::with_backends(

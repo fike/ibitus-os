@@ -460,29 +460,54 @@ fn parse_json_u64(val: Option<&serde_json::Value>) -> Option<u64> {
 
 fn best_effort_blkdiscard(path: &Path, length: u64) {
     let len_str = length.to_string();
-    let secure = Command::new(DEFAULT_BLKDISCARD_BIN)
-        .args(["--secure", "--offset", "0", "--length", &len_str, "--"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if matches!(secure, Ok(st) if st.success()) {
+    let secure = run_blkdiscard_bounded(
+        &["--secure", "--offset", "0", "--length", &len_str, "--"],
+        path,
+    );
+    if secure.is_ok() {
         return;
     }
-    let plain = Command::new(DEFAULT_BLKDISCARD_BIN)
-        .args(["--offset", "0", "--length", &len_str, "--"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if !matches!(plain, Ok(st) if st.success()) {
+    if run_blkdiscard_bounded(&["--offset", "0", "--length", &len_str, "--"], path).is_err() {
         tracing::warn!(
             path = %path.display(),
             bytes = length,
             "blkdiscard unavailable or unsupported after CSPRNG LUKS2 header/keyslot wipe"
         );
+    }
+}
+
+fn run_blkdiscard_bounded(args: &[&str], path: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(DEFAULT_BLKDISCARD_BIN);
+    cmd.args(args)
+        .arg(path)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(coverage)]
+    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile_file);
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => return Ok(()),
+            Ok(Some(st)) => return Err(st.to_string()),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("blkdiscard timed out".to_owned());
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.to_string());
+            }
+        }
     }
 }
 

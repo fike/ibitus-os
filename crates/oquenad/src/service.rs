@@ -817,6 +817,7 @@ impl OquenadNodeService {
                 "host reboot/shutdown is disabled (--allow-host-reboot=false)",
             ));
         }
+
         let outcome = self
             .state
             .saga_runner
@@ -1131,6 +1132,46 @@ impl NodeService for OquenadNodeService {
             ));
         }
 
+        if let Some(reset_path) = self.state.backends.reset_request_path.clone() {
+            let reason_intent = reason.clone();
+            let outcome = self
+                .state
+                .saga_runner
+                .execute_blocking(move |runner| {
+                    let s_intent = ResetIntentStep {
+                        wipe_state,
+                        clear_tpm,
+                        maintenance,
+                        reason: reason_intent,
+                    };
+                    let mut ctx = ResetSagaContext::default();
+                    runner.execute("node_factory_reset", &[&s_intent], &mut ctx)
+                })
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, "failed recording delegated reset intent saga");
+                    Status::internal("failed executing factory reset")
+                })?;
+            if let Some(cause) = outcome.failure_cause {
+                return Err(Status::failed_precondition(cause));
+            }
+            let payload = serde_json::json!({
+                "schema_version": 1,
+                "saga_id": outcome.saga_id.to_string(),
+                "wipe_state_partition": wipe_state,
+                "clear_tpm_seal": clear_tpm,
+                "reboot_to_maintenance": maintenance,
+                "reason": reason,
+            });
+            let encoded = serde_json::to_vec(&payload)
+                .map_err(|_| Status::internal("failed serializing reset request"))?;
+            schedule_privileged_reset_request(reset_path, encoded);
+            return Ok(Response::new(ResetNodeResponse {
+                accepted: true,
+                saga_id: outcome.saga_id.to_string(),
+            }));
+        }
+
         let outcome = self
             .state
             .saga_runner
@@ -1306,6 +1347,25 @@ fn schedule_host_power_request(backends: &BackendEndpoints, cmd: &'static str) {
             Ok(Ok(())) => {}
             Ok(Err(err)) => tracing::error!(error = %err, cmd, "failed writing host power request"),
             Err(err) => tracing::error!(error = %err, cmd, "host power request task failed"),
+        }
+    });
+}
+
+fn schedule_privileged_reset_request(path: PathBuf, payload: Vec<u8>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let write_res = tokio::task::spawn_blocking(move || {
+            let raw = std::str::from_utf8(&payload)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            write_power_request_atomic(&path, raw)
+        })
+        .await;
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "failed writing delegated reset request");
+            }
+            Err(err) => tracing::error!(error = %err, "delegated reset request task failed"),
         }
     });
 }
@@ -1518,6 +1578,7 @@ impl PisasuService for OquenadPisasuService {
 
         let previous = self.state.boot_confirmed.load(Ordering::SeqCst);
         let node_state = Arc::clone(&self.state);
+
         let outcome = self
             .state
             .saga_runner
@@ -1914,6 +1975,72 @@ tmpfs /run tmpfs rw,nosuid,nodev,mode=0755 0 0\n";
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(fs::read_to_string(&power_path).unwrap(), "reboot\n");
+    }
+
+    #[tokio::test]
+    async fn delegated_reset_node_writes_reset_request_without_touching_local_state() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let sentinel = state_dir.join("keep-until-pid1.txt");
+        fs::write(&sentinel, b"still-here").unwrap();
+        let reset_req_path = dir.path().join("power/reset.request");
+
+        let store = Arc::new(tecus::JsonlSagaStore::open(dir.path().join("wal.jsonl")).unwrap());
+        let state = Arc::new(
+            NodeState::with_backends(
+                "node-del",
+                "ibitus.internal",
+                SagaRunner::new(store),
+                TelemetryMode::Synthetic,
+                BackendEndpoints {
+                    allow_host_reboot: true,
+                    power_request_path: dir.path().join("power/power.request"),
+                    reset_request_path: Some(reset_req_path.clone()),
+                    ..BackendEndpoints::empty()
+                },
+            )
+            .unwrap()
+            .with_reset_config(ResetConfig {
+                state_dir,
+                luks_device: None,
+                tpm_sealed_blob_path: dir.path().join("missing.sealed"),
+                maintenance_marker_path: dir.path().join("maint.mode"),
+                tpm_device: None,
+            }),
+        );
+        let svc = OquenadNodeService::new(state);
+        let mut req = Request::new(ResetNodeRequest {
+            confirmation_token: "RESET:node-del".to_owned(),
+            wipe_state_partition: true,
+            clear_tpm_seal: true,
+            reboot_to_maintenance: true,
+            reason: "delegated-test".to_owned(),
+        });
+        req.extensions_mut()
+            .insert(crate::tls::PeerIdentity::from_spiffe_id(
+                quatiara::spiffe::SpiffeId::parse("spiffe://ibitus.internal/role/operator/ops")
+                    .unwrap(),
+            ));
+        let resp = svc.reset_node(req).await.unwrap().into_inner();
+        assert!(resp.accepted);
+        for _ in 0..40 {
+            if reset_req_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let body: serde_json::Value =
+            serde_json::from_slice(&fs::read(&reset_req_path).unwrap()).unwrap();
+        assert_eq!(body["schema_version"], 1);
+        assert_eq!(body["saga_id"], resp.saga_id);
+        assert_eq!(body["wipe_state_partition"], true);
+        assert_eq!(body["clear_tpm_seal"], true);
+        assert_eq!(body["reboot_to_maintenance"], true);
+        assert!(
+            sentinel.exists(),
+            "oquenad must not wipe locally when delegated"
+        );
     }
 
     #[test]

@@ -42,6 +42,93 @@ const SHA256_DIGEST_BYTES: usize = 32;
 
 const DEFAULT_LOSETUP_BIN: &str = "/usr/sbin/losetup";
 const DEFAULT_VERITYSETUP_BIN: &str = "/usr/sbin/veritysetup";
+const MAX_HELPER_IO_BYTES: usize = 16 * 1024;
+const HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn run_storage_helper(
+    bin: &str,
+    args: &[&str],
+    trailing: Option<&Path>,
+    capture_stdout: bool,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), StateError> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env_clear()
+        .env("DM_DISABLE_UDEV", "1")
+        .stdin(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::piped());
+    if let Some(p) = trailing {
+        cmd.arg(p);
+    }
+    #[cfg(coverage)]
+    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile_file);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| StateError::Io(format!("spawn {bin}: {e}")))?;
+    let stdout_handle = child.stdout.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe
+                .take(u64::try_from(MAX_HELPER_IO_BYTES).unwrap_or(16_384))
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe
+                .take(u64::try_from(MAX_HELPER_IO_BYTES).unwrap_or(16_384))
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = std::time::Instant::now() + HELPER_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(StateError::Io(format!("{bin} timed out")));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(StateError::Io(format!("wait {bin}: {err}")));
+            }
+        }
+    };
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok((status, stdout_bytes, stderr_bytes))
+}
 
 /// Persisted `sysext` extension metadata stored in `<state_dir>/pisasu/sysexts.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,20 +229,19 @@ impl SysextMounter for LinuxSysextMounter {
             )));
         }
 
-        let loop_out = Command::new(DEFAULT_LOSETUP_BIN)
-            .args(["--find", "--show", "--read-only", "--"])
-            .arg(verified_image)
-            .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| StateError::Io(format!("spawn losetup: {e}")))?;
-        if !loop_out.status.success() {
+        let (loop_status, loop_stdout, loop_stderr) = run_storage_helper(
+            DEFAULT_LOSETUP_BIN,
+            &["--find", "--show", "--read-only", "--"],
+            Some(verified_image),
+            true,
+        )?;
+        if !loop_status.success() {
             return Err(StateError::Io(format!(
                 "losetup failed: {}",
-                String::from_utf8_lossy(&loop_out.stderr).trim()
+                String::from_utf8_lossy(&loop_stderr).trim()
             )));
         }
-        let loop_dev = String::from_utf8_lossy(&loop_out.stdout).trim().to_owned();
+        let loop_dev = String::from_utf8_lossy(&loop_stdout).trim().to_owned();
         if !is_valid_loop_device(&loop_dev) {
             return Err(StateError::Io(format!(
                 "losetup returned unexpected device '{loop_dev}'"
@@ -179,25 +265,33 @@ impl SysextMounter for LinuxSysextMounter {
                 return Err(StateError::Io(err.to_string()));
             }
         };
-        let verity_out = Command::new(DEFAULT_VERITYSETUP_BIN)
-            .args(["open", "--readonly", "--", &loop_dev, &dm_name, &hash_dev])
-            .arg(verity_root_hash.to_ascii_lowercase())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output();
+        let root_hash_lower = verity_root_hash.to_ascii_lowercase();
+        let verity_out = run_storage_helper(
+            DEFAULT_VERITYSETUP_BIN,
+            &[
+                "open",
+                "--readonly",
+                "--",
+                &loop_dev,
+                &dm_name,
+                &hash_dev,
+                &root_hash_lower,
+            ],
+            None,
+            false,
+        );
         match verity_out {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
+            Ok((status, _, _)) if status.success() => {}
+            Ok((_, _, stderr)) => {
                 let _ = detach_loop_device(&loop_dev);
                 return Err(StateError::PreconditionFailed(format!(
                     "veritysetup open failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    String::from_utf8_lossy(&stderr).trim()
                 )));
             }
             Err(err) => {
                 let _ = detach_loop_device(&loop_dev);
-                return Err(StateError::Io(format!("spawn veritysetup: {err}")));
+                return Err(err);
             }
         }
 
@@ -292,13 +386,12 @@ pub fn discover_dm_loop_slaves(sys_block_root: &Path, dm_name: &str) -> Vec<Stri
 }
 
 fn close_verity_device(dm_name: &str) -> Result<(), StateError> {
-    let status = Command::new(DEFAULT_VERITYSETUP_BIN)
-        .args(["close", "--", dm_name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| StateError::Io(format!("spawn veritysetup close: {e}")))?;
+    let (status, _, _) = run_storage_helper(
+        DEFAULT_VERITYSETUP_BIN,
+        &["close", "--", dm_name],
+        None,
+        false,
+    )?;
     if !status.success() {
         tracing::warn!(dm = dm_name, status = %status, "veritysetup close returned non-zero");
     }
@@ -306,13 +399,8 @@ fn close_verity_device(dm_name: &str) -> Result<(), StateError> {
 }
 
 fn detach_loop_device(loop_dev: &str) -> Result<(), StateError> {
-    let status = Command::new(DEFAULT_LOSETUP_BIN)
-        .args(["-d", "--", loop_dev])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| StateError::Io(format!("spawn losetup -d: {e}")))?;
+    let (status, _, _) =
+        run_storage_helper(DEFAULT_LOSETUP_BIN, &["-d", "--", loop_dev], None, false)?;
     if !status.success() {
         tracing::warn!(loop_dev, status = %status, "losetup -d returned non-zero");
     }
