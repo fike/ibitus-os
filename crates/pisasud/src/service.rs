@@ -23,7 +23,8 @@ use tecus::SagaStep;
 use tonic::{Request, Response, Status};
 
 use crate::state::{
-    PisasuState, SlotState, StateError, atomic_write_bytes, atomic_write_json, validate_verity_hash,
+    PisasuState, SlotState, StateError, atomic_write_bytes, atomic_write_json,
+    remove_regular_file_and_fsync_parent, validate_verity_hash,
 };
 
 /// `PisasuService` handler backed by durable `slots.json` and `tecus::SagaRunner`.
@@ -429,7 +430,7 @@ impl PisasuService for PisasudUpdateService {
         }
 
         let staging_dir = self.state.state_dir.join("pisasu/ota-staging");
-        crate::ota::stage_ota_bundle_to_slot(
+        let staged_uki = crate::ota::stage_ota_bundle_to_slot(
             inactive_slot,
             &signed.manifest,
             &self.state.ota_config,
@@ -444,7 +445,7 @@ impl PisasuService for PisasudUpdateService {
         let saga_str = saga_id.to_string();
         let saga_str_step = saga_str.clone();
         let st = Arc::clone(&self.state);
-        let outcome = self
+        let outcome = match self
             .state
             .saga_runner
             .execute_blocking(move |runner| {
@@ -468,8 +469,21 @@ impl PisasuService for PisasudUpdateService {
                 runner.execute_with_id(saga_id, "stage_update", &[&step], &mut ctx)
             })
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = remove_regular_file_and_fsync_parent(&staged_uki);
+                })
+                .await;
+                return Err(Status::internal(err.to_string()));
+            }
+        };
         if let Some(cause) = outcome.failure_cause {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = remove_regular_file_and_fsync_parent(&staged_uki);
+            })
+            .await;
             return Err(Status::failed_precondition(cause));
         }
 
@@ -854,12 +868,10 @@ impl PisasuService for PisasudUpdateService {
                 "confirm_esp_uki_healthy"
             }
             fn execute(&self, ctx: &mut ConfirmContext) -> Result<(), String> {
-                let active = self
-                    .state
-                    .slots
-                    .lock()
-                    .map_err(|e| e.to_string())?
-                    .active_slot;
+                let active = {
+                    let guard = self.state.slots.lock().map_err(|e| e.to_string())?;
+                    validate_confirm_boot_health(&self.state, &guard)?
+                };
                 let transition = crate::ota::confirm_slot_uki_healthy_with_transition(
                     &self.state.ota_config.slot_targets.esp_linux_dir,
                     active,
@@ -894,12 +906,13 @@ impl PisasuService for PisasudUpdateService {
             }
             fn execute(&self, ctx: &mut ConfirmContext) -> Result<(), String> {
                 let mut guard = self.state.slots.lock().map_err(|e| e.to_string())?;
+                let active = validate_confirm_boot_health(&self.state, &guard)?;
                 let snapshot = guard.clone();
                 let mut next = snapshot.clone();
                 next.boot_confirmed = true;
                 next.next_boot_slot = None;
                 next.last_health_notes.clone_from(&self.notes);
-                let idx = slot_index(next.active_slot);
+                let idx = slot_index(active);
                 next.slots[idx].boot_attempts_remaining = 3;
                 next.slots[idx].active = true;
                 next.slots[idx].bootable = true;
@@ -1296,6 +1309,32 @@ impl StorageService for PisasudStorageService {
             created_unix_ms: outcome.created_unix_ms,
         }))
     }
+}
+
+fn validate_confirm_boot_health(state: &PisasuState, slots: &SlotState) -> Result<i32, String> {
+    if let Some(pending) = slots.next_boot_slot
+        && pending != slots.active_slot
+    {
+        return Err(format!(
+            "cannot confirm boot health while committed next_boot_slot ({pending}) has not booted (active_slot={})",
+            slots.active_slot
+        ));
+    }
+    if let Some(booted) = state.booted_slot()
+        && booted != slots.active_slot
+    {
+        return Err(format!(
+            "booted slot ({booted}) does not match active slot ({}); refusing to confirm or promote min_security_epoch",
+            slots.active_slot
+        ));
+    }
+    if !slots.slots[slot_index(slots.active_slot)].bootable {
+        return Err(format!(
+            "active slot ({}) is not bootable",
+            slots.active_slot
+        ));
+    }
+    Ok(slots.active_slot)
 }
 
 const fn opposite_slot(slot: i32) -> i32 {

@@ -5,10 +5,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{FlockOperation, Mode, OFlags, fchmod, flock, open};
 use serde::{Deserialize, Serialize};
@@ -22,6 +25,12 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_AUTO_COMPACT_EVENTS: usize = 4096;
 /// Default number of newest terminal sagas preserved during WAL compaction.
 pub const DEFAULT_MAX_TERMINAL_SAGAS: usize = 256;
+/// Maximum WAL file size permitted when scanning (`64 MiB`).
+pub const MAX_WAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum single JSONL WAL record length permitted when scanning (`1 MiB`).
+pub const MAX_WAL_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum number of WAL events loaded into memory from a single scan.
+pub const MAX_WAL_EVENTS: usize = 200_000;
 
 const CRC32C_POLY_REFLECTED: u32 = 0x82F6_3B78;
 
@@ -436,6 +445,7 @@ struct WalCache {
     records: HashMap<SagaId, SagaRecord>,
     file_sig: Option<FileSig>,
     next_compact_at: usize,
+    last_compaction_error: Option<String>,
 }
 
 fn file_sig(meta: &fs::Metadata) -> FileSig {
@@ -532,6 +542,9 @@ pub struct JsonlSagaStore {
     cache: Mutex<WalCache>,
     auto_compact_events: usize,
     max_terminal_sagas: usize,
+    compaction_failures: AtomicU64,
+    #[cfg(test)]
+    fail_compaction: AtomicBool,
 }
 
 impl JsonlSagaStore {
@@ -571,10 +584,34 @@ impl JsonlSagaStore {
                 records,
                 file_sig: sig,
                 next_compact_at: 0,
+                last_compaction_error: None,
             }),
             auto_compact_events: DEFAULT_AUTO_COMPACT_EVENTS,
             max_terminal_sagas: DEFAULT_MAX_TERMINAL_SAGAS,
+            compaction_failures: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_compaction: AtomicBool::new(false),
         })
+    }
+
+    /// Returns the cumulative count of suppressed post-commit auto-compaction failures.
+    #[must_use]
+    pub fn compaction_failure_count(&self) -> u64 {
+        self.compaction_failures.load(Ordering::Relaxed)
+    }
+
+    /// Returns the most recent suppressed post-commit auto-compaction error, if any.
+    #[must_use]
+    pub fn last_compaction_error(&self) -> Option<String> {
+        self.cache
+            .lock()
+            .ok()
+            .and_then(|c| c.last_compaction_error.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_compaction(&self, fail: bool) {
+        self.fail_compaction.store(fail, Ordering::Relaxed);
     }
 
     /// Configures automatic compaction thresholds (`0` disables auto-compaction).
@@ -632,6 +669,12 @@ impl JsonlSagaStore {
             cache.next_compact_at = cache.events.len().saturating_add(self.auto_compact_events);
             return Ok(0);
         }
+        #[cfg(test)]
+        if self.fail_compaction.load(Ordering::Relaxed) {
+            return Err(SagaError::Io(std::io::Error::other(
+                "injected compaction failure",
+            )));
+        }
 
         let tmp_path = {
             let mut raw = self.path.as_os_str().to_os_string();
@@ -666,6 +709,7 @@ impl JsonlSagaStore {
         cache.events = compacted;
         cache.file_sig = sig;
         cache.next_compact_at = cache.events.len().saturating_add(self.auto_compact_events);
+        cache.last_compaction_error = None;
         Ok(dropped)
     }
 }
@@ -692,8 +736,21 @@ impl SagaStore for JsonlSagaStore {
         cache.file_sig = sig;
 
         let threshold = self.auto_compact_events.max(cache.next_compact_at);
-        if self.auto_compact_events > 0 && cache.events.len() > threshold {
-            let _ = self.compact_locked(&mut cache, self.max_terminal_sagas)?;
+        if self.auto_compact_events > 0
+            && cache.events.len() > threshold
+            && let Err(err) = self.compact_locked(&mut cache, self.max_terminal_sagas)
+        {
+            let count = self
+                .compaction_failures
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            cache.last_compaction_error = Some(err.to_string());
+            cache.next_compact_at = cache.events.len().saturating_add(self.auto_compact_events);
+            let _ = writeln!(
+                std::io::stderr(),
+                "tecus WARN: post-commit WAL auto-compaction failed for '{}' (failures={count}): {err}",
+                self.path.display()
+            );
         }
         Ok(())
     }
@@ -730,31 +787,101 @@ impl SagaStore for JsonlSagaStore {
 }
 
 fn scan_wal_file(path: &Path) -> Result<(Vec<SagaEvent>, Option<u64>), SagaError> {
-    let mut file = open_secure_file(path, OFlags::RDONLY)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    scan_wal_bytes(&bytes)
+    let file = open_secure_file(path, OFlags::RDONLY | OFlags::NONBLOCK)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(SagaError::Io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "WAL path must be a regular file",
+        )));
+    }
+    if meta.len() > MAX_WAL_FILE_BYTES {
+        return Err(SagaError::WalCorruption {
+            line: 0,
+            message: format!(
+                "WAL file size {} exceeds {MAX_WAL_FILE_BYTES} byte limit",
+                meta.len()
+            ),
+        });
+    }
+    scan_wal_reader(
+        BufReader::new(file),
+        MAX_WAL_FILE_BYTES,
+        MAX_WAL_LINE_BYTES,
+        MAX_WAL_EVENTS,
+    )
 }
 
-fn scan_wal_bytes(bytes: &[u8]) -> Result<(Vec<SagaEvent>, Option<u64>), SagaError> {
-    let mut events = Vec::new();
-    let mut offset = 0u64;
-    let mut lines = bytes
-        .split_inclusive(|&b| b == b'\n')
-        .enumerate()
-        .peekable();
+fn read_bounded_line<R: Read>(
+    reader: &mut BufReader<R>,
+    buf: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> std::io::Result<bool> {
+    buf.clear();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(!buf.is_empty());
+        }
+        let (done, used) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (true, pos.saturating_add(1)),
+            None => (false, available.len()),
+        };
+        if buf.len().saturating_add(used) > max_line_bytes {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("WAL record exceeds {max_line_bytes} byte limit"),
+            ));
+        }
+        buf.extend_from_slice(&available[..used]);
+        reader.consume(used);
+        if done {
+            return Ok(true);
+        }
+    }
+}
 
-    while let Some((idx, raw_line)) = lines.next() {
+fn scan_wal_reader<R: Read>(
+    mut reader: BufReader<R>,
+    max_file_bytes: u64,
+    max_line_bytes: usize,
+    max_events: usize,
+) -> Result<(Vec<SagaEvent>, Option<u64>), SagaError> {
+    let mut events = Vec::new();
+    let mut raw_line = Vec::new();
+    let mut offset = 0u64;
+    let mut line_num = 0usize;
+
+    loop {
         let line_start = offset;
+        let next_line_num = line_num.saturating_add(1);
+        let read_any = match read_bounded_line(&mut reader, &mut raw_line, max_line_bytes) {
+            Ok(any) => any,
+            Err(err) if err.kind() == ErrorKind::InvalidData => {
+                return Err(SagaError::WalCorruption {
+                    line: next_line_num,
+                    message: err.to_string(),
+                });
+            }
+            Err(err) => return Err(SagaError::Io(err)),
+        };
+        if !read_any {
+            break;
+        }
+        line_num = next_line_num;
         let line_len = u64::try_from(raw_line.len()).unwrap_or(u64::MAX);
         offset = offset.saturating_add(line_len);
-        let line_num = idx.saturating_add(1);
+        if offset > max_file_bytes {
+            return Err(SagaError::WalCorruption {
+                line: line_num,
+                message: format!("WAL stream size {offset} exceeds {max_file_bytes} byte limit"),
+            });
+        }
 
         let has_newline = raw_line.ends_with(b"\n");
-        let is_last = lines.peek().is_none();
 
-        let Ok(text) = std::str::from_utf8(raw_line) else {
-            if !has_newline && is_last {
+        let Ok(text) = std::str::from_utf8(&raw_line) else {
+            if !has_newline {
                 return Ok((events, Some(line_start)));
             }
             return Err(SagaError::WalCorruption {
@@ -773,7 +900,7 @@ fn scan_wal_bytes(bytes: &[u8]) -> Result<(Vec<SagaEvent>, Option<u64>), SagaErr
         let header: SchemaVersionHeader = match serde_json::from_str(trimmed) {
             Ok(h) => h,
             Err(err) => {
-                if !has_newline && is_last {
+                if !has_newline {
                     return Ok((events, Some(line_start)));
                 }
                 return Err(SagaError::WalCorruption {
@@ -794,7 +921,7 @@ fn scan_wal_bytes(bytes: &[u8]) -> Result<(Vec<SagaEvent>, Option<u64>), SagaErr
 
         if let Ok(frame) = serde_json::from_str::<WalFrame>(trimmed) {
             if crc32c(frame.payload.as_bytes()) != frame.crc32c {
-                if !has_newline && is_last {
+                if !has_newline {
                     return Ok((events, Some(line_start)));
                 }
                 return Err(SagaError::WalCorruption {
@@ -805,7 +932,7 @@ fn scan_wal_bytes(bytes: &[u8]) -> Result<(Vec<SagaEvent>, Option<u64>), SagaErr
             let parsed: SagaEvent = match serde_json::from_str(&frame.payload) {
                 Ok(ev) => ev,
                 Err(err) => {
-                    if !has_newline && is_last {
+                    if !has_newline {
                         return Ok((events, Some(line_start)));
                     }
                     return Err(SagaError::WalCorruption {
@@ -820,15 +947,29 @@ fn scan_wal_bytes(bytes: &[u8]) -> Result<(Vec<SagaEvent>, Option<u64>), SagaErr
                     message: "WAL frame schema_version mismatch".to_owned(),
                 });
             }
+            if events.len() >= max_events {
+                return Err(SagaError::WalCorruption {
+                    line: line_num,
+                    message: format!("WAL event count exceeds {max_events} limit"),
+                });
+            }
             events.push(parsed);
             continue;
         }
 
         // Backwards-compatible reader for legacy unframed v1 JSONL lines.
         match serde_json::from_str::<SagaEvent>(trimmed) {
-            Ok(parsed) => events.push(parsed),
+            Ok(parsed) => {
+                if events.len() >= max_events {
+                    return Err(SagaError::WalCorruption {
+                        line: line_num,
+                        message: format!("WAL event count exceeds {max_events} limit"),
+                    });
+                }
+                events.push(parsed);
+            }
             Err(err) => {
-                if !has_newline && is_last {
+                if !has_newline {
                     return Ok((events, Some(line_start)));
                 }
                 return Err(SagaError::WalCorruption {
@@ -895,5 +1036,120 @@ mod tests {
             rec.step_contexts.get("s1"),
             Some(&serde_json::json!({"k": "v"}))
         );
+    }
+
+    #[test]
+    fn scan_wal_reader_bounds_line_file_events_and_preserves_torn_tail() {
+        let id = SagaId::from_string("S-STREAM");
+        let ev1 = SagaEvent::new(
+            id.clone(),
+            1,
+            SagaEventKind::Started {
+                saga_name: "ota".to_owned(),
+            },
+        );
+        let ev2 = SagaEvent::new(
+            id,
+            2,
+            SagaEventKind::Finished {
+                final_state: SagaState::Completed,
+            },
+        );
+        let line1 = encode_frame(&ev1).unwrap();
+        let line2 = format!("{}\n", serde_json::to_string(&ev2).unwrap());
+        let valid_stream = format!("{line1}{line2}");
+        let (parsed, torn) =
+            scan_wal_reader(BufReader::new(valid_stream.as_bytes()), 1024, 512, 10).unwrap();
+        assert_eq!(parsed, vec![ev1.clone(), ev2]);
+        assert!(torn.is_none());
+
+        // Torn trailing frame returns exact byte offset for truncation.
+        let with_torn = format!("{line1}{{\"schema_version\":1,\"crc32c\":1,\"payload\":\"cut");
+        let (parsed_torn, torn_off) =
+            scan_wal_reader(BufReader::new(with_torn.as_bytes()), 1024, 512, 10).unwrap();
+        assert_eq!(parsed_torn, vec![ev1]);
+        assert_eq!(torn_off, Some(line1.len() as u64));
+
+        // Exceeding max_line_bytes, max_file_bytes, or max_events fails closed with WalCorruption.
+        assert!(matches!(
+            scan_wal_reader(BufReader::new(valid_stream.as_bytes()), 1024, 16, 10),
+            Err(SagaError::WalCorruption { line: 1, .. })
+        ));
+        assert!(matches!(
+            scan_wal_reader(
+                BufReader::new(valid_stream.as_bytes()),
+                (line1.len() as u64) - 1,
+                512,
+                10
+            ),
+            Err(SagaError::WalCorruption { line: 1, .. })
+        ));
+        assert!(matches!(
+            scan_wal_reader(BufReader::new(valid_stream.as_bytes()), 1024, 512, 1),
+            Err(SagaError::WalCorruption { line: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn append_suppresses_post_commit_compaction_failure_with_metric_and_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("compact-fail.jsonl");
+        let store = JsonlSagaStore::open(&wal)
+            .unwrap()
+            .with_compaction_policy(4, 1);
+        store.set_fail_compaction(true);
+
+        // Append 3 complete terminal sagas (6 events > threshold 4) to trigger auto-compaction.
+        for n in 0..3u64 {
+            let sid = SagaId::from_string(format!("DONE-{n}"));
+            store
+                .append(SagaEvent::new(
+                    sid.clone(),
+                    1,
+                    SagaEventKind::Started {
+                        saga_name: "job".to_owned(),
+                    },
+                ))
+                .unwrap();
+            store
+                .append(SagaEvent::new(
+                    sid,
+                    2,
+                    SagaEventKind::Finished {
+                        final_state: SagaState::Completed,
+                    },
+                ))
+                .unwrap();
+        }
+        assert_eq!(store.compaction_failure_count(), 1);
+        assert!(
+            store
+                .last_compaction_error()
+                .unwrap()
+                .contains("injected compaction failure")
+        );
+
+        // Next append before backoff threshold succeeds without retrying compaction immediately.
+        let extra = SagaId::from_string("EXTRA");
+        store
+            .append(SagaEvent::new(
+                extra,
+                1,
+                SagaEventKind::Finished {
+                    final_state: SagaState::Completed,
+                },
+            ))
+            .unwrap();
+        assert_eq!(store.compaction_failure_count(), 1);
+
+        // Durable WAL on disk retains all 7 committed events.
+        let reopened = JsonlSagaStore::open(&wal).unwrap();
+        assert_eq!(reopened.load_events().unwrap().len(), 7);
+
+        // Explicit compact() still returns Err when failing, and clears error once healthy.
+        assert!(store.compact(1).is_err());
+        store.set_fail_compaction(false);
+        assert!(store.compact(1).unwrap() > 0);
+        assert!(store.last_compaction_error().is_none());
     }
 }

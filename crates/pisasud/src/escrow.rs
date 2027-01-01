@@ -3,8 +3,11 @@
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{
@@ -16,6 +19,7 @@ use aws_lc_rs::rand::SystemRandom;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+use rustix::io::{FdFlags, fcntl_setfd};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -74,6 +78,7 @@ pub struct LinuxLuksKeyslotEnroller {
     luks_device: Option<PathBuf>,
     existing_keyfile: Option<PathBuf>,
     cryptsetup_bin: PathBuf,
+    timeout: Duration,
 }
 
 impl LinuxLuksKeyslotEnroller {
@@ -84,6 +89,7 @@ impl LinuxLuksKeyslotEnroller {
             luks_device: None,
             existing_keyfile: None,
             cryptsetup_bin: PathBuf::from(DEFAULT_CRYPTSETUP_BIN),
+            timeout: Duration::from_secs(30),
         }
     }
 
@@ -94,7 +100,20 @@ impl LinuxLuksKeyslotEnroller {
             luks_device: Some(luks_device),
             existing_keyfile: Some(existing_keyfile),
             cryptsetup_bin: PathBuf::from(DEFAULT_CRYPTSETUP_BIN),
+            timeout: Duration::from_secs(30),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cryptsetup_bin(mut self, bin: PathBuf) -> Self {
+        self.cryptsetup_bin = bin;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
@@ -114,7 +133,7 @@ impl RecoveryKeyEnroller for LinuxLuksKeyslotEnroller {
 
         let dev_fd = open(
             luks_dev,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|e| {
@@ -134,12 +153,19 @@ impl RecoveryKeyEnroller for LinuxLuksKeyslotEnroller {
                 luks_dev.display()
             )));
         }
-        let mut magic = Vec::with_capacity(6);
-        std::fs::File::from(dev_fd)
-            .take(6)
-            .read_to_end(&mut magic)
-            .map_err(|e| StateError::Io(e.to_string()))?;
-        if magic.as_slice() != LUKS2_MAGIC.as_slice() {
+        let dev_file = std::fs::File::from(dev_fd);
+        let mut magic = [0u8; 6];
+        dev_file.read_exact_at(&mut magic, 0).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                StateError::PreconditionFailed(format!(
+                    "target '{}' is too small for LUKS2 magic header",
+                    luks_dev.display()
+                ))
+            } else {
+                StateError::Io(e.to_string())
+            }
+        })?;
+        if magic != *LUKS2_MAGIC {
             return Err(StateError::PreconditionFailed(format!(
                 "target '{}' does not start with LUKS2 magic header",
                 luks_dev.display()
@@ -167,22 +193,35 @@ impl RecoveryKeyEnroller for LinuxLuksKeyslotEnroller {
                 keyfile.display()
             )));
         }
-        drop(kf_fd);
+
+        fcntl_setfd(&dev_file, FdFlags::empty()).map_err(|e| {
+            StateError::Io(format!(
+                "clear CLOEXEC on LUKS2 device fd: {}",
+                std::io::Error::from_raw_os_error(e.raw_os_error())
+            ))
+        })?;
+        fcntl_setfd(&kf_fd, FdFlags::empty()).map_err(|e| {
+            StateError::Io(format!(
+                "clear CLOEXEC on keyfile fd: {}",
+                std::io::Error::from_raw_os_error(e.raw_os_error())
+            ))
+        })?;
+        let dev_proc = format!("/proc/self/fd/{}", dev_file.as_raw_fd());
+        let kf_proc = format!("/proc/self/fd/{}", kf_fd.as_raw_fd());
 
         let slot_str = keyslot.to_string();
         let mut cmd = Command::new(&self.cryptsetup_bin);
         cmd.args([
             "luksAddKey",
             "--batch-mode",
-            "--disable-udev",
             "--key-slot",
             &slot_str,
             "--key-file",
+            &kf_proc,
+            "--",
+            &dev_proc,
+            "-",
         ])
-        .arg(keyfile)
-        .arg("--")
-        .arg(luks_dev)
-        .arg("-")
         .env_clear()
         .env("DM_DISABLE_UDEV", "1")
         .stdin(Stdio::piped())
@@ -192,9 +231,11 @@ impl RecoveryKeyEnroller for LinuxLuksKeyslotEnroller {
         if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
             cmd.env("LLVM_PROFILE_FILE", profile_file);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| StateError::Io(format!("spawn cryptsetup luksAddKey: {e}")))?;
+        let spawn_res = cmd.spawn();
+        drop(kf_fd);
+        drop(dev_file);
+        let mut child =
+            spawn_res.map_err(|e| StateError::Io(format!("spawn cryptsetup luksAddKey: {e}")))?;
 
         if let Some(mut stdin) = child.stdin.take() {
             if let Err(err) = stdin.write_all(recovery_key) {
@@ -219,7 +260,7 @@ impl RecoveryKeyEnroller for LinuxLuksKeyslotEnroller {
                 buf
             })
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + self.timeout;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
@@ -557,5 +598,100 @@ mod tests {
         // Unconfigured LUKS2 enroller fails closed.
         let uncfg = LinuxLuksKeyslotEnroller::unconfigured();
         assert!(uncfg.enroll_recovery_key(&material, 1).is_err());
+    }
+
+    #[test]
+    fn enrolls_via_proc_self_fd_without_disable_udev_rejects_symlinks_and_enforces_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let luks_img = dir.path().join("state.luks");
+        let mut fake_luks = LUKS2_MAGIC.to_vec();
+        fake_luks.extend_from_slice(&[0u8; 64]);
+        std::fs::write(&luks_img, &fake_luks).unwrap();
+
+        let keyfile = dir.path().join("slot0.key");
+        let key0_bytes = b"existing-slot0-key-material-32by";
+        std::fs::write(&keyfile, key0_bytes).unwrap();
+
+        let args_out = dir.path().join("args.txt");
+        let env_out = dir.path().join("env.txt");
+        let kf_out = dir.path().join("kf.bin");
+        let magic_out = dir.path().join("magic.bin");
+        let stdin_out = dir.path().join("stdin.bin");
+
+        let mock_bin = dir.path().join("mock-cryptsetup.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+set -eu\n\
+PATH=/usr/bin:/bin\n\
+printf '%s\\n' \"$@\" > '{}'\n\
+printf '%s\\n' \"${{DM_DISABLE_UDEV:-}}\" > '{}'\n\
+kf_arg=\"\"\n\
+dev_arg=\"\"\n\
+prev=\"\"\n\
+for a in \"$@\"; do\n\
+  if [ \"$prev\" = \"--key-file\" ]; then kf_arg=\"$a\"; fi\n\
+  if [ \"$prev\" = \"--\" ]; then dev_arg=\"$a\"; fi\n\
+  prev=\"$a\"\n\
+done\n\
+cat \"$kf_arg\" > '{}'\n\
+dd if=\"$dev_arg\" of='{}' bs=6 count=1 2>/dev/null\n\
+cat > '{}'\n\
+exit 0\n",
+            args_out.display(),
+            env_out.display(),
+            kf_out.display(),
+            magic_out.display(),
+            stdin_out.display(),
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let recovery_key = aws_lc_rs::rand::generate::<[u8; 32]>(&SystemRandom::new())
+            .unwrap()
+            .expose();
+        let enroller = LinuxLuksKeyslotEnroller::new(luks_img.clone(), keyfile.clone())
+            .with_cryptsetup_bin(mock_bin);
+        assert_eq!(enroller.enroll_recovery_key(&recovery_key, 1).unwrap(), 1);
+
+        let args_text = std::fs::read_to_string(&args_out).unwrap();
+        let args: Vec<&str> = args_text.lines().collect();
+        assert!(!args.contains(&"--disable-udev"));
+        let kf_idx = args.iter().position(|&a| a == "--key-file").unwrap();
+        assert!(args[kf_idx + 1].starts_with("/proc/self/fd/"));
+        let dd_idx = args.iter().position(|&a| a == "--").unwrap();
+        assert!(args[dd_idx + 1].starts_with("/proc/self/fd/"));
+        assert_eq!(std::fs::read_to_string(&env_out).unwrap().trim(), "1");
+        assert_eq!(std::fs::read(&kf_out).unwrap(), key0_bytes);
+        assert_eq!(std::fs::read(&magic_out).unwrap(), LUKS2_MAGIC);
+        assert_eq!(std::fs::read(&stdin_out).unwrap(), recovery_key);
+
+        // Symlinked LUKS device and symlinked keyfile fail closed before spawning.
+        let sym_luks = dir.path().join("sym.luks");
+        std::os::unix::fs::symlink(&luks_img, &sym_luks).unwrap();
+        let sym_kf = dir.path().join("sym.key");
+        std::os::unix::fs::symlink(&keyfile, &sym_kf).unwrap();
+        assert!(
+            LinuxLuksKeyslotEnroller::new(sym_luks, keyfile.clone())
+                .enroll_recovery_key(&recovery_key, 1)
+                .is_err()
+        );
+        assert!(
+            LinuxLuksKeyslotEnroller::new(luks_img.clone(), sym_kf)
+                .enroll_recovery_key(&recovery_key, 1)
+                .is_err()
+        );
+
+        // Timeout terminates hung child cleanly.
+        let sleeper = dir.path().join("sleep-cryptsetup.sh");
+        std::fs::write(&sleeper, "#!/bin/sh\nexec /bin/sleep 10\n").unwrap();
+        std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = LinuxLuksKeyslotEnroller::new(luks_img, keyfile)
+            .with_cryptsetup_bin(sleeper)
+            .with_timeout(Duration::from_millis(200))
+            .enroll_recovery_key(&recovery_key, 1)
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "err={err}");
     }
 }

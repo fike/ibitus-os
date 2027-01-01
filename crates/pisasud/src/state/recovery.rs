@@ -17,6 +17,7 @@ impl PisasuState {
     pub fn recover_incomplete_sagas(&self) -> Result<RecoveryReport, SagaError> {
         struct SlotRecoveryStep {
             name: &'static str,
+            state_dir: PathBuf,
             slots_path: PathBuf,
             slots: Arc<Mutex<SlotState>>,
         }
@@ -43,7 +44,21 @@ impl PisasuState {
                 validate_slot_state(&prev).map_err(|e| e.to_string())?;
                 let mut guard = self.slots.lock().map_err(|e| e.to_string())?;
                 atomic_write_json(&self.slots_path, &prev).map_err(|e| e.to_string())?;
-                *guard = prev;
+                *guard = prev.clone();
+                drop(guard);
+                if self.name == "write_staged_slot_metadata" && prev.staged_slot == 0 {
+                    let opposite = if prev.active_slot == SlotId::B as i32 {
+                        SlotId::A as i32
+                    } else {
+                        SlotId::B as i32
+                    };
+                    if let Ok(staged_uki) = crate::ota::staged_uki_path(
+                        &self.state_dir.join("pisasu/ota-staging"),
+                        opposite,
+                    ) {
+                        let _ = remove_regular_file_and_fsync_parent(&staged_uki);
+                    }
+                }
                 Ok(())
             }
         }
@@ -84,21 +99,25 @@ impl PisasuState {
         let path = self.slots_path();
         let s_stage = SlotRecoveryStep {
             name: "write_staged_slot_metadata",
+            state_dir: self.state_dir.clone(),
             slots_path: path.clone(),
             slots: Arc::clone(&self.slots),
         };
         let s_commit = SlotRecoveryStep {
             name: "switch_active_slot_next_boot",
+            state_dir: self.state_dir.clone(),
             slots_path: path.clone(),
             slots: Arc::clone(&self.slots),
         };
         let s_rollback = SlotRecoveryStep {
             name: "rollback_active_slot",
+            state_dir: self.state_dir.clone(),
             slots_path: path.clone(),
             slots: Arc::clone(&self.slots),
         };
         let s_confirm = SlotRecoveryStep {
             name: "mark_slot_boot_confirmed",
+            state_dir: self.state_dir.clone(),
             slots_path: path,
             slots: Arc::clone(&self.slots),
         };

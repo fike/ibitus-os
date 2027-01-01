@@ -171,6 +171,10 @@ impl PisasuState {
             ));
         }
 
+        let _guard = self
+            .storage_lock
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?;
         let part_info = self.probe_state_partition()?;
         if size_bytes > part_info.free_bytes {
             return Err(StateError::PreconditionFailed(format!(
@@ -178,10 +182,6 @@ impl PisasuState {
                 part_info.free_bytes
             )));
         }
-        let _guard = self
-            .storage_lock
-            .lock()
-            .map_err(|e| StateError::Io(e.to_string()))?;
         let existing_allocated = self
             .read_volumes_unlocked()?
             .iter()
@@ -222,26 +222,69 @@ impl PisasuState {
         Ok(volume)
     }
 
-    /// Deletes a persisted volume directory and metadata file cleanly without wedging.
+    /// Deletes a persisted volume metadata file first (`dirfd`-anchored + `fsync`), then removes
+    /// the volume directory and `fsync`s the parent directory cleanly without wedging.
     pub fn delete_volume(&self, volume_id: &str) -> Result<bool, StateError> {
+        use ibitus_cotis_rt::dirfs::{
+            EntryKind, fsync_dir, open_dir_nofollow, statat_kind_nofollow, unlinkat_in_dir,
+        };
+        use std::ffi::OsString;
+        use std::io::ErrorKind;
+
         validate_identifier(volume_id)?;
         let _guard = self
             .storage_lock
             .lock()
             .map_err(|e| StateError::Io(e.to_string()))?;
-        let meta_path = self
-            .state_dir
-            .join("volumes")
-            .join(format!("{volume_id}.json"));
-        let data_dir = self.state_dir.join("volumes").join(volume_id);
-        if !meta_path.exists() && !data_dir.exists() {
+        let volumes_dir = self.state_dir.join("volumes");
+        let dirfd = open_dir_nofollow(&volumes_dir).map_err(|e| StateError::Io(e.to_string()))?;
+        let meta_name = OsString::from(format!("{volume_id}.json"));
+        let data_name = OsString::from(volume_id);
+
+        let meta_kind = match statat_kind_nofollow(dirfd.as_fd(), &meta_name) {
+            Ok(kind) => Some(kind),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(StateError::Io(err.to_string())),
+        };
+        let data_kind = match statat_kind_nofollow(dirfd.as_fd(), &data_name) {
+            Ok(kind) => Some(kind),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(StateError::Io(err.to_string())),
+        };
+        if meta_kind.is_none() && data_kind.is_none() {
             return Err(StateError::NotFound(volume_id.to_owned()));
         }
-        if data_dir.exists() {
-            fs::remove_dir_all(&data_dir).map_err(|e| StateError::Io(e.to_string()))?;
+        if let Some(kind) = meta_kind
+            && kind != EntryKind::RegularFile
+        {
+            return Err(StateError::InvalidIdentifier(format!(
+                "volume metadata '{volume_id}.json' is not a regular file"
+            )));
         }
-        if meta_path.exists() {
-            fs::remove_file(&meta_path).map_err(|e| StateError::Io(e.to_string()))?;
+        if let Some(kind) = data_kind
+            && kind != EntryKind::Directory
+        {
+            return Err(StateError::InvalidIdentifier(format!(
+                "volume directory '{volume_id}' is not a directory"
+            )));
+        }
+
+        // Crash-safe order: unlink metadata BEFORE deleting data directory and fsync parent dir.
+        if meta_kind.is_some() {
+            match unlinkat_in_dir(dirfd.as_fd(), &meta_name, false) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(StateError::Io(err.to_string())),
+            }
+            fsync_dir(dirfd.as_fd()).map_err(|e| StateError::Io(e.to_string()))?;
+        }
+        if data_kind.is_some() {
+            match fs::remove_dir_all(volumes_dir.join(volume_id)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(StateError::Io(err.to_string())),
+            }
+            fsync_dir(dirfd.as_fd()).map_err(|e| StateError::Io(e.to_string()))?;
         }
         Ok(true)
     }
