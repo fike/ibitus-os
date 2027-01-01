@@ -2,25 +2,32 @@
 //! Pure-Rust RFC 2131/2132 DHCPv4 codec, UDP/mock transport, lease persistence, and renewal loop.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::{Path, PathBuf};
+use std::os::fd::AsFd;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::{SystemRandom, generate};
+use ibitus_cotis_rt::dirfs::{fsync_dir, open_dir_nofollow, unlinkat_in_dir};
 use ibitus_cotis_rt::now_unix_ms;
-use rustix::fs::{Mode, OFlags, fchmod, open};
+use nix::sys::socket::setsockopt;
+use nix::sys::socket::sockopt::BindToDevice;
+use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, openat, renameat};
+use rustix::net::sockopt::{set_socket_broadcast, set_socket_reuseaddr};
+use rustix::net::{AddressFamily, SocketFlags, SocketType, bind, socket_with};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
-use ulid::Ulid;
 
 use crate::dns::DnsManager;
 use crate::netlink::NetlinkDriver;
+use crate::wg_netlink::ensure_private_pisan_dir;
 
 /// DHCPv4 wire magic cookie (RFC 2132).
 pub const DHCP_MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
@@ -50,7 +57,31 @@ const OPT_END: u8 = 255;
 /// Default initial DHCPv4 discovery timeout during `ConfigureInterface`.
 pub const DEFAULT_DHCP_INITIAL_TIMEOUT: Duration = Duration::from_millis(750);
 const DEFAULT_LEASE_SECS: u32 = 3600;
+const MIN_LEASE_SECS: u32 = 3;
 const MIN_RENEW_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_ACTIVE_DHCP_TASKS: usize = 64;
+const MAX_STATE_JSON_BYTES: usize = 1024 * 1024;
+
+fn is_valid_unicast_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !ip.is_link_local()
+        && ip.octets()[0] < 240
+}
+
+fn is_valid_dns_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() && !ip.is_loopback()
+}
+
+fn server_id_matches(expected: Option<Ipv4Addr>, actual: Option<Ipv4Addr>) -> bool {
+    match (expected, actual) {
+        (Some(exp), Some(got)) => exp == got,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
 
 /// Errors raised during DHCPv4 encoding, decoding, transport, or persistence.
 #[derive(Debug, Error)]
@@ -333,14 +364,16 @@ impl DhcpMessage {
                 }
                 OPT_ROUTER if len >= 4 && len.is_multiple_of(4) => {
                     for chunk in val.as_chunks::<4>().0 {
-                        routers.push(Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]));
+                        let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+                        if is_valid_unicast_ipv4(ip) && !routers.contains(&ip) {
+                            routers.push(ip);
+                        }
                     }
                 }
                 OPT_DNS if len >= 4 && len.is_multiple_of(4) => {
                     for chunk in val.as_chunks::<4>().0 {
                         let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
-                        if !ip.is_unspecified() && !ip.is_multicast() && !dns_servers.contains(&ip)
-                        {
+                        if is_valid_dns_ipv4(ip) && !dns_servers.contains(&ip) {
                             dns_servers.push(ip);
                         }
                     }
@@ -457,6 +490,7 @@ pub struct UdpDhcpTransport {
     bind_addr: SocketAddr,
     server_addr: SocketAddr,
     broadcast: bool,
+    bind_to_device: bool,
 }
 
 impl Default for UdpDhcpTransport {
@@ -465,6 +499,7 @@ impl Default for UdpDhcpTransport {
             bind_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 68)),
             server_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, 67)),
             broadcast: true,
+            bind_to_device: true,
         }
     }
 }
@@ -477,22 +512,41 @@ impl UdpDhcpTransport {
             bind_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
             server_addr,
             broadcast: false,
+            bind_to_device: false,
         }
     }
 
     async fn exchange(
         &self,
+        iface: &str,
         pkt: &DhcpMessage,
         expected: &[DhcpMessageType],
         timeout: Duration,
     ) -> Result<Option<DhcpMessage>, DhcpError> {
-        let sock = UdpSocket::bind(self.bind_addr).await?;
-        if self.broadcast {
-            sock.set_broadcast(true)?;
+        let fd = socket_with(
+            AddressFamily::INET,
+            SocketType::DGRAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+        set_socket_reuseaddr(&fd, true)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+        if self.bind_to_device {
+            setsockopt(&fd, BindToDevice, &OsString::from(iface))
+                .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
         }
+        if self.broadcast {
+            set_socket_broadcast(&fd, true)
+                .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+        }
+        bind(&fd, &self.bind_addr)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+        let sock = UdpSocket::from_std(std::net::UdpSocket::from(fd))?;
         let encoded = pkt.encode();
         sock.send_to(&encoded, self.server_addr).await?;
 
+        let expected_port = self.server_addr.port();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut buf = vec![0u8; MAX_DHCP_PACKET_BYTES];
         loop {
@@ -502,9 +556,12 @@ impl UdpDhcpTransport {
             }
             let remaining = deadline.saturating_duration_since(now);
             let recv_res = tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await;
-            let Ok(Ok((n, _peer))) = recv_res else {
+            let Ok(Ok((n, peer))) = recv_res else {
                 return Ok(None);
             };
+            if peer.port() != expected_port {
+                continue;
+            }
             let Ok(reply) = DhcpMessage::decode(&buf[..n]) else {
                 continue;
             };
@@ -523,19 +580,19 @@ impl UdpDhcpTransport {
 impl DhcpTransport for UdpDhcpTransport {
     async fn discover(
         &self,
-        _iface: &str,
+        iface: &str,
         mac: [u8; 6],
         xid: u32,
         timeout: Duration,
     ) -> Result<Option<DhcpMessage>, DhcpError> {
         let msg = DhcpMessage::discover(mac, xid);
-        self.exchange(&msg, &[DhcpMessageType::Offer], timeout)
+        self.exchange(iface, &msg, &[DhcpMessageType::Offer], timeout)
             .await
     }
 
     async fn request(
         &self,
-        _iface: &str,
+        iface: &str,
         params: &DhcpRequestParams,
     ) -> Result<Option<DhcpMessage>, DhcpError> {
         let msg = DhcpMessage::request(
@@ -546,6 +603,7 @@ impl DhcpTransport for UdpDhcpTransport {
             params.ciaddr,
         );
         self.exchange(
+            iface,
             &msg,
             &[DhcpMessageType::Ack, DhcpMessageType::Nak],
             params.timeout,
@@ -719,12 +777,7 @@ impl DhcpManager {
             .lease_lock
             .lock()
             .map_err(|_| DhcpError::Apply("DHCP lease lock poisoned".to_owned()))?;
-        let path = self.leases_path();
-        if !path.exists() {
-            return Ok(BTreeMap::new());
-        }
-        let raw = fs::read_to_string(&path)?;
-        serde_json::from_str(&raw).map_err(|e| DhcpError::Apply(e.to_string()))
+        self.read_leases_unlocked()
     }
 
     /// Returns the number of currently tracked background DHCPv4 tasks.
@@ -750,6 +803,14 @@ impl DhcpManager {
         } = cfg;
         let iface_mutex = self.interface_lock(&iface);
         let _iface_guard = iface_mutex.lock().await;
+        if let Ok(guard) = self.tasks.lock()
+            && !guard.contains_key(&iface)
+            && guard.len() >= MAX_ACTIVE_DHCP_TASKS
+        {
+            return Err(DhcpError::Apply(format!(
+                "maximum active DHCPv4 task limit ({MAX_ACTIVE_DHCP_TASKS}) reached"
+            )));
+        }
         self.cancel_task(&iface).await;
 
         let acquired = acquire_once(
@@ -793,7 +854,9 @@ impl DhcpManager {
                     };
                     match transport.request(&iface_bg, &req_params).await {
                         Ok(Some(ack)) if ack.msg_type == DhcpMessageType::Ack => {
-                            if let Ok(next_lease) = lease_from_ack(&iface_bg, &ack)
+                            if ack.yiaddr == existing.ipv4_addr
+                                && server_id_matches(existing.server_id, ack.server_id)
+                                && let Ok(next_lease) = lease_from_ack(&iface_bg, &ack)
                                 && apply_lease_to_system(&next_lease, ifindex, &netlink, &dns)
                                     .await
                                     .is_ok()
@@ -810,6 +873,14 @@ impl DhcpManager {
                             }
                         }
                         Ok(Some(nak)) if nak.msg_type == DhcpMessageType::Nak => {
+                            let dns_clear = Arc::clone(&dns);
+                            let mgr_clear = Arc::clone(&mgr);
+                            let iface_clear = iface_bg.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = dns_clear.set_dhcp_v4(&iface_clear, &[]);
+                                let _ = mgr_clear.remove_lease(&iface_clear);
+                            })
+                            .await;
                             current_lease = None;
                         }
                         _ => {}
@@ -874,6 +945,14 @@ impl DhcpManager {
         tokio::task::spawn_blocking(move || mgr_rm.remove_lease(&iface_rm))
             .await
             .map_err(|e| DhcpError::Apply(format!("DHCP lease remove join error: {e}")))??;
+        drop(_iface_guard);
+        if let Ok(mut guard) = self.iface_locks.lock()
+            && guard
+                .get(iface)
+                .is_some_and(|entry| Arc::strong_count(entry) == 2)
+        {
+            guard.remove(iface);
+        }
         Ok(())
     }
 
@@ -923,11 +1002,61 @@ impl DhcpManager {
 
     fn read_leases_unlocked(&self) -> Result<BTreeMap<String, DhcpLease>, DhcpError> {
         let path = self.leases_path();
-        if !path.exists() {
-            return Ok(BTreeMap::new());
+        let parent = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        let file_name = path
+            .components()
+            .next_back()
+            .and_then(|c| match c {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .ok_or_else(|| DhcpError::Apply("invalid DHCP leases path".to_owned()))?;
+        let dir_fd = match open_dir_nofollow(parent) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeMap::new());
+            }
+            Err(err) => return Err(DhcpError::Io(err)),
+        };
+        let fd = match openat(
+            &dir_fd,
+            file_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(BTreeMap::new()),
+            Err(err) => {
+                return Err(DhcpError::Io(std::io::Error::from_raw_os_error(
+                    err.raw_os_error(),
+                )));
+            }
+        };
+        let st = fstat(&fd).map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(DhcpError::Apply(
+                "DHCP leases file is not a regular file".to_owned(),
+            ));
         }
-        let raw = fs::read_to_string(&path)?;
-        serde_json::from_str(&raw).map_err(|e| DhcpError::Apply(e.to_string()))
+        let max_u64 = u64::try_from(MAX_STATE_JSON_BYTES).unwrap_or(u64::MAX);
+        if st.st_size < 0 || u64::try_from(st.st_size).unwrap_or(u64::MAX) > max_u64 {
+            return Err(DhcpError::Apply(format!(
+                "DHCP leases file exceeds {MAX_STATE_JSON_BYTES} bytes"
+            )));
+        }
+        let mut raw = Vec::new();
+        File::from(fd)
+            .take(max_u64.saturating_add(1))
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_STATE_JSON_BYTES {
+            return Err(DhcpError::Apply(format!(
+                "DHCP leases file exceeds {MAX_STATE_JSON_BYTES} bytes"
+            )));
+        }
+        serde_json::from_slice(&raw).map_err(|e| DhcpError::Apply(e.to_string()))
     }
 
     fn write_leases_unlocked(&self, map: &BTreeMap<String, DhcpLease>) -> Result<(), DhcpError> {
@@ -936,42 +1065,55 @@ impl DhcpManager {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),
         };
-        fs::create_dir_all(parent)?;
+        let file_name = path
+            .components()
+            .next_back()
+            .and_then(|c| match c {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .ok_or_else(|| DhcpError::Apply("invalid DHCP leases path".to_owned()))?;
+        ensure_private_pisan_dir(parent).map_err(DhcpError::Apply)?;
+        let dir_fd = open_dir_nofollow(parent)?;
         let mut encoded =
             serde_json::to_vec_pretty(map).map_err(|e| DhcpError::Apply(e.to_string()))?;
         encoded.push(b'\n');
 
-        let tmp = {
-            let mut raw = path.as_os_str().to_os_string();
-            raw.push(format!(".{}.{}.tmp", std::process::id(), Ulid::generate()));
-            PathBuf::from(raw)
-        };
+        let tmp_name = format!(
+            ".{}.{}.{}.tmp",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            random_hex8()?
+        );
         let mode = Mode::from_raw_mode(0o600);
-        let fd = open(
-            &tmp,
+        let fd = openat(
+            &dir_fd,
+            tmp_name.as_str(),
             OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             mode,
         )
         .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
-        let _ = fchmod(&fd, mode);
+        if let Err(err) = fchmod(&fd, mode) {
+            drop(fd);
+            let _ = unlinkat_in_dir(dir_fd.as_fd(), std::ffi::OsStr::new(&tmp_name), false);
+            return Err(DhcpError::Io(std::io::Error::from_raw_os_error(
+                err.raw_os_error(),
+            )));
+        }
         let mut file = File::from(fd);
         if let Err(err) = file.write_all(&encoded).and_then(|()| file.sync_all()) {
             drop(file);
-            let _ = fs::remove_file(&tmp);
+            let _ = unlinkat_in_dir(dir_fd.as_fd(), std::ffi::OsStr::new(&tmp_name), false);
             return Err(DhcpError::Io(err));
         }
         drop(file);
-        if let Err(err) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(DhcpError::Io(err));
+        if let Err(err) = renameat(&dir_fd, tmp_name.as_str(), &dir_fd, file_name) {
+            let _ = unlinkat_in_dir(dir_fd.as_fd(), std::ffi::OsStr::new(&tmp_name), false);
+            return Err(DhcpError::Io(std::io::Error::from_raw_os_error(
+                err.raw_os_error(),
+            )));
         }
-        let dir_fd = open(
-            parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
-        File::from(dir_fd).sync_all()?;
+        fsync_dir(dir_fd.as_fd())?;
         Ok(())
     }
 }
@@ -989,7 +1131,7 @@ async fn acquire_once(
     let Some(offer) = transport.discover(iface, mac, xid, timeout).await? else {
         return Ok(None);
     };
-    if offer.yiaddr.is_unspecified() {
+    if !is_valid_unicast_ipv4(offer.yiaddr) {
         return Ok(None);
     }
     let req_params = DhcpRequestParams {
@@ -1003,7 +1145,11 @@ async fn acquire_once(
     let Some(reply) = transport.request(iface, &req_params).await? else {
         return Ok(None);
     };
-    if reply.msg_type != DhcpMessageType::Ack || reply.yiaddr.is_unspecified() {
+    if reply.msg_type != DhcpMessageType::Ack
+        || !is_valid_unicast_ipv4(reply.yiaddr)
+        || reply.yiaddr != offer.yiaddr
+        || !server_id_matches(offer.server_id, reply.server_id)
+    {
         return Ok(None);
     }
     let lease = lease_from_ack(iface, &reply)?;
@@ -1012,26 +1158,47 @@ async fn acquire_once(
 }
 
 fn lease_from_ack(iface: &str, ack: &DhcpMessage) -> Result<DhcpLease, DhcpError> {
+    if !is_valid_unicast_ipv4(ack.yiaddr) {
+        return Err(DhcpError::Malformed(format!(
+            "invalid DHCPv4 yiaddr {}",
+            ack.yiaddr
+        )));
+    }
     let prefix_len = match ack.subnet_mask {
         Some(mask) => mask_to_prefix_len(mask)?,
         None => 24,
     };
-    let lease_secs = ack.lease_time_secs.unwrap_or(DEFAULT_LEASE_SECS).max(1);
-    let t1_secs = ack.t1_secs.unwrap_or_else(|| (lease_secs / 2).max(1));
-    let t2_secs = ack
+    if ack.lease_time_secs == Some(0) {
+        return Err(DhcpError::Malformed(
+            "DHCPv4 lease time must be non-zero".to_owned(),
+        ));
+    }
+    let lease_secs = ack
+        .lease_time_secs
+        .unwrap_or(DEFAULT_LEASE_SECS)
+        .max(MIN_LEASE_SECS);
+    let t1_raw = ack.t1_secs.unwrap_or_else(|| (lease_secs / 2).max(1));
+    let t1_secs = t1_raw.clamp(1, lease_secs.saturating_sub(2).max(1));
+    let t2_raw = ack
         .t2_secs
-        .unwrap_or_else(|| (lease_secs.saturating_mul(7) / 8).max(t1_secs));
+        .unwrap_or_else(|| (lease_secs.saturating_mul(7) / 8).max(t1_secs.saturating_add(1)));
+    let t2_secs = t2_raw.clamp(t1_secs.saturating_add(1), lease_secs.saturating_sub(1));
+    let gateway = ack
+        .routers
+        .iter()
+        .copied()
+        .find(|ip| is_valid_unicast_ipv4(*ip));
     let dns_servers: Vec<Ipv4Addr> = ack
         .dns_servers
         .iter()
         .copied()
-        .filter(|ip| !ip.is_unspecified() && !ip.is_multicast())
+        .filter(|ip| is_valid_dns_ipv4(*ip))
         .collect();
     Ok(DhcpLease {
         interface_name: iface.to_owned(),
         ipv4_addr: ack.yiaddr,
         prefix_len,
-        gateway: ack.routers.first().copied(),
+        gateway,
         dns_servers,
         server_id: ack.server_id,
         lease_secs,
@@ -1081,19 +1248,31 @@ async fn apply_lease_to_system(
 fn mask_to_prefix_len(mask: Ipv4Addr) -> Result<u8, DhcpError> {
     let bits = u32::from(mask);
     let ones = bits.leading_ones();
-    let expected = if ones == 0 {
-        0u32
-    } else {
-        u32::MAX
-            .checked_shl(32u32.saturating_sub(ones))
-            .unwrap_or(0)
-    };
+    if ones == 0 {
+        return Err(DhcpError::Malformed(
+            "DHCPv4 /0 subnet mask (0.0.0.0) is rejected".to_owned(),
+        ));
+    }
+    let expected = u32::MAX
+        .checked_shl(32u32.saturating_sub(ones))
+        .unwrap_or(0);
     if bits != expected {
         return Err(DhcpError::Malformed(format!(
             "non-contiguous DHCPv4 subnet mask {mask}"
         )));
     }
     u8::try_from(ones).map_err(|_| DhcpError::Malformed("invalid prefix length".to_owned()))
+}
+
+fn random_hex8() -> Result<String, DhcpError> {
+    let rng = SystemRandom::new();
+    let bytes = generate::<[u8; 8]>(&rng)
+        .map_err(|_| DhcpError::Io(std::io::Error::other("CSPRNG failure")))?;
+    let mut out = String::with_capacity(16);
+    for b in bytes.expose() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
 }
 
 fn next_xid() -> u32 {
@@ -1606,5 +1785,294 @@ mod tests {
             .unwrap();
         assert!(res_none.is_none());
         mgr2.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn enforces_src_port_yiaddr_server_id_mask_timers_nak_cleanup_and_safe_leases() {
+        assert!(mask_to_prefix_len(Ipv4Addr::UNSPECIFIED).is_err());
+        assert!(!is_valid_unicast_ipv4(Ipv4Addr::UNSPECIFIED));
+        assert!(!is_valid_unicast_ipv4(Ipv4Addr::LOCALHOST));
+        assert!(!is_valid_unicast_ipv4(Ipv4Addr::BROADCAST));
+        assert!(!is_valid_unicast_ipv4(Ipv4Addr::new(169, 254, 1, 1)));
+        assert!(!is_valid_unicast_ipv4(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(!is_valid_unicast_ipv4(Ipv4Addr::new(240, 0, 0, 1)));
+        assert!(is_valid_unicast_ipv4(Ipv4Addr::new(192, 0, 2, 44)));
+
+        // Option 3 filters invalid routers; Option 6 filters loopback and broadcast DNS.
+        let mac = [0x52, 0x54, 0x00, 0xde, 0xad, 0x01];
+        let mut msg = DhcpMessage {
+            op: BOOTREPLY,
+            xid: 55,
+            flags: 0,
+            ciaddr: Ipv4Addr::UNSPECIFIED,
+            yiaddr: Ipv4Addr::new(10, 10, 0, 20),
+            mac,
+            msg_type: DhcpMessageType::Ack,
+            subnet_mask: Some(Ipv4Addr::new(255, 255, 255, 0)),
+            routers: vec![
+                Ipv4Addr::UNSPECIFIED,
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::BROADCAST,
+                Ipv4Addr::new(10, 10, 0, 1),
+            ],
+            dns_servers: vec![
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::BROADCAST,
+                Ipv4Addr::new(1, 1, 1, 1),
+            ],
+            requested_ip: None,
+            lease_time_secs: Some(10),
+            server_id: Some(Ipv4Addr::new(10, 10, 0, 1)),
+            t1_secs: Some(99),
+            t2_secs: Some(100),
+        };
+        let dec = DhcpMessage::decode(&msg.encode()).unwrap();
+        assert_eq!(dec.routers, vec![Ipv4Addr::new(10, 10, 0, 1)]);
+        assert_eq!(dec.dns_servers, vec![Ipv4Addr::new(1, 1, 1, 1)]);
+
+        let clamped = lease_from_ack("eth0", &dec).unwrap();
+        assert!(1 <= clamped.t1_secs && clamped.t1_secs < clamped.t2_secs);
+        assert!(clamped.t2_secs < clamped.lease_secs);
+
+        msg.lease_time_secs = Some(0);
+        assert!(lease_from_ack("eth0", &msg).is_err());
+
+        // Mismatched ACK yiaddr or server_id rejected during acquire_once.
+        struct MismatchAckTransport {
+            yiaddr_mismatch: bool,
+        }
+        #[tonic::async_trait]
+        impl DhcpTransport for MismatchAckTransport {
+            async fn discover(
+                &self,
+                _iface: &str,
+                mac: [u8; 6],
+                xid: u32,
+                _timeout: Duration,
+            ) -> Result<Option<DhcpMessage>, DhcpError> {
+                Ok(Some(DhcpMessage {
+                    op: BOOTREPLY,
+                    xid,
+                    flags: 0,
+                    ciaddr: Ipv4Addr::UNSPECIFIED,
+                    yiaddr: Ipv4Addr::new(10, 11, 0, 20),
+                    mac,
+                    msg_type: DhcpMessageType::Offer,
+                    subnet_mask: Some(Ipv4Addr::new(255, 255, 255, 0)),
+                    routers: vec![Ipv4Addr::new(10, 11, 0, 1)],
+                    dns_servers: vec![Ipv4Addr::new(10, 11, 0, 2)],
+                    requested_ip: None,
+                    lease_time_secs: Some(60),
+                    server_id: Some(Ipv4Addr::new(10, 11, 0, 1)),
+                    t1_secs: Some(30),
+                    t2_secs: Some(50),
+                }))
+            }
+            async fn request(
+                &self,
+                _iface: &str,
+                params: &DhcpRequestParams,
+            ) -> Result<Option<DhcpMessage>, DhcpError> {
+                Ok(Some(DhcpMessage {
+                    op: BOOTREPLY,
+                    xid: params.xid,
+                    flags: 0,
+                    ciaddr: Ipv4Addr::UNSPECIFIED,
+                    yiaddr: if self.yiaddr_mismatch {
+                        Ipv4Addr::new(10, 11, 0, 99)
+                    } else {
+                        Ipv4Addr::new(10, 11, 0, 20)
+                    },
+                    mac: params.mac,
+                    msg_type: DhcpMessageType::Ack,
+                    subnet_mask: Some(Ipv4Addr::new(255, 255, 255, 0)),
+                    routers: vec![],
+                    dns_servers: vec![],
+                    requested_ip: None,
+                    lease_time_secs: Some(60),
+                    server_id: Some(if self.yiaddr_mismatch {
+                        Ipv4Addr::new(10, 11, 0, 1)
+                    } else {
+                        Ipv4Addr::new(10, 11, 0, 2)
+                    }),
+                    t1_secs: Some(30),
+                    t2_secs: Some(50),
+                }))
+            }
+        }
+        let dir = tempdir().unwrap();
+        let resolv = dir.path().join("resolv.conf");
+        let dns = Arc::new(DnsManager::new(&resolv));
+        let nl: Arc<dyn NetlinkDriver> = Arc::new(RecordingNetlinkDriver::default());
+        assert!(
+            acquire_once(
+                "eth0",
+                2,
+                mac,
+                Duration::from_millis(50),
+                &MismatchAckTransport {
+                    yiaddr_mismatch: true
+                },
+                &nl,
+                &dns,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            acquire_once(
+                "eth0",
+                2,
+                mac,
+                Duration::from_millis(50),
+                &MismatchAckTransport {
+                    yiaddr_mismatch: false
+                },
+                &nl,
+                &dns,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // NAK followed by silent discovery clears DNS and removes persisted lease file entry.
+        struct NakThenSilent {
+            stage: Mutex<u8>,
+        }
+        #[tonic::async_trait]
+        impl DhcpTransport for NakThenSilent {
+            async fn discover(
+                &self,
+                _iface: &str,
+                mac: [u8; 6],
+                xid: u32,
+                _timeout: Duration,
+            ) -> Result<Option<DhcpMessage>, DhcpError> {
+                if *self.stage.lock().unwrap() > 0 {
+                    return Ok(None);
+                }
+                Ok(Some(DhcpMessage {
+                    op: BOOTREPLY,
+                    xid,
+                    flags: 0,
+                    ciaddr: Ipv4Addr::UNSPECIFIED,
+                    yiaddr: Ipv4Addr::new(10, 12, 0, 33),
+                    mac,
+                    msg_type: DhcpMessageType::Offer,
+                    subnet_mask: Some(Ipv4Addr::new(255, 255, 255, 0)),
+                    routers: vec![Ipv4Addr::new(10, 12, 0, 1)],
+                    dns_servers: vec![Ipv4Addr::new(10, 12, 0, 53)],
+                    requested_ip: None,
+                    lease_time_secs: Some(4),
+                    server_id: Some(Ipv4Addr::new(10, 12, 0, 1)),
+                    t1_secs: Some(1),
+                    t2_secs: Some(3),
+                }))
+            }
+            async fn request(
+                &self,
+                _iface: &str,
+                params: &DhcpRequestParams,
+            ) -> Result<Option<DhcpMessage>, DhcpError> {
+                let mut s = self.stage.lock().unwrap();
+                let is_initial = *s == 0;
+                *s = s.saturating_add(1);
+                Ok(Some(DhcpMessage {
+                    op: BOOTREPLY,
+                    xid: params.xid,
+                    flags: 0,
+                    ciaddr: Ipv4Addr::UNSPECIFIED,
+                    yiaddr: Ipv4Addr::new(10, 12, 0, 33),
+                    mac: params.mac,
+                    msg_type: if is_initial {
+                        DhcpMessageType::Ack
+                    } else {
+                        DhcpMessageType::Nak
+                    },
+                    subnet_mask: Some(Ipv4Addr::new(255, 255, 255, 0)),
+                    routers: vec![Ipv4Addr::new(10, 12, 0, 1)],
+                    dns_servers: vec![Ipv4Addr::new(10, 12, 0, 53)],
+                    requested_ip: None,
+                    lease_time_secs: Some(4),
+                    server_id: Some(Ipv4Addr::new(10, 12, 0, 1)),
+                    t1_secs: Some(1),
+                    t2_secs: Some(3),
+                }))
+            }
+        }
+        let mgr = Arc::new(DhcpManager::new(dir.path()));
+        mgr.start_or_reconfigure(DhcpStartConfig {
+            iface: "eth3".to_owned(),
+            ifindex: 5,
+            mac,
+            initial_timeout: Duration::from_millis(50),
+            transport: Arc::new(NakThenSilent {
+                stage: Mutex::new(0),
+            }),
+            netlink: nl,
+            dns: Arc::clone(&dns),
+        })
+        .await
+        .unwrap()
+        .expect("initial lease");
+        assert!(fs::read_to_string(&resolv).unwrap().contains("10.12.0.53"));
+        assert!(mgr.load_leases().unwrap().contains_key("eth3"));
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        assert!(
+            !fs::read_to_string(&resolv).unwrap().contains("10.12.0.53"),
+            "NAK must clear DHCPv4 DNS"
+        );
+        assert!(
+            !mgr.load_leases().unwrap().contains_key("eth3"),
+            "NAK must remove persisted DHCPv4 lease"
+        );
+        mgr.shutdown_all().await;
+
+        // Symlinked dhcp-leases.json rejected cleanly.
+        let victim = dir.path().join("victim.json");
+        fs::write(&victim, b"{}").unwrap();
+        let _ = fs::remove_file(mgr.leases_path());
+        std::os::unix::fs::symlink(&victim, mgr.leases_path()).unwrap();
+        assert!(mgr.load_leases().is_err());
+
+        // Loopback transport ignores replies arriving from wrong UDP source port.
+        let expected_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let expected_addr = expected_srv.local_addr().unwrap();
+        let spoof_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let spoof_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; MAX_DHCP_PACKET_BYTES];
+            if let Ok((n, peer)) = expected_srv.recv_from(&mut buf).await
+                && let Ok(req) = DhcpMessage::decode(&buf[..n])
+            {
+                let spoof_offer = DhcpMessage {
+                    op: BOOTREPLY,
+                    xid: req.xid,
+                    flags: 0,
+                    ciaddr: Ipv4Addr::UNSPECIFIED,
+                    yiaddr: Ipv4Addr::new(10, 99, 99, 99),
+                    mac: req.mac,
+                    msg_type: DhcpMessageType::Offer,
+                    subnet_mask: Some(Ipv4Addr::new(255, 255, 255, 0)),
+                    routers: vec![],
+                    dns_servers: vec![],
+                    requested_ip: None,
+                    lease_time_secs: Some(60),
+                    server_id: Some(Ipv4Addr::new(10, 99, 99, 1)),
+                    t1_secs: Some(30),
+                    t2_secs: Some(50),
+                };
+                let _ = spoof_srv.send_to(&spoof_offer.encode(), peer).await;
+            }
+        });
+        let tr = UdpDhcpTransport::with_loopback_server(expected_addr);
+        assert!(
+            tr.discover("eth0", mac, 0x5566_7788, Duration::from_millis(60))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        spoof_task.abort();
     }
 }

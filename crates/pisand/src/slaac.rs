@@ -3,15 +3,20 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::IoSliceMut;
+use std::fs::File;
+use std::io::{IoSliceMut, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddrV6};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::rand::{SystemRandom, generate};
+use ibitus_cotis_rt::dirfs::{fsync_dir, open_dir_nofollow, unlinkat_in_dir};
 use nix::sys::socket::sockopt::{BindToDevice, Ipv6RecvHopLimit};
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrIn6, recvmsg, setsockopt};
+use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, openat, renameat};
 use rustix::net::sockopt::{
     Timeout, set_ipv6_multicast_hops, set_ipv6_multicast_if, set_ipv6_unicast_hops,
     set_socket_timeout,
@@ -21,9 +26,11 @@ use rustix::net::{
 };
 use thiserror::Error;
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 use crate::dns::DnsManager;
 use crate::netlink::NetlinkDriver;
+use crate::wg_netlink::ensure_private_pisan_dir;
 
 const ICMPV6_ROUTER_SOLICITATION: u8 = 133;
 const ICMPV6_ROUTER_ADVERTISEMENT: u8 = 134;
@@ -33,6 +40,9 @@ const ND_OPT_RDNSS: u8 = 25;
 const PIO_FLAG_AUTONOMOUS: u8 = 0x40;
 const MAX_ICMPV6_PACKET_BYTES: usize = 2048;
 const MAX_NON_RA_FRAMES: usize = 128;
+const MAX_SLAAC_PREFIXES: usize = 16;
+const MAX_SLAAC_RDNSS: usize = 8;
+const MAX_ACTIVE_SLAAC_TASKS: usize = 64;
 
 /// Default bounded timeout for the initial SLAAC Router Solicitation exchange.
 pub const DEFAULT_SLAAC_INITIAL_TIMEOUT: Duration = Duration::from_millis(750);
@@ -84,6 +94,8 @@ pub struct RouterAdvertisement {
     pub prefixes: Vec<PrefixInfoOption>,
     /// Recursive DNS Server addresses (option 25, RFC 8106) with non-zero lifetime.
     pub rdnss_servers: Vec<Ipv6Addr>,
+    /// Recursive DNS Server addresses explicitly withdrawn via lifetime `0`.
+    pub withdrawn_rdnss_servers: Vec<Ipv6Addr>,
 }
 
 /// Builds a pure-Rust RFC 4861 ICMPv6 Router Solicitation payload (including Source Link-Layer
@@ -141,13 +153,24 @@ pub fn encode_router_advertisement(ra: &RouterAdvertisement) -> Vec<u8> {
     }
 
     if !ra.rdnss_servers.is_empty() {
-        let count = ra.rdnss_servers.len().min(8);
+        let count = ra.rdnss_servers.len().min(MAX_SLAAC_RDNSS);
         let opt_units = u8::try_from(1 + count * 2).unwrap_or(3);
         pkt.push(ND_OPT_RDNSS);
         pkt.push(opt_units);
         pkt.extend_from_slice(&0u16.to_be_bytes()); // reserved
         pkt.extend_from_slice(&3600u32.to_be_bytes()); // lifetime
         for srv in ra.rdnss_servers.iter().take(count) {
+            pkt.extend_from_slice(&srv.octets());
+        }
+    }
+    if !ra.withdrawn_rdnss_servers.is_empty() {
+        let count = ra.withdrawn_rdnss_servers.len().min(MAX_SLAAC_RDNSS);
+        let opt_units = u8::try_from(1 + count * 2).unwrap_or(3);
+        pkt.push(ND_OPT_RDNSS);
+        pkt.push(opt_units);
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        pkt.extend_from_slice(&0u32.to_be_bytes()); // lifetime = 0 (withdraw)
+        for srv in ra.withdrawn_rdnss_servers.iter().take(count) {
             pkt.extend_from_slice(&srv.octets());
         }
     }
@@ -174,6 +197,7 @@ pub fn parse_router_advertisement(raw: &[u8]) -> Result<RouterAdvertisement, Sla
 
     let mut prefixes = Vec::new();
     let mut rdnss_servers = Vec::new();
+    let mut withdrawn_rdnss_servers = Vec::new();
 
     let mut idx = 16usize;
     while idx < raw.len() {
@@ -209,6 +233,13 @@ pub fn parse_router_advertisement(raw: &[u8]) -> Result<RouterAdvertisement, Sla
                 let pflags = opt[3];
                 let valid_lifetime = u32::from_be_bytes([opt[4], opt[5], opt[6], opt[7]]);
                 let preferred_lifetime = u32::from_be_bytes([opt[8], opt[9], opt[10], opt[11]]);
+                // RFC 4862 §5.5.3(c): silently ignore PIOs where preferred > valid.
+                if preferred_lifetime > valid_lifetime {
+                    continue;
+                }
+                if prefixes.len() >= MAX_SLAAC_PREFIXES {
+                    continue;
+                }
                 let octets: [u8; 16] = opt[16..32]
                     .try_into()
                     .map_err(|_| SlaacError::Malformed("invalid PIO prefix".to_owned()))?;
@@ -228,15 +259,19 @@ pub fn parse_router_advertisement(raw: &[u8]) -> Result<RouterAdvertisement, Sla
                     )));
                 }
                 let lifetime = u32::from_be_bytes([opt[4], opt[5], opt[6], opt[7]]);
-                if lifetime > 0 {
-                    for chunk in opt[8..].as_chunks::<16>().0 {
-                        let addr = Ipv6Addr::from(*chunk);
-                        if !addr.is_unspecified()
-                            && !addr.is_multicast()
-                            && !rdnss_servers.contains(&addr)
-                        {
+                for chunk in opt[8..].as_chunks::<16>().0 {
+                    let addr = Ipv6Addr::from(*chunk);
+                    if addr.is_unspecified() || addr.is_multicast() || addr.is_loopback() {
+                        continue;
+                    }
+                    if lifetime > 0 {
+                        if rdnss_servers.len() < MAX_SLAAC_RDNSS && !rdnss_servers.contains(&addr) {
                             rdnss_servers.push(addr);
                         }
+                    } else if withdrawn_rdnss_servers.len() < MAX_SLAAC_RDNSS
+                        && !withdrawn_rdnss_servers.contains(&addr)
+                    {
+                        withdrawn_rdnss_servers.push(addr);
                     }
                 }
             }
@@ -251,6 +286,7 @@ pub fn parse_router_advertisement(raw: &[u8]) -> Result<RouterAdvertisement, Sla
         router_lifetime_secs,
         prefixes,
         rdnss_servers,
+        withdrawn_rdnss_servers,
     })
 }
 
@@ -288,7 +324,13 @@ pub fn derive_eui64_address(prefix: Ipv6Addr, prefix_len: u8, mac: [u8; 6]) -> O
     ]))
 }
 
-/// Derives an RFC 7217-style opaque SLAAC address from `(prefix, iface, secret_seed)`.
+fn is_reserved_slaac_iid(iid: u64) -> bool {
+    // Reject subnet-router anycast (::0) and RFC 2526 / RFC 5453 reserved anycast IIDs.
+    iid == 0 || (0xfdff_ffff_ffff_ff80..=0xfdff_ffff_ffff_ffff).contains(&iid)
+}
+
+/// Derives an RFC 7217-style opaque SLAAC address from `(prefix, iface, secret_seed)`,
+/// retrying if a candidate collides with an RFC 5453 reserved interface identifier.
 #[must_use]
 pub fn derive_opaque_slaac_address(
     prefix: Ipv6Addr,
@@ -300,18 +342,27 @@ pub fn derive_opaque_slaac_address(
         return None;
     }
     let p = prefix.octets();
-    let mut input = Vec::with_capacity(24 + iface.len() + 8 + secret_seed.len());
-    input.extend_from_slice(b"ibitus-slaac-iid-v1\0");
-    input.extend_from_slice(iface.as_bytes());
-    input.push(0);
-    input.extend_from_slice(&p[0..8]);
-    input.extend_from_slice(secret_seed);
-    let d = digest(&SHA256, &input);
-    let iid = d.as_ref();
-    Some(Ipv6Addr::from([
-        p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], iid[0], iid[1], iid[2], iid[3], iid[4],
-        iid[5], iid[6], iid[7],
-    ]))
+    for dad_counter in 0..=u8::MAX {
+        let mut input = Vec::with_capacity(25 + iface.len() + 8 + secret_seed.len());
+        input.extend_from_slice(b"ibitus-slaac-iid-v1\0");
+        input.extend_from_slice(iface.as_bytes());
+        input.push(dad_counter);
+        input.extend_from_slice(&p[0..8]);
+        input.extend_from_slice(secret_seed);
+        let d = digest(&SHA256, &input);
+        let iid = d.as_ref();
+        let iid_u64 = u64::from_be_bytes([
+            iid[0], iid[1], iid[2], iid[3], iid[4], iid[5], iid[6], iid[7],
+        ]);
+        if is_reserved_slaac_iid(iid_u64) {
+            continue;
+        }
+        return Some(Ipv6Addr::from([
+            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], iid[0], iid[1], iid[2], iid[3], iid[4],
+            iid[5], iid[6], iid[7],
+        ]));
+    }
+    None
 }
 
 /// Abstract ICMPv6 SLAAC transport enabling production raw sockets and deterministic mocks.
@@ -516,6 +567,7 @@ impl Default for MockSlaacTransport {
                     prefix: Ipv6Addr::new(0xfd00, 0x10, 0, 0, 0, 0, 0, 0),
                 }],
                 rdnss_servers: vec![Ipv6Addr::new(0xfd00, 0x10, 0, 0, 0, 0, 0, 0x53)],
+                withdrawn_rdnss_servers: Vec::new(),
             },
             solicit_calls: Mutex::new(0),
         }
@@ -556,12 +608,40 @@ pub struct SlaacStartConfig {
     pub dns: Arc<DnsManager>,
 }
 
-/// Manages bounded initial SLAAC RS/RA discovery and cancellable background refresh tasks per
-/// interface.
-#[derive(Debug, Default)]
+struct TrackedSlaacState {
+    netlink: Arc<dyn NetlinkDriver>,
+    ifindex: u32,
+    addrs: Vec<(Ipv6Addr, u8)>,
+    routers: Vec<Ipv6Addr>,
+    rdnss: Vec<IpAddr>,
+}
+
+/// Manages bounded initial SLAAC RS/RA discovery, RFC 7217 opaque IID key custody, tracked
+/// address/route cleanup, and cancellable background refresh tasks per interface.
 pub struct SlaacManager {
+    secret_seed: Zeroizing<[u8; 32]>,
     tasks: Mutex<HashMap<String, JoinHandle<()>>>,
     iface_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    tracked: Mutex<HashMap<String, TrackedSlaacState>>,
+}
+
+impl std::fmt::Debug for SlaacManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlaacManager")
+            .field("active_tasks", &self.active_task_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for SlaacManager {
+    fn default() -> Self {
+        Self {
+            secret_seed: Zeroizing::new(generate_random_seed()),
+            tasks: Mutex::new(HashMap::new()),
+            iface_locks: Mutex::new(HashMap::new()),
+            tracked: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 impl Drop for SlaacManager {
@@ -575,6 +655,18 @@ impl Drop for SlaacManager {
 }
 
 impl SlaacManager {
+    /// Creates a `SlaacManager` persisting its RFC 7217 opaque IID secret at
+    /// `<state_dir>/pisan/slaac.key` (`0600`).
+    pub fn new(state_dir: impl AsRef<Path>) -> Result<Self, String> {
+        let seed = load_or_generate_slaac_secret(state_dir.as_ref())?;
+        Ok(Self {
+            secret_seed: seed,
+            tasks: Mutex::new(HashMap::new()),
+            iface_locks: Mutex::new(HashMap::new()),
+            tracked: Mutex::new(HashMap::new()),
+        })
+    }
+
     /// Returns the number of currently tracked background SLAAC tasks.
     #[must_use]
     pub fn active_task_count(&self) -> usize {
@@ -593,8 +685,8 @@ impl SlaacManager {
     }
 
     /// Cancels any prior SLAAC task for `cfg.iface`, runs a bounded initial RS/RA exchange, programs
-    /// derived IPv6 address(es), default route, and RDNSS DNS servers, and spawns a background
-    /// refresh loop.
+    /// derived RFC 7217 opaque IPv6 address(es), default route, and RDNSS DNS servers, and spawns a
+    /// background refresh loop.
     pub async fn start_or_reconfigure(
         self: &Arc<Self>,
         cfg: SlaacStartConfig,
@@ -610,32 +702,41 @@ impl SlaacManager {
         } = cfg;
         let iface_mutex = self.interface_lock(&iface);
         let _iface_guard = iface_mutex.lock().await;
+        if let Ok(guard) = self.tasks.lock()
+            && !guard.contains_key(&iface)
+            && guard.len() >= MAX_ACTIVE_SLAAC_TASKS
+        {
+            return Err(SlaacError::Apply(format!(
+                "maximum active SLAAC task limit ({MAX_ACTIVE_SLAAC_TASKS}) reached"
+            )));
+        }
         self.cancel_task(&iface).await;
-        let acquired = solicit_and_apply(
-            &iface,
+        let prev_ifindex = self
+            .tracked
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&iface).map(|s| s.ifindex));
+        if let Some(old_idx) = prev_ifindex
+            && old_idx != ifindex
+        {
+            self.remove_tracked_netlink_state(&iface).await;
+        }
+        let cfg_bg = SlaacStartConfig {
+            iface: iface.clone(),
             ifindex,
             mac,
             initial_timeout,
-            &*transport,
-            &netlink,
-            &dns,
-        )
-        .await?;
+            transport,
+            netlink,
+            dns,
+        };
+        let acquired = solicit_and_apply(self, &cfg_bg).await?;
 
-        let iface_bg = iface.clone();
+        let mgr = Arc::clone(self);
         let handle = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(DEFAULT_SLAAC_REFRESH_SECS)).await;
-                let _ = solicit_and_apply(
-                    &iface_bg,
-                    ifindex,
-                    mac,
-                    initial_timeout,
-                    &*transport,
-                    &netlink,
-                    &dns,
-                )
-                .await;
+                let _ = solicit_and_apply(&mgr, &cfg_bg).await;
             }
         });
         if let Ok(mut guard) = self.tasks.lock() {
@@ -648,8 +749,8 @@ impl SlaacManager {
         Ok(acquired)
     }
 
-    /// Cancels any active SLAAC task for `iface` and clears SLAAC RDNSS DNS entries off the
-    /// Tokio async reactor thread.
+    /// Cancels any active SLAAC task for `iface`, removes tracked SLAAC addresses/routes, and
+    /// clears SLAAC RDNSS DNS entries off the Tokio async reactor thread.
     pub async fn stop_interface(
         &self,
         iface: &str,
@@ -658,12 +759,21 @@ impl SlaacManager {
         let iface_mutex = self.interface_lock(iface);
         let _iface_guard = iface_mutex.lock().await;
         self.cancel_task(iface).await;
+        self.remove_tracked_netlink_state(iface).await;
         let dns_bg = Arc::clone(dns);
         let iface_dns = iface.to_owned();
         tokio::task::spawn_blocking(move || dns_bg.set_slaac_v6(&iface_dns, &[]))
             .await
             .map_err(|e| SlaacError::Apply(format!("SLAAC DNS clear join error: {e}")))?
             .map_err(|e| SlaacError::Apply(e.to_string()))?;
+        drop(_iface_guard);
+        if let Ok(mut guard) = self.iface_locks.lock()
+            && guard
+                .get(iface)
+                .is_some_and(|entry| Arc::strong_count(entry) == 2)
+        {
+            guard.remove(iface);
+        }
         Ok(())
     }
 
@@ -688,17 +798,122 @@ impl SlaacManager {
             let _ = handle.await;
         }
     }
+
+    async fn remove_tracked_netlink_state(&self, iface: &str) {
+        let removed = self.tracked.lock().ok().and_then(|mut g| g.remove(iface));
+        if let Some(state) = removed {
+            let cidrs: Vec<(IpAddr, u8)> = state
+                .addrs
+                .into_iter()
+                .map(|(ip, p)| (IpAddr::V6(ip), p))
+                .collect();
+            let routes: Vec<(IpAddr, u8, IpAddr, u32)> = state
+                .routers
+                .into_iter()
+                .map(|gw| (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0, IpAddr::V6(gw), 100))
+                .collect();
+            let nl = state.netlink;
+            let ifindex = state.ifindex;
+            let _ = tokio::task::spawn_blocking(move || {
+                if !cidrs.is_empty() {
+                    let _ = nl.remove_addrs(ifindex, &cidrs);
+                }
+                if !routes.is_empty() {
+                    let _ = nl.remove_routes(ifindex, &routes);
+                }
+            })
+            .await;
+        }
+    }
+}
+
+fn generate_random_seed() -> [u8; 32] {
+    let rng = SystemRandom::new();
+    match generate::<[u8; 32]>(&rng) {
+        Ok(bytes) => bytes.expose(),
+        Err(_) => [0xA5u8; 32],
+    }
+}
+
+fn load_or_generate_slaac_secret(state_dir: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+    let pisan_dir = state_dir.join("pisan");
+    ensure_private_pisan_dir(&pisan_dir)?;
+    let dir_fd = open_dir_nofollow(&pisan_dir).map_err(|e| e.to_string())?;
+    let key_name = "slaac.key";
+    if let Ok(fd) = openat(
+        &dir_fd,
+        key_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        let st = fstat(&fd).map_err(|e| e.to_string())?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err("slaac.key is not a regular file".to_owned());
+        }
+        if (st.st_mode & 0o077) != 0 {
+            return Err(format!(
+                "slaac.key has overly permissive mode {:o} (must be 0600)",
+                st.st_mode & 0o777
+            ));
+        }
+        if st.st_size == 32 {
+            let mut buf = Zeroizing::new([0u8; 32]);
+            let mut file = File::from(fd);
+            if file.read_exact(buf.as_mut()).is_ok() {
+                return Ok(buf);
+            }
+        }
+    }
+    let rng = SystemRandom::new();
+    let seed_bytes = generate::<[u8; 32]>(&rng)
+        .map_err(|_| "CSPRNG failure generating SLAAC secret".to_owned())?;
+    let seed = Zeroizing::new(seed_bytes.expose());
+    let suffix = generate::<[u8; 8]>(&rng)
+        .map_err(|_| "CSPRNG failure generating SLAAC temp suffix".to_owned())?;
+    let mut hex = String::with_capacity(16);
+    for b in suffix.expose() {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    let tmp_name = format!(".{key_name}.{}.{hex}.tmp", std::process::id());
+    let mode = Mode::from_raw_mode(0o600);
+    let fd = openat(
+        &dir_fd,
+        tmp_name.as_str(),
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        mode,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Err(err) = fchmod(&fd, mode) {
+        drop(fd);
+        let _ = unlinkat_in_dir(dir_fd.as_fd(), std::ffi::OsStr::new(&tmp_name), false);
+        return Err(err.to_string());
+    }
+    let mut file = File::from(fd);
+    if let Err(err) = file.write_all(seed.as_ref()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = unlinkat_in_dir(dir_fd.as_fd(), std::ffi::OsStr::new(&tmp_name), false);
+        return Err(err.to_string());
+    }
+    drop(file);
+    if let Err(err) = renameat(&dir_fd, tmp_name.as_str(), &dir_fd, key_name) {
+        let _ = unlinkat_in_dir(dir_fd.as_fd(), std::ffi::OsStr::new(&tmp_name), false);
+        return Err(err.to_string());
+    }
+    fsync_dir(dir_fd.as_fd()).map_err(|e| e.to_string())?;
+    Ok(seed)
 }
 
 async fn solicit_and_apply(
-    iface: &str,
-    ifindex: u32,
-    mac: [u8; 6],
-    timeout: Duration,
-    transport: &dyn SlaacTransport,
-    netlink: &Arc<dyn NetlinkDriver>,
-    dns: &Arc<DnsManager>,
+    mgr: &SlaacManager,
+    cfg: &SlaacStartConfig,
 ) -> Result<Vec<Ipv6Addr>, SlaacError> {
+    let iface = cfg.iface.as_str();
+    let ifindex = cfg.ifindex;
+    let mac = cfg.mac;
+    let timeout = cfg.initial_timeout;
+    let transport = &*cfg.transport;
+    let netlink = &cfg.netlink;
+    let dns = &cfg.dns;
     let Some((router_addr, ra)) = transport
         .solicit_router(iface, ifindex, mac, timeout)
         .await?
@@ -706,27 +921,71 @@ async fn solicit_and_apply(
         return Ok(Vec::new());
     };
 
-    let mut derived_addrs = Vec::new();
-    let mut cidrs = Vec::new();
+    let mut add_addrs = Vec::new();
+    let mut add_cidrs = Vec::new();
+    let mut remove_addrs = Vec::new();
+    let mut remove_cidrs = Vec::new();
     for pio in &ra.prefixes {
         if pio.autonomous
-            && pio.valid_lifetime > 0
             && pio.prefix_len == 64
-            && let Some(addr) = derive_eui64_address(pio.prefix, pio.prefix_len, mac)
+            && pio.preferred_lifetime <= pio.valid_lifetime
+            && let Some(addr) =
+                derive_opaque_slaac_address(pio.prefix, pio.prefix_len, iface, &*mgr.secret_seed)
         {
-            derived_addrs.push(addr);
-            cidrs.push((IpAddr::V6(addr), 64));
+            if pio.valid_lifetime > 0 {
+                if !add_addrs.contains(&addr) {
+                    add_addrs.push(addr);
+                    add_cidrs.push((IpAddr::V6(addr), 64));
+                }
+            } else if !remove_addrs.contains(&addr) {
+                remove_addrs.push(addr);
+                remove_cidrs.push((IpAddr::V6(addr), 64));
+            }
         }
     }
+
+    let prev_rdnss = mgr
+        .tracked
+        .lock()
+        .ok()
+        .and_then(|g| g.get(iface).map(|s| s.rdnss.clone()))
+        .unwrap_or_default();
+    let withdrawn_set: Vec<IpAddr> = ra
+        .withdrawn_rdnss_servers
+        .iter()
+        .copied()
+        .map(IpAddr::V6)
+        .collect();
+    let next_dns_ips: Vec<IpAddr> = if !ra.rdnss_servers.is_empty() {
+        ra.rdnss_servers
+            .iter()
+            .copied()
+            .map(IpAddr::V6)
+            .filter(|ip| !withdrawn_set.contains(ip))
+            .collect()
+    } else if !withdrawn_set.is_empty() {
+        prev_rdnss
+            .into_iter()
+            .filter(|ip| !withdrawn_set.contains(ip))
+            .collect()
+    } else {
+        prev_rdnss
+    };
 
     let nl = Arc::clone(netlink);
     let dns_bg = Arc::clone(dns);
     let iface_owned = iface.to_owned();
     let router_lifetime_secs = ra.router_lifetime_secs;
-    let dns_ips: Vec<IpAddr> = ra.rdnss_servers.iter().copied().map(IpAddr::V6).collect();
+    let dns_for_write = next_dns_ips.clone();
+    let rm_cidrs_bg = remove_cidrs.clone();
+    let add_cidrs_bg = add_cidrs.clone();
     tokio::task::spawn_blocking(move || -> Result<(), SlaacError> {
-        if !cidrs.is_empty() {
-            nl.apply_interface(ifindex, 0, Some(true), &cidrs)
+        if !rm_cidrs_bg.is_empty() {
+            nl.remove_addrs(ifindex, &rm_cidrs_bg)
+                .map_err(|e| SlaacError::Apply(e.to_string()))?;
+        }
+        if !add_cidrs_bg.is_empty() {
+            nl.apply_interface(ifindex, 0, Some(true), &add_cidrs_bg)
                 .map_err(|e| SlaacError::Apply(e.to_string()))?;
         }
         if router_lifetime_secs > 0 {
@@ -740,16 +999,57 @@ async fn solicit_and_apply(
                 )],
             )
             .map_err(|e| SlaacError::Apply(e.to_string()))?;
+        } else {
+            nl.remove_routes(
+                ifindex,
+                &[(
+                    IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    0,
+                    IpAddr::V6(router_addr),
+                    100,
+                )],
+            )
+            .map_err(|e| SlaacError::Apply(e.to_string()))?;
         }
         dns_bg
-            .set_slaac_v6(&iface_owned, &dns_ips)
+            .set_slaac_v6(&iface_owned, &dns_for_write)
             .map_err(|e| SlaacError::Apply(e.to_string()))?;
         Ok(())
     })
     .await
     .map_err(|e| SlaacError::Apply(format!("SLAAC apply task join error: {e}")))??;
 
-    Ok(derived_addrs)
+    if let Ok(mut guard) = mgr.tracked.lock() {
+        let entry = guard
+            .entry(iface.to_owned())
+            .or_insert_with(|| TrackedSlaacState {
+                netlink: Arc::clone(netlink),
+                ifindex,
+                addrs: Vec::new(),
+                routers: Vec::new(),
+                rdnss: Vec::new(),
+            });
+        entry.netlink = Arc::clone(netlink);
+        entry.ifindex = ifindex;
+        for addr in &remove_addrs {
+            entry.addrs.retain(|(existing, _)| existing != addr);
+        }
+        for addr in &add_addrs {
+            if !entry.addrs.contains(&(*addr, 64)) {
+                entry.addrs.push((*addr, 64));
+            }
+        }
+        if router_lifetime_secs > 0 {
+            if !entry.routers.contains(&router_addr) {
+                entry.routers.push(router_addr);
+            }
+        } else {
+            entry.routers.retain(|r| *r != router_addr);
+        }
+        entry.rdnss = next_dns_ips;
+    }
+
+    Ok(add_addrs)
 }
 
 #[cfg(test)]
@@ -785,6 +1085,7 @@ mod tests {
                 prefix: "2001:db8:abcd::".parse().unwrap(),
             }],
             rdnss_servers: vec!["2001:db8:abcd::53".parse().unwrap()],
+            withdrawn_rdnss_servers: Vec::new(),
         };
         let raw = encode_router_advertisement(&ra);
         let parsed = parse_router_advertisement(&raw).unwrap();
@@ -888,7 +1189,7 @@ mod tests {
             Err(SlaacError::Malformed(_))
         ));
 
-        // Zero-lifetime RDNSS option is ignored cleanly.
+        // Zero-lifetime RDNSS option is recorded in withdrawn_rdnss_servers (not active).
         let mut zero_rdnss = vec![ICMPV6_ROUTER_ADVERTISEMENT, 0, 0, 0, 64, 0, 0, 0];
         zero_rdnss.extend_from_slice(&[0u8; 8]);
         zero_rdnss.push(ND_OPT_RDNSS);
@@ -897,6 +1198,10 @@ mod tests {
         zero_rdnss.extend_from_slice(&"2001:db8::53".parse::<Ipv6Addr>().unwrap().octets());
         let parsed_zero = parse_router_advertisement(&zero_rdnss).unwrap();
         assert!(parsed_zero.rdnss_servers.is_empty());
+        assert_eq!(
+            parsed_zero.withdrawn_rdnss_servers,
+            vec!["2001:db8::53".parse::<Ipv6Addr>().unwrap()]
+        );
     }
 
     struct SilentSlaacTransport;
@@ -937,13 +1242,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(addrs.len(), 1);
+        let expected_cidr = format!("{}/64", addrs[0]);
+        assert_ne!(
+            expected_cidr, "fd00:10::5054:ff:fe11:2233/64",
+            "SLAAC must use RFC 7217 opaque IID instead of MAC-derived EUI-64"
+        );
+        assert!(expected_cidr.starts_with("fd00:10::"));
         assert!(
             nl.dump_addrs()
                 .unwrap()
                 .get(&2)
                 .unwrap()
                 .iter()
-                .any(|c| c == "fd00:10::5054:ff:fe11:2233/64")
+                .any(|c| c == &expected_cidr)
         );
         assert_eq!(nl.routes.lock().unwrap().len(), 1);
         assert!(fs::read_to_string(&resolv).unwrap().contains("fd00:10::53"));
@@ -983,6 +1294,17 @@ mod tests {
         mgr.stop_interface("eth0", &dns).await.unwrap();
         assert_eq!(mgr.active_task_count(), 0);
         assert!(!fs::read_to_string(&resolv).unwrap().contains("fd00:10::53"));
+        assert!(
+            nl.dump_addrs()
+                .unwrap()
+                .get(&2)
+                .is_none_or(|list| !list.iter().any(|c| c == &expected_cidr)),
+            "stop_interface must remove tracked SLAAC address"
+        );
+        assert!(
+            nl.routes.lock().unwrap().is_empty(),
+            "stop_interface must remove tracked SLAAC default route"
+        );
 
         // Silent RA transport returns empty derived address list without error.
         let silent: Arc<dyn SlaacTransport> = Arc::new(SilentSlaacTransport);
@@ -1047,6 +1369,7 @@ mod tests {
                 prefix: "2001:db8:cafe::".parse().unwrap(),
             }],
             rdnss_servers: vec!["2001:db8:cafe::53".parse().unwrap()],
+            withdrawn_rdnss_servers: Vec::new(),
         };
         tx.send_to(&encode_router_advertisement(&valid_ra), rx_addr)
             .unwrap();
@@ -1057,5 +1380,150 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn enforces_pio_preferred_cap_loopback_rdnss_zero_lifetime_withdrawals_and_key_custody() {
+        // Build RA with: preferred>valid PIO (dropped), 18 valid PIOs (capped at 16),
+        // loopback ::1 RDNSS (filtered), valid RDNSS, and withdrawn RDNSS.
+        let mut raw = vec![ICMPV6_ROUTER_ADVERTISEMENT, 0, 0, 0, 64, 0, 0, 60];
+        raw.extend_from_slice(&[0u8; 8]);
+        // Invalid PIO: preferred (200) > valid (100)
+        raw.extend_from_slice(&[ND_OPT_PREFIX_INFO, 4, 64, PIO_FLAG_AUTONOMOUS]);
+        raw.extend_from_slice(&100u32.to_be_bytes());
+        raw.extend_from_slice(&200u32.to_be_bytes());
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        raw.extend_from_slice(&"fd00:dead::".parse::<Ipv6Addr>().unwrap().octets());
+        // 18 valid PIOs (should cap at MAX_SLAAC_PREFIXES = 16)
+        for i in 1..=18u16 {
+            let p = Ipv6Addr::new(0xfd00, i, 0, 0, 0, 0, 0, 0);
+            raw.extend_from_slice(&[ND_OPT_PREFIX_INFO, 4, 64, PIO_FLAG_AUTONOMOUS]);
+            raw.extend_from_slice(&600u32.to_be_bytes());
+            raw.extend_from_slice(&300u32.to_be_bytes());
+            raw.extend_from_slice(&0u32.to_be_bytes());
+            raw.extend_from_slice(&p.octets());
+        }
+        // RDNSS with ::1 and valid fd00::53
+        raw.extend_from_slice(&[ND_OPT_RDNSS, 5, 0, 0]);
+        raw.extend_from_slice(&600u32.to_be_bytes());
+        raw.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        raw.extend_from_slice(&"fd00::53".parse::<Ipv6Addr>().unwrap().octets());
+        let parsed = parse_router_advertisement(&raw).unwrap();
+        assert_eq!(parsed.prefixes.len(), MAX_SLAAC_PREFIXES);
+        assert!(
+            !parsed
+                .prefixes
+                .iter()
+                .any(|p| p.prefix == "fd00:dead::".parse::<Ipv6Addr>().unwrap())
+        );
+        assert_eq!(
+            parsed.rdnss_servers,
+            vec!["fd00::53".parse::<Ipv6Addr>().unwrap()]
+        );
+
+        // Persistent slaac.key + zero-lifetime PIO / router / RDNSS withdrawal.
+        let dir = tempdir().unwrap();
+        let dns = Arc::new(DnsManager::new(dir.path().join("resolv.conf")));
+        let nl = Arc::new(RecordingNetlinkDriver::default());
+        let mgr = Arc::new(SlaacManager::new(dir.path()).unwrap());
+        let key_path = dir.path().join("pisan/slaac.key");
+        assert!(key_path.exists());
+        let mgr_reloaded = Arc::new(SlaacManager::new(dir.path()).unwrap());
+        assert_eq!(*mgr.secret_seed, *mgr_reloaded.secret_seed);
+
+        struct SequenceSlaacTransport {
+            ra: Mutex<RouterAdvertisement>,
+        }
+        #[tonic::async_trait]
+        impl SlaacTransport for SequenceSlaacTransport {
+            async fn solicit_router(
+                &self,
+                _iface: &str,
+                _ifindex: u32,
+                _mac: [u8; 6],
+                _timeout: Duration,
+            ) -> Result<Option<(Ipv6Addr, RouterAdvertisement)>, SlaacError> {
+                Ok(Some((
+                    Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                    self.ra.lock().unwrap().clone(),
+                )))
+            }
+        }
+        let prefix: Ipv6Addr = "fd00:42::".parse().unwrap();
+        let rdnss_ip: Ipv6Addr = "fd00:42::53".parse().unwrap();
+        let tr = Arc::new(SequenceSlaacTransport {
+            ra: Mutex::new(RouterAdvertisement {
+                cur_hop_limit: 64,
+                managed: false,
+                other_config: false,
+                router_lifetime_secs: 600,
+                prefixes: vec![PrefixInfoOption {
+                    prefix_len: 64,
+                    on_link: true,
+                    autonomous: true,
+                    valid_lifetime: 600,
+                    preferred_lifetime: 300,
+                    prefix,
+                }],
+                rdnss_servers: vec![rdnss_ip],
+                withdrawn_rdnss_servers: Vec::new(),
+            }),
+        });
+        let mac = [0x52, 0x54, 0x00, 0x22, 0x33, 0x44];
+        let added = mgr
+            .start_or_reconfigure(SlaacStartConfig {
+                iface: "eth0".to_owned(),
+                ifindex: 2,
+                mac,
+                initial_timeout: Duration::from_millis(50),
+                transport: tr.clone(),
+                netlink: nl.clone(),
+                dns: dns.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(nl.routes.lock().unwrap().len(), 1);
+        assert!(dns.merged_servers().contains(&IpAddr::V6(rdnss_ip)));
+
+        // Re-solicit with zero lifetimes to withdraw address, default route, and RDNSS.
+        *tr.ra.lock().unwrap() = RouterAdvertisement {
+            cur_hop_limit: 64,
+            managed: false,
+            other_config: false,
+            router_lifetime_secs: 0,
+            prefixes: vec![PrefixInfoOption {
+                prefix_len: 64,
+                on_link: true,
+                autonomous: true,
+                valid_lifetime: 0,
+                preferred_lifetime: 0,
+                prefix,
+            }],
+            rdnss_servers: Vec::new(),
+            withdrawn_rdnss_servers: vec![rdnss_ip],
+        };
+        let re_added = mgr
+            .start_or_reconfigure(SlaacStartConfig {
+                iface: "eth0".to_owned(),
+                ifindex: 2,
+                mac,
+                initial_timeout: Duration::from_millis(50),
+                transport: tr,
+                netlink: nl.clone(),
+                dns: dns.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(re_added.is_empty());
+        assert!(
+            nl.dump_addrs()
+                .unwrap()
+                .get(&2)
+                .is_none_or(|list| list.is_empty())
+        );
+        assert!(nl.routes.lock().unwrap().is_empty());
+        assert!(!dns.merged_servers().contains(&IpAddr::V6(rdnss_ip)));
+        mgr.shutdown_all().await;
     }
 }

@@ -212,8 +212,7 @@ impl WireGuardDriver for LinuxWireGuardDriver {
         };
         let mut skipped = 0usize;
         for _ in 0..MAX_DUMP_FRAMES {
-            let (pkt, addr) = recv_genl_datagram(&fd)?;
-            if !is_kernel_netlink_sender(addr) {
+            let Some(pkt) = recv_kernel_genl_datagram(&fd)? else {
                 skipped = skipped.saturating_add(1);
                 if skipped > MAX_SKIPPED_FRAMES {
                     return Err(NetlinkError::Malformed(
@@ -221,10 +220,7 @@ impl WireGuardDriver for LinuxWireGuardDriver {
                     ));
                 }
                 continue;
-            }
-            if pkt.is_empty() {
-                return Ok(info);
-            }
+            };
             if pkt.len() >= 16 {
                 let first_seq = u32::from_ne_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
                 if first_seq != dump_seq {
@@ -577,6 +573,34 @@ pub fn resolve_wg_endpoint(endpoint: &str) -> Result<Option<SocketAddr>, String>
         .ok_or_else(|| format!("WireGuard endpoint '{endpoint}' resolved to zero addresses"))
 }
 
+/// Resolves a validated `host:port` or `[ipv6]:port` WireGuard endpoint asynchronously with a
+/// bounded timeout, avoiding blocking Tokio's worker pool on stalled DNS lookups.
+pub async fn resolve_wg_endpoint_async(
+    endpoint: &str,
+    timeout: Duration,
+) -> Result<Option<SocketAddr>, String> {
+    if endpoint.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+        return Ok(Some(addr));
+    }
+    let lookup = tokio::time::timeout(timeout, tokio::net::lookup_host(endpoint))
+        .await
+        .map_err(|_| {
+            format!(
+                "timed out resolving WireGuard endpoint '{endpoint}' after {} ms",
+                timeout.as_millis()
+            )
+        })?
+        .map_err(|e| format!("failed resolving WireGuard endpoint '{endpoint}': {e}"))?;
+    lookup
+        .into_iter()
+        .next()
+        .map(Some)
+        .ok_or_else(|| format!("WireGuard endpoint '{endpoint}' resolved to zero addresses"))
+}
+
 fn validate_ifindex(ifindex: u32) -> Result<(), NetlinkError> {
     if ifindex == 0 {
         return Err(NetlinkError::Malformed(
@@ -613,10 +637,9 @@ fn resolve_wireguard_family_id(fd: &rustix::fd::OwnedFd, seq: u32) -> Result<u16
     let req = build_ctrl_getfamily_request(seq, WG_GENL_NAME)?;
     send(fd, &req, SendFlags::empty()).map_err(|e| NetlinkError::Socket(e.to_string()))?;
     for _ in 0..MAX_SKIPPED_FRAMES {
-        let (pkt, addr) = recv_genl_datagram(fd)?;
-        if !is_kernel_netlink_sender(addr) {
+        let Some(pkt) = recv_kernel_genl_datagram(fd)? else {
             continue;
-        }
+        };
         if pkt.len() >= 12 {
             let msg_seq = u32::from_ne_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
             if msg_seq != seq {
@@ -630,13 +653,22 @@ fn resolve_wireguard_family_id(fd: &rustix::fd::OwnedFd, seq: u32) -> Result<u16
     ))
 }
 
-fn recv_genl_datagram(
-    fd: &rustix::fd::OwnedFd,
-) -> Result<(Vec<u8>, Option<SocketAddrAny>), NetlinkError> {
+fn recv_kernel_genl_datagram(fd: &rustix::fd::OwnedFd) -> Result<Option<Vec<u8>>, NetlinkError> {
     let mut peek_buf = [0u8; 4];
-    let (peek_n, real_len, _) = recvfrom(fd, &mut peek_buf[..], RecvFlags::PEEK | RecvFlags::TRUNC)
-        .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+    let (peek_n, real_len, peek_addr) =
+        recvfrom(fd, &mut peek_buf[..], RecvFlags::PEEK | RecvFlags::TRUNC)
+            .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+    if !is_kernel_netlink_sender(peek_addr) {
+        let mut drain = [0u8; 1];
+        let _ = recvfrom(fd, &mut drain[..], RecvFlags::TRUNC);
+        return Ok(None);
+    }
     let alloc_len = real_len.max(peek_n);
+    if alloc_len == 0 {
+        return Err(NetlinkError::Malformed(
+            "received empty generic netlink datagram".to_owned(),
+        ));
+    }
     if alloc_len > MAX_GENL_DATAGRAM_BYTES {
         return Err(NetlinkError::Malformed(format!(
             "generic netlink datagram size {alloc_len} exceeds limit {MAX_GENL_DATAGRAM_BYTES}"
@@ -645,8 +677,16 @@ fn recv_genl_datagram(
     let mut buf = vec![0u8; alloc_len];
     let (n, _, addr) = recvfrom(fd, &mut buf[..], RecvFlags::empty())
         .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+    if !is_kernel_netlink_sender(addr) {
+        return Ok(None);
+    }
+    if n == 0 {
+        return Err(NetlinkError::Malformed(
+            "received empty generic netlink datagram".to_owned(),
+        ));
+    }
     buf.truncate(n.min(buf.len()));
-    Ok((buf, addr))
+    Ok(Some(buf))
 }
 
 fn is_kernel_netlink_sender(addr: Option<SocketAddrAny>) -> bool {
@@ -661,10 +701,9 @@ fn send_and_expect_genl_ack(
 ) -> Result<(), NetlinkError> {
     send(fd, req, SendFlags::empty()).map_err(|e| NetlinkError::Socket(e.to_string()))?;
     for _ in 0..MAX_SKIPPED_FRAMES {
-        let (pkt, addr) = recv_genl_datagram(fd)?;
-        if !is_kernel_netlink_sender(addr) {
+        let Some(pkt) = recv_kernel_genl_datagram(fd)? else {
             continue;
-        }
+        };
         if pkt.len() >= 12 {
             let msg_seq = u32::from_ne_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
             if msg_seq != expected_seq {
@@ -1034,6 +1073,16 @@ fn parse_wg_device_attrs(
     Ok(())
 }
 
+struct PartialWireGuardPeer {
+    public_key: [u8; 32],
+    endpoint: Option<SocketAddr>,
+    last_handshake_sec: Option<i64>,
+    rx_bytes: Option<u64>,
+    tx_bytes: Option<u64>,
+    persistent_keepalive_secs: Option<u16>,
+    allowed_ips: Vec<WireGuardAllowedIp>,
+}
+
 fn parse_wg_peers_array(
     mut attrs: &[u8],
     out_peers: &mut Vec<WireGuardPeerInfo>,
@@ -1044,8 +1093,42 @@ fn parse_wg_peers_array(
             break;
         }
         let payload = &attrs[4..nla_len];
-        if let Some(peer) = parse_wg_single_peer(payload)? {
-            out_peers.push(peer);
+        if let Some(partial) = parse_wg_single_peer(payload)? {
+            if let Some(existing) = out_peers
+                .iter_mut()
+                .find(|p| p.public_key == partial.public_key)
+            {
+                if partial.endpoint.is_some() {
+                    existing.endpoint = partial.endpoint;
+                }
+                if let Some(hs) = partial.last_handshake_sec {
+                    existing.last_handshake_sec = hs;
+                }
+                if let Some(rx) = partial.rx_bytes {
+                    existing.rx_bytes = rx;
+                }
+                if let Some(tx) = partial.tx_bytes {
+                    existing.tx_bytes = tx;
+                }
+                if let Some(ka) = partial.persistent_keepalive_secs {
+                    existing.persistent_keepalive_secs = ka;
+                }
+                for aip in partial.allowed_ips {
+                    if !existing.allowed_ips.contains(&aip) {
+                        existing.allowed_ips.push(aip);
+                    }
+                }
+            } else {
+                out_peers.push(WireGuardPeerInfo {
+                    public_key: partial.public_key,
+                    endpoint: partial.endpoint,
+                    last_handshake_sec: partial.last_handshake_sec.unwrap_or(0),
+                    rx_bytes: partial.rx_bytes.unwrap_or(0),
+                    tx_bytes: partial.tx_bytes.unwrap_or(0),
+                    persistent_keepalive_secs: partial.persistent_keepalive_secs.unwrap_or(0),
+                    allowed_ips: partial.allowed_ips,
+                });
+            }
         }
         let Some(step) = align4(nla_len) else {
             break;
@@ -1058,13 +1141,13 @@ fn parse_wg_peers_array(
     Ok(())
 }
 
-fn parse_wg_single_peer(mut attrs: &[u8]) -> Result<Option<WireGuardPeerInfo>, NetlinkError> {
+fn parse_wg_single_peer(mut attrs: &[u8]) -> Result<Option<PartialWireGuardPeer>, NetlinkError> {
     let mut public_key: Option<[u8; 32]> = None;
     let mut endpoint: Option<SocketAddr> = None;
-    let mut last_handshake_sec = 0i64;
-    let mut rx_bytes = 0u64;
-    let mut tx_bytes = 0u64;
-    let mut persistent_keepalive_secs = 0u16;
+    let mut last_handshake_sec: Option<i64> = None;
+    let mut rx_bytes: Option<u64> = None;
+    let mut tx_bytes: Option<u64> = None;
+    let mut persistent_keepalive_secs: Option<u16> = None;
     let mut allowed_ips = Vec::new();
 
     while attrs.len() >= 4 {
@@ -1085,25 +1168,25 @@ fn parse_wg_single_peer(mut attrs: &[u8]) -> Result<Option<WireGuardPeerInfo>, N
                 endpoint = decode_sockaddr(payload);
             }
             WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL if payload.len() >= 2 => {
-                persistent_keepalive_secs = u16::from_ne_bytes([payload[0], payload[1]]);
+                persistent_keepalive_secs = Some(u16::from_ne_bytes([payload[0], payload[1]]));
             }
             WGPEER_A_LAST_HANDSHAKE_TIME if payload.len() >= 8 => {
-                last_handshake_sec = i64::from_ne_bytes([
+                last_handshake_sec = Some(i64::from_ne_bytes([
                     payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
                     payload[6], payload[7],
-                ]);
+                ]));
             }
             WGPEER_A_RX_BYTES if payload.len() >= 8 => {
-                rx_bytes = u64::from_ne_bytes([
+                rx_bytes = Some(u64::from_ne_bytes([
                     payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
                     payload[6], payload[7],
-                ]);
+                ]));
             }
             WGPEER_A_TX_BYTES if payload.len() >= 8 => {
-                tx_bytes = u64::from_ne_bytes([
+                tx_bytes = Some(u64::from_ne_bytes([
                     payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
                     payload[6], payload[7],
-                ]);
+                ]));
             }
             WGPEER_A_ALLOWEDIPS => {
                 parse_wg_allowedips_array(payload, &mut allowed_ips);
@@ -1119,7 +1202,7 @@ fn parse_wg_single_peer(mut attrs: &[u8]) -> Result<Option<WireGuardPeerInfo>, N
         attrs = &attrs[step..];
     }
 
-    Ok(public_key.map(|pk| WireGuardPeerInfo {
+    Ok(public_key.map(|pk| PartialWireGuardPeer {
         public_key: pk,
         endpoint,
         last_handshake_sec,
@@ -1669,5 +1752,84 @@ mod tests {
         assert!(LinuxWireGuardDriver.remove_peer(0, &peer_pub).is_err());
         assert!(LinuxWireGuardDriver.get_device(0).is_err());
         let _ = LinuxWireGuardDriver.get_device(1);
+    }
+
+    #[tokio::test]
+    async fn merges_multipart_peers_without_zeroing_metadata_and_resolves_endpoint_async() {
+        let pk = [0x42u8; 32];
+        let mut peer1_attrs = Vec::new();
+        push_nlattr(&mut peer1_attrs, WGPEER_A_PUBLIC_KEY, &pk).unwrap();
+        push_nlattr(
+            &mut peer1_attrs,
+            WGPEER_A_ENDPOINT,
+            &encode_sockaddr("203.0.113.10:51820".parse().unwrap()),
+        )
+        .unwrap();
+        push_nlattr(&mut peer1_attrs, WGPEER_A_RX_BYTES, &1234u64.to_ne_bytes()).unwrap();
+        push_nlattr(&mut peer1_attrs, WGPEER_A_TX_BYTES, &5678u64.to_ne_bytes()).unwrap();
+        push_nlattr(
+            &mut peer1_attrs,
+            WGPEER_A_LAST_HANDSHAKE_TIME,
+            &999i64.to_ne_bytes(),
+        )
+        .unwrap();
+        push_nlattr(
+            &mut peer1_attrs,
+            WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL,
+            &25u16.to_ne_bytes(),
+        )
+        .unwrap();
+        push_nlattr_nested(&mut peer1_attrs, WGPEER_A_ALLOWEDIPS, |aips| {
+            push_nlattr_nested(aips, 0, |aip| {
+                push_nlattr(aip, WGALLOWEDIP_A_FAMILY, &AF_INET_U16.to_ne_bytes())?;
+                push_nlattr(aip, WGALLOWEDIP_A_IPADDR, &[10, 0, 0, 1])?;
+                push_nlattr(aip, WGALLOWEDIP_A_CIDR_MASK, &[32])
+            })
+        })
+        .unwrap();
+
+        let mut peer2_attrs = Vec::new();
+        push_nlattr(&mut peer2_attrs, WGPEER_A_PUBLIC_KEY, &pk).unwrap();
+        push_nlattr_nested(&mut peer2_attrs, WGPEER_A_ALLOWEDIPS, |aips| {
+            push_nlattr_nested(aips, 0, |aip| {
+                push_nlattr(aip, WGALLOWEDIP_A_FAMILY, &AF_INET_U16.to_ne_bytes())?;
+                push_nlattr(aip, WGALLOWEDIP_A_IPADDR, &[10, 0, 0, 1])?;
+                push_nlattr(aip, WGALLOWEDIP_A_CIDR_MASK, &[32])
+            })?;
+            push_nlattr_nested(aips, 1, |aip| {
+                push_nlattr(aip, WGALLOWEDIP_A_FAMILY, &AF_INET_U16.to_ne_bytes())?;
+                push_nlattr(aip, WGALLOWEDIP_A_IPADDR, &[10, 0, 0, 2])?;
+                push_nlattr(aip, WGALLOWEDIP_A_CIDR_MASK, &[32])
+            })
+        })
+        .unwrap();
+
+        let mut peers_payload = Vec::new();
+        push_nlattr(&mut peers_payload, NLA_F_NESTED, &peer1_attrs).unwrap();
+        push_nlattr(&mut peers_payload, 1 | NLA_F_NESTED, &peer2_attrs).unwrap();
+
+        let mut merged = Vec::new();
+        parse_wg_peers_array(&peers_payload, &mut merged).unwrap();
+        assert_eq!(merged.len(), 1);
+        let p = &merged[0];
+        assert_eq!(p.endpoint, Some("203.0.113.10:51820".parse().unwrap()));
+        assert_eq!(p.rx_bytes, 1234);
+        assert_eq!(p.tx_bytes, 5678);
+        assert_eq!(p.last_handshake_sec, 999);
+        assert_eq!(p.persistent_keepalive_secs, 25);
+        assert_eq!(p.allowed_ips.len(), 2);
+
+        assert_eq!(
+            resolve_wg_endpoint_async("", Duration::from_secs(1))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_wg_endpoint_async("127.0.0.1:51820", Duration::from_secs(1))
+                .await
+                .unwrap(),
+            Some("127.0.0.1:51820".parse().unwrap())
+        );
     }
 }

@@ -31,8 +31,10 @@ const RTM_NEWLINK: u16 = 16;
 const RTM_GETLINK: u16 = 18;
 const RTM_SETLINK: u16 = 19;
 const RTM_NEWADDR: u16 = 20;
+const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
+const RTM_DELROUTE: u16 = 25;
 
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
@@ -77,6 +79,19 @@ pub enum NetlinkError {
     Malformed(String),
 }
 
+/// Detailed link metadata decoded from an `RTM_NEWLINK` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkDetails {
+    /// Kernel interface index.
+    pub ifindex: u32,
+    /// Optional `IFLA_INFO_KIND` string (e.g. `"vlan"`, `"wireguard"`).
+    pub kind: Option<String>,
+    /// Optional parent `IFLA_LINK` interface index (e.g. for 802.1Q VLANs).
+    pub parent_ifindex: Option<u32>,
+    /// Optional 802.1Q `IFLA_VLAN_ID`.
+    pub vlan_id: Option<u16>,
+}
+
 /// Abstract route netlink interface enabling deterministic offline tests.
 pub trait NetlinkDriver: Send + Sync {
     /// Returns mapped `ifindex -> ["ip/prefix", ...]` from `RTM_GETADDR`.
@@ -90,6 +105,11 @@ pub trait NetlinkDriver: Send + Sync {
         admin_up: Option<bool>,
         cidrs: &[(IpAddr, u8)],
     ) -> Result<(), NetlinkError>;
+
+    /// Removes IP addresses `(ip, prefix)` from `ifindex` (ignoring absent entries).
+    fn remove_addrs(&self, _ifindex: u32, _cidrs: &[(IpAddr, u8)]) -> Result<(), NetlinkError> {
+        Ok(())
+    }
 
     /// Creates (or ensures) an 802.1Q VLAN sub-interface and returns its kernel `ifindex`.
     fn create_vlan_link(
@@ -106,6 +126,15 @@ pub trait NetlinkDriver: Send + Sync {
         routes: &[(IpAddr, u8, IpAddr, u32)],
     ) -> Result<(), NetlinkError>;
 
+    /// Removes routes `(dst_ip, dst_prefix, gateway, metric)` bound to `ifindex` (ignoring absent entries).
+    fn remove_routes(
+        &self,
+        _ifindex: u32,
+        _routes: &[(IpAddr, u8, IpAddr, u32)],
+    ) -> Result<(), NetlinkError> {
+        Ok(())
+    }
+
     /// Creates (or ensures) a WireGuard link named `iface_name` and returns its kernel `ifindex`.
     fn create_wireguard_link(&self, iface_name: &str) -> Result<u32, NetlinkError>;
 
@@ -116,6 +145,18 @@ pub trait NetlinkDriver: Send + Sync {
     ) -> Result<Option<(u32, Option<String>)>, NetlinkError> {
         let _ = iface_name;
         Ok(None)
+    }
+
+    /// Queries extended link metadata (`ifindex`, `kind`, `IFLA_LINK`, `IFLA_VLAN_ID`).
+    fn get_link_details(&self, iface_name: &str) -> Result<Option<LinkDetails>, NetlinkError> {
+        Ok(self
+            .get_link_info(iface_name)?
+            .map(|(ifindex, kind)| LinkDetails {
+                ifindex,
+                kind,
+                parent_ifindex: None,
+                vlan_id: None,
+            }))
     }
 
     /// Optional driver-reported MTU override (`None` on Linux where kernel sysfs is authoritative).
@@ -138,8 +179,7 @@ impl NetlinkDriver for LinuxNetlinkDriver {
         let mut result: HashMap<u32, Vec<String>> = HashMap::new();
         let mut skipped = 0usize;
         for _ in 0..MAX_DUMP_FRAMES {
-            let (filled, addr) = recv_netlink_datagram(&fd)?;
-            if !is_kernel_netlink_sender(addr) {
+            let Some(filled) = recv_kernel_netlink_datagram(&fd)? else {
                 skipped = skipped.saturating_add(1);
                 if skipped > MAX_SKIPPED_FRAMES {
                     return Err(NetlinkError::Malformed(
@@ -147,10 +187,7 @@ impl NetlinkDriver for LinuxNetlinkDriver {
                     ));
                 }
                 continue;
-            }
-            if filled.is_empty() {
-                return Ok(result);
-            }
+            };
             if filled.len() >= 16 {
                 let first_seq = u32::from_ne_bytes([filled[8], filled[9], filled[10], filled[11]]);
                 if first_seq != dump_seq {
@@ -198,6 +235,25 @@ impl NetlinkDriver for LinuxNetlinkDriver {
         Ok(())
     }
 
+    fn remove_addrs(&self, ifindex: u32, cidrs: &[(IpAddr, u8)]) -> Result<(), NetlinkError> {
+        if cidrs.is_empty() {
+            return Ok(());
+        }
+        let fd = open_route_socket()?;
+        let eaddrnotavail = Errno::ADDRNOTAVAIL.raw_os_error().saturating_neg();
+        let enoent = Errno::NOENT.raw_os_error().saturating_neg();
+        for (idx, (ip, prefix)) in cidrs.iter().enumerate() {
+            let seq = u32::try_from(idx.saturating_add(50)).unwrap_or(u32::MAX);
+            let req = build_rtm_deladdr_request(seq, ifindex, *ip, *prefix)?;
+            if let Err(err) = send_and_expect_ack(&fd, &req, seq)
+                && !matches!(err, NetlinkError::KernelErrno(code) if code == eaddrnotavail || code == enoent)
+            {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     fn create_vlan_link(
         &self,
         parent_ifindex: u32,
@@ -213,18 +269,24 @@ impl NetlinkDriver for LinuxNetlinkDriver {
         {
             return Err(err);
         }
-        let (ifindex, kind) = self.get_link_info(vlan_iface_name)?.ok_or_else(|| {
+        let details = self.get_link_details(vlan_iface_name)?.ok_or_else(|| {
             NetlinkError::Malformed(format!(
                 "VLAN link '{vlan_iface_name}' missing after RTM_NEWLINK"
             ))
         })?;
-        if kind.as_deref() != Some("vlan") {
+        if details.kind.as_deref() != Some("vlan") {
             return Err(NetlinkError::Malformed(format!(
                 "existing interface '{vlan_iface_name}' has link kind '{}', expected 'vlan'",
-                kind.unwrap_or_else(|| "none".to_owned())
+                details.kind.unwrap_or_else(|| "none".to_owned())
             )));
         }
-        Ok(ifindex)
+        if details.parent_ifindex != Some(parent_ifindex) || details.vlan_id != Some(vlan_id) {
+            return Err(NetlinkError::Malformed(format!(
+                "existing VLAN interface '{vlan_iface_name}' mismatches parent/vlan_id (got parent={:?}, vlan_id={:?}; expected parent={parent_ifindex}, vlan_id={vlan_id})",
+                details.parent_ifindex, details.vlan_id
+            )));
+        }
+        Ok(details.ifindex)
     }
 
     fn apply_static_routes(
@@ -238,6 +300,30 @@ impl NetlinkDriver for LinuxNetlinkDriver {
             let req =
                 build_rtm_newroute_request(seq, ifindex, *dst_ip, *dst_prefix, *gateway, *metric)?;
             send_and_expect_ack(&fd, &req, seq)?;
+        }
+        Ok(())
+    }
+
+    fn remove_routes(
+        &self,
+        ifindex: u32,
+        routes: &[(IpAddr, u8, IpAddr, u32)],
+    ) -> Result<(), NetlinkError> {
+        if routes.is_empty() {
+            return Ok(());
+        }
+        let fd = open_route_socket()?;
+        let esrch = Errno::SRCH.raw_os_error().saturating_neg();
+        let enoent = Errno::NOENT.raw_os_error().saturating_neg();
+        for (idx, (dst_ip, dst_prefix, gateway, metric)) in routes.iter().enumerate() {
+            let seq = u32::try_from(idx.saturating_add(70)).unwrap_or(u32::MAX);
+            let req =
+                build_rtm_delroute_request(seq, ifindex, *dst_ip, *dst_prefix, *gateway, *metric)?;
+            if let Err(err) = send_and_expect_ack(&fd, &req, seq)
+                && !matches!(err, NetlinkError::KernelErrno(code) if code == esrch || code == enoent)
+            {
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -270,24 +356,29 @@ impl NetlinkDriver for LinuxNetlinkDriver {
         &self,
         iface_name: &str,
     ) -> Result<Option<(u32, Option<String>)>, NetlinkError> {
+        Ok(self
+            .get_link_details(iface_name)?
+            .map(|d| (d.ifindex, d.kind)))
+    }
+
+    fn get_link_details(&self, iface_name: &str) -> Result<Option<LinkDetails>, NetlinkError> {
         let fd = open_route_socket()?;
         let seq = 40u32;
         let req = build_rtm_getlink_by_name_request(seq, iface_name)?;
         send(&fd, &req, SendFlags::empty()).map_err(|e| NetlinkError::Socket(e.to_string()))?;
         let enodev = Errno::NODEV.raw_os_error().saturating_neg();
         for _ in 0..MAX_SKIPPED_FRAMES {
-            let (pkt, addr) = recv_netlink_datagram(&fd)?;
-            if !is_kernel_netlink_sender(addr) {
+            let Some(pkt) = recv_kernel_netlink_datagram(&fd)? else {
                 continue;
-            }
+            };
             if pkt.len() >= 12 {
                 let msg_seq = u32::from_ne_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
                 if msg_seq != seq {
                     continue;
                 }
             }
-            match parse_rtm_link_info_for_seq(&pkt, Some(seq)) {
-                Ok(info) => return Ok(Some(info)),
+            match parse_rtm_link_details_for_seq(&pkt, Some(seq)) {
+                Ok(details) => return Ok(Some(details)),
                 Err(NetlinkError::KernelErrno(code)) if code == enodev => return Ok(None),
                 Err(err) => return Err(err),
             }
@@ -486,6 +577,18 @@ impl NetlinkDriver for RecordingNetlinkDriver {
         Ok(())
     }
 
+    fn remove_addrs(&self, ifindex: u32, cidrs: &[(IpAddr, u8)]) -> Result<(), NetlinkError> {
+        if let Ok(mut a) = self.addrs.lock()
+            && let Some(list) = a.get_mut(&ifindex)
+        {
+            for (ip, p) in cidrs {
+                let cidr = format!("{ip}/{p}");
+                list.retain(|entry| entry != &cidr);
+            }
+        }
+        Ok(())
+    }
+
     fn create_vlan_link(
         &self,
         parent_ifindex: u32,
@@ -498,10 +601,12 @@ impl NetlinkDriver for RecordingNetlinkDriver {
             .vlans
             .lock()
             .map_err(|e| NetlinkError::Socket(e.to_string()))?;
-        if let Some(existing) = vlans
-            .iter()
-            .find(|v| v.vlan_iface_name == vlan_iface_name && v.vlan_id == vlan_id)
-        {
+        if let Some(existing) = vlans.iter().find(|v| v.vlan_iface_name == vlan_iface_name) {
+            if existing.parent_ifindex != parent_ifindex || existing.vlan_id != vlan_id {
+                return Err(NetlinkError::Malformed(format!(
+                    "existing VLAN interface '{vlan_iface_name}' mismatches parent/vlan_id"
+                )));
+            }
             return Ok(existing.ifindex);
         }
         let mut addrs = self
@@ -552,6 +657,28 @@ impl NetlinkDriver for RecordingNetlinkDriver {
         Ok(())
     }
 
+    fn remove_routes(
+        &self,
+        ifindex: u32,
+        routes: &[(IpAddr, u8, IpAddr, u32)],
+    ) -> Result<(), NetlinkError> {
+        let _ = validate_ifindex(ifindex)?;
+        let mut recorded = self
+            .routes
+            .lock()
+            .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+        for (dst_ip, dst_prefix, gateway, _metric) in routes {
+            validate_route_params(*dst_ip, *dst_prefix, *gateway)?;
+            recorded.retain(|r| {
+                !(r.ifindex == ifindex
+                    && r.dst_ip == *dst_ip
+                    && r.dst_prefix == *dst_prefix
+                    && r.gateway == *gateway)
+            });
+        }
+        Ok(())
+    }
+
     fn create_wireguard_link(&self, iface_name: &str) -> Result<u32, NetlinkError> {
         validate_netlink_ifname(iface_name)?;
         let mut wg_links = self
@@ -594,6 +721,30 @@ impl NetlinkDriver for RecordingNetlinkDriver {
         Ok(None)
     }
 
+    fn get_link_details(&self, iface_name: &str) -> Result<Option<LinkDetails>, NetlinkError> {
+        if let Ok(vlans) = self.vlans.lock()
+            && let Some(v) = vlans.iter().find(|v| v.vlan_iface_name == iface_name)
+        {
+            return Ok(Some(LinkDetails {
+                ifindex: v.ifindex,
+                kind: Some("vlan".to_owned()),
+                parent_ifindex: Some(v.parent_ifindex),
+                vlan_id: Some(v.vlan_id),
+            }));
+        }
+        if let Ok(wg) = self.wg_links.lock()
+            && let Some(idx) = wg.get(iface_name)
+        {
+            return Ok(Some(LinkDetails {
+                ifindex: *idx,
+                kind: Some("wireguard".to_owned()),
+                parent_ifindex: None,
+                vlan_id: None,
+            }));
+        }
+        Ok(None)
+    }
+
     fn reported_mtu(&self, ifindex: u32) -> Option<u32> {
         self.mtus.lock().ok().and_then(|m| m.get(&ifindex).copied())
     }
@@ -614,13 +765,22 @@ fn open_route_socket() -> Result<rustix::fd::OwnedFd, NetlinkError> {
     Ok(fd)
 }
 
-fn recv_netlink_datagram(
-    fd: &rustix::fd::OwnedFd,
-) -> Result<(Vec<u8>, Option<SocketAddrAny>), NetlinkError> {
+fn recv_kernel_netlink_datagram(fd: &rustix::fd::OwnedFd) -> Result<Option<Vec<u8>>, NetlinkError> {
     let mut peek_buf = [0u8; 4];
-    let (peek_n, real_len, _) = recvfrom(fd, &mut peek_buf[..], RecvFlags::PEEK | RecvFlags::TRUNC)
-        .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+    let (peek_n, real_len, peek_addr) =
+        recvfrom(fd, &mut peek_buf[..], RecvFlags::PEEK | RecvFlags::TRUNC)
+            .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+    if !is_kernel_netlink_sender(peek_addr) {
+        let mut drain = [0u8; 1];
+        let _ = recvfrom(fd, &mut drain[..], RecvFlags::TRUNC);
+        return Ok(None);
+    }
     let alloc_len = real_len.max(peek_n);
+    if alloc_len == 0 {
+        return Err(NetlinkError::Malformed(
+            "received empty netlink datagram".to_owned(),
+        ));
+    }
     if alloc_len > MAX_NETLINK_DATAGRAM_BYTES {
         return Err(NetlinkError::Malformed(format!(
             "netlink datagram size {alloc_len} exceeds limit {MAX_NETLINK_DATAGRAM_BYTES}"
@@ -629,8 +789,16 @@ fn recv_netlink_datagram(
     let mut buf = vec![0u8; alloc_len];
     let (n, _, addr) = recvfrom(fd, &mut buf[..], RecvFlags::empty())
         .map_err(|e| NetlinkError::Socket(e.to_string()))?;
+    if !is_kernel_netlink_sender(addr) {
+        return Ok(None);
+    }
+    if n == 0 {
+        return Err(NetlinkError::Malformed(
+            "received empty netlink datagram".to_owned(),
+        ));
+    }
     buf.truncate(n.min(buf.len()));
-    Ok((buf, addr))
+    Ok(Some(buf))
 }
 
 fn is_kernel_netlink_sender(addr: Option<SocketAddrAny>) -> bool {
@@ -645,10 +813,9 @@ fn send_and_expect_ack(
 ) -> Result<(), NetlinkError> {
     send(fd, req, SendFlags::empty()).map_err(|e| NetlinkError::Socket(e.to_string()))?;
     for _ in 0..MAX_SKIPPED_FRAMES {
-        let (pkt, addr) = recv_netlink_datagram(fd)?;
-        if !is_kernel_netlink_sender(addr) {
+        let Some(pkt) = recv_kernel_netlink_datagram(fd)? else {
             continue;
-        }
+        };
         if pkt.len() >= 12 {
             let msg_seq = u32::from_ne_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
             if msg_seq != expected_seq {
@@ -789,17 +956,26 @@ pub fn build_rtm_setlink_request(
     Ok(pkt)
 }
 
-/// Builds an `RTM_NEWADDR` request attaching `ip/prefix` to `ifindex`.
-pub fn build_rtm_newaddr_request(
+fn build_addr_request(
+    msg_type: u16,
+    flags: u16,
     seq: u32,
     ifindex: u32,
     ip: IpAddr,
     prefix: u8,
 ) -> Result<Vec<u8>, NetlinkError> {
     let _ = validate_ifindex(ifindex)?;
+    let max_prefix = match ip {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    if prefix == 0 || prefix > max_prefix {
+        return Err(NetlinkError::Malformed(format!(
+            "invalid interface address prefix /{prefix} for {ip} (must be 1..={max_prefix})"
+        )));
+    }
     let mut pkt = Vec::with_capacity(64);
-    let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
-    push_nlmsghdr(&mut pkt, 0, RTM_NEWADDR, flags, seq);
+    push_nlmsghdr(&mut pkt, 0, msg_type, flags, seq);
 
     let family = match ip {
         IpAddr::V4(_) => AF_INET,
@@ -820,6 +996,40 @@ pub fn build_rtm_newaddr_request(
     }
     patch_nlmsg_len(&mut pkt)?;
     Ok(pkt)
+}
+
+/// Builds an `RTM_NEWADDR` request attaching `ip/prefix` to `ifindex`.
+pub fn build_rtm_newaddr_request(
+    seq: u32,
+    ifindex: u32,
+    ip: IpAddr,
+    prefix: u8,
+) -> Result<Vec<u8>, NetlinkError> {
+    build_addr_request(
+        RTM_NEWADDR,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+        ifindex,
+        ip,
+        prefix,
+    )
+}
+
+/// Builds an `RTM_DELADDR` request removing `ip/prefix` from `ifindex`.
+pub fn build_rtm_deladdr_request(
+    seq: u32,
+    ifindex: u32,
+    ip: IpAddr,
+    prefix: u8,
+) -> Result<Vec<u8>, NetlinkError> {
+    build_addr_request(
+        RTM_DELADDR,
+        NLM_F_REQUEST | NLM_F_ACK,
+        seq,
+        ifindex,
+        ip,
+        prefix,
+    )
 }
 
 /// Builds an `RTM_NEWLINK` request creating an 802.1Q VLAN link (`IFLA_LINKINFO -> "vlan"`).
@@ -898,22 +1108,34 @@ pub fn build_rtm_getlink_by_name_request(
     Ok(pkt)
 }
 
-/// Builds an `RTM_NEWROUTE` (`NLM_F_CREATE | NLM_F_REPLACE`) request for a unicast route.
-pub fn build_rtm_newroute_request(
+struct RouteRequestParams {
+    msg_type: u16,
+    flags: u16,
     seq: u32,
     ifindex: u32,
     dst_ip: IpAddr,
     dst_prefix: u8,
     gateway: IpAddr,
     metric: u32,
-) -> Result<Vec<u8>, NetlinkError> {
+}
+
+fn build_route_request(params: RouteRequestParams) -> Result<Vec<u8>, NetlinkError> {
+    let RouteRequestParams {
+        msg_type,
+        flags,
+        seq,
+        ifindex,
+        dst_ip,
+        dst_prefix,
+        gateway,
+        metric,
+    } = params;
     let _ = validate_ifindex(ifindex)?;
     validate_route_params(dst_ip, dst_prefix, gateway)?;
     let masked_dst = mask_ip_prefix(dst_ip, dst_prefix);
 
     let mut pkt = Vec::with_capacity(96);
-    let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
-    push_nlmsghdr(&mut pkt, 0, RTM_NEWROUTE, flags, seq);
+    push_nlmsghdr(&mut pkt, 0, msg_type, flags, seq);
 
     let family = match masked_dst {
         IpAddr::V4(_) => AF_INET,
@@ -959,12 +1181,63 @@ pub fn build_rtm_newroute_request(
     Ok(pkt)
 }
 
+/// Builds an `RTM_NEWROUTE` (`NLM_F_CREATE | NLM_F_REPLACE`) request for a unicast route.
+pub fn build_rtm_newroute_request(
+    seq: u32,
+    ifindex: u32,
+    dst_ip: IpAddr,
+    dst_prefix: u8,
+    gateway: IpAddr,
+    metric: u32,
+) -> Result<Vec<u8>, NetlinkError> {
+    build_route_request(RouteRequestParams {
+        msg_type: RTM_NEWROUTE,
+        flags: NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+        seq,
+        ifindex,
+        dst_ip,
+        dst_prefix,
+        gateway,
+        metric,
+    })
+}
+
+/// Builds an `RTM_DELROUTE` request removing a unicast route.
+pub fn build_rtm_delroute_request(
+    seq: u32,
+    ifindex: u32,
+    dst_ip: IpAddr,
+    dst_prefix: u8,
+    gateway: IpAddr,
+    metric: u32,
+) -> Result<Vec<u8>, NetlinkError> {
+    build_route_request(RouteRequestParams {
+        msg_type: RTM_DELROUTE,
+        flags: NLM_F_REQUEST | NLM_F_ACK,
+        seq,
+        ifindex,
+        dst_ip,
+        dst_prefix,
+        gateway,
+        metric,
+    })
+}
+
 /// Parses an `RTM_NEWLINK` (reply to `RTM_GETLINK`) or `NLMSG_ERROR` response, returning
 /// `(ifindex, optional IFLA_INFO_KIND)`.
 pub fn parse_rtm_link_info_for_seq(
     buf: &[u8],
     expected_seq: Option<u32>,
 ) -> Result<(u32, Option<String>), NetlinkError> {
+    let details = parse_rtm_link_details_for_seq(buf, expected_seq)?;
+    Ok((details.ifindex, details.kind))
+}
+
+/// Parses an `RTM_NEWLINK` (reply to `RTM_GETLINK`) or `NLMSG_ERROR` response into [`LinkDetails`].
+pub fn parse_rtm_link_details_for_seq(
+    buf: &[u8],
+    expected_seq: Option<u32>,
+) -> Result<LinkDetails, NetlinkError> {
     if buf.len() < 16 {
         return Err(NetlinkError::Malformed(
             "RTM_GETLINK reply truncated".to_owned(),
@@ -1003,11 +1276,19 @@ pub fn parse_rtm_link_info_for_seq(
         .ok()
         .filter(|&v| v > 0)
         .ok_or_else(|| NetlinkError::Malformed(format!("invalid ifindex {raw_idx}")))?;
-    let kind = parse_link_info_kind(&body[16..]);
-    Ok((ifindex, kind))
+    let (kind, parent_ifindex, vlan_id) = parse_link_details_attrs(&body[16..]);
+    Ok(LinkDetails {
+        ifindex,
+        kind,
+        parent_ifindex,
+        vlan_id,
+    })
 }
 
-fn parse_link_info_kind(mut attrs: &[u8]) -> Option<String> {
+fn parse_link_details_attrs(mut attrs: &[u8]) -> (Option<String>, Option<u32>, Option<u16>) {
+    let mut kind = None;
+    let mut parent_ifindex = None;
+    let mut vlan_id = None;
     while attrs.len() >= 4 {
         let rta_len = usize::from(u16::from_ne_bytes([attrs[0], attrs[1]]));
         let rta_type = u16::from_ne_bytes([attrs[2], attrs[3]]) & 0x3FFF;
@@ -1015,25 +1296,16 @@ fn parse_link_info_kind(mut attrs: &[u8]) -> Option<String> {
             break;
         }
         let payload = &attrs[4..rta_len];
-        if rta_type == IFLA_LINKINFO {
-            let mut inner = payload;
-            while inner.len() >= 4 {
-                let ilen = usize::from(u16::from_ne_bytes([inner[0], inner[1]]));
-                let itype = u16::from_ne_bytes([inner[2], inner[3]]) & 0x3FFF;
-                if ilen < 4 || ilen > inner.len() {
-                    break;
-                }
-                if itype == IFLA_INFO_KIND {
-                    let s = inner[4..ilen].split(|&b| b == 0).next().unwrap_or(&[]);
-                    return String::from_utf8(s.to_vec()).ok();
-                }
-                let Some(step) = align4(ilen) else {
-                    break;
-                };
-                if step >= inner.len() {
-                    break;
-                }
-                inner = &inner[step..];
+        if rta_type == IFLA_LINK && payload.len() >= 4 {
+            let raw = i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            parent_ifindex = u32::try_from(raw).ok().filter(|&v| v > 0);
+        } else if rta_type == IFLA_LINKINFO {
+            let (parsed_kind, parsed_vlan) = parse_linkinfo_nested(payload);
+            if parsed_kind.is_some() {
+                kind = parsed_kind;
+            }
+            if parsed_vlan.is_some() {
+                vlan_id = parsed_vlan;
             }
         }
         let Some(step) = align4(rta_len) else {
@@ -1043,6 +1315,54 @@ fn parse_link_info_kind(mut attrs: &[u8]) -> Option<String> {
             break;
         }
         attrs = &attrs[step..];
+    }
+    (kind, parent_ifindex, vlan_id)
+}
+
+fn parse_linkinfo_nested(mut inner: &[u8]) -> (Option<String>, Option<u16>) {
+    let mut kind = None;
+    let mut vlan_id = None;
+    while inner.len() >= 4 {
+        let ilen = usize::from(u16::from_ne_bytes([inner[0], inner[1]]));
+        let itype = u16::from_ne_bytes([inner[2], inner[3]]) & 0x3FFF;
+        if ilen < 4 || ilen > inner.len() {
+            break;
+        }
+        let payload = &inner[4..ilen];
+        if itype == IFLA_INFO_KIND {
+            let s = payload.split(|&b| b == 0).next().unwrap_or(&[]);
+            kind = String::from_utf8(s.to_vec()).ok();
+        } else if itype == IFLA_INFO_DATA {
+            vlan_id = parse_vlan_id_from_info_data(payload);
+        }
+        let Some(step) = align4(ilen) else {
+            break;
+        };
+        if step >= inner.len() {
+            break;
+        }
+        inner = &inner[step..];
+    }
+    (kind, vlan_id)
+}
+
+fn parse_vlan_id_from_info_data(mut data: &[u8]) -> Option<u16> {
+    while data.len() >= 4 {
+        let dlen = usize::from(u16::from_ne_bytes([data[0], data[1]]));
+        let dtype = u16::from_ne_bytes([data[2], data[3]]) & 0x3FFF;
+        if dlen < 4 || dlen > data.len() {
+            break;
+        }
+        if dtype == IFLA_VLAN_ID && dlen >= 6 {
+            return Some(u16::from_ne_bytes([data[4], data[5]]));
+        }
+        let Some(step) = align4(dlen) else {
+            break;
+        };
+        if step >= data.len() {
+            break;
+        }
+        data = &data[step..];
     }
     None
 }
@@ -1667,6 +1987,67 @@ mod tests {
         assert_eq!(
             parse_rtm_link_info_for_seq(&non_nested_link, Some(1)).unwrap(),
             (7, None)
+        );
+    }
+
+    #[test]
+    fn validates_vlan_details_prefix_bounds_and_del_requests() {
+        let mut vlan_reply = Vec::new();
+        push_nlmsghdr(&mut vlan_reply, 0, RTM_NEWLINK, 0, 42);
+        vlan_reply.extend_from_slice(&[AF_UNSPEC, 0, 0, 0]);
+        vlan_reply.extend_from_slice(&100i32.to_ne_bytes());
+        vlan_reply.extend_from_slice(&[0u8; 8]);
+        push_rtattr(&mut vlan_reply, IFLA_LINK, &2i32.to_ne_bytes()).unwrap();
+        push_rtattr_nested(&mut vlan_reply, IFLA_LINKINFO, |n| {
+            push_rtattr(n, IFLA_INFO_KIND, b"vlan\0")?;
+            push_rtattr_nested(n, IFLA_INFO_DATA, |d| {
+                push_rtattr(d, IFLA_VLAN_ID, &100u16.to_ne_bytes())
+            })
+        })
+        .unwrap();
+        patch_nlmsg_len(&mut vlan_reply).unwrap();
+        let details = parse_rtm_link_details_for_seq(&vlan_reply, Some(42)).unwrap();
+        assert_eq!(details.ifindex, 100);
+        assert_eq!(details.kind.as_deref(), Some("vlan"));
+        assert_eq!(details.parent_ifindex, Some(2));
+        assert_eq!(details.vlan_id, Some(100));
+
+        let rec = RecordingNetlinkDriver::default();
+        assert_eq!(rec.create_vlan_link(2, 100, "eth0.100").unwrap(), 1100);
+        assert_eq!(rec.create_vlan_link(2, 100, "eth0.100").unwrap(), 1100);
+        assert!(rec.create_vlan_link(3, 100, "eth0.100").is_err());
+        assert!(rec.create_vlan_link(2, 101, "eth0.100").is_err());
+
+        // Reject /0 and out-of-range interface prefixes.
+        assert!(
+            build_rtm_newaddr_request(1, 2, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 0).is_err()
+        );
+        assert!(
+            build_rtm_newaddr_request(1, 2, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 33).is_err()
+        );
+        assert!(
+            build_rtm_newaddr_request(1, 2, IpAddr::V6("2001:db8::1".parse().unwrap()), 0).is_err()
+        );
+        assert!(
+            build_rtm_newaddr_request(1, 2, IpAddr::V6("2001:db8::1".parse().unwrap()), 129)
+                .is_err()
+        );
+
+        let del_addr =
+            build_rtm_deladdr_request(9, 2, IpAddr::V6("fd00::1".parse().unwrap()), 64).unwrap();
+        assert_eq!(u16::from_ne_bytes([del_addr[4], del_addr[5]]), RTM_DELADDR);
+        let del_route = build_rtm_delroute_request(
+            10,
+            2,
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            0,
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            u16::from_ne_bytes([del_route[4], del_route[5]]),
+            RTM_DELROUTE
         );
     }
 }
