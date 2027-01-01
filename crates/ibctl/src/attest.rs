@@ -548,7 +548,11 @@ mod tests {
 
     #[test]
     fn enforces_expected_ak_pcr_mask_qs_bounds_safe_flag_and_no_trailing_bytes() {
-        let nonce = b"0123456789abcdef";
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let nonce_arr = aws_lc_rs::rand::generate::<[u8; 32]>(&rng)
+            .unwrap()
+            .expose();
+        let nonce = &nonce_arr[..];
         let mask = 1u32 << 7;
         let mut pcrs = BTreeMap::new();
         pcrs.insert(7, vec![0x42u8; 32]);

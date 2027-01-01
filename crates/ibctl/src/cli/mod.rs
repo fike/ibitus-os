@@ -1152,26 +1152,187 @@ mod tests {
     #[test]
     fn transport_timeouts_cap_connect_and_tls_handshake_to_rpc_deadline() {
         let defaults = TransportTimeouts::default();
-        assert_eq!(
-            transport_timeouts_for_rpc_secs(0).rpc,
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            transport_timeouts_for_rpc_secs(1).rpc,
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            transport_timeouts_for_rpc_secs(2).tls_handshake,
-            Duration::from_secs(2)
-        );
-        assert_eq!(
-            transport_timeouts_for_rpc_secs(30).connect,
-            defaults.connect
-        );
+
+        let zero = transport_timeouts_for_rpc_secs(0);
+        assert_eq!(zero.connect, Duration::from_secs(1));
+        assert_eq!(zero.tls_handshake, Duration::from_secs(1));
+        assert_eq!(zero.rpc, Duration::from_secs(1));
+
+        let one = transport_timeouts_for_rpc_secs(1);
+        assert_eq!(one.connect, Duration::from_secs(1));
+        assert_eq!(one.tls_handshake, Duration::from_secs(1));
+        assert_eq!(one.rpc, Duration::from_secs(1));
+
+        let two = transport_timeouts_for_rpc_secs(2);
+        assert_eq!(two.connect, Duration::from_secs(2));
+        assert_eq!(two.tls_handshake, Duration::from_secs(2));
+        assert_eq!(two.rpc, Duration::from_secs(2));
+
+        let thirty = transport_timeouts_for_rpc_secs(30);
+        assert_eq!(thirty.connect, defaults.connect);
+        assert_eq!(thirty.tls_handshake, defaults.tls_handshake);
+        assert_eq!(thirty.rpc, Duration::from_secs(30));
     }
 
     #[test]
-    fn enforces_destructive_guards_aliases_tty_refusal_fleet_confirm_and_help_hygiene() {
+    fn enforces_destructive_guards_fanout_exclusions_bare_bools_timeout_and_typed_errors() {
+        // Destructive ops reject missing --yes in non-TTY mode; non-all prune-images passes.
+        for args in [
+            vec!["ibctl", "node", "reboot"],
+            vec!["ibctl", "node", "shutdown"],
+            vec!["ibctl", "storage", "delete-volume", "--name", "v1"],
+            vec!["ibctl", "storage", "prune-images", "--all"],
+            vec!["ibctl", "cotis", "free", "--id", "c1"],
+            vec!["ibctl", "pisasu", "rollback"],
+        ] {
+            let cli = IbctlCli::try_parse_from(args.clone()).unwrap();
+            let err = validate_cli_preconditions_with_io(
+                &cli,
+                false,
+                false,
+                std::io::empty(),
+                Vec::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, IbctlError::InvalidArgument(_)),
+                "expected InvalidArgument for {args:?}, got {err:?}"
+            );
+            let mut prompt = Vec::new();
+            let aborted = validate_cli_preconditions_with_io(
+                &cli,
+                true,
+                false,
+                std::io::Cursor::new(b"n\n"),
+                &mut prompt,
+            )
+            .unwrap_err();
+            assert!(matches!(aborted, IbctlError::Aborted(_)));
+            assert!(String::from_utf8_lossy(&prompt).contains("[y/N]"));
+            assert!(
+                validate_cli_preconditions_with_io(
+                    &cli,
+                    true,
+                    false,
+                    std::io::Cursor::new(b"yes\n"),
+                    Vec::new(),
+                )
+                .is_ok()
+            );
+            let mut with_yes = args;
+            with_yes.push("--yes");
+            let cli_yes = IbctlCli::try_parse_from(with_yes).unwrap();
+            assert!(
+                validate_cli_preconditions_with_io(
+                    &cli_yes,
+                    false,
+                    false,
+                    std::io::empty(),
+                    Vec::new(),
+                )
+                .is_ok()
+            );
+        }
+        let prune_safe = IbctlCli::try_parse_from(["ibctl", "storage", "prune-images"]).unwrap();
+        assert!(
+            validate_cli_preconditions_with_io(
+                &prune_safe,
+                false,
+                false,
+                std::io::empty(),
+                Vec::new(),
+            )
+            .is_ok()
+        );
+
+        // --timeout-secs 0 is rejected at parse time and in preconditions instead of clamping to 1s.
+        assert!(
+            IbctlCli::try_parse_from(["ibctl", "--timeout-secs", "0", "node", "info"]).is_err()
+        );
+        let mut zero_to = IbctlCli::try_parse_from(["ibctl", "node", "info"]).unwrap();
+        zero_to.timeout_secs = Some(0);
+        assert!(matches!(
+            validate_cli_preconditions_with_io(
+                &zero_to,
+                false,
+                false,
+                std::io::empty(),
+                Vec::new(),
+            ),
+            Err(IbctlError::InvalidArgument(_))
+        ));
+
+        // --nodes excludes reset, node reset, apply, diff, and inspect metrics --raw.
+        for args in [
+            vec!["ibctl", "reset", "--confirm-token", "RESET:n1"],
+            vec!["ibctl", "node", "reset", "--confirm-token", "RESET:n1"],
+            vec!["ibctl", "apply", "--file", "/tmp/c.toml"],
+            vec!["ibctl", "diff", "--file", "/tmp/c.toml"],
+            vec!["ibctl", "inspect", "metrics", "--raw"],
+        ] {
+            let cli = IbctlCli::try_parse_from(args.clone()).unwrap();
+            assert!(
+                !command_supports_fanout(&cli.command),
+                "expected fanout exclusion for {args:?}"
+            );
+        }
+
+        // Bare boolean flags --wipe-state and --clear-tpm-seal parse as true, explicit false as false.
+        let bare = IbctlCli::try_parse_from([
+            "ibctl",
+            "node",
+            "reset",
+            "--confirm-token",
+            "RESET:n1",
+            "--wipe-state",
+            "--clear-tpm-seal",
+        ])
+        .unwrap();
+        if let TopCommand::Node(n) = bare.command
+            && let NodeSubcommand::Reset(r) = n.command
+        {
+            assert!(r.wipe_state);
+            assert!(r.clear_tpm_seal);
+        } else {
+            panic!("expected NodeResetArgs");
+        }
+        let explicit_false = IbctlCli::try_parse_from([
+            "ibctl",
+            "reset",
+            "--confirm-token",
+            "RESET:n1",
+            "--wipe-state",
+            "false",
+            "--clear-tpm-seal",
+            "false",
+        ])
+        .unwrap();
+        if let TopCommand::Reset(r) = explicit_false.command {
+            assert!(!r.wipe_state);
+            assert!(!r.clear_tpm_seal);
+        } else {
+            panic!("expected Reset");
+        }
+
+        // Typed IbctlError display strings do NOT mislabel non-I/O failures as "I/O error:".
+        let doc_err = IbctlError::DoctorUnhealthy {
+            passed: 5,
+            total: 7,
+        };
+        assert!(!doc_err.to_string().contains("I/O error:"));
+        let fan_err = IbctlError::FanoutFailed {
+            failed: 1,
+            total: 3,
+        };
+        assert!(!fan_err.to_string().contains("I/O error:"));
+        let dbg_err = IbctlError::DebugSessionExited(42);
+        assert!(!dbg_err.to_string().contains("I/O error:"));
+        let to_err = IbctlError::DebugSessionTimedOut(5);
+        assert!(!to_err.to_string().contains("I/O error:"));
+    }
+
+    #[test]
+    fn enforces_aliases_dry_run_fleet_confirm_tty_refusal_se8_and_help_hygiene() {
         // SE-8: TopCommand stays compact and parses safely on a 2 MiB thread stack.
         assert!(std::mem::size_of::<TopCommand>() <= 64);
         let parsed = std::thread::Builder::new()
