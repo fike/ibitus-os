@@ -35,6 +35,8 @@ TAG="${SUMEX_RELEASE_TAG:-${RELEASE_TAG:-}}"
 OUT_DIR=""
 VERIFY_ONLY=0
 OFFLINE=0
+SIGN_LOCAL=0
+MONANGAR_FACTORY_ONLY="${MONANGAR_FACTORY_ONLY:-0}"
 PUBLISH=0
 if [[ "${SUMEX_PUBLISH_RELEASE:-0}" == "1" ]]; then
   PUBLISH=1
@@ -52,7 +54,9 @@ Options:
   --tag <vX.Y.Z>   Release tag (default: SUMEX_RELEASE_TAG/RELEASE_TAG, Cargo.toml, or CHANGELOG.md)
   --out <DIR>      Output directory (default: dist; or temp dir when --verify is set)
   --verify         Force local non-publish verification in a temp dir unless --out is provided
-  --offline        Skip 'uirapia advisories sync .' before generating SBOM
+  --offline        Skip 'uirapia advisories sync .' before generating SBOM (and use cached image inputs)
+  --factory-only   On monangar, package only the factory scripts tarball (skip OS image/UKI/ISO build)
+  --sign-local     Sign SHA256SUMS.txt with keyed COSIGN_KEY and verify via cosign verify-blob (no upload)
   --publish        Sign SHA256SUMS.txt (COSIGN_KEY) and upload/create GitHub Release (GH_TOKEN)
   --dry-run        Validate tag, output path, and tool availability without building artifacts
   -h, --help       Show this help message
@@ -84,6 +88,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --offline)
       OFFLINE=1
+      shift
+      ;;
+    --factory-only)
+      MONANGAR_FACTORY_ONLY=1
+      shift
+      ;;
+    --sign-local)
+      SIGN_LOCAL=1
       shift
       ;;
     --publish)
@@ -207,9 +219,9 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   fi
   if [[ "$PUBLISH" -eq 1 ]]; then
     required_tools+=(gh)
-    if [[ "${SUMEX_ALLOW_UNSIGNED:-0}" != "1" ]]; then
-      required_tools+=(cosign)
-    fi
+  fi
+  if [[ ( "$PUBLISH" -eq 1 || "$SIGN_LOCAL" -eq 1 ) && "${SUMEX_ALLOW_UNSIGNED:-0}" != "1" ]]; then
+    required_tools+=(cosign)
   fi
   for tool in "${required_tools[@]}"; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -217,11 +229,14 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
       exit 1
     fi
   done
+  if [[ "$REPO_ID" == "monangar" && "$MONANGAR_FACTORY_ONLY" != "1" && -x "${SCRIPT_DIR}/build-release-images.sh" ]]; then
+    "${SCRIPT_DIR}/build-release-images.sh" --dry-run --tag "$TAG"
+  fi
   target_out="${OUT_DIR:-dist}"
   if [[ "$VERIFY_ONLY" -eq 1 && -z "$OUT_DIR" ]]; then
     target_out="<mktemp>"
   fi
-  echo "[dry-run] repo=${REPO_ID} tag=${TAG} out=${target_out} verify=${VERIFY_ONLY} offline=${OFFLINE} publish=${PUBLISH}"
+  echo "[dry-run] repo=${REPO_ID} tag=${TAG} out=${target_out} verify=${VERIFY_ONLY} offline=${OFFLINE} sign_local=${SIGN_LOCAL} publish=${PUBLISH}"
   exit 0
 fi
 
@@ -332,7 +347,17 @@ case "$REPO_ID" in
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
       -I 'gzip -n' -C "$OUT_ABS" -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
-    uirapia sbom . --format cyclonedx \
+    if [[ "$MONANGAR_FACTORY_ONLY" != "1" && -x "${SCRIPT_DIR}/build-release-images.sh" ]]; then
+      img_args=(--tag "$TAG" --out "$OUT_ABS")
+      if [[ "$OFFLINE" -eq 1 ]]; then
+        img_args+=(--offline)
+      fi
+      if [[ "$PUBLISH" -eq 1 ]]; then
+        img_args+=(--require-uefi-key)
+      fi
+      "${SCRIPT_DIR}/build-release-images.sh" "${img_args[@]}"
+    fi
+    uirapia sbom . --format cyclonedx --with-vex \
       --output "${OUT_ABS}/monangar-${TAG}.cdx.json"
     ;;
   *)
@@ -354,40 +379,80 @@ esac
   cat SHA256SUMS.txt
 )
 
-if [[ "$PUBLISH" -eq 0 ]]; then
+if [[ "$PUBLISH" -eq 0 && "$SIGN_LOCAL" -eq 0 ]]; then
   echo "PASS: [${REPO_ID}] packaged and verified release artifacts for ${TAG} (publish=0)."
   exit 0
 fi
 
-if [[ -z "${GH_TOKEN:-}" ]]; then
-  echo "ERROR: GH_TOKEN must be set when --publish / SUMEX_PUBLISH_RELEASE=1" >&2
-  exit 1
-fi
-if ! command -v gh >/dev/null 2>&1; then
-  echo "ERROR: gh CLI not found on PATH" >&2
-  exit 1
+if [[ "$PUBLISH" -eq 1 ]]; then
+  if [[ -z "${GH_TOKEN:-}" ]]; then
+    echo "ERROR: GH_TOKEN must be set when --publish / SUMEX_PUBLISH_RELEASE=1" >&2
+    exit 1
+  fi
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "ERROR: gh CLI not found on PATH" >&2
+    exit 1
+  fi
 fi
 
-UPLOAD_FILES=()
-(
-  cd "$OUT_ABS"
-  if [[ "${SUMEX_ALLOW_UNSIGNED:-0}" != "1" ]]; then
-    if [[ -z "${COSIGN_KEY:-}" ]]; then
-      echo "ERROR: COSIGN_KEY must be set to sign SHA256SUMS.txt (or set SUMEX_ALLOW_UNSIGNED=1)" >&2
-      exit 1
+sign_and_verify_local() {
+  if [[ "${SUMEX_ALLOW_UNSIGNED:-0}" == "1" ]]; then
+    return 0
+  fi
+  if [[ -z "${COSIGN_KEY:-}" ]]; then
+    echo "ERROR: COSIGN_KEY must be set to sign SHA256SUMS.txt (or set SUMEX_ALLOW_UNSIGNED=1)" >&2
+    exit 1
+  fi
+  if ! command -v cosign >/dev/null 2>&1; then
+    echo "ERROR: cosign not found on PATH" >&2
+    exit 1
+  fi
+  (
+    cd "$OUT_ABS"
+    tmp_pub=""
+    # shellcheck disable=SC2329
+    cleanup_pub() {
+      if [[ -n "$tmp_pub" && -f "$tmp_pub" ]]; then
+        rm -f "$tmp_pub"
+      fi
+    }
+    trap cleanup_pub EXIT
+    sign_args=(sign-blob --yes --key env://COSIGN_KEY --bundle SHA256SUMS.txt.sigstore.json)
+    if [[ "$OFFLINE" -eq 1 ]]; then
+      sign_args+=(--tlog-upload=false)
     fi
-    if ! command -v cosign >/dev/null 2>&1; then
-      echo "ERROR: cosign not found on PATH" >&2
-      exit 1
-    fi
-    cosign sign-blob --yes --key env://COSIGN_KEY \
-      --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
+    cosign "${sign_args[@]}" SHA256SUMS.txt
     if [[ ! -s SHA256SUMS.txt.sigstore.json ]]; then
       echo "ERROR: missing non-empty SHA256SUMS.txt.sigstore.json signature bundle" >&2
       exit 1
     fi
-  fi
-)
+    if [[ -n "${COSIGN_PUB_KEY:-}" ]]; then
+      if [[ ! -f "$COSIGN_PUB_KEY" ]]; then
+        echo "ERROR: COSIGN_PUB_KEY not found at '${COSIGN_PUB_KEY}'" >&2
+        exit 1
+      fi
+      pub_path="$COSIGN_PUB_KEY"
+    else
+      tmp_pub="$(mktemp)"
+      cosign public-key --key env://COSIGN_KEY > "$tmp_pub"
+      pub_path="$tmp_pub"
+    fi
+    verify_args=(verify-blob --key "$pub_path" --bundle SHA256SUMS.txt.sigstore.json)
+    if [[ "$OFFLINE" -eq 1 ]]; then
+      verify_args+=(--insecure-ignore-tlog=true)
+    fi
+    cosign "${verify_args[@]}" SHA256SUMS.txt
+  )
+}
+
+sign_and_verify_local
+
+if [[ "$PUBLISH" -eq 0 ]]; then
+  echo "PASS: [${REPO_ID}] packaged, signed, and verified release artifacts for ${TAG} (publish=0)."
+  exit 0
+fi
+
+UPLOAD_FILES=()
 
 shopt -s nullglob
 for f in "${OUT_ABS}/${REPO_ID}-${TAG}"* "${OUT_ABS}/SHA256SUMS.txt"; do
