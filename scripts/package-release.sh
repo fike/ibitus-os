@@ -36,6 +36,7 @@ OUT_DIR=""
 VERIFY_ONLY=0
 OFFLINE=0
 SIGN_LOCAL=0
+REQUIRE_RELEASE_KEYS=0
 MONANGAR_FACTORY_ONLY="${MONANGAR_FACTORY_ONLY:-0}"
 PUBLISH=0
 if [[ "${SUMEX_PUBLISH_RELEASE:-0}" == "1" ]]; then
@@ -55,7 +56,8 @@ Options:
   --out <DIR>      Output directory (default: dist; or temp dir when --verify is set)
   --verify         Force local non-publish verification in a temp dir unless --out is provided
   --offline        Skip 'uirapia advisories sync .' before generating SBOM (and use cached image inputs)
-  --factory-only   On monangar, package only the factory scripts tarball (skip OS image/UKI/ISO build)
+  --factory-only         On monangar, package only the factory scripts tarball (skip OS image/UKI/ISO build)
+  --require-release-keys On monangar, require institutional UEFI and PCR policy signing keys
   --sign-local     Sign SHA256SUMS.txt with keyed COSIGN_KEY and verify via cosign verify-blob (no upload)
   --publish        Sign SHA256SUMS.txt (COSIGN_KEY) and upload/create GitHub Release (GH_TOKEN)
   --dry-run        Validate tag, output path, and tool availability without building artifacts
@@ -92,6 +94,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --factory-only)
       MONANGAR_FACTORY_ONLY=1
+      shift
+      ;;
+    --require-release-keys)
+      REQUIRE_RELEASE_KEYS=1
       shift
       ;;
     --sign-local)
@@ -343,7 +349,7 @@ case "$REPO_ID" in
     STAGE_DIR="${OUT_ABS}/${STAGE_NAME}"
     rm -rf "$STAGE_DIR"
     mkdir -p "$STAGE_DIR"
-    cp -R kernel image scripts toolchain benchmarks docs LICENSE NOTICE README.md "${STAGE_DIR}/"
+    cp -R kernel image scripts tools toolchain benchmarks docs LICENSE NOTICE README.md "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
       -I 'gzip -n' -C "$OUT_ABS" -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
@@ -352,8 +358,8 @@ case "$REPO_ID" in
       if [[ "$OFFLINE" -eq 1 ]]; then
         img_args+=(--offline)
       fi
-      if [[ "$PUBLISH" -eq 1 ]]; then
-        img_args+=(--require-uefi-key)
+      if [[ "$PUBLISH" -eq 1 || "$REQUIRE_RELEASE_KEYS" -eq 1 ]]; then
+        img_args+=(--require-release-keys)
       fi
       "${SCRIPT_DIR}/build-release-images.sh" "${img_args[@]}"
     fi

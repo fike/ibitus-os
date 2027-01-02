@@ -199,7 +199,11 @@ if [[ "$REPO_ID" == "monangar" ]]; then
   ./image/verify-manifest.sh
   ./scripts/test-rootfs-audit.sh
   ./scripts/test-common-and-repro.sh
-  ./scripts/test-storage-utils.sh
+  if [[ "$STRICT" -eq 1 ]]; then
+    ./scripts/test-storage-utils.sh --strict
+  else
+    ./scripts/test-storage-utils.sh
+  fi
   ./scripts/build-storage-utils.sh --dry-run
   ./scripts/build-erofs-verity.sh --dry-run
   ./scripts/build-sysext.sh --dry-run
@@ -207,13 +211,18 @@ if [[ "$REPO_ID" == "monangar" ]]; then
   ./scripts/build-ntpd-rs.sh --dry-run
   ./scripts/build-uki-disk.sh --dry-run
   ./scripts/build-installer-media.sh --dry-run
+  ./scripts/build-release-images.sh --dry-run --tag v0.3.0
+  ./scripts/enroll-ovmf-vars.sh --dry-run
   ./scripts/run-qemu-poc1.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-poc1-functional.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-poc1-soak.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-dogfood-e2e.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-luks2-e2e.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-maintenance-e2e.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-installer-e2e.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-v020-substrate-e2e.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-prod-profile-e2e.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-ab-dr-e2e.sh --dry-run
   ./scripts/run-sysext-e2e.sh --dry-run
   ./scripts/run-kernel-caps-e2e.sh --dry-run
 fi
