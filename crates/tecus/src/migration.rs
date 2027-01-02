@@ -216,6 +216,7 @@ impl MigrationRegistry {
             });
         }
 
+        let mut staged = doc.clone();
         let mut steps_applied = Vec::new();
         let mut cursor = from_version;
 
@@ -230,13 +231,14 @@ impl MigrationRegistry {
                     to: next,
                     message: "missing forward migration step".to_owned(),
                 })?;
-            step.upgrade(doc).map_err(|msg| SagaError::Migration {
-                store: self.store_name.clone(),
-                from: cursor,
-                to: next,
-                message: msg,
-            })?;
-            set_schema_version(&self.store_name, doc, next)?;
+            step.upgrade(&mut staged)
+                .map_err(|msg| SagaError::Migration {
+                    store: self.store_name.clone(),
+                    from: cursor,
+                    to: next,
+                    message: msg,
+                })?;
+            set_schema_version(&self.store_name, &mut staged, next)?;
             steps_applied.push(format!("v{cursor}->v{next}: {}", step.description()));
             cursor = next;
         }
@@ -249,16 +251,18 @@ impl MigrationRegistry {
                 to: prev,
                 message: "missing backward migration step".to_owned(),
             })?;
-            step.downgrade(doc).map_err(|msg| SagaError::Migration {
-                store: self.store_name.clone(),
-                from: cursor,
-                to: prev,
-                message: msg,
-            })?;
-            set_schema_version(&self.store_name, doc, prev)?;
+            step.downgrade(&mut staged)
+                .map_err(|msg| SagaError::Migration {
+                    store: self.store_name.clone(),
+                    from: cursor,
+                    to: prev,
+                    message: msg,
+                })?;
+            set_schema_version(&self.store_name, &mut staged, prev)?;
             steps_applied.push(format!("v{cursor}->v{prev}: {}", step.description()));
             cursor = prev;
         }
+        *doc = staged;
 
         if doc
             .as_object()
@@ -551,12 +555,42 @@ pub fn save_snapshot_atomic(
     Ok(())
 }
 
+/// Maximum serialized [`StateSnapshotManifest`] size accepted by [`load_snapshot`] (`16 MiB`).
+pub const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Loads and CRC32C-verifies a [`StateSnapshotManifest`] from `path`, failing closed on any
-/// symlink, parse error, schema mismatch, or checksum mismatch.
+/// symlink, non-regular file, oversized payload, parse error, schema mismatch, or checksum error.
 pub fn load_snapshot(path: &Path) -> Result<StateSnapshotManifest, SagaError> {
-    let mut file = open_secure_file(path, OFlags::RDONLY)?;
+    let file = open_secure_file(path, OFlags::RDONLY | OFlags::NONBLOCK)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(SagaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "snapshot path must be a regular file",
+        )));
+    }
+    if meta.len() > MAX_SNAPSHOT_BYTES {
+        return Err(SagaError::Migration {
+            store: "snapshot".to_owned(),
+            from: 0,
+            to: SNAPSHOT_MANIFEST_SCHEMA_VERSION,
+            message: format!(
+                "snapshot size {} exceeds {MAX_SNAPSHOT_BYTES} byte limit",
+                meta.len()
+            ),
+        });
+    }
     let mut raw = Vec::new();
-    file.read_to_end(&mut raw)?;
+    file.take(MAX_SNAPSHOT_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if (raw.len() as u64) > MAX_SNAPSHOT_BYTES {
+        return Err(SagaError::Migration {
+            store: "snapshot".to_owned(),
+            from: 0,
+            to: SNAPSHOT_MANIFEST_SCHEMA_VERSION,
+            message: format!("snapshot exceeded {MAX_SNAPSHOT_BYTES} byte limit while reading"),
+        });
+    }
     let manifest: StateSnapshotManifest =
         serde_json::from_slice(&raw).map_err(|e| SagaError::Migration {
             store: "snapshot".to_owned(),
@@ -813,5 +847,41 @@ mod tests {
         bad_inner.files[0].payload["active_slot"] = Value::from(2);
         bad_inner.manifest_crc32c = bad_inner.compute_manifest_crc32c().unwrap();
         assert!(bad_inner.verify_integrity().is_err());
+
+        // Oversized snapshot must fail closed before reading unbounded bytes.
+        let huge = dir.path().join("huge.snap");
+        let f = fs::File::create(&huge).unwrap();
+        f.set_len(MAX_SNAPSHOT_BYTES + 1).unwrap();
+        drop(f);
+        assert!(load_snapshot(&huge).is_err());
+    }
+
+    #[test]
+    fn migrate_to_stages_clone_so_failing_step_leaves_doc_unchanged() {
+        struct FailV2ToV3;
+        impl SchemaMigrationStep for FailV2ToV3 {
+            fn source_version(&self) -> u32 {
+                2
+            }
+            fn target_version(&self) -> u32 {
+                3
+            }
+            fn description(&self) -> &'static str {
+                "always fail"
+            }
+            fn upgrade(&self, _doc: &mut Value) -> Result<(), String> {
+                Err("injected step2 failure".to_owned())
+            }
+            fn downgrade(&self, _doc: &mut Value) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let reg = MigrationRegistry::new("staged-test", 3)
+            .register(Box::new(V1ToV2Sample))
+            .register(Box::new(FailV2ToV3));
+        let original = json!({ "schema_version": 1, "name": "before" });
+        let mut doc = original.clone();
+        assert!(reg.migrate_to(&mut doc, 3).is_err());
+        assert_eq!(doc, original);
     }
 }

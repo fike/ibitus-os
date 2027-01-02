@@ -107,10 +107,33 @@ pub const TPM_ALG_CFB: u16 = 0x0043;
 pub const TPM_ECC_NIST_P256: u16 = 0x0003;
 /// `TPM_RC_INITIALIZE` response code (TPM already initialized).
 pub const TPM_RC_INITIALIZE: u32 = 0x0000_0100;
+/// `TPM_RC_OBJECT_MEMORY` transient warning (out of object slot memory).
+pub const TPM_RC_OBJECT_MEMORY: u32 = 0x0000_0902;
+/// `TPM_RC_SESSION_MEMORY` transient warning (out of session slot memory).
+pub const TPM_RC_SESSION_MEMORY: u32 = 0x0000_0903;
+/// `TPM_RC_YIELDED` transient warning (command yielded, retry).
+pub const TPM_RC_YIELDED: u32 = 0x0000_0908;
+/// `TPM_RC_TESTING` transient warning (self-test in progress).
+pub const TPM_RC_TESTING: u32 = 0x0000_090A;
+/// `TPM_RC_RETRY` transient warning (TPM busy, retry).
+pub const TPM_RC_RETRY: u32 = 0x0000_0922;
 /// `TPM_RC_POLICY_FAIL` response code (with session index modifier).
 pub const TPM_RC_POLICY_FAIL: u32 = 0x0000_099D;
 /// Base format-one `TPM_RC_POLICY_FAIL` code (`rc & 0x0FF`).
 pub const TPM_RC_POLICY_FAIL_BASE: u32 = 0x0000_009D;
+
+/// Returns `true` when `rc` is a transient TPM 2.0 warning safe to retry with backoff.
+#[must_use]
+pub const fn is_retryable_tpm_rc(rc: u32) -> bool {
+    matches!(
+        rc,
+        TPM_RC_OBJECT_MEMORY
+            | TPM_RC_SESSION_MEMORY
+            | TPM_RC_YIELDED
+            | TPM_RC_TESTING
+            | TPM_RC_RETRY
+    )
+}
 /// Object attribute: `fixedTPM`.
 pub const TPM_OBJ_ATTR_FIXED_TPM: u32 = 0x0000_0002;
 /// Object attribute: `fixedParent`.

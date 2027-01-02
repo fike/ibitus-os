@@ -885,7 +885,7 @@ pub fn calculate_uki_pcr11_from_pe(uki_bytes: &[u8]) -> Result<[u8; 32], TpmWire
         .and_then(|v| v.checked_add(opt_hdr_size))
         .ok_or_else(|| TpmWireError::InvalidInput("PE section table offset overflow".to_owned()))?;
 
-    let mut sections: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut sections: Vec<(&[u8], usize, usize, usize)> = Vec::new();
     for idx in 0..num_sections {
         let entry_off = table_off
             .checked_add(idx.saturating_mul(40))
@@ -910,27 +910,21 @@ pub fn calculate_uki_pcr11_from_pe(uki_bytes: &[u8]) -> Result<[u8; 32], TpmWire
                 "PE section VirtualSize exceeds 128 MiB limit".to_owned(),
             ));
         }
-        let raw_data = read_slice(uki_bytes, raw_ptr, raw_size, "PE section data")?;
-        let mut content = if virt_size > 0 && raw_data.len() >= virt_size {
-            raw_data[..virt_size].to_vec()
-        } else {
-            let mut v = raw_data.to_vec();
-            if virt_size > v.len() {
-                v.resize(virt_size, 0);
-            }
-            v
-        };
-        sections.push((name.to_vec(), std::mem::take(&mut content)));
+        let _ = read_slice(uki_bytes, raw_ptr, raw_size, "PE section data")?;
+        sections.push((name, raw_ptr, raw_size, virt_size));
     }
-    if !sections.iter().any(|(n, _)| n.as_slice() == b".linux") {
+    if !sections.iter().any(|(n, _, _, _)| *n == b".linux") {
         return Err(TpmWireError::InvalidInput(
             "UKI PE image is missing required .linux section".to_owned(),
         ));
     }
 
+    const ZERO_PAD: [u8; 8192] = [0u8; 8192];
     let mut pcr = [0u8; 32];
     for &wanted in UKI_MEASURED_SECTIONS {
-        let Some((_, data)) = sections.iter().find(|(n, _)| n.as_slice() == wanted) else {
+        let Some(&(_, raw_ptr, raw_size, virt_size)) =
+            sections.iter().find(|(n, _, _, _)| *n == wanted)
+        else {
             continue;
         };
         let mut name_nul = Vec::with_capacity(wanted.len() + 1);
@@ -942,7 +936,20 @@ pub fn calculate_uki_pcr11_from_pe(uki_bytes: &[u8]) -> Result<[u8; 32], TpmWire
         ctx1.update(h_name.as_ref());
         pcr.copy_from_slice(ctx1.finish().as_ref());
 
-        let h_data = digest::digest(&digest::SHA256, data);
+        let raw_data = read_slice(uki_bytes, raw_ptr, raw_size, "PE section data")?;
+        let mut data_ctx = digest::Context::new(&digest::SHA256);
+        if virt_size > 0 && raw_data.len() >= virt_size {
+            data_ctx.update(&raw_data[..virt_size]);
+        } else {
+            data_ctx.update(raw_data);
+            let mut rem = virt_size.saturating_sub(raw_data.len());
+            while rem > 0 {
+                let chunk = rem.min(ZERO_PAD.len());
+                data_ctx.update(&ZERO_PAD[..chunk]);
+                rem -= chunk;
+            }
+        }
+        let h_data = data_ctx.finish();
         let mut ctx2 = digest::Context::new(&digest::SHA256);
         ctx2.update(&pcr);
         ctx2.update(h_data.as_ref());
@@ -1517,5 +1524,52 @@ mod tests {
             Err(TpmWireError::PolicyFailed(_))
         ));
         let _ = pcr11_bad;
+    }
+
+    #[test]
+    fn calculate_uki_pcr11_streams_large_virtual_zero_padding() {
+        let raw_linux = b"KERNEL-BYTES-1234";
+        let virt_size = 16usize * 1024 * 1024;
+        let pe_off = 0x40usize;
+        let opt_hdr = 0x10usize;
+        let table_off = pe_off + 24 + opt_hdr;
+        let data_off = table_off + 40;
+        let mut pe = vec![0u8; data_off + raw_linux.len()];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        pe[pe_off + 6..pe_off + 8].copy_from_slice(&1u16.to_le_bytes());
+        pe[pe_off + 20..pe_off + 22].copy_from_slice(&(opt_hdr as u16).to_le_bytes());
+        pe[table_off..table_off + 6].copy_from_slice(b".linux");
+        pe[table_off + 8..table_off + 12].copy_from_slice(&(virt_size as u32).to_le_bytes());
+        pe[table_off + 16..table_off + 20].copy_from_slice(&(raw_linux.len() as u32).to_le_bytes());
+        pe[table_off + 20..table_off + 24].copy_from_slice(&(data_off as u32).to_le_bytes());
+        pe[data_off..].copy_from_slice(raw_linux);
+
+        let actual = calculate_uki_pcr11_from_pe(&pe).unwrap();
+
+        let mut expected = [0u8; 32];
+        let h_name = digest::digest(&digest::SHA256, b".linux\0");
+        let mut c1 = digest::Context::new(&digest::SHA256);
+        c1.update(&expected);
+        c1.update(h_name.as_ref());
+        expected.copy_from_slice(c1.finish().as_ref());
+
+        let mut dctx = digest::Context::new(&digest::SHA256);
+        dctx.update(raw_linux);
+        let zeros = [0u8; 4096];
+        let mut rem = virt_size - raw_linux.len();
+        while rem > 0 {
+            let n = rem.min(zeros.len());
+            dctx.update(&zeros[..n]);
+            rem -= n;
+        }
+        let h_data = dctx.finish();
+        let mut c2 = digest::Context::new(&digest::SHA256);
+        c2.update(&expected);
+        c2.update(h_data.as_ref());
+        expected.copy_from_slice(c2.finish().as_ref());
+
+        assert_eq!(actual, expected);
     }
 }

@@ -212,6 +212,90 @@ impl PisasuState {
         ))
     }
 
+    /// Removes a single OCI image matched by exact `image_ref` or normalized `sha256:<hex>` digest,
+    /// refusing deletion when referenced by an active Cotis, and unlinks only zero-ref blobs.
+    pub fn remove_image(&self, image_ref: &str) -> Result<(bool, String), StateError> {
+        let target = image_ref.trim();
+        if target.is_empty()
+            || target.contains("..")
+            || target.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(StateError::InvalidIdentifier(format!(
+                "invalid image reference '{image_ref}'"
+            )));
+        }
+        let target_hex = normalized_hex(target);
+
+        let _guard = self
+            .storage_lock
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?;
+        let reg_path = self.state_dir.join("images/registry.json");
+        let blobs_sha256_dir = self.state_dir.join("images/blobs/sha256");
+        let mut reg = load_image_registry(&reg_path)?;
+
+        let Some(idx) = reg.images.iter().position(|entry| {
+            entry.image_ref == target
+                || target_hex
+                    .as_deref()
+                    .is_some_and(|hex| normalized_hex(&entry.digest_sha256).as_deref() == Some(hex))
+        }) else {
+            return Ok((false, String::new()));
+        };
+
+        let target_entry = &reg.images[idx];
+        let used = collect_referenced_images(&self.state_dir.join("cotes"));
+        if used.contains(&target_entry.image_ref) || used.contains(&target_entry.digest_sha256) {
+            return Err(StateError::PreconditionFailed(format!(
+                "cannot remove image '{}' referenced by active Cotis",
+                target_entry.image_ref
+            )));
+        }
+
+        let (mut refs, per_image) = count_blob_refs(&blobs_sha256_dir, &reg.images);
+        let removed_digest = target_entry.digest_sha256.clone();
+        for hex in &per_image[idx].1 {
+            if let Some(cnt) = refs.get_mut(hex) {
+                *cnt = cnt.saturating_sub(1);
+            }
+        }
+        reg.images.remove(idx);
+        atomic_write_json(&reg_path, &reg)?;
+
+        let mut unlinked_any = false;
+        for (hex, cnt) in refs {
+            if cnt > 0 || validate_verity_hash(&hex).is_err() {
+                continue;
+            }
+            let blob_path = blobs_sha256_dir.join(&hex);
+            let Ok(meta) = fs::symlink_metadata(&blob_path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            match fs::remove_file(&blob_path) {
+                Ok(()) => unlinked_any = true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StateError::Io(err.to_string())),
+            }
+        }
+        if unlinked_any {
+            let dir_fd = open(
+                &blobs_sha256_dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+            })?;
+            fsync(dir_fd.as_fd()).map_err(|e| {
+                StateError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+            })?;
+        }
+        Ok((true, removed_digest))
+    }
+
     /// Executes reference-counted LRU `ImageGC` respecting `unused_only`, `min_age_seconds`,
     /// `target_reclaim_bytes`, and high/low disk usage watermarks.
     pub fn prune_images_with_policy(
@@ -562,5 +646,69 @@ mod tests {
             .unwrap();
         assert_eq!(res.removed_count, 0);
         assert_eq!(state.list_images().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn remove_image_targets_only_matching_entry_and_protects_active_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = open_test_state(dir.path());
+        let blobs = dir.path().join("images/blobs/sha256");
+        fs::create_dir_all(&blobs).unwrap();
+        let shared = "1".repeat(64);
+        let uniq_a = "2".repeat(64);
+        let uniq_b = "3".repeat(64);
+        for h in [&shared, &uniq_a, &uniq_b] {
+            fs::write(blobs.join(h), b"layer").unwrap();
+        }
+        state
+            .record_pulled_image(ImageEntry {
+                image_ref: "oci://local/a:1".to_owned(),
+                digest_sha256: format!("sha256:{uniq_a}"),
+                size_bytes: 10,
+                pulled_unix_ms: 100,
+                signature_verified: false,
+                verified_signer: String::new(),
+                layer_digests: vec![format!("sha256:{shared}"), format!("sha256:{uniq_a}")],
+                last_used_unix_ms: 100,
+            })
+            .unwrap();
+        state
+            .record_pulled_image(ImageEntry {
+                image_ref: "oci://local/b:1".to_owned(),
+                digest_sha256: format!("sha256:{uniq_b}"),
+                size_bytes: 10,
+                pulled_unix_ms: 100,
+                signature_verified: false,
+                verified_signer: String::new(),
+                layer_digests: vec![format!("sha256:{shared}"), format!("sha256:{uniq_b}")],
+                last_used_unix_ms: 100,
+            })
+            .unwrap();
+
+        // Missing image is idempotent (removed=false).
+        assert_eq!(
+            state.remove_image("oci://local/missing:1").unwrap(),
+            (false, String::new())
+        );
+        // Active Cotis reference blocks removal.
+        let cotes = dir.path().join("cotes/pod1");
+        fs::create_dir_all(&cotes).unwrap();
+        fs::write(
+            cotes.join("meta.json"),
+            r#"{"spec":{"image_ref":"oci://local/b:1"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            state.remove_image("oci://local/b:1"),
+            Err(StateError::PreconditionFailed(_))
+        ));
+        // Removing image A keeps B and shared blob intact while unlinking A's unique blob.
+        let (removed, digest) = state.remove_image("oci://local/a:1").unwrap();
+        assert!(removed);
+        assert_eq!(digest, format!("sha256:{uniq_a}"));
+        assert!(!blobs.join(&uniq_a).exists());
+        assert!(blobs.join(&shared).exists());
+        assert!(blobs.join(&uniq_b).exists());
+        assert_eq!(state.list_images().unwrap().len(), 1);
     }
 }

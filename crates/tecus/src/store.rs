@@ -545,10 +545,188 @@ pub struct JsonlSagaStore {
     compaction_failures: AtomicU64,
     #[cfg(test)]
     fail_compaction: AtomicBool,
+    #[cfg(test)]
+    fail_sync: AtomicBool,
+}
+
+fn sweep_orphan_compact_temps(wal_path: &Path) {
+    let Some(parent) = wal_path.parent() else {
+        return;
+    };
+    let parent_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let Some(base_name) = wal_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!("{base_name}.compact.");
+    let Ok(entries) = fs::read_dir(parent_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&prefix) || !name_str.ends_with(".tmp") {
+            continue;
+        }
+        let p = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&p)
+            && meta.file_type().is_file()
+        {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+fn recover_oversized_wal_streaming(
+    path: &Path,
+    max_terminal_sagas: usize,
+) -> Result<(Vec<SagaEvent>, Option<u64>), SagaError> {
+    let file = open_secure_file(path, OFlags::RDONLY | OFlags::NONBLOCK)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(SagaError::Io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "WAL path must be a regular file",
+        )));
+    }
+    let mut reader = BufReader::new(file);
+    let mut raw_line = Vec::new();
+    let mut events = Vec::new();
+    let mut line_num = 0usize;
+    let mut offset = 0u64;
+    loop {
+        let line_start = offset;
+        let next_line_num = line_num.saturating_add(1);
+        let read_any = match read_bounded_line(&mut reader, &mut raw_line, MAX_WAL_LINE_BYTES) {
+            Ok(any) => any,
+            Err(err) if err.kind() == ErrorKind::InvalidData => {
+                return Err(SagaError::WalCorruption {
+                    line: next_line_num,
+                    message: err.to_string(),
+                });
+            }
+            Err(err) => return Err(SagaError::Io(err)),
+        };
+        if !read_any {
+            break;
+        }
+        line_num = next_line_num;
+        offset = offset.saturating_add(u64::try_from(raw_line.len()).unwrap_or(u64::MAX));
+        let has_newline = raw_line.ends_with(b"\n");
+        let Ok(text) = std::str::from_utf8(&raw_line) else {
+            if !has_newline {
+                break;
+            }
+            return Err(SagaError::WalCorruption {
+                line: line_num,
+                message: "invalid UTF-8 sequence in WAL record".to_owned(),
+            });
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let header: SchemaVersionHeader = match serde_json::from_str(trimmed) {
+            Ok(h) => h,
+            Err(err) => {
+                if !has_newline {
+                    break;
+                }
+                return Err(SagaError::WalCorruption {
+                    line: line_num,
+                    message: err.to_string(),
+                });
+            }
+        };
+        if header.schema_version != SCHEMA_VERSION {
+            return Err(SagaError::WalCorruption {
+                line: line_num,
+                message: format!(
+                    "unsupported WAL schema_version {} (expected {SCHEMA_VERSION})",
+                    header.schema_version
+                ),
+            });
+        }
+        let parsed = if let Ok(frame) = serde_json::from_str::<WalFrame>(trimmed) {
+            if crc32c(frame.payload.as_bytes()) != frame.crc32c {
+                if !has_newline {
+                    break;
+                }
+                return Err(SagaError::WalCorruption {
+                    line: line_num,
+                    message: "CRC32C checksum mismatch".to_owned(),
+                });
+            }
+            match serde_json::from_str::<SagaEvent>(&frame.payload) {
+                Ok(ev) => ev,
+                Err(err) => {
+                    if !has_newline {
+                        break;
+                    }
+                    return Err(SagaError::WalCorruption {
+                        line: line_num,
+                        message: err.to_string(),
+                    });
+                }
+            }
+        } else {
+            match serde_json::from_str::<SagaEvent>(trimmed) {
+                Ok(ev) => ev,
+                Err(err) => {
+                    if !has_newline {
+                        break;
+                    }
+                    return Err(SagaError::WalCorruption {
+                        line: line_num,
+                        message: err.to_string(),
+                    });
+                }
+            }
+        };
+        let _ = line_start;
+        events.push(parsed);
+        if events.len() >= MAX_WAL_EVENTS.saturating_div(2) {
+            events = compact_events(&events, max_terminal_sagas);
+        }
+    }
+    let compacted = compact_events(&events, max_terminal_sagas);
+    let tmp_path = {
+        let mut raw = path.as_os_str().to_os_string();
+        raw.push(format!(
+            ".compact.{}.{}.tmp",
+            std::process::id(),
+            Ulid::generate()
+        ));
+        PathBuf::from(raw)
+    };
+    let write_res = (|| -> Result<(), SagaError> {
+        let mut tmp_file =
+            open_secure_file(&tmp_path, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)?;
+        for ev in &compacted {
+            let line = encode_frame(ev)?;
+            tmp_file.write_all(line.as_bytes())?;
+        }
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    sync_parent_dir(path)?;
+    Ok((compacted, None))
 }
 
 impl JsonlSagaStore {
-    /// Opens or creates a JSONL WAL file at `path`, healing any uncommitted torn UTF-8/JSON tail.
+    /// Opens or creates a JSONL WAL file at `path`, healing any uncommitted torn UTF-8/JSON tail
+    /// and sweeping orphaned `.compact.*.tmp` files left by crashed compactions.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SagaError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
@@ -563,11 +741,21 @@ impl JsonlSagaStore {
         let lock_file = open_secure_file(&lock_path, OFlags::CREATE | OFlags::RDWR)?;
         flock(&lock_file, FlockOperation::LockExclusive)
             .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+        sweep_orphan_compact_temps(&path);
 
         let wal_file = open_secure_file(&path, OFlags::CREATE | OFlags::RDWR)?;
         sync_parent_dir(&path)?;
 
-        let (events, torn_offset) = scan_wal_file(&path)?;
+        let (events, torn_offset) = match scan_wal_file(&path) {
+            Ok(res) => res,
+            Err(SagaError::WalCorruption { message, .. })
+                if message.contains("byte limit")
+                    || message.contains("limit") && message.contains("event count") =>
+            {
+                recover_oversized_wal_streaming(&path, DEFAULT_MAX_TERMINAL_SAGAS)?
+            }
+            Err(err) => return Err(err),
+        };
         if let Some(truncate_offset) = torn_offset {
             wal_file.set_len(truncate_offset)?;
             wal_file.sync_all()?;
@@ -591,6 +779,8 @@ impl JsonlSagaStore {
             compaction_failures: AtomicU64::new(0),
             #[cfg(test)]
             fail_compaction: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_sync: AtomicBool::new(false),
         })
     }
 
@@ -612,6 +802,11 @@ impl JsonlSagaStore {
     #[cfg(test)]
     pub(crate) fn set_fail_compaction(&self, fail: bool) {
         self.fail_compaction.store(fail, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_sync(&self, fail: bool) {
+        self.fail_sync.store(fail, Ordering::Relaxed);
     }
 
     /// Configures automatic compaction thresholds (`0` disables auto-compaction).
@@ -726,8 +921,22 @@ impl SagaStore for JsonlSagaStore {
         let line = encode_frame(&event)?;
         let mut file =
             open_secure_file(&self.path, OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY)?;
-        file.write_all(line.as_bytes())?;
-        file.sync_data()?;
+        let prev_len = file.metadata()?.len();
+        let write_sync_res = (|| -> Result<(), std::io::Error> {
+            file.write_all(line.as_bytes())?;
+            #[cfg(test)]
+            if self.fail_sync.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("injected sync_data failure"));
+            }
+            file.sync_data()?;
+            Ok(())
+        })();
+        if let Err(err) = write_sync_res {
+            let _ = file.set_len(prev_len);
+            let _ = file.sync_data();
+            return Err(SagaError::Io(err));
+        }
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let sig = file.metadata().ok().map(|m| file_sig(&m));
         drop(file);
 
@@ -736,8 +945,9 @@ impl SagaStore for JsonlSagaStore {
         cache.file_sig = sig;
 
         let threshold = self.auto_compact_events.max(cache.next_compact_at);
+        let size_pressure = file_len >= MAX_WAL_FILE_BYTES / 2;
         if self.auto_compact_events > 0
-            && cache.events.len() > threshold
+            && (cache.events.len() > threshold || size_pressure)
             && let Err(err) = self.compact_locked(&mut cache, self.max_terminal_sagas)
         {
             let count = self
@@ -1368,5 +1578,77 @@ mod tests {
             scan_wal_reader(BufReader::new(bad_payload_torn.as_bytes()), 1024, 512, 10).unwrap();
         assert!(p2.is_empty());
         assert_eq!(t2, Some(0));
+    }
+
+    #[test]
+    fn open_sweeps_orphan_compact_temps_and_sync_failure_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("ops.jsonl");
+        let orphan = dir.path().join("ops.jsonl.compact.99999.01ABC.tmp");
+        let unrelated = dir.path().join("keep.txt");
+        fs::write(&orphan, b"partial").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        let store = JsonlSagaStore::open(&wal).unwrap();
+        assert!(!orphan.exists(), "orphan compact temp must be swept");
+        assert!(unrelated.exists(), "unrelated file must remain");
+
+        let ok_ev = SagaEvent::new(
+            SagaId::from_string("S-OK"),
+            1,
+            SagaEventKind::Started {
+                saga_name: "ok".to_owned(),
+            },
+        );
+        store.append(ok_ev).unwrap();
+
+        store.set_fail_sync(true);
+        let bad_ev = SagaEvent::new(
+            SagaId::from_string("S-BAD"),
+            1,
+            SagaEventKind::Started {
+                saga_name: "bad".to_owned(),
+            },
+        );
+        assert!(store.append(bad_ev).is_err());
+        store.set_fail_sync(false);
+
+        let events = store.load_events().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].saga_id.as_str(), "S-OK");
+
+        drop(store);
+        let reopened = JsonlSagaStore::open(&wal).unwrap();
+        assert_eq!(reopened.load_events().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn open_recovers_oversized_valid_wal_via_streaming_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("big.jsonl");
+        let ev = SagaEvent::new(
+            SagaId::from_string("S-BIG"),
+            1,
+            SagaEventKind::Started {
+                saga_name: "big".to_owned(),
+            },
+        );
+        let frame = encode_frame(&ev).unwrap();
+        let mut f = fs::File::create(&wal).unwrap();
+        f.write_all(frame.as_bytes()).unwrap();
+        // Pad with whitespace/newlines to exceed MAX_WAL_FILE_BYTES while keeping valid JSONL.
+        let chunk = vec![b'\n'; 64 * 1024];
+        let mut written = frame.len() as u64;
+        while written <= MAX_WAL_FILE_BYTES {
+            f.write_all(&chunk).unwrap();
+            written += chunk.len() as u64;
+        }
+        drop(f);
+
+        let store = JsonlSagaStore::open(&wal).unwrap();
+        let events = store.load_events().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].saga_id.as_str(), "S-BIG");
+        assert!(fs::metadata(&wal).unwrap().len() < 4096);
     }
 }
