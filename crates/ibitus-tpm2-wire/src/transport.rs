@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{FileType, Mode, OFlags, fstat, open};
@@ -13,8 +13,53 @@ use zeroize::Zeroizing;
 
 use crate::{
     MAX_TPM_RESPONSE_BYTES, SWTPM_CMD_SEND_COMMAND, TPM_IO_TIMEOUT, TPM_RC_INITIALIZE,
-    TPM_ST_NO_SESSIONS, TpmWireError, build_flush_context_cmd, read_u32_be,
+    TPM_ST_NO_SESSIONS, TpmWireError, build_flush_context_cmd, is_retryable_tpm_rc, read_u32_be,
 };
+
+/// Exponential backoff schedule applied to transient TPM 2.0 warning codes (`TPM_RC_RETRY`, etc.).
+const TPM_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(160),
+    Duration::from_millis(320),
+];
+
+/// Retries `op` up to [`TPM_RETRY_DELAYS`].len() times when the TPM returns a retryable warning
+/// code (`TPM_RC_RETRY`, `TPM_RC_YIELDED`, `TPM_RC_TESTING`, `TPM_RC_OBJECT_MEMORY`,
+/// `TPM_RC_SESSION_MEMORY`).
+fn retry_tpm_transact_with_delays<F>(
+    delays: &[Duration],
+    mut op: F,
+) -> Result<Zeroizing<Vec<u8>>, TpmWireError>
+where
+    F: FnMut() -> Result<Zeroizing<Vec<u8>>, TpmWireError>,
+{
+    let mut last_resp = op()?;
+    for delay in delays {
+        if last_resp.len() < 10 {
+            return Ok(last_resp);
+        }
+        let rc = read_u32_be(&last_resp, 6, "responseCode")?;
+        if !is_retryable_tpm_rc(rc) {
+            return Ok(last_resp);
+        }
+        if !delay.is_zero() {
+            std::thread::sleep(*delay);
+        }
+        last_resp = op()?;
+    }
+    Ok(last_resp)
+}
+
+/// Executes `cmd` on `transport`, retrying transient TPM 2.0 warning codes with bounded
+/// exponential backoff (`20ms -> 40ms -> 80ms -> 160ms -> 320ms`).
+pub fn transact_with_retry<T: TpmWireTransport + ?Sized>(
+    transport: &mut T,
+    cmd: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, TpmWireError> {
+    retry_tpm_transact_with_delays(&TPM_RETRY_DELAYS, || transport.transact(cmd))
+}
 
 /// Low-level synchronous TPM 2.0 command/response wire transport.
 pub trait TpmWireTransport {
@@ -192,8 +237,8 @@ where
     Ok(buf)
 }
 
-impl TpmWireTransport for FileTpmTransport {
-    fn transact(&mut self, cmd: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmWireError> {
+impl FileTpmTransport {
+    fn transact_once(&mut self, cmd: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmWireError> {
         let deadline = Instant::now() + TPM_IO_TIMEOUT;
         let mut written = 0usize;
         while written < cmd.len() {
@@ -234,6 +279,12 @@ impl TpmWireTransport for FileTpmTransport {
     }
 }
 
+impl TpmWireTransport for FileTpmTransport {
+    fn transact(&mut self, cmd: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmWireError> {
+        retry_tpm_transact_with_delays(&TPM_RETRY_DELAYS, || self.transact_once(cmd))
+    }
+}
+
 /// `swtpm` UnixIO (`--server type=unixio`) transport using MSSIM command framing.
 pub struct UnixSocketTpmTransport {
     stream: UnixStream,
@@ -254,8 +305,8 @@ impl UnixSocketTpmTransport {
     }
 }
 
-impl TpmWireTransport for UnixSocketTpmTransport {
-    fn transact(&mut self, cmd: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmWireError> {
+impl UnixSocketTpmTransport {
+    fn transact_once(&mut self, cmd: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmWireError> {
         let cmd_len = u32::try_from(cmd.len()).map_err(|_| {
             TpmWireError::MalformedResponse("TPM command length overflow".to_owned())
         })?;
@@ -292,6 +343,12 @@ impl TpmWireTransport for UnixSocketTpmTransport {
             .read_exact(&mut ack)
             .map_err(|err| TpmWireError::Io(format!("read {}: {err}", self.path.display())))?;
         Ok(resp)
+    }
+}
+
+impl TpmWireTransport for UnixSocketTpmTransport {
+    fn transact(&mut self, cmd: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmWireError> {
+        retry_tpm_transact_with_delays(&TPM_RETRY_DELAYS, || self.transact_once(cmd))
     }
 }
 
@@ -525,5 +582,62 @@ mod tests {
         assert!(send_tpm2_startup_clear(&mut FixedTransport(vec![0x80, 0x01])).is_err());
         assert!(send_tpm2_startup_clear(&mut FixedTransport(make_resp(0x8002, 0, &[]))).is_err());
         assert!(UnixSocketTpmTransport::connect(&dir.path().join("missing.sock")).is_err());
+    }
+
+    #[test]
+    fn retry_tpm_transact_handles_transient_and_permanent_codes() {
+        use std::collections::VecDeque;
+        let zero_delays = [Duration::ZERO; 5];
+
+        // Two TPM_RC_RETRY + one TPM_RC_OBJECT_MEMORY then success on attempt 4.
+        let mut seq = VecDeque::from([
+            make_resp(TPM_ST_NO_SESSIONS, crate::TPM_RC_RETRY, &[]),
+            make_resp(TPM_ST_NO_SESSIONS, crate::TPM_RC_RETRY, &[]),
+            make_resp(TPM_ST_NO_SESSIONS, crate::TPM_RC_OBJECT_MEMORY, &[]),
+            make_resp(TPM_ST_NO_SESSIONS, 0, &[0xAB]),
+        ]);
+        let mut attempts = 0usize;
+        let resp = retry_tpm_transact_with_delays(&zero_delays, || {
+            attempts += 1;
+            Ok(Zeroizing::new(seq.pop_front().unwrap()))
+        })
+        .unwrap();
+        assert_eq!(attempts, 4);
+        assert_eq!(read_u32_be(&resp, 6, "rc").unwrap(), 0);
+
+        // Non-retryable TPM_RC_POLICY_FAIL returns immediately on attempt 1.
+        let mut perm_attempts = 0usize;
+        let perm = retry_tpm_transact_with_delays(&zero_delays, || {
+            perm_attempts += 1;
+            Ok(Zeroizing::new(make_resp(
+                TPM_ST_NO_SESSIONS,
+                crate::TPM_RC_POLICY_FAIL,
+                &[],
+            )))
+        })
+        .unwrap();
+        assert_eq!(perm_attempts, 1);
+        assert_eq!(
+            read_u32_be(&perm, 6, "rc").unwrap(),
+            crate::TPM_RC_POLICY_FAIL
+        );
+
+        // Exhausting all 5 retries returns final transient response cleanly (6 total attempts).
+        let mut ex_attempts = 0usize;
+        let ex = retry_tpm_transact_with_delays(&zero_delays, || {
+            ex_attempts += 1;
+            Ok(Zeroizing::new(make_resp(
+                TPM_ST_NO_SESSIONS,
+                crate::TPM_RC_YIELDED,
+                &[],
+            )))
+        })
+        .unwrap();
+        assert_eq!(ex_attempts, 6);
+        assert_eq!(read_u32_be(&ex, 6, "rc").unwrap(), crate::TPM_RC_YIELDED);
+
+        assert!(is_retryable_tpm_rc(crate::TPM_RC_TESTING));
+        assert!(is_retryable_tpm_rc(crate::TPM_RC_SESSION_MEMORY));
+        assert!(!is_retryable_tpm_rc(0));
     }
 }

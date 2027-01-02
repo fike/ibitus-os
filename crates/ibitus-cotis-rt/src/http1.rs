@@ -442,6 +442,11 @@ where
             buf.extend_from_slice(s);
         }
         if let Some(pos) = find_header_end(&buf) {
+            if pos > MAX_HTTP_HEADER_BYTES {
+                return Err(Http1Error::LimitExceeded(
+                    "HTTP response headers exceeded 16 KiB".to_owned(),
+                ));
+            }
             break pos;
         }
         if buf.len() > MAX_HTTP_HEADER_BYTES {
@@ -850,6 +855,31 @@ mod tests {
             .await
             .is_err()
         );
+        t.await.unwrap();
+
+        // Single large read containing >16 KiB header terminated by CRLFCRLF must fail closed.
+        let (mut cli, mut srv) = tokio::io::duplex(32 * 1024);
+        let t = tokio::spawn(async move {
+            let mut req = [0u8; 64];
+            let _ = srv.read(&mut req).await;
+            let mut big = Vec::with_capacity(MAX_HTTP_HEADER_BYTES + 256);
+            big.extend_from_slice(b"HTTP/1.1 200 OK\r\nX-Pad: ");
+            big.resize(MAX_HTTP_HEADER_BYTES + 64, b'a');
+            big.extend_from_slice(b"\r\n\r\n");
+            let _ = srv.write_all(&big).await;
+            let _ = srv.shutdown().await;
+        });
+        assert!(matches!(
+            exchange_http1_buffered(
+                &mut cli,
+                b"GET /big-hdr HTTP/1.1\r\n\r\n",
+                false,
+                1024,
+                Duration::from_secs(2),
+            )
+            .await,
+            Err(Http1Error::LimitExceeded(_))
+        ));
         t.await.unwrap();
     }
 }

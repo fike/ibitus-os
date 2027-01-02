@@ -16,9 +16,9 @@ use quatiara::v0::{
     GetStorageDiskUsageResponse, ImageRecord, ListImagesRequest, ListImagesResponse,
     ListSysextsRequest, ListSysextsResponse, ListVolumesRequest, ListVolumesResponse,
     MountSysextRequest, MountSysextResponse, PruneImagesRequest, PruneImagesResponse,
-    PullImageRequest, PullImageResponse, RollbackUpdateRequest, RollbackUpdateResponse, SlotId,
-    SlotMetadata, StageUpdateRequest, StageUpdateResponse, SysextRecord, UnmountSysextRequest,
-    UnmountSysextResponse, VolumeRecord,
+    PullImageRequest, PullImageResponse, RemoveImageRequest, RemoveImageResponse,
+    RollbackUpdateRequest, RollbackUpdateResponse, SlotId, SlotMetadata, StageUpdateRequest,
+    StageUpdateResponse, SysextRecord, UnmountSysextRequest, UnmountSysextResponse, VolumeRecord,
 };
 use tecus::SagaStep;
 use tonic::{Request, Response, Status};
@@ -1282,6 +1282,20 @@ impl StorageService for PisasudStorageService {
         let st = Arc::clone(&self.state);
         let images = run_storage_blocking(move || st.list_image_records()).await?;
         Ok(Response::new(ListImagesResponse { images }))
+    }
+
+    async fn remove_image(
+        &self,
+        request: Request<RemoveImageRequest>,
+    ) -> Result<Response<RemoveImageResponse>, Status> {
+        let image_ref = request.into_inner().image_ref;
+        let st = Arc::clone(&self.state);
+        let (removed, removed_digest_sha256) =
+            run_storage_blocking(move || st.remove_image(&image_ref)).await?;
+        Ok(Response::new(RemoveImageResponse {
+            removed,
+            removed_digest_sha256,
+        }))
     }
 
     async fn prune_images(

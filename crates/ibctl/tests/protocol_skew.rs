@@ -76,14 +76,15 @@ use quatiara::v0::{
     ListVolumesResponse, LogEntry, LsmEvent, MintJwtSvidRequest, MintJwtSvidResponse,
     MountSysextRequest, MountSysextResponse, NetworkInterface, NodeEvent, PacketFrame,
     PortForwardCotisInput, PortForwardCotisOutput, PruneImagesRequest, PruneImagesResponse,
-    PullImageRequest, PullImageResponse, RebootRequest, RebootResponse, RemoveWireGuardPeerRequest,
-    RemoveWireGuardPeerResponse, ResetNodeRequest, ResetNodeResponse, RestoreCotisRequest,
-    RestoreCotisResponse, RollbackUpdateRequest, RollbackUpdateResponse, ShutdownRequest,
-    ShutdownResponse, SlotId, SlotMetadata, SnapshotCotisRequest, SnapshotCotisResponse, SpiffeId,
-    StageUpdateRequest, StageUpdateResponse, StartCotisRequest, StartCotisResponse,
-    StartPacketCaptureRequest, StopCotisRequest, StopCotisResponse, StreamCotisLogsRequest,
-    StreamKernelLogsRequest, StreamLsmEventsRequest, SystemCotisStatus, ThawCotisRequest,
-    ThawCotisResponse, UnmountSysextRequest, UnmountSysextResponse, WatchEventsRequest,
+    PullImageRequest, PullImageResponse, RebootRequest, RebootResponse, RemoveImageRequest,
+    RemoveImageResponse, RemoveWireGuardPeerRequest, RemoveWireGuardPeerResponse, ResetNodeRequest,
+    ResetNodeResponse, RestoreCotisRequest, RestoreCotisResponse, RollbackUpdateRequest,
+    RollbackUpdateResponse, ShutdownRequest, ShutdownResponse, SlotId, SlotMetadata,
+    SnapshotCotisRequest, SnapshotCotisResponse, SpiffeId, StageUpdateRequest, StageUpdateResponse,
+    StartCotisRequest, StartCotisResponse, StartPacketCaptureRequest, StopCotisRequest,
+    StopCotisResponse, StreamCotisLogsRequest, StreamKernelLogsRequest, StreamLsmEventsRequest,
+    SystemCotisStatus, ThawCotisRequest, ThawCotisResponse, UnmountSysextRequest,
+    UnmountSysextResponse, WatchEventsRequest,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -442,6 +443,12 @@ impl StorageService for MockOquenadV020 {
                 ..Default::default()
             }],
         }))
+    }
+    async fn remove_image(
+        &self,
+        _r: Request<RemoveImageRequest>,
+    ) -> Result<Response<RemoveImageResponse>, Status> {
+        Err(unimpl_v020())
     }
     async fn prune_images(
         &self,

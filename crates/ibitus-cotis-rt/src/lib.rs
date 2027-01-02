@@ -394,17 +394,31 @@ pub fn init_json_tracing(service_name: &'static str) {
     );
 }
 
-/// Returns a hardened `tonic` `Server` builder configured with HTTP/2 keepalives, per-request
-/// timeout, and per-RPC tracing spans.
+/// Returns a hardened `tonic` `Server` builder configured with HTTP/2 keepalives and per-RPC
+/// tracing spans (no blanket timeout so long-running `StageUpdate`/`PullImage` RPCs obey
+/// per-RPC `grpc-timeout` deadlines).
 #[must_use]
 pub fn grpc_server_builder(service_name: &'static str) -> Server {
-    Server::builder()
+    grpc_server_builder_with_timeout(service_name, None)
+}
+
+/// Returns a hardened `tonic` `Server` builder with HTTP/2 keepalives, per-RPC tracing spans,
+/// and an optional blanket per-request timeout.
+#[must_use]
+pub fn grpc_server_builder_with_timeout(
+    service_name: &'static str,
+    timeout: Option<Duration>,
+) -> Server {
+    let mut builder = Server::builder()
         .http2_keepalive_interval(Some(Duration::from_secs(30)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
-        .timeout(Duration::from_secs(60))
         .trace_fn(move |req| {
             tracing::info_span!("grpc_rpc", service = service_name, path = %req.uri().path())
-        })
+        });
+    if let Some(limit) = timeout {
+        builder = builder.timeout(limit);
+    }
+    builder
 }
 
 /// Accepted UDS stream carrying kernel-verified `PeerCredentials` as `tonic` `ConnectInfo`.

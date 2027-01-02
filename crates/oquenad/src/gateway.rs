@@ -38,11 +38,12 @@ use quatiara::v0::{
     ListImagesResponse, ListInterfacesRequest, ListInterfacesResponse, ListProcessesRequest,
     ListProcessesResponse, ListVolumesRequest, ListVolumesResponse, LogEntry, LsmEvent,
     MintJwtSvidRequest, MintJwtSvidResponse, NodeEvent, PacketFrame, PruneImagesRequest,
-    PruneImagesResponse, PullImageRequest, PullImageResponse, RemoveWireGuardPeerRequest,
-    RemoveWireGuardPeerResponse, RestoreCotisRequest, RestoreCotisResponse, SnapshotCotisRequest,
-    SnapshotCotisResponse, StartCotisRequest, StartCotisResponse, StartPacketCaptureRequest,
-    StopCotisRequest, StopCotisResponse, StreamKernelLogsRequest, StreamLsmEventsRequest,
-    ThawCotisRequest, ThawCotisResponse, WatchEventsRequest, debug_session_input,
+    PruneImagesResponse, PullImageRequest, PullImageResponse, RemoveImageRequest,
+    RemoveImageResponse, RemoveWireGuardPeerRequest, RemoveWireGuardPeerResponse,
+    RestoreCotisRequest, RestoreCotisResponse, SnapshotCotisRequest, SnapshotCotisResponse,
+    StartCotisRequest, StartCotisResponse, StartPacketCaptureRequest, StopCotisRequest,
+    StopCotisResponse, StreamKernelLogsRequest, StreamLsmEventsRequest, ThawCotisRequest,
+    ThawCotisResponse, WatchEventsRequest, debug_session_input,
 };
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
@@ -293,6 +294,18 @@ impl StorageService for OquenadStorageService {
             .await?
             .get_storage_disk_usage(request.into_inner())
             .await
+    }
+
+    async fn remove_image(
+        &self,
+        request: Request<RemoveImageRequest>,
+    ) -> Result<Response<RemoveImageResponse>, Status> {
+        authz_node(&self.state, request.extensions(), Action::StorageManage)?;
+        let req = request.into_inner();
+        if req.image_ref.trim().is_empty() {
+            return Err(Status::invalid_argument("image_ref is required"));
+        }
+        self.client().await?.remove_image(req).await
     }
 
     async fn create_volume(
