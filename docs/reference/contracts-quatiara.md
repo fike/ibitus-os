@@ -8,18 +8,18 @@
 
 ## 1. Node-Sovereign gRPC Contracts (`proto/ibitus/v0/`)
 
-All **8 `.proto` files** (`common.proto` plus **7 gRPC services**, **61 RPCs total**) obey the **Principle of Least Awareness**: every message models local node hardware, Cotes, networking, observability, storage, or atomic A/B slots — never multi-node cluster schedulers.
+All **8 `.proto` files** (`common.proto` plus **7 gRPC services**, **71 RPCs total**) obey the **Principle of Least Awareness**: every message models local node hardware, Cotes, networking, observability, storage, or atomic A/B slots — never multi-node cluster schedulers.
 
 | Protobuf File | Service Name | Defined RPC Methods / Shared Types |
 | :--- | :--- | :--- |
 | `common.proto` | *(shared types)* | `SpiffeId`, `ResourceLimits`, `CotisTier`, `CotisState`, `DiskCacheMode`, `SlotId`, `HealthState`, `HealthStatus`, `SystemCotisStatus` |
-| `node.proto` | `NodeService` | `GetNodeInfo`, `GetHealth`, `ListSystemCotes`, `Reboot`, `Shutdown`, `GetDay0SeedStatus`, `DiffNodeConfig`, `ApplyNodeConfig`, `InstallPolicyBundle`, `ResetNode` |
-| `cotis.proto` | `CotisService` | `AllocateCotis`, `StartCotis`, `StopCotis`, `FreezeCotis`, `ThawCotis`, `FreeCotis`, `GetCotis`, `ListCotes`, `SnapshotCotis`, `RestoreCotis`, `HotplugResources`, `AttachDebugCotis`, `OpenDebugSession` *(uses `PrivateMount` & `CotisSpec.trust_attestation`)* |
-| `aron.proto` | `AronService` | `GetTrustBundle`, `GetAttestationStatus`, `MintJwtSvid`, `GetClockReadiness`, `GetAttestationQuote` |
-| `pisan.proto` | `PisanService` | `ListInterfaces`, `ConfigureInterface`, `ConfigureWireGuardPeer`, `RemoveWireGuardPeer`, `GetMeshStatus`, `GetDatapathStats` |
-| `inspect.proto` | `InspectService` | `ListProcesses`, `GetCgroupStats`, `StreamKernelLogs`, `StreamLsmEvents`, `WatchEvents`, `GetHardwareHealth`, `GetTelemetryExportConfig`, `ExportMetricsSnapshot`, `StartPacketCapture`, `GenerateSupportBundle` |
-| `pisasu.proto` | `PisasuService` | `GetSlotStatus`, `StageUpdate`, `CommitUpdate`, `RollbackUpdate`, `ConfirmBootHealth`, `GetSagaStatus`, `ListSysexts`, `MountSysext`, `UnmountSysext` |
-| `storage.proto` | `StorageService` | `GetStatePartitionStatus`, `PullImage`, `ListImages`, `PruneImages`, `CreateVolume`, `DeleteVolume`, `ListVolumes`, `EscrowRecoveryKey` |
+| `node.proto` | `NodeService` (12) | `GetNodeInfo`, `GetHealth`, `ListSystemCotes`, `Reboot`, `Shutdown`, `GetDay0SeedStatus`, `DiffNodeConfig`, `ApplyNodeConfig`, `InstallPolicyBundle`, `ResetNode`, `GetHardwareInventory`, `GetTopology` |
+| `cotis.proto` | `CotisService` (19) | `AllocateCotis`, `StartCotis`, `StopCotis`, `FreezeCotis`, `ThawCotis`, `FreeCotis`, `GetCotis`, `ListCotes`, `SnapshotCotis`, `RestoreCotis`, `HotplugResources`, `AttachDebugCotis`, `OpenDebugSession`, `ExecCotis`, `AttachCotis`, `StreamCotisLogs`, `PortForwardCotis`, `GetCotisStats`, `ListCotisStats` *(uses `PrivateMount` & `CotisSpec.trust_attestation`)* |
+| `aron.proto` | `AronService` (5) | `GetTrustBundle`, `GetAttestationStatus`, `MintJwtSvid`, `GetClockReadiness`, `GetAttestationQuote` |
+| `pisan.proto` | `PisanService` (6) | `ListInterfaces`, `ConfigureInterface` *(incl. bond/bridge/VRF)*, `ConfigureWireGuardPeer`, `RemoveWireGuardPeer`, `GetMeshStatus`, `GetDatapathStats` |
+| `inspect.proto` | `InspectService` (10) | `ListProcesses`, `GetCgroupStats`, `StreamKernelLogs`, `StreamLsmEvents`, `WatchEvents`, `GetHardwareHealth`, `GetTelemetryExportConfig`, `ExportMetricsSnapshot`, `StartPacketCapture`, `GenerateSupportBundle` |
+| `pisasu.proto` | `PisasuService` (9) | `GetSlotStatus`, `StageUpdate`, `CommitUpdate`, `RollbackUpdate`, `ConfirmBootHealth`, `GetSagaStatus`, `ListSysexts`, `MountSysext`, `UnmountSysext` |
+| `storage.proto` | `StorageService` (10) | `GetStatePartitionStatus`, `PullImage`, `ListImages`, `RemoveImage`, `PruneImages`, `CreateVolume`, `DeleteVolume`, `ListVolumes`, `EscrowRecoveryKey`, `GetStorageDiskUsage` |
 
 ## 2. WASI 0.3 Capability Contract (`wit/ibitus-cotis/world.wit`)
 
@@ -37,7 +37,8 @@ Tier 3 Capability Cotes target `package ibitus:cotis@0.1.0;` (`world workload-co
   - `Ibitus::Node`: `trust_domain: String`, `is_host_root: Bool`.
   - `Ibitus::Cotis`: `trust_domain: String`, `is_system_cotis: Bool`, `is_host_root: Bool`.
 - **Context:** `{ ttl_seconds: Long, break_glass_approvals: Long, break_glass_quorum: Long }`.
-- **Actions (`24` total):** Baseline (`NodeRead`, `NodeAdmin`, `AronRead`, `AronMintJwt`, `PisanManage`, `InspectRead`, `PisasuRead`, `PisasuUpdate`, `StorageManage`, `CotisManage`, `CotisDebug`) plus `v0.2.0` (`NodeReset`, `NodeConfigApply`, `PolicyBundleInstall`, `BreakGlassOverride`, `HardwareRead`, `AronAttest`, `PisanRead`, `PisasuSysextManage`, `StorageRead`, `StorageRecoveryEscrow`, `CotisRead`, `InspectExportUnsanitized`, `InspectCapture`).
+- **Roles (`5` total):** `operator`, `auditor`, `updater`, `debugger`, and least-privilege **`orchestrator`** (added in `v0.3.0` pre-tag for `boasaba-cri`).
+- **Actions (`25` total):** Baseline (`NodeRead`, `NodeAdmin`, `AronRead`, `AronMintJwt`, `PisanManage`, `InspectRead`, `PisasuRead`, `PisasuUpdate`, `StorageManage`, `CotisManage`, `CotisDebug`), `v0.2.0` (`NodeReset`, `NodeConfigApply`, `PolicyBundleInstall`, `BreakGlassOverride`, `HardwareRead`, `AronAttest`, `PisanRead`, `PisasuSysextManage`, `StorageRead`, `StorageRecoveryEscrow`, `CotisRead`, `InspectExportUnsanitized`, `InspectCapture`), and `v0.3.0` pre-tag (`CotisExec`).
 - **Pinned invariants (`immutable-forbid.cedar` + `quatiara::validation`):** Compiled-in forbids always override hot-swapped `SignedPolicyBundle` rules (cross-trust-domain deny, System Cotis/host-root debug deny, `CotisDebug` & `BreakGlassOverride` TTL `1..=900 s`, M-of-N `quorum >= 2`).
 
 Example baseline rule (`policy/cedar/default-deny.cedar`):

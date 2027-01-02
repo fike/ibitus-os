@@ -95,10 +95,10 @@
           </p>
 
           <ul class="tolerance-strip" aria-label="Measured control plane benchmarks">
-            <li class="tolerance-pill"><strong>5.475 s</strong> Dogfood · <strong>5.723 s</strong> PoC-1</li>
-            <li class="tolerance-pill"><strong>1.39 MiB</strong> Dogfood · <strong>1.28 MiB</strong> PoC-1</li>
-            <li class="tolerance-pill"><strong>6 / 6</strong> System Cotes live</li>
-            <li class="tolerance-pill"><strong>86 / 86</strong> <code>ocad/policy</code> mutants</li>
+            <li class="tolerance-pill"><strong>3.042 s</strong> strict prod boot</li>
+            <li class="tolerance-pill"><strong>2.83 MiB</strong> <code>ipisd</code> RSS</li>
+            <li class="tolerance-pill"><strong>7 / 7</strong> System Cotes &amp; <code>doctor</code></li>
+            <li class="tolerance-pill"><strong>60.3k rps</strong> (<code>p99 459 &micro;s</code>)</li>
           </ul>
 
           <div class="install-console">
@@ -150,14 +150,14 @@
         <aside class="calibration-plate" aria-label="Compartmentalized node control plane schematic">
           <div class="plate-header">
             <span class="plate-title">COMPARTMENTALIZED NODE STACK</span>
-            <span class="plate-status">v0.2.0 VERIFIED</span>
+            <span class="plate-status">v0.3.0-dev · MAIN VERIFIED</span>
           </div>
 
           <div class="plate-schematic">
-            <div class="stack-diagram" role="region" aria-label="Node stack: remote ibctl and boasaba connect over PQ-TLS 1.3 mTLS to oquenad with Cedar default-deny and 6 System Cotes supervised by synchronous ipisd PID 1 above EROFS dm-verity and ext4 state on Linux 6.12.121">
+            <div class="stack-diagram" role="region" aria-label="Node stack: remote ibctl and boasaba-cri connect over PQ-TLS 1.3 mTLS to oquenad with Cedar default-deny and 7 System Cotes supervised by event-driven ipisd PID 1 above EROFS dm-verity and IBTPMv3 LUKS2 state on Linux 6.12.121">
               <div class="stack-node">
-                <span class="stack-title">ibctl · boasaba</span>
-                <span class="stack-role">Operator CLI &amp; Orchestrator Bridge</span>
+                <span class="stack-title">ibctl &middot; boasaba-cri</span>
+                <span class="stack-role">Operator CLI &amp; CRI v1 Daemon</span>
                 <span class="stack-meta-row">
                   <span class="stack-meta">SPIFFE X.509 SAN</span>
                   <span class="stack-meta stack-meta-accent">PQ-TLS 1.3 mTLS</span>
@@ -175,12 +175,12 @@
                 <div class="stack-node stack-node-accent">
                   <span class="stack-title stack-title-accent">oquenad + tecus</span>
                   <span class="stack-role">API Gateway &amp; WAL</span>
-                  <span class="stack-meta">Cedar PEP · WAL v1</span>
+                  <span class="stack-meta">Cedar (5 roles) &middot; WAL v1</span>
                 </div>
                 <div class="stack-node stack-node-signal">
                   <span class="stack-title stack-title-signal">ipisd (PID 1)</span>
-                  <span class="stack-role">Sync Supervisor</span>
-                  <span class="stack-meta">1.39 MiB · init.scope</span>
+                  <span class="stack-role">epoll / pidfd PID 1</span>
+                  <span class="stack-meta">2.83 MiB &middot; 7 Cotes DAG</span>
                 </div>
               </div>
 
@@ -195,8 +195,8 @@
                 <span class="stack-role">Verified Substrate</span>
                 <span class="stack-meta-row">
                   <span class="stack-meta">EROFS + dm-verity</span>
-                  <span class="stack-meta">Signed UKI + TPM 2.0</span>
-                  <span class="stack-meta stack-meta-accent">H2: Framekernel</span>
+                  <span class="stack-meta">IBTPMv3 LUKS2 + ISO</span>
+                  <span class="stack-meta stack-meta-accent">W^X Landlock + Seccomp</span>
                 </span>
               </div>
             </div>
@@ -204,35 +204,35 @@
 
           <ul class="channel-list" aria-label="Component implementation milestones">
             <li class="channel-item">
-              <span class="channel-name">ipisd (PID 1 Supervisor)</span>
-              <span class="channel-meta">Synchronous <code>rustix</code> loop; 0 async/TLS/RPC; exempts kernel threads in cgroup v2 root</span>
+              <span class="channel-name">ipisd (PID 1) + ibitus-tpm2-wire</span>
+              <span class="channel-meta"><code>epoll</code>/<code>pidfd</code> DAG (7 Cotes), <code>IBTPMv3</code> ECDH TPM2, deferred watchdog &amp; Day-0 ISO/PXE</span>
               <span class="channel-badge">VERIFIED</span>
             </li>
             <li class="channel-item">
-              <span class="channel-name">oquenad (API Gateway) + ibctl (CLI) + tecus (WAL)</span>
-              <span class="channel-meta">PQ-TLS 1.3 mTLS, single-SAN Cedar PEP, hot cert reload &amp; crash-safe WAL</span>
+              <span class="channel-name">oquenad + ibctl + tecus</span>
+              <span class="channel-meta">PQ-TLS 1.3 (<code>TCP_NODELAY</code>), 5 Cedar roles, <code>doctor 7/7</code>, rollback snapshots &amp; WAL v1</span>
               <span class="channel-badge">VERIFIED</span>
             </li>
             <li class="channel-item">
               <span class="channel-name">monangar (Image Factory)</span>
-              <span class="channel-meta">KSPP 6.12.121 kernel, deterministic EROFS + <code>dm-verity</code>, signed UKI + GPT A/B</span>
+              <span class="channel-meta">KSPP 6.12.121, 10/10 KVM E2Es, 11 deterministic assets &amp; hardened C11 <code>storage-utils</code></span>
               <span class="channel-badge">VERIFIED</span>
             </li>
             <li class="channel-item">
-              <span class="channel-name">arond (Identity) / ocad (Runtime) / pisand (Net) / maiand (Telemetry) / pisasud (OTA)</span>
-              <span class="channel-meta">TPM2 HMAC + NTS + quotes, Tier 1 + Debug PTY, WG netlink/DHCP/SLAAC, <code>pstore</code>/<code>WatchEvents</code>/OTLP &amp; streaming OTA/<code>sysext</code></span>
-              <span class="channel-badge">v0.2.0 VERIFIED</span>
+              <span class="channel-name">arond / ocad / pisand / maiand / pisasud / boasaba-cri</span>
+              <span class="channel-meta">NTS <code>ntp-ctl</code>, Landlock W^X &amp; Nested Cotes, LACP/VLAN/VRF, <code>IBESC1</code> DR &amp; CRI v1 daemon</span>
+              <span class="channel-badge">VERIFIED</span>
             </li>
             <li class="channel-item">
               <span class="channel-name">raicus (eBPF) / asoium (Proxy) / Tier 2–3 VMMs &amp; WASI</span>
               <span class="channel-meta"><code>aya</code> eBPF <code>sockmap</code>/KRSI, L4 mTLS proxy, Firecracker/Cloud Hypervisor, Wasmtime, dual-SPIRE HA</span>
-              <span class="channel-badge channel-badge-signal">PLANNED · PH 2–3</span>
+              <span class="channel-badge channel-badge-signal">PLANNED · v0.4.0+</span>
             </li>
           </ul>
 
           <div class="plate-footer">
-            <span>Dogfood Boot: <strong>5.475 s</strong></span>
-            <span>PoC-1 Boot: <strong>5.723 s</strong></span>
+            <span>Strict Prod Boot: <strong>3.042 s</strong></span>
+            <span>100k RPC p99: <strong>459 &micro;s</strong></span>
           </div>
         </aside>
       </div>
@@ -602,10 +602,10 @@
             </thead>
             <tbody>
               <tr class="row-baseline">
-                <th scope="row">PoC-1 + Dogfood (<code>v0.2.0</code>)</th>
-                <td data-label="Components"><code>monangar</code> + <code>ipisd</code> + 6 System Cotes + <code>tecus</code> + <code>ibctl</code></td>
-                <td data-label="Gate" class="mono delta-good">PoC-1 5.723 s / 1.28 MiB · Dogfood 5.475 s / 1.39 MiB (&lt;10 s / &lt;8 MiB)</td>
-                <td data-label="Status"><span class="delta-good">Boot, 10/10 Day-2 Live &amp; 3-Fail Rollback PASS (21.448–28.662 s)</span> · <span class="delta-warn">100k soak, 24 h TLS &amp; remote TUF open</span></td>
+                <th scope="row">PoC-1 + Prod (<code>v0.3.0</code> pre-tag)</th>
+                <td data-label="Components"><code>monangar</code> + <code>ipisd</code> + 7 System Cotes + <code>tecus</code> + <code>ibctl</code></td>
+                <td data-label="Gate" class="mono delta-good">Prod 3.042 s / 2.83 MiB &middot; 100k RPCs 60,320 rps (p99 459 &micro;s)</td>
+                <td data-label="Status"><span class="delta-good">10/10 KVM E2Es, doctor 7/7, ISO Boot 1/2 &amp; Soak PASS</span> &middot; <span class="delta-warn">24h burn-in v0.4.0</span></td>
               </tr>
               <tr>
                 <th scope="row">PoC-2</th>
@@ -754,7 +754,7 @@
               <tr>
                 <th scope="row"><a href="https://github.com/fike/boasaba">boasaba</a></th>
                 <td data-label="Root"><em>boasaba</em> (bridge)</td>
-                <td data-label="Owned Artifacts">Fail-closed CRI/Nomad <code>TierMapper</code>, live TLS 1.3 mTLS <code>BoasabaClient</code> + LibFuzzer target</td>
+                <td data-label="Owned Artifacts">Fail-closed CRI/Nomad library + <code>boasaba-cri</code> v1 UDS daemon, streaming bridge &amp; LibFuzzer target</td>
                 <td data-label="Boundary">Depends on <code>quatiara</code> + crypto/transport crates (zero <code>ibitus-os</code> deps)</td>
               </tr>
             </tbody>

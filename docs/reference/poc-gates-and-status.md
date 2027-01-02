@@ -4,7 +4,20 @@
 
 IbitusOS gates every major capability on falsifiable hypotheses (**H1–H5**) tested through five incremental Proofs of Concept defined in the architectural study and codified in `monangar/benchmarks/poc1-gate.toml`.
 
-## Observed PoC-1 Measurements (Verified Hardware/QEMU Run)
+## Wave 8J Verification Snapshot (`v0.3.0` ready on `main`, pre-tag)
+
+Latest bare-metal QEMU/KVM results collected on clean `main` (`quatiara@84abc15`, `ibitus-os@f4d2356`, `boasaba@79621ec`, `monangar@1159e53`) under the strict default `< 10.0 s` boot gate:
+
+| Gate | Threshold | Wave 8J Measured Result | Status |
+| :--- | :--- | :--- | :--- |
+| **Strict prod cold boot** | `< 10.0 s` | **`3.042 s`** (`ipisd` RSS **`2.83 MiB`**, custom non-snakeoil Secure Boot, `IBTPMv3` LUKS2, deferred watchdog, `ibctl doctor --profile prod` **`7/7 PASS (0 WAIVED)`**, untrusted UKI rejected) | **PASS** |
+| **PoC-1 & 7-Cotis Dogfood** | `< 10.0 s` / `< 8 MiB` | PoC-1 **`7.969 s`** / **`2.00 MiB`** · Dogfood **`7.644 s`** / **`2.48 MiB`** (`7/7` Cotes) | **PASS** |
+| **Remaining 7 QEMU/KVM E2Es** | All green | `v020-substrate` (`20.379 s` fallback), `luks2` (`42 s`, `luks2 < watchdog < cotes`, `ResetNode` wipe), `maintenance` (`15 s`), `installer` (`27 s`), `kernel-caps` (`3049 ms`), `sysext --require-qemu` (`16 s`), `ab-dr` (`60 s`, `v0.2.0 <-> v0.3.0` + offline `IBESC1\0` DR) | **PASS** |
+| **Release ISO (`--require-release-keys`)** | `11/11` + Boot 1/2 | `build-release-images.sh --tag v0.2.0 --offline --require-release-keys` + Boot 1 `COMPLETE` + Boot 2 (`swtpm` restarted, LUKS2 TPM-unseal + watchdog + 7 Cotes) | **PASS** |
+| **PoC-1 Soak (`accelerated`)** | `100k` RPCs / `1k` restarts / `17,280` TLS | **`60,320 rps` (`0` err, `p99=459 µs`, `p99.9=842 µs`)** · **`1,000` restarts (`0` fail)** · **`17,280` TLS rotations (`0` err)** *(optional literal 24h burn-in deferred to `v0.4.0`)* | **PASS** |
+| **Live `swtpm`, coverage & `critest`** | `>= 80%` lines | **`4/4` `live_swtpm`** · `ibitus-os` **`80.75%`** · `boasaba` **`87.59%`** · `quatiara` **`95.71%`** · `critest v1.32.0` Runtime info **`2/2`** *(unpinned pulls intentionally rejected)* · `30/30` Chrome 159 CDP (`maxCLS=0.0001`) · `0` `uirapia` findings | **PASS** |
+
+## Historical `v0.2.0` Baseline Measurements (Reference)
 
 Executed via `monangar/scripts/run-poc1-functional.sh` on Ubuntu `x86_64` with QEMU/KVM (`q35,smm=on,accel=kvm`), OVMF UEFI, and `swtpm` TPM 2.0 CRB:
 
@@ -71,10 +84,10 @@ In addition to the release baseline above, a full post-release `v0.2.0` smoke ve
 
 | ID | Target Component(s) | Hypotheses | Core Go / No-Go Gates | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **PoC-2** | `arond` (`/dev/tpmrm0` CRB, encrypted HMAC unseal, `GetAttestationQuote`, `ntpd-rs` NTS gate, auto SVID rotation & `ibitus-cotis-rt` `SO_PEERCRED` live; dual-SPIRE HA Phase 2) | H2, H3 | Zero-SSH dual-SPIRE HA attestation (`0` handshake errors on Server A kill/wipe), `clock skew` fail-closed gate, UDS `SO_PEERCRED` vs mTLS benchmark | **Local `v0.2.0` PASS · Dual-SPIRE HA Planned (Phase 2)** |
-| **PoC-3** | `ocad` Multi-Tier (`trampoline/` Tier 1 51-syscall seccomp-BPF & Debug PTY `pivot_root` active; `youki`, Firecracker, Cloud Hypervisor, Wasmtime Phase 3) | H1, POSIX Conciliation | Firecracker wake `< 100 ms` with `Writeback` disk cache + clock resync; Cloud Hypervisor `p99 < 25 ms` under contention; WASI 0.3 zero ambient filesystem access | **Tier 1 `v0.2.0` PASS · VMMs & WASI Planned (Phase 3)** |
-| **PoC-4** | `pisand` (`NETLINK_ROUTE`, live WireGuard Generic Netlink, DHCPv4/SLAAC/DNS live) + `raicus` eBPF (`sockmap`/`sk_msg`) + `asoium` | H3, H4 | `>= 30%` local TCP latency drop via authorized intra-tenant `sockmap`; `<= 15%` p99 overhead on `asoium` at 3,200 RPS; `virtio-fs` DAX `> 10x` over 9P2000.L; `iceoryx2` `< 1 µs` | **`pisand` `v0.2.0` PASS · `raicus`/`asoium` Planned (Phase 2–3)** |
-| **PoC-5** | `maiand` (`InspectService`, `pstore`/NVMe/EDAC/thermal, `WatchEvents`, OpenMetrics/OTLP, LSM JSONL, `ustar` bundles live) + interactive Debug PTY + `raicus` KRSI eBPF | H5 | Diagnose 3 injected faults in `< 5 min` without SSH; automatic Debug Cotis TTL expiry; `EPERM` + KRSI audit event on `io_uring_setup` escape attempt | **Zero-SSH `v0.2.0` PASS · KRSI eBPF Planned (Phase 3)** |
+| **PoC-2** | `arond` (`/dev/tpmrm0` CRB, ECDH-encrypted HMAC unseal, `GetAttestationQuote`, `ntp-ctl` producer, auto SVID rotation & offline-expired re-enrollment live; dual-SPIRE HA `v0.4.0`) | H2, H3 | Zero-SSH dual-SPIRE HA attestation (`0` handshake errors on Server A kill/wipe), `clock skew` fail-closed gate, UDS `SO_PEERCRED` vs mTLS benchmark | **Local `v0.3.0` (pre-tag) PASS · Dual-SPIRE HA Planned (`v0.4.0`)** |
+| **PoC-3** | `ocad` Multi-Tier (default-deny seccomp allowlist, Landlock W^X, `overlayfs`, Nested Cotes, `openat2` `ustar`, hardened `ExecCotis` & Debug PTY live; Firecracker, CH, Wasmtime `v0.4.0`) | H1, POSIX Conciliation | Firecracker wake `< 100 ms` with `Writeback` disk cache + clock resync; Cloud Hypervisor `p99 < 25 ms` under contention; WASI 0.3 zero ambient filesystem access | **Tier 1 W^X + Nested Cotes PASS · VMMs & WASI Planned (`v0.4.0`)** |
+| **PoC-4** | `pisand` (`NETLINK_ROUTE`, LACP/VLAN/bridge/VRF with rollback, WireGuard, DHCPv4/SLAAC/DNS live) + `raicus` eBPF + `asoium` | H3, H4 | `>= 30%` local TCP latency drop via authorized intra-tenant `sockmap`; `<= 15%` p99 overhead on `asoium` at 3,200 RPS; `virtio-fs` DAX `> 10x` over 9P2000.L; `iceoryx2` `< 1 µs` | **`pisand` `v0.3.0` (pre-tag) PASS · `raicus`/`asoium` Planned (`v0.4.0`)** |
+| **PoC-5** | `maiand` (`InspectService`, bounded `pstore`, Ed25519 `policy-bundle.json`, NVMe/EDAC/thermal, `WatchEvents`, OpenMetrics/OTLP, `ustar` bundles live) + Debug PTY + `raicus` KRSI eBPF | H5 | Diagnose 3 injected faults in `< 5 min` without SSH; automatic Debug Cotis TTL expiry; `EPERM` + KRSI audit event on `io_uring_setup` escape attempt | **Zero-SSH `v0.3.0` (pre-tag) PASS · KRSI eBPF Planned (`v0.4.0`)** |
 
 ## Next Steps
 

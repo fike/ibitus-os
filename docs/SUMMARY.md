@@ -22,7 +22,7 @@
 
 # Reference
 
-- [CLI, PID 1 & All 6 System Cotes](reference/cli-and-daemons.md)
+- [CLI, PID 1 & All 7 System Cotes](reference/cli-and-daemons.md)
 - [Quatiara Contracts, WIT, Cedar & Tecus WAL](reference/contracts-quatiara.md)
 - [Repository Topology & Tupi Taxonomy](reference/taxonomy-and-repositories.md)
 - [PoC Gates & Measured Status](reference/poc-gates-and-status.md)

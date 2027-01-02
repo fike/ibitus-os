@@ -42,7 +42,9 @@ ibctl completions zsh        # Prints shell completions (bash | zsh | fish)
 
 > **Exit codes (`crates/ibctl/src/error.rs`):** `0` = success (all targets passed), `1` = runtime/I/O/JSON error, `2` = CLI usage, invalid argument, or bad endpoint, `3` = auth/TLS/SPIFFE/Cedar denial, `4` = daemon unreachable or deadline exceeded, `5` = `ibctl doctor` unhealthy or failed local preflight, `6` = partial `--nodes` fan-out failure after printing every node's result.
 
-Example `ibctl doctor` output on the 6-Cotis Dogfood lab VM (`4/7 PASS`, exit code `5` under default `--profile prod`; pass `--profile dogfood` to waive `#3`, `#4`, and `#5` on lab VMs):
+> **Strict production profile (`v0.3.0` pre-tag):** On production nodes booted with custom non-snakeoil Secure Boot, `IBTPMv3` LUKS2 TPM2 unseal, `ntp-daemon` NTS sync, and active X.509-SVIDs, `ibctl doctor --profile prod` returns **`7/7 PASS (0 WAIVED)`** (exit code `0`). New `v0.3.0` CLI ergonomics include distinct **`-o wide`** columns, structured JSON errors for attached **`-ojson`** flags, completion aliases (`bash`/`zsh`/`fish`), **`node {inventory,topology}`**, **`storage {usage,remove-image}`**, **`cotis {stats,logs,exec,attach,port-forward}`**, and datacenter bonding/bridge/VRF flags on **`pisan configure`**.
+
+Example `ibctl doctor` output on the Dogfood lab VM (`4/7 PASS`, exit code `5` under default `--profile prod`; pass `--profile dogfood` to waive `#3`, `#4`, and `#5` on lab VMs):
 
 ```text
 CHECK  NAME              STATUS  DETAIL                                                                                 HINT
@@ -258,4 +260,4 @@ When a production node alerts without SSH, execute this fixed sequence from an o
 | `2:00` | `ibctl inspect bundle --out incident.tar` | Capture a `0600` redacted POSIX `ustar` archive (`<= 32 MiB`) safe to attach to incident tickets (private keys, JWTs, Bearer tokens, and secret key-value fields are stripped fail-closed unless an authorized gateway peer passes `x-ibitus-allow-unsanitized: true`). |
 | `3:00` | `ibctl cotis debug --target <ID> --ttl 300 --interactive` | Attach an isolated ephemeral Debug Cotis to inspect a single failing **Workload Cotis** (never host root or System Cotes), or trigger `ibctl pisasu` rollback / `ibctl node reset` if node-wide recovery is required. |
 
-See [CLI, PID 1 & All 6 System Cotes](../reference/cli-and-daemons.md) for every flag and default value.
+See [CLI, PID 1 & All 7 System Cotes](../reference/cli-and-daemons.md) for every flag and default value.
