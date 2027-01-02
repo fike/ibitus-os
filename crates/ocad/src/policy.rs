@@ -1341,7 +1341,8 @@ mod tests {
             virtio_fs_dax: false,
             propagation: quatiara::v0::MountPropagation::Private as i32,
         });
-        let m_nonce = "11223344556677889900aabbccddeeff".to_owned();
+        let m_nonce_raw: [u8; 16] = generate(&rng).unwrap().expose();
+        let m_nonce: String = m_nonce_raw.iter().map(|b| format!("{b:02x}")).collect();
         let m_payload = canonical_cotis_spec_trust_payload(
             &mount_spec,
             "k1",
