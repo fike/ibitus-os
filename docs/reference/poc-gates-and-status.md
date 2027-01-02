@@ -4,7 +4,7 @@
 
 IbitusOS gates every major capability on falsifiable hypotheses (**H1–H5**) tested through five incremental Proofs of Concept defined in the architectural study and codified in `monangar/benchmarks/poc1-gate.toml`.
 
-## Wave 8J Verification Snapshot (`v0.3.0` ready on `main`, pre-tag)
+## Wave 8J Verification Snapshot (`v0.3.0`)
 
 Latest bare-metal QEMU/KVM results collected on clean `main` (`quatiara@84abc15`, `ibitus-os@f4d2356`, `boasaba@79621ec`, `monangar@1159e53`) under the strict default `< 10.0 s` boot gate:
 
@@ -84,10 +84,10 @@ In addition to the release baseline above, a full post-release `v0.2.0` smoke ve
 
 | ID | Target Component(s) | Hypotheses | Core Go / No-Go Gates | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **PoC-2** | `arond` (`/dev/tpmrm0` CRB, ECDH-encrypted HMAC unseal, `GetAttestationQuote`, `ntp-ctl` producer, auto SVID rotation & offline-expired re-enrollment live; dual-SPIRE HA `v0.4.0`) | H2, H3 | Zero-SSH dual-SPIRE HA attestation (`0` handshake errors on Server A kill/wipe), `clock skew` fail-closed gate, UDS `SO_PEERCRED` vs mTLS benchmark | **Local `v0.3.0` (pre-tag) PASS · Dual-SPIRE HA Planned (`v0.4.0`)** |
+| **PoC-2** | `arond` (`/dev/tpmrm0` CRB, ECDH-encrypted HMAC unseal, `GetAttestationQuote`, `ntp-ctl` producer, auto SVID rotation & offline-expired re-enrollment live; dual-SPIRE HA `v0.4.0`) | H2, H3 | Zero-SSH dual-SPIRE HA attestation (`0` handshake errors on Server A kill/wipe), `clock skew` fail-closed gate, UDS `SO_PEERCRED` vs mTLS benchmark | **Local `v0.3.0` PASS · Dual-SPIRE HA Planned (`v0.4.0`)** |
 | **PoC-3** | `ocad` Multi-Tier (default-deny seccomp allowlist, Landlock W^X, `overlayfs`, Nested Cotes, `openat2` `ustar`, hardened `ExecCotis` & Debug PTY live; Firecracker, CH, Wasmtime `v0.4.0`) | H1, POSIX Conciliation | Firecracker wake `< 100 ms` with `Writeback` disk cache + clock resync; Cloud Hypervisor `p99 < 25 ms` under contention; WASI 0.3 zero ambient filesystem access | **Tier 1 W^X + Nested Cotes PASS · VMMs & WASI Planned (`v0.4.0`)** |
-| **PoC-4** | `pisand` (`NETLINK_ROUTE`, LACP/VLAN/bridge/VRF with rollback, WireGuard, DHCPv4/SLAAC/DNS live) + `raicus` eBPF + `asoium` | H3, H4 | `>= 30%` local TCP latency drop via authorized intra-tenant `sockmap`; `<= 15%` p99 overhead on `asoium` at 3,200 RPS; `virtio-fs` DAX `> 10x` over 9P2000.L; `iceoryx2` `< 1 µs` | **`pisand` `v0.3.0` (pre-tag) PASS · `raicus`/`asoium` Planned (`v0.4.0`)** |
-| **PoC-5** | `maiand` (`InspectService`, bounded `pstore`, Ed25519 `policy-bundle.json`, NVMe/EDAC/thermal, `WatchEvents`, OpenMetrics/OTLP, `ustar` bundles live) + Debug PTY + `raicus` KRSI eBPF | H5 | Diagnose 3 injected faults in `< 5 min` without SSH; automatic Debug Cotis TTL expiry; `EPERM` + KRSI audit event on `io_uring_setup` escape attempt | **Zero-SSH `v0.3.0` (pre-tag) PASS · KRSI eBPF Planned (`v0.4.0`)** |
+| **PoC-4** | `pisand` (`NETLINK_ROUTE`, LACP/VLAN/bridge/VRF with rollback, WireGuard, DHCPv4/SLAAC/DNS live) + `raicus` eBPF + `asoium` | H3, H4 | `>= 30%` local TCP latency drop via authorized intra-tenant `sockmap`; `<= 15%` p99 overhead on `asoium` at 3,200 RPS; `virtio-fs` DAX `> 10x` over 9P2000.L; `iceoryx2` `< 1 µs` | **`pisand` `v0.3.0` PASS · `raicus`/`asoium` Planned (`v0.4.0`)** |
+| **PoC-5** | `maiand` (`InspectService`, bounded `pstore`, Ed25519 `policy-bundle.json`, NVMe/EDAC/thermal, `WatchEvents`, OpenMetrics/OTLP, `ustar` bundles live) + Debug PTY + `raicus` KRSI eBPF | H5 | Diagnose 3 injected faults in `< 5 min` without SSH; automatic Debug Cotis TTL expiry; `EPERM` + KRSI audit event on `io_uring_setup` escape attempt | **Zero-SSH `v0.3.0` PASS · KRSI eBPF Planned (`v0.4.0`)** |
 
 ## Next Steps
 

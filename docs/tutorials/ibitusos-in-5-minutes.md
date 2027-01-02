@@ -20,9 +20,9 @@ IbitusOS fixes both problems by keeping its host image tiny, read-only, and spli
 | **Talos Linux** | Removed (API-only) | Immutable squashfs A/B | `machined` holds API, TLS, networking & reconciliation | Kubernetes-only control plane |
 | **AWS Bottlerocket** | Disabled by default (optional admin container) | Immutable `dm-verity` A/B | `systemd` + host API | Container-optimized (K8s / ECS) |
 | **IncusOS** | Removed (API-only) | Immutable A/B image | `systemd`-based host | System containers & VMs |
-| **IbitusOS (`v0.3.0` pre-tag)** | **Zero shells, zero SSH, zero SUID** | **Signed UKI + `zstd` EROFS + `dm-verity` A/B (`IBTPMv3` + 3-fail rollback + ISO/PXE)** | **Event-driven `ipisd` (`epoll`/`pidfd`, `2.00–2.83 MiB` RSS; zero async/TLS/RPC)** | **7 System Cotes + Tier 1 W^X (`openat2`/Landlock/allowlist seccomp) + Nested Cotes + `boasaba-cri` (Tiers 2–3 `v0.4.0`)** |
+| **IbitusOS (`v0.3.0`)** | **Zero shells, zero SSH, zero SUID** | **Signed UKI + `zstd` EROFS + `dm-verity` A/B (`IBTPMv3` + 3-fail rollback + ISO/PXE)** | **Event-driven `ipisd` (`epoll`/`pidfd`, `2.00–2.83 MiB` RSS; zero async/TLS/RPC)** | **7 System Cotes + Tier 1 W^X (`openat2`/Landlock/allowlist seccomp) + Nested Cotes + `boasaba-cri` (Tiers 2–3 `v0.4.0`)** |
 
-> **When NOT to adopt IbitusOS yet (honest status — `v0.3.0` verified on `main`, pre-tag):**
+> **When NOT to adopt IbitusOS yet (honest status — `v0.3.0`):**
 > - **Verified on `main` today:** Immutable boot, event-driven `ipisd` + 7 System Cotes (incl. `ntp-daemon`), PQ-mTLS + Cedar authz (5 roles incl. `orchestrator`), `IBTPMv3` `PolicyAuthorize` LUKS2 TPM unseal + `IBESC1\0` DR, Day-0 Maintenance Mode + unattended NVMe ISO/PXE installer, W^X Tier 1 + Nested Cotes, `boasaba-cri` CRI v1 daemon, datacenter LACP/VLAN/bridge/VRF, streaming OTA + snapshot rollback, `sysext`, and `ibctl doctor --profile prod 7/7 PASS (0 WAIVED)`.
 > - **Still Planned (`v0.4.0+` / Phases 2–4):** Firecracker / Cloud Hypervisor MicroVMs, Wasmtime WASI 0.3, dual-SPIRE HA server clusters, `raicus` kernel eBPF, `asoium` L4 proxy, remote TUF metadata orchestration, and literal 24-hour burn-in (`monangar#45`).
 > - **Bottom line:** Ready to evaluate sovereign bare-metal servers, immutable control planes, and single-tenant Kubernetes alpha via `boasaba-cri` — not yet for untrusted multi-tenant VMM production.
@@ -42,7 +42,7 @@ quatiara   -> contracts (71 RPCs, WIT, Cedar 25 Actions / 5 roles, PQ-TLS)
 
 Every first-party component uses an Old Tupi root naming its systems role. You never need to memorize the etymology; keep this table handy:
 
-| Name | Plain-English Role | Status (`v0.3.0` pre-tag) |
+| Name | Plain-English Role | Status (`v0.3.0`) |
 | :--- | :--- | :--- |
 | **Cotis** *(pl. Cotes)* | Isolated compartment (cgroup v2 + private view + identity) | Verified (7 System + Tier 1 + Nested + Debug) |
 | **`ipisd`** | Event-driven PID 1 supervisor (`epoll`/`pidfd`, mounts, DAG, watchdog) | Verified (`2.00–2.83 MiB` RSS) |
@@ -57,9 +57,9 @@ Every first-party component uses an Old Tupi root naming its systems role. You n
 | **`ibitus-cotis-rt`** | Shared local UDS socket, `SO_PEERCRED` auth & bounded HTTP/1.1 | Verified |
 | **`ibitus-tpm2-wire`** | Shared sync TPM 2.0 wire codec, ECDH sessions & `IBTPMv3` | Verified |
 | **`ibctl`** | Remote operator CLI replacing SSH (`doctor 7/7`, `-o wide`, `-ojson`) | Verified |
-| **`quatiara`** | Repo: API contracts (`.proto`, WIT), Cedar policies & ADRs | Verified (`main`, pre-tag) |
-| **`boasaba` / `boasaba-cri`** | Repo: Optional Kubernetes CRI v1 daemon & orchestrator library | Verified (`main`, pre-tag) |
-| **`monangar`** | Repo: Kernel, signed UKI, EROFS + `dm-verity`, ISO/PXE & 10 KVM E2Es | Verified (`main`, pre-tag) |
+| **`quatiara`** | Repo: API contracts (`.proto`, WIT), Cedar policies & ADRs | Verified (`v0.3.0`) |
+| **`boasaba` / `boasaba-cri`** | Repo: Optional Kubernetes CRI v1 daemon & orchestrator library | Verified (`v0.3.0`) |
+| **`monangar`** | Repo: Kernel, signed UKI, EROFS + `dm-verity`, ISO/PXE & 10 KVM E2Es | Verified (`v0.3.0`) |
 | **`raicus` / `asoium`** | eBPF datapath probes / transparent L4 mTLS proxy | Planned (`v0.4.0+`) |
 
 ---

@@ -27,7 +27,7 @@ If you run Kubernetes or Nomad, **Boasaba** translates your cluster's pod/sandbo
 - `virtio_fs_dax = true` **fails closed** (`BridgeError::InvalidMount`) unless **both** `m.read_only == true` and the target tier is a MicroVM (`MicrovmEphemeral` / `MicrovmStateful`). It never silently clears `virtio_fs_dax`.
 - Legacy 9P transport is never selected.
 
-## Running the `boasaba-cri` Daemon (Kubernetes CRI v1, `v0.3.0` pre-tag)
+## Running the `boasaba-cri` Daemon (Kubernetes CRI v1, `v0.3.0`)
 
 Alongside the Rust library crate, `boasaba` ships the standalone **`boasaba-cri`** daemon (`src/bin/boasaba-cri.rs`) exposing Kubernetes CRI v1 `RuntimeService` and `ImageService` over a hardened `SO_PEERCRED`-checked UNIX Domain Socket (`--listen /run/boasaba/cri.sock`) using the least-privilege Cedar role **`orchestrator`**:
 
@@ -36,4 +36,4 @@ Alongside the Rust library crate, `boasaba` ships the standalone **`boasaba-cri`
 - **Protocol skew (`v0.2.0 <-> v0.3.0`):** Optional `v0.3.0` RPCs (`ListCotisStats`, etc.) return actionable `Unimplemented` diagnostics when talking to an `oquenad v0.2.0` node.
 - **Live `critest v1.32.0` status:** `2/2` non-pull `Runtime info` conformance specs PASS against live `oquenad`/`ocad`/`pisasud`; unpinned `Image Manager` pulls are intentionally refused by the mandatory SHA-256 digest invariant.
 
-> **Current scope note (`v0.3.0` verified on `main`, pre-tag):** `boasaba` provides the `#![forbid(unsafe_code)]` library crate (`TierMapper`, `DefaultCriTranslator`, LibFuzzer target, `BoasabaClient`) and the `boasaba-cri` daemon (`87.59%` line coverage, `31/0` `tier_mapper.rs`/`skew.rs` mutants caught). Tier 2 Firecracker/Cloud Hypervisor VMMs and Tier 3 WASI 0.3 execution inside `ocad` remain scheduled for `v0.4.0+`.
+> **Current scope note (`v0.3.0`):** `boasaba` provides the `#![forbid(unsafe_code)]` library crate (`TierMapper`, `DefaultCriTranslator`, LibFuzzer target, `BoasabaClient`) and the `boasaba-cri` daemon (`87.59%` line coverage, `31/0` `tier_mapper.rs`/`skew.rs` mutants caught). Tier 2 Firecracker/Cloud Hypervisor VMMs and Tier 3 WASI 0.3 execution inside `ocad` remain scheduled for `v0.4.0+`.

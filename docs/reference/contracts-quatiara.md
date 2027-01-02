@@ -37,8 +37,8 @@ Tier 3 Capability Cotes target `package ibitus:cotis@0.1.0;` (`world workload-co
   - `Ibitus::Node`: `trust_domain: String`, `is_host_root: Bool`.
   - `Ibitus::Cotis`: `trust_domain: String`, `is_system_cotis: Bool`, `is_host_root: Bool`.
 - **Context:** `{ ttl_seconds: Long, break_glass_approvals: Long, break_glass_quorum: Long }`.
-- **Roles (`5` total):** `operator`, `auditor`, `updater`, `debugger`, and least-privilege **`orchestrator`** (added in `v0.3.0` pre-tag for `boasaba-cri`).
-- **Actions (`25` total):** Baseline (`NodeRead`, `NodeAdmin`, `AronRead`, `AronMintJwt`, `PisanManage`, `InspectRead`, `PisasuRead`, `PisasuUpdate`, `StorageManage`, `CotisManage`, `CotisDebug`), `v0.2.0` (`NodeReset`, `NodeConfigApply`, `PolicyBundleInstall`, `BreakGlassOverride`, `HardwareRead`, `AronAttest`, `PisanRead`, `PisasuSysextManage`, `StorageRead`, `StorageRecoveryEscrow`, `CotisRead`, `InspectExportUnsanitized`, `InspectCapture`), and `v0.3.0` pre-tag (`CotisExec`).
+- **Roles (`5` total):** `operator`, `auditor`, `updater`, `debugger`, and least-privilege **`orchestrator`** (added in `v0.3.0` for `boasaba-cri`).
+- **Actions (`25` total):** Baseline (`NodeRead`, `NodeAdmin`, `AronRead`, `AronMintJwt`, `PisanManage`, `InspectRead`, `PisasuRead`, `PisasuUpdate`, `StorageManage`, `CotisManage`, `CotisDebug`), `v0.2.0` (`NodeReset`, `NodeConfigApply`, `PolicyBundleInstall`, `BreakGlassOverride`, `HardwareRead`, `AronAttest`, `PisanRead`, `PisasuSysextManage`, `StorageRead`, `StorageRecoveryEscrow`, `CotisRead`, `InspectExportUnsanitized`, `InspectCapture`), and `v0.3.0` (`CotisExec`).
 - **Pinned invariants (`immutable-forbid.cedar` + `quatiara::validation`):** Compiled-in forbids always override hot-swapped `SignedPolicyBundle` rules (cross-trust-domain deny, System Cotis/host-root debug deny, `CotisDebug` & `BreakGlassOverride` TTL `1..=900 s`, M-of-N `quorum >= 2`).
 
 Example baseline rule (`policy/cedar/default-deny.cedar`):

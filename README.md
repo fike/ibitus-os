@@ -28,7 +28,7 @@
 
 ![IbitusOS Empirical Validation Telemetry vs Go/No-Go Gates](./docs/assets/poc1-empirical-gates.svg)
 
-| Metric | Gate | Measured (`v0.3.0` ready on `main`, pre-tag) | Evidence |
+| Metric | Gate | Measured (`v0.3.0`) | Evidence |
 | :--- | :--- | :--- | :--- |
 | **Strict prod cold boot** | `< 10.0 s` | **`3.042 s`** (strict prod) · **`7.644 s`** (7-Cotis Dogfood) · **`7.969 s`** (PoC-1) | Bare-metal QEMU/KVM + custom non-snakeoil OVMF + `swtpm` + `IBTPMv3` LUKS2 + live RFC 8915 NTS |
 | **PID 1 RSS (`ipisd`)** | `< 8.00 MiB` | **`2.83 MiB`** (strict prod) · **`2.48 MiB`** (Dogfood) · **`2.00 MiB`** (PoC-1) | Survives **`1,000`** forced `SIGKILL` restarts (`0` fail) |
@@ -45,24 +45,24 @@ See [PoC Gates & Status](./docs/reference/poc-gates-and-status.md).
 
 | Component | Purpose | Safety Boundary | Status |
 | :--- | :--- | :--- | :--- |
-| [`tecus`](./crates/tecus) | Transactional saga engine: CRC32C WAL v1 (`sync_data`/ENOSPC safe), bidirectional migrations & rollback snapshots | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0` pre-tag)** |
-| [`ibitus-cotis-rt`](./crates/ibitus-cotis-rt) | Shared hardened UDS (`0600`/`0660`), kernel `SO_PEERCRED` UID/cgroup policy, bounded HTTP/1.1 & 4 MiB rotating `flock(2)` JSONL logging | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0` pre-tag)** |
-| [`ibitus-tpm2-wire`](./crates/ibitus-tpm2-wire) | Synchronous TPM 2.0 wire codec, ECDH-salted AES-128-CFB sessions, `IBTPMv3` `PolicyAuthorize`, streaming PCR 11 hash & transient retry | `#![forbid(unsafe_code)]`, zero async runtime | **Verified (`v0.3.0` pre-tag)** |
-| [`ipisd`](./crates/ipisd) | Event-driven PID 1 (`epoll`/`pidfd`/`signalfd`/`timerfd`), readiness DAG (7 Cotes), Day-0 Maintenance Mode, `IBTPMv3` LUKS2 (secondary header), deferred watchdog & Landlock W^X `--cotis-exec` | `#![forbid(unsafe_code)]`, zero async runtime | **Verified (`v0.3.0` pre-tag)** |
-| [`oquenad`](./crates/oquenad) | API Gateway & Cedar PEP (PQ-TLS 1.3 `TCP_NODELAY`, `efivars` cache, `NodeConfig`, `SignedPolicyBundle`, M-of-N break-glass, `ResetNode`, hardware inventory/topology, bidi streaming proxy) | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0` pre-tag)** |
-| [`pisasud`](./crates/pisasud) | Atomic streaming OTA, rollback snapshot restore (`v0.3.0 -> v0.2.0`), fail-closed `ImageGC`, `RemoveImage`, Cosign pull, locked `sysext` & `IBESC1\0` LUKS2 escrow | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0` pre-tag)** *(remote TUF Ph. 2)* |
-| [`arond`](./crates/arond) | `/dev/tpmrm0` CRB, ECDH-encrypted `TPM2_Create`/unseal, `GetAttestationQuote`, `ntp-ctl` status producer (`--require-nts`), ES256 Factotum, auto SVID rotation & offline-expired re-enrollment | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0` pre-tag)** *(dual-SPIRE HA `v0.4.0`)* |
-| [`pisand`](./crates/pisand) | `NETLINK_ROUTE` (LACP `802.3ad` bonding, VLAN trunking, bridges, VRF with rollback), WireGuard Generic Netlink, DHCPv4 / SLAAC / DNS | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0` pre-tag)** *(eBPF loader `v0.4.0`)* |
-| [`ocad`](./crates/ocad) | Default-deny seccomp allowlist, Landlock W^X, `openat2` `ustar`, `overlayfs`, **Nested Cotes**, hardened `ExecCotis`/CRI streaming & Debug PTY | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0` pre-tag)** *(VMMs/WASI `v0.4.0`)* |
-| [`maiand`](./crates/maiand) | Zero-SSH telemetry (`/proc`, cgroup, `/dev/kmsg`, bounded `pstore`, NVMe/EDAC/thermal), Ed25519 `policy-bundle.json` check, `WatchEvents`, OpenMetrics/OTLP & redacted `ustar` bundles | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0` pre-tag)** *(KRSI/USDT `v0.4.0`)* |
-| [`ibctl`](./crates/ibctl) | Remote operator CLI (contexts, `--nodes`, `doctor --profile prod`, `-o wide`, `-ojson` errors, completion aliases, `inventory`/`topology`, `storage usage`/`remove-image`, `cotis stats/logs/exec/attach/port-forward`) | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0` pre-tag)** |
+| [`tecus`](./crates/tecus) | Transactional saga engine: CRC32C WAL v1 (`sync_data`/ENOSPC safe), bidirectional migrations & rollback snapshots | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0`)** |
+| [`ibitus-cotis-rt`](./crates/ibitus-cotis-rt) | Shared hardened UDS (`0600`/`0660`), kernel `SO_PEERCRED` UID/cgroup policy, bounded HTTP/1.1 & 4 MiB rotating `flock(2)` JSONL logging | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0`)** |
+| [`ibitus-tpm2-wire`](./crates/ibitus-tpm2-wire) | Synchronous TPM 2.0 wire codec, ECDH-salted AES-128-CFB sessions, `IBTPMv3` `PolicyAuthorize`, streaming PCR 11 hash & transient retry | `#![forbid(unsafe_code)]`, zero async runtime | **Verified (`v0.3.0`)** |
+| [`ipisd`](./crates/ipisd) | Event-driven PID 1 (`epoll`/`pidfd`/`signalfd`/`timerfd`), readiness DAG (7 Cotes), Day-0 Maintenance Mode, `IBTPMv3` LUKS2 (secondary header), deferred watchdog & Landlock W^X `--cotis-exec` | `#![forbid(unsafe_code)]`, zero async runtime | **Verified (`v0.3.0`)** |
+| [`oquenad`](./crates/oquenad) | API Gateway & Cedar PEP (PQ-TLS 1.3 `TCP_NODELAY`, `efivars` cache, `NodeConfig`, `SignedPolicyBundle`, M-of-N break-glass, `ResetNode`, hardware inventory/topology, bidi streaming proxy) | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0`)** |
+| [`pisasud`](./crates/pisasud) | Atomic streaming OTA, rollback snapshot restore (`v0.3.0 -> v0.2.0`), fail-closed `ImageGC`, `RemoveImage`, Cosign pull, locked `sysext` & `IBESC1\0` LUKS2 escrow | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0`)** *(remote TUF Ph. 2)* |
+| [`arond`](./crates/arond) | `/dev/tpmrm0` CRB, ECDH-encrypted `TPM2_Create`/unseal, `GetAttestationQuote`, `ntp-ctl` status producer (`--require-nts`), ES256 Factotum, auto SVID rotation & offline-expired re-enrollment | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0`)** *(dual-SPIRE HA `v0.4.0`)* |
+| [`pisand`](./crates/pisand) | `NETLINK_ROUTE` (LACP `802.3ad` bonding, VLAN trunking, bridges, VRF with rollback), WireGuard Generic Netlink, DHCPv4 / SLAAC / DNS | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0`)** *(eBPF loader `v0.4.0`)* |
+| [`ocad`](./crates/ocad) | Default-deny seccomp allowlist, Landlock W^X, `openat2` `ustar`, `overlayfs`, **Nested Cotes**, hardened `ExecCotis`/CRI streaming & Debug PTY | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0`)** *(VMMs/WASI `v0.4.0`)* |
+| [`maiand`](./crates/maiand) | Zero-SSH telemetry (`/proc`, cgroup, `/dev/kmsg`, bounded `pstore`, NVMe/EDAC/thermal), Ed25519 `policy-bundle.json` check, `WatchEvents`, OpenMetrics/OTLP & redacted `ustar` bundles | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0`)** *(KRSI/USDT `v0.4.0`)* |
+| [`ibctl`](./crates/ibctl) | Remote operator CLI (contexts, `--nodes`, `doctor --profile prod`, `-o wide`, `-ojson` errors, completion aliases, `inventory`/`topology`, `storage usage`/`remove-image`, `cotis stats/logs/exec/attach/port-forward`) | `#![forbid(unsafe_code)]` | **Verified (`v0.3.0`)** |
 | [`ebpf/raicus`](./ebpf/raicus), `asoium` | Nightly `aya` eBPF (`sockmap`, KRSI) & transparent L4 mTLS proxy | Excluded from default workspace members | **Planned (`v0.4.0+`)** |
 
 ---
 
 ## Quick Start
 
-**Prerequisites:** Rust MSRV **`1.98`** (Edition `2024`), `protoc`, and `cmake` (`quatiara` is pinned by git `rev` in `Cargo.toml`). Optional tools: **`uirapia >= 0.3.0`** (AppSec scan), **`mdbook 0.5.x`** (building the docs portal), and sibling `../monangar` (for live QEMU/KVM VM tests).
+**Prerequisites:** Rust MSRV **`1.98`** (Edition `2024`), `protoc`, and `cmake` (`quatiara` is pinned by `tag = "v0.3.0"` in `Cargo.toml`). Optional tools: **`uirapia >= 0.3.0`** (AppSec scan), **`mdbook 0.5.x`** (building the docs portal), and sibling `../monangar` (for live QEMU/KVM VM tests).
 
 ```bash
 # Run workspace unit + integration + Cedar/mTLS tests (and optional security scan)
