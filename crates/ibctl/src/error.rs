@@ -249,6 +249,11 @@ where
         {
             return val.eq_ignore_ascii_case("json");
         }
+        if let Some(val) = s.strip_prefix("-o")
+            && !val.is_empty()
+        {
+            return val.eq_ignore_ascii_case("json");
+        }
     }
     false
 }
@@ -314,9 +319,12 @@ mod tests {
         assert!(text.contains("\nhint:"));
 
         assert!(args_request_json_output(["ibctl", "-o", "json", "node"]));
+        assert!(args_request_json_output(["ibctl", "-ojson", "--bad-flag"]));
+        assert!(args_request_json_output(["ibctl", "-oJSON", "node"]));
         assert!(args_request_json_output(["ibctl", "--output=json", "node"]));
         assert!(args_request_json_output(["ibctl", "-o=json", "node"]));
         assert!(args_request_json_output(["ibctl", "--output", "json"]));
+        assert!(!args_request_json_output(["ibctl", "-otable", "node"]));
         assert!(!args_request_json_output(["ibctl", "--output", "table"]));
         assert!(!args_request_json_output(["ibctl", "--", "-o", "json"]));
 

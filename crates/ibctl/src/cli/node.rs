@@ -533,6 +533,32 @@ struct AronStatusView {
     svid_expires_unix_ms: u64,
 }
 
+fn render_table_with_wide_cols_health(view: &NodeHealthView, opts: RenderOptions) -> String {
+    render_table_with_options(
+        &[
+            "STATE",
+            "CLOCK_SYNC",
+            "DM_VERITY",
+            "WATCHDOG",
+            "LAST_PET",
+            "IPISD_RSS",
+            "IPISD_RSS_BYTES",
+            "MESSAGE",
+        ],
+        &[vec![
+            view.state.to_owned(),
+            view.clock_synchronized.to_string(),
+            view.dm_verity_enforced.to_string(),
+            view.watchdog_healthy.to_string(),
+            format_unix_ms_rfc3339(view.watchdog_last_pet_unix_ms),
+            format_bytes_human(view.ipisd_rss_bytes),
+            view.ipisd_rss_bytes.to_string(),
+            view.message.clone(),
+        ]],
+        opts,
+    )
+}
+
 pub(super) async fn exec_node(
     client: &IbitusClient,
     opts: RenderOptions,
@@ -552,33 +578,66 @@ pub(super) async fn exec_node(
                 secure_boot_enabled: r.secure_boot_enabled,
                 tpm_ready: r.tpm_ready,
             };
-            format_output(opts.format, &view, || {
-                render_table_with_options(
-                    &[
-                        "NODE_ID",
-                        "TRUST_DOMAIN",
-                        "ARCH",
-                        "KERNEL",
-                        "UPTIME",
-                        "SLOT",
-                        "OS_VERSION",
-                        "SECURE_BOOT",
-                        "TPM",
-                    ],
-                    &[vec![
-                        view.node_id.clone(),
-                        view.trust_domain.clone(),
-                        view.architecture.clone(),
-                        view.kernel_release.clone(),
-                        format_duration_human(view.uptime_seconds),
-                        view.active_slot.to_owned(),
-                        view.os_version.clone(),
-                        view.secure_boot_enabled.to_string(),
-                        view.tpm_ready.to_string(),
-                    ]],
-                    opts,
-                )
-            })
+            format_output_with_wide(
+                opts,
+                &view,
+                || {
+                    render_table_with_options(
+                        &[
+                            "NODE_ID",
+                            "TRUST_DOMAIN",
+                            "ARCH",
+                            "KERNEL",
+                            "UPTIME",
+                            "SLOT",
+                            "OS_VERSION",
+                            "SECURE_BOOT",
+                            "TPM",
+                        ],
+                        &[vec![
+                            view.node_id.clone(),
+                            view.trust_domain.clone(),
+                            view.architecture.clone(),
+                            view.kernel_release.clone(),
+                            format_duration_human(view.uptime_seconds),
+                            view.active_slot.to_owned(),
+                            view.os_version.clone(),
+                            view.secure_boot_enabled.to_string(),
+                            view.tpm_ready.to_string(),
+                        ]],
+                        opts,
+                    )
+                },
+                || {
+                    render_table_with_options(
+                        &[
+                            "NODE_ID",
+                            "TRUST_DOMAIN",
+                            "ARCH",
+                            "KERNEL",
+                            "UPTIME",
+                            "UPTIME_SECS",
+                            "SLOT",
+                            "OS_VERSION",
+                            "SECURE_BOOT",
+                            "TPM",
+                        ],
+                        &[vec![
+                            view.node_id.clone(),
+                            view.trust_domain.clone(),
+                            view.architecture.clone(),
+                            view.kernel_release.clone(),
+                            format_duration_human(view.uptime_seconds),
+                            view.uptime_seconds.to_string(),
+                            view.active_slot.to_owned(),
+                            view.os_version.clone(),
+                            view.secure_boot_enabled.to_string(),
+                            view.tpm_ready.to_string(),
+                        ]],
+                        opts,
+                    )
+                },
+            )
         }
         NodeSubcommand::Health => {
             let r = client.node_health().await?;
@@ -592,27 +651,32 @@ pub(super) async fn exec_node(
                 watchdog_healthy: r.watchdog_healthy,
                 watchdog_last_pet_unix_ms: r.watchdog_last_pet_unix_ms,
             };
-            format_output(opts.format, &view, || {
-                render_table_with_options(
-                    &[
-                        "STATE",
-                        "CLOCK_SYNC",
-                        "DM_VERITY",
-                        "WATCHDOG",
-                        "IPISD_RSS",
-                        "MESSAGE",
-                    ],
-                    &[vec![
-                        view.state.to_owned(),
-                        view.clock_synchronized.to_string(),
-                        view.dm_verity_enforced.to_string(),
-                        view.watchdog_healthy.to_string(),
-                        format_bytes_human(view.ipisd_rss_bytes),
-                        view.message.clone(),
-                    ]],
-                    opts,
-                )
-            })
+            format_output_with_wide(
+                opts,
+                &view,
+                || {
+                    render_table_with_options(
+                        &[
+                            "STATE",
+                            "CLOCK_SYNC",
+                            "DM_VERITY",
+                            "WATCHDOG",
+                            "IPISD_RSS",
+                            "MESSAGE",
+                        ],
+                        &[vec![
+                            view.state.to_owned(),
+                            view.clock_synchronized.to_string(),
+                            view.dm_verity_enforced.to_string(),
+                            view.watchdog_healthy.to_string(),
+                            format_bytes_human(view.ipisd_rss_bytes),
+                            view.message.clone(),
+                        ]],
+                        opts,
+                    )
+                },
+                || render_table_with_wide_cols_health(&view, opts),
+            )
         }
         NodeSubcommand::Day0Status => {
             let r = client.day0_seed_status().await?;
@@ -669,26 +733,240 @@ pub(super) async fn exec_node(
                         .map_or("UNSPECIFIED", |h| format_health_state(h.state)),
                 })
                 .collect();
-            format_output(opts.format, &views, || {
-                let rows: Vec<Vec<String>> = views
-                    .iter()
-                    .map(|c| {
-                        vec![
-                            c.name.clone(),
-                            c.running.to_string(),
-                            c.pid.to_string(),
-                            c.restart_count.to_string(),
-                            format_bytes_human(c.memory_current_bytes),
-                            c.health.to_owned(),
-                        ]
+            format_output_with_wide(
+                opts,
+                &views,
+                || {
+                    let rows: Vec<Vec<String>> = views
+                        .iter()
+                        .map(|c| {
+                            vec![
+                                c.name.clone(),
+                                c.running.to_string(),
+                                c.pid.to_string(),
+                                c.restart_count.to_string(),
+                                format_bytes_human(c.memory_current_bytes),
+                                c.health.to_owned(),
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &["NAME", "RUNNING", "PID", "RESTARTS", "MEMORY", "HEALTH"],
+                        &rows,
+                        opts,
+                    )
+                },
+                || {
+                    let rows: Vec<Vec<String>> = views
+                        .iter()
+                        .map(|c| {
+                            vec![
+                                c.name.clone(),
+                                c.running.to_string(),
+                                c.pid.to_string(),
+                                c.restart_count.to_string(),
+                                format_bytes_human(c.memory_current_bytes),
+                                c.memory_current_bytes.to_string(),
+                                c.health.to_owned(),
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &[
+                            "NAME",
+                            "RUNNING",
+                            "PID",
+                            "RESTARTS",
+                            "MEMORY",
+                            "MEMORY_BYTES",
+                            "HEALTH",
+                        ],
+                        &rows,
+                        opts,
+                    )
+                },
+            )
+        }
+        NodeSubcommand::Inventory => {
+            let r = client.hardware_inventory().await?;
+            let smbios = r.smbios.unwrap_or_default();
+            let cpu = r.cpu.unwrap_or_default();
+            let view = serde_json::json!({
+                "smbios": {
+                    "manufacturer": smbios.manufacturer,
+                    "product_name": smbios.product_name,
+                    "serial_number": smbios.serial_number,
+                    "bios_version": smbios.bios_version,
+                    "board_name": smbios.board_name,
+                },
+                "cpu": {
+                    "model_name": cpu.model_name,
+                    "logical_cpus": cpu.logical_cpus,
+                    "physical_cores": cpu.physical_cores,
+                    "sockets": cpu.sockets,
+                    "numa_nodes": cpu.numa_nodes,
+                },
+                "memory_total_bytes": r.memory_total_bytes,
+                "pci_devices": r.pci_devices.len(),
+                "nics": r.nics.iter().map(|n| serde_json::json!({
+                    "name": n.name,
+                    "pci_address": n.pci_address,
+                    "mac_address": n.mac_address,
+                    "speed_mbps": n.speed_mbps,
+                    "link_up": n.link_up,
+                    "sriov_total_vfs": n.sriov_total_vfs,
+                    "sriov_num_vfs": n.sriov_num_vfs,
+                    "numa_node": n.numa_node,
+                })).collect::<Vec<_>>(),
+                "nvme_devices": r.nvme_devices.iter().map(|d| serde_json::json!({
+                    "controller_name": d.controller_name,
+                    "pci_address": d.pci_address,
+                    "model": d.model,
+                    "firmware_version": d.firmware_version,
+                    "serial": d.serial,
+                    "capacity_bytes": d.capacity_bytes,
+                    "namespace_count": d.namespace_count,
+                    "numa_node": d.numa_node,
+                })).collect::<Vec<_>>(),
+            });
+            format_output_with_wide(
+                opts,
+                &view,
+                || {
+                    render_table_with_options(
+                        &[
+                            "PRODUCT",
+                            "CPU_MODEL",
+                            "LOGICAL_CPUS",
+                            "MEMORY",
+                            "PCI",
+                            "NICS",
+                            "NVME",
+                        ],
+                        &[vec![
+                            smbios.product_name.clone(),
+                            cpu.model_name.clone(),
+                            cpu.logical_cpus.to_string(),
+                            format_bytes_human(r.memory_total_bytes),
+                            r.pci_devices.len().to_string(),
+                            r.nics.len().to_string(),
+                            r.nvme_devices.len().to_string(),
+                        ]],
+                        opts,
+                    )
+                },
+                || {
+                    render_table_with_options(
+                        &[
+                            "MANUFACTURER",
+                            "PRODUCT",
+                            "BIOS",
+                            "CPU_MODEL",
+                            "CORES",
+                            "SOCKETS",
+                            "NUMA",
+                            "MEMORY_BYTES",
+                            "PCI",
+                            "NICS",
+                            "NVME",
+                        ],
+                        &[vec![
+                            smbios.manufacturer.clone(),
+                            smbios.product_name.clone(),
+                            smbios.bios_version.clone(),
+                            cpu.model_name.clone(),
+                            cpu.physical_cores.to_string(),
+                            cpu.sockets.to_string(),
+                            cpu.numa_nodes.to_string(),
+                            r.memory_total_bytes.to_string(),
+                            r.pci_devices.len().to_string(),
+                            r.nics.len().to_string(),
+                            r.nvme_devices.len().to_string(),
+                        ]],
+                        opts,
+                    )
+                },
+            )
+        }
+        NodeSubcommand::Topology => {
+            let r = client.topology().await?;
+            let items: Vec<serde_json::Value> = r
+                .numa_nodes
+                .iter()
+                .map(|n| {
+                    serde_json::json!({
+                        "node_id": n.node_id,
+                        "cpu_ids": n.cpu_ids,
+                        "memory_bytes": n.memory_bytes,
+                        "distances": n.distances.iter().map(|d| serde_json::json!({
+                            "target_node": d.target_node,
+                            "distance": d.distance,
+                        })).collect::<Vec<_>>(),
+                        "pci_addresses": n.pci_addresses,
                     })
-                    .collect();
-                render_table_with_options(
-                    &["NAME", "RUNNING", "PID", "RESTARTS", "MEMORY", "HEALTH"],
-                    &rows,
-                    opts,
-                )
-            })
+                })
+                .collect();
+            format_output_with_wide(
+                opts,
+                &items,
+                || {
+                    let rows: Vec<Vec<String>> = r
+                        .numa_nodes
+                        .iter()
+                        .map(|n| {
+                            vec![
+                                n.node_id.to_string(),
+                                n.cpu_ids.len().to_string(),
+                                format_bytes_human(n.memory_bytes),
+                                n.pci_addresses.len().to_string(),
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &["NUMA_NODE", "CPUS", "MEMORY", "PCI_DEVS"],
+                        &rows,
+                        opts,
+                    )
+                },
+                || {
+                    let rows: Vec<Vec<String>> = r
+                        .numa_nodes
+                        .iter()
+                        .map(|n| {
+                            let cpu_list = n
+                                .cpu_ids
+                                .iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            let dists = n
+                                .distances
+                                .iter()
+                                .map(|d| format!("{}:{}", d.target_node, d.distance))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            vec![
+                                n.node_id.to_string(),
+                                cpu_list,
+                                n.memory_bytes.to_string(),
+                                dists,
+                                n.pci_addresses.join(","),
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &[
+                            "NUMA_NODE",
+                            "CPU_IDS",
+                            "MEMORY_BYTES",
+                            "DISTANCES",
+                            "PCI_ADDRESSES",
+                        ],
+                        &rows,
+                        opts,
+                    )
+                },
+            )
         }
         NodeSubcommand::Reboot {
             reason,
@@ -817,40 +1095,85 @@ pub(super) async fn exec_pisasu(
                     })
                     .collect(),
             };
-            format_output(opts.format, &view, || {
-                let rows: Vec<Vec<String>> = view
-                    .slots
-                    .iter()
-                    .map(|s| {
-                        vec![
-                            s.slot.to_owned(),
-                            s.active.to_string(),
-                            s.bootable.to_string(),
-                            if s.active {
-                                view.boot_confirmed.to_string()
+            format_output_with_wide(
+                opts,
+                &view,
+                || {
+                    let rows: Vec<Vec<String>> = view
+                        .slots
+                        .iter()
+                        .map(|s| {
+                            let short_hash = if s.verity_root_hash.len() > 16 {
+                                format!("{}...", &s.verity_root_hash[..16])
                             } else {
-                                "-".to_owned()
-                            },
-                            s.os_version.clone(),
-                            s.boot_attempts_remaining.to_string(),
-                            s.verity_root_hash.clone(),
-                        ]
-                    })
-                    .collect();
-                render_table_with_options(
-                    &[
-                        "SLOT",
-                        "ACTIVE",
-                        "BOOTABLE",
-                        "CONFIRMED",
-                        "OS_VERSION",
-                        "ATTEMPTS",
-                        "VERITY_HASH",
-                    ],
-                    &rows,
-                    opts,
-                )
-            })
+                                s.verity_root_hash.clone()
+                            };
+                            vec![
+                                s.slot.to_owned(),
+                                s.active.to_string(),
+                                s.bootable.to_string(),
+                                if s.active {
+                                    view.boot_confirmed.to_string()
+                                } else {
+                                    "-".to_owned()
+                                },
+                                s.os_version.clone(),
+                                s.boot_attempts_remaining.to_string(),
+                                short_hash,
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &[
+                            "SLOT",
+                            "ACTIVE",
+                            "BOOTABLE",
+                            "CONFIRMED",
+                            "OS_VERSION",
+                            "ATTEMPTS",
+                            "VERITY_HASH",
+                        ],
+                        &rows,
+                        opts,
+                    )
+                },
+                || {
+                    let rows: Vec<Vec<String>> = view
+                        .slots
+                        .iter()
+                        .map(|s| {
+                            vec![
+                                s.slot.to_owned(),
+                                s.active.to_string(),
+                                s.bootable.to_string(),
+                                if s.active {
+                                    view.boot_confirmed.to_string()
+                                } else {
+                                    "-".to_owned()
+                                },
+                                view.active_slot.to_owned(),
+                                s.os_version.clone(),
+                                s.boot_attempts_remaining.to_string(),
+                                s.verity_root_hash.clone(),
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &[
+                            "SLOT",
+                            "ACTIVE",
+                            "BOOTABLE",
+                            "CONFIRMED",
+                            "ACTIVE_SLOT",
+                            "OS_VERSION",
+                            "ATTEMPTS",
+                            "VERITY_HASH",
+                        ],
+                        &rows,
+                        opts,
+                    )
+                },
+            )
         }
         PisasuSubcommand::ConfirmBoot { notes } => {
             let r = client.confirm_boot_health(notes).await?;

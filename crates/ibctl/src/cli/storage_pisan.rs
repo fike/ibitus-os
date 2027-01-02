@@ -5,7 +5,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use quatiara::v0::{ConfigureInterfaceRequest, ConfigureWireGuardPeerRequest, StaticRoute};
+use quatiara::v0::{
+    BondConfig, BondMode, BondXmitHashPolicy, BridgeConfig, ConfigureInterfaceRequest,
+    ConfigureWireGuardPeerRequest, LinkKind, StaticRoute, VrfConfig,
+};
 use serde::Serialize;
 
 use super::{
@@ -15,7 +18,10 @@ use super::{
 };
 use crate::client::IbitusClient;
 use crate::error::IbctlError;
-use crate::format::{RenderOptions, format_bytes_human, format_output, render_table_with_options};
+use crate::format::{
+    RenderOptions, format_bytes_human, format_output, format_output_with_wide,
+    format_unix_ms_rfc3339, render_table_with_options,
+};
 use crate::fsutil;
 
 const MAX_WRAPPING_PUBKEY_BYTES: usize = 16_384;
@@ -81,6 +87,15 @@ pub(super) async fn exec_storage(
             StorageImageSubcommand::Prune { all, yes, dry_run } => {
                 StorageSubcommand::PruneImages { all, yes, dry_run }
             }
+            StorageImageSubcommand::Remove {
+                image_ref,
+                yes,
+                dry_run,
+            } => StorageSubcommand::RemoveImage {
+                image_ref,
+                yes,
+                dry_run,
+            },
         },
         other => other,
     };
@@ -97,33 +112,158 @@ pub(super) async fn exec_storage(
                 recovery_key_escrowed: r.recovery_key_escrowed,
                 luks_uuid: r.luks_uuid,
             };
-            format_output(opts.format, &view, || {
-                render_table_with_options(
-                    &[
-                        "FILESYSTEM",
-                        "ENCRYPTED",
-                        "TPM_SEALED",
-                        "ESCROWED",
-                        "LUKS_UUID",
-                        "TOTAL",
-                        "FREE",
-                    ],
-                    &[vec![
-                        view.filesystem.clone(),
-                        view.encrypted.to_string(),
-                        view.tpm_pcr_sealed.to_string(),
-                        view.recovery_key_escrowed.to_string(),
-                        if view.luks_uuid.is_empty() {
-                            "-".to_owned()
-                        } else {
-                            view.luks_uuid.clone()
-                        },
-                        format_bytes_human(view.total_bytes),
-                        format_bytes_human(view.free_bytes),
-                    ]],
-                    opts,
-                )
-            })
+            format_output_with_wide(
+                opts,
+                &view,
+                || {
+                    render_table_with_options(
+                        &[
+                            "FILESYSTEM",
+                            "ENCRYPTED",
+                            "TPM_SEALED",
+                            "ESCROWED",
+                            "LUKS_UUID",
+                            "TOTAL",
+                            "FREE",
+                        ],
+                        &[vec![
+                            view.filesystem.clone(),
+                            view.encrypted.to_string(),
+                            view.tpm_pcr_sealed.to_string(),
+                            view.recovery_key_escrowed.to_string(),
+                            if view.luks_uuid.is_empty() {
+                                "-".to_owned()
+                            } else {
+                                view.luks_uuid.clone()
+                            },
+                            format_bytes_human(view.total_bytes),
+                            format_bytes_human(view.free_bytes),
+                        ]],
+                        opts,
+                    )
+                },
+                || {
+                    let pcrs = if view.tpm_pcr_indices.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        view.tpm_pcr_indices
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    render_table_with_options(
+                        &[
+                            "FILESYSTEM",
+                            "ENCRYPTED",
+                            "TPM_SEALED",
+                            "TPM_PCRS",
+                            "ESCROWED",
+                            "LUKS_UUID",
+                            "TOTAL",
+                            "TOTAL_BYTES",
+                            "FREE",
+                            "FREE_BYTES",
+                        ],
+                        &[vec![
+                            view.filesystem.clone(),
+                            view.encrypted.to_string(),
+                            view.tpm_pcr_sealed.to_string(),
+                            pcrs,
+                            view.recovery_key_escrowed.to_string(),
+                            if view.luks_uuid.is_empty() {
+                                "-".to_owned()
+                            } else {
+                                view.luks_uuid.clone()
+                            },
+                            format_bytes_human(view.total_bytes),
+                            view.total_bytes.to_string(),
+                            format_bytes_human(view.free_bytes),
+                            view.free_bytes.to_string(),
+                        ]],
+                        opts,
+                    )
+                },
+            )
+        }
+        StorageSubcommand::Usage => {
+            let r = client.storage_disk_usage().await?;
+            let layers: Vec<serde_json::Value> = r
+                .layers
+                .iter()
+                .map(|l| {
+                    serde_json::json!({
+                        "digest_sha256": l.digest_sha256,
+                        "size_bytes": l.size_bytes,
+                        "ref_count": l.ref_count,
+                    })
+                })
+                .collect();
+            let view = serde_json::json!({
+                "total_bytes": r.total_bytes,
+                "used_bytes": r.used_bytes,
+                "free_bytes": r.free_bytes,
+                "image_store_bytes": r.image_store_bytes,
+                "unique_layer_bytes": r.unique_layer_bytes,
+                "layers": layers,
+            });
+            format_output_with_wide(
+                opts,
+                &view,
+                || {
+                    render_table_with_options(
+                        &[
+                            "TOTAL",
+                            "USED",
+                            "FREE",
+                            "IMAGE_STORE",
+                            "UNIQUE_LAYERS",
+                            "LAYER_COUNT",
+                        ],
+                        &[vec![
+                            format_bytes_human(r.total_bytes),
+                            format_bytes_human(r.used_bytes),
+                            format_bytes_human(r.free_bytes),
+                            format_bytes_human(r.image_store_bytes),
+                            format_bytes_human(r.unique_layer_bytes),
+                            r.layers.len().to_string(),
+                        ]],
+                        opts,
+                    )
+                },
+                || {
+                    let mut rows = vec![vec![
+                        "SUMMARY".to_owned(),
+                        format_bytes_human(r.total_bytes),
+                        r.used_bytes.to_string(),
+                        r.free_bytes.to_string(),
+                        r.image_store_bytes.to_string(),
+                        r.unique_layer_bytes.to_string(),
+                    ]];
+                    for l in &r.layers {
+                        rows.push(vec![
+                            l.digest_sha256.clone(),
+                            format_bytes_human(l.size_bytes),
+                            l.size_bytes.to_string(),
+                            "-".to_owned(),
+                            "-".to_owned(),
+                            format!("refs={}", l.ref_count),
+                        ]);
+                    }
+                    render_table_with_options(
+                        &[
+                            "ENTRY",
+                            "SIZE",
+                            "USED_OR_SIZE_BYTES",
+                            "FREE_BYTES",
+                            "IMAGE_STORE_BYTES",
+                            "DETAIL",
+                        ],
+                        &rows,
+                        opts,
+                    )
+                },
+            )
         }
         StorageSubcommand::Volumes => {
             let r = client.list_volumes().await?;
@@ -137,24 +277,47 @@ pub(super) async fn exec_storage(
                     encrypted: v.encrypted,
                 })
                 .collect();
-            format_output(opts.format, &views, || {
-                let rows: Vec<Vec<String>> = views
-                    .iter()
-                    .map(|v| {
-                        vec![
-                            v.volume_id.clone(),
-                            format_bytes_human(v.size_bytes),
-                            v.encrypted.to_string(),
-                            v.mount_path.clone(),
-                        ]
-                    })
-                    .collect();
-                render_table_with_options(
-                    &["VOLUME_ID", "SIZE", "ENCRYPTED", "MOUNT_PATH"],
-                    &rows,
-                    opts,
-                )
-            })
+            format_output_with_wide(
+                opts,
+                &views,
+                || {
+                    let rows: Vec<Vec<String>> = views
+                        .iter()
+                        .map(|v| {
+                            vec![
+                                v.volume_id.clone(),
+                                format_bytes_human(v.size_bytes),
+                                v.encrypted.to_string(),
+                                v.mount_path.clone(),
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &["VOLUME_ID", "SIZE", "ENCRYPTED", "MOUNT_PATH"],
+                        &rows,
+                        opts,
+                    )
+                },
+                || {
+                    let rows: Vec<Vec<String>> = views
+                        .iter()
+                        .map(|v| {
+                            vec![
+                                v.volume_id.clone(),
+                                format_bytes_human(v.size_bytes),
+                                v.size_bytes.to_string(),
+                                v.encrypted.to_string(),
+                                v.mount_path.clone(),
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &["VOLUME_ID", "SIZE", "SIZE_BYTES", "ENCRYPTED", "MOUNT_PATH"],
+                        &rows,
+                        opts,
+                    )
+                },
+            )
         }
         StorageSubcommand::CreateVolume { name, size_bytes } => {
             let v = client
@@ -197,38 +360,106 @@ pub(super) async fn exec_storage(
         }
         StorageSubcommand::Images => {
             let r = client.list_images().await?;
-            let views: Vec<ImageView> = r
+            let views: Vec<serde_json::Value> = r
                 .images
-                .into_iter()
-                .map(|i| ImageView {
-                    image_ref: i.image_ref,
-                    digest_sha256: i.digest_sha256,
-                    size_bytes: i.size_bytes,
-                    pulled_unix_ms: i.pulled_unix_ms,
-                    signature_verified: i.signature_verified,
-                    verified_signer: i.verified_signer,
+                .iter()
+                .map(|i| {
+                    serde_json::json!({
+                        "image_ref": i.image_ref,
+                        "digest_sha256": i.digest_sha256,
+                        "size_bytes": i.size_bytes,
+                        "pulled_unix_ms": i.pulled_unix_ms,
+                        "signature_verified": i.signature_verified,
+                        "verified_signer": i.verified_signer,
+                        "layer_digests": i.layer_digests,
+                        "unique_size_bytes": i.unique_size_bytes,
+                    })
                 })
                 .collect();
-            format_output(opts.format, &views, || {
-                let rows: Vec<Vec<String>> = views
-                    .iter()
-                    .map(|i| {
-                        vec![
-                            i.image_ref.clone(),
-                            i.digest_sha256.clone(),
-                            format_bytes_human(i.size_bytes),
-                            i.signature_verified.to_string(),
-                            if i.verified_signer.is_empty() {
-                                "-".to_owned()
-                            } else {
-                                i.verified_signer.clone()
-                            },
-                        ]
-                    })
-                    .collect();
+            format_output_with_wide(
+                opts,
+                &views,
+                || {
+                    let rows: Vec<Vec<String>> = r
+                        .images
+                        .iter()
+                        .map(|i| {
+                            vec![
+                                i.image_ref.clone(),
+                                i.digest_sha256.clone(),
+                                format_bytes_human(i.size_bytes),
+                                i.signature_verified.to_string(),
+                                if i.verified_signer.is_empty() {
+                                    "-".to_owned()
+                                } else {
+                                    i.verified_signer.clone()
+                                },
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &["IMAGE_REF", "DIGEST", "SIZE", "VERIFIED", "SIGNER"],
+                        &rows,
+                        opts,
+                    )
+                },
+                || {
+                    let rows: Vec<Vec<String>> = r
+                        .images
+                        .iter()
+                        .map(|i| {
+                            vec![
+                                i.image_ref.clone(),
+                                i.digest_sha256.clone(),
+                                format_bytes_human(i.size_bytes),
+                                format_bytes_human(i.unique_size_bytes),
+                                i.layer_digests.len().to_string(),
+                                format_unix_ms_rfc3339(i.pulled_unix_ms),
+                                i.signature_verified.to_string(),
+                                if i.verified_signer.is_empty() {
+                                    "-".to_owned()
+                                } else {
+                                    i.verified_signer.clone()
+                                },
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &[
+                            "IMAGE_REF",
+                            "DIGEST",
+                            "SIZE",
+                            "UNIQUE_SIZE",
+                            "LAYERS",
+                            "PULLED_AT",
+                            "VERIFIED",
+                            "SIGNER",
+                        ],
+                        &rows,
+                        opts,
+                    )
+                },
+            )
+        }
+        StorageSubcommand::RemoveImage {
+            image_ref,
+            yes: _,
+            dry_run: _,
+        } => {
+            let r = client.remove_image(image_ref.clone()).await?;
+            let view = serde_json::json!({
+                "image_ref": image_ref,
+                "removed": r.removed,
+                "removed_digest_sha256": r.removed_digest_sha256,
+            });
+            format_output(opts.format, &view, || {
                 render_table_with_options(
-                    &["IMAGE_REF", "DIGEST", "SIZE", "VERIFIED", "SIGNER"],
-                    &rows,
+                    &["IMAGE_REF", "REMOVED", "DIGEST"],
+                    &[vec![
+                        image_ref,
+                        r.removed.to_string(),
+                        r.removed_digest_sha256,
+                    ]],
                     opts,
                 )
             })
@@ -429,21 +660,53 @@ pub(super) async fn exec_pisan(
                     cidr_addrs: i.cidr_addrs,
                 })
                 .collect();
-            format_output(opts.format, &views, || {
-                let rows: Vec<Vec<String>> = views
-                    .iter()
-                    .map(|i| {
-                        vec![
-                            i.ifindex.to_string(),
-                            i.name.clone(),
-                            i.up.to_string(),
-                            i.mtu.to_string(),
-                            i.cidr_addrs.join(","),
-                        ]
-                    })
-                    .collect();
-                render_table_with_options(&["IFINDEX", "NAME", "UP", "MTU", "CIDRS"], &rows, opts)
-            })
+            format_output_with_wide(
+                opts,
+                &views,
+                || {
+                    let rows: Vec<Vec<String>> = views
+                        .iter()
+                        .map(|i| {
+                            vec![
+                                i.ifindex.to_string(),
+                                i.name.clone(),
+                                i.up.to_string(),
+                                i.mtu.to_string(),
+                                i.cidr_addrs.join(","),
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &["IFINDEX", "NAME", "UP", "MTU", "CIDRS"],
+                        &rows,
+                        opts,
+                    )
+                },
+                || {
+                    let rows: Vec<Vec<String>> = views
+                        .iter()
+                        .map(|i| {
+                            vec![
+                                i.ifindex.to_string(),
+                                i.name.clone(),
+                                i.up.to_string(),
+                                i.mtu.to_string(),
+                                i.cidr_addrs.len().to_string(),
+                                if i.cidr_addrs.is_empty() {
+                                    "-".to_owned()
+                                } else {
+                                    i.cidr_addrs.join(", ")
+                                },
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &["IFINDEX", "NAME", "UP", "MTU", "CIDR_COUNT", "CIDRS"],
+                        &rows,
+                        opts,
+                    )
+                },
+            )
         }
         PisanSubcommand::Configure(cfg) => {
             let PisanConfigureArgs {
@@ -455,12 +718,50 @@ pub(super) async fn exec_pisan(
                 slaac_v6,
                 dns_servers,
                 routes,
+                link_kind,
+                bond_mode,
+                bond_miimon_ms,
+                bond_xmit_hash,
+                bond_lacp_fast,
+                bond_min_links,
+                bridge_stp,
+                bridge_vlan_filtering,
+                vrf_table,
+                slave_interfaces,
+                master_interface,
             } = *cfg;
             let dns_servers = validate_dns_servers(&dns_servers)?;
             let static_routes = routes
                 .iter()
                 .map(|r| parse_static_route(r))
                 .collect::<Result<Vec<_>, _>>()?;
+            let bond = if bond_mode.is_some()
+                || bond_miimon_ms > 0
+                || bond_xmit_hash.is_some()
+                || bond_lacp_fast
+                || bond_min_links > 0
+            {
+                Some(BondConfig {
+                    mode: bond_mode.map_or(BondMode::Unspecified, BondMode::from) as i32,
+                    miimon_ms: bond_miimon_ms,
+                    xmit_hash_policy: bond_xmit_hash
+                        .map_or(BondXmitHashPolicy::Unspecified, BondXmitHashPolicy::from)
+                        as i32,
+                    lacp_rate_fast: bond_lacp_fast,
+                    min_links: bond_min_links,
+                })
+            } else {
+                None
+            };
+            let bridge = if bridge_stp || bridge_vlan_filtering {
+                Some(BridgeConfig {
+                    stp_enabled: bridge_stp,
+                    vlan_filtering: bridge_vlan_filtering,
+                })
+            } else {
+                None
+            };
+            let vrf = vrf_table.map(|table_id| VrfConfig { table_id });
             let iface = client
                 .configure_interface_full(ConfigureInterfaceRequest {
                     name,
@@ -471,7 +772,12 @@ pub(super) async fn exec_pisan(
                     slaac_v6,
                     dns_servers,
                     static_routes,
-                    ..Default::default()
+                    link_kind: link_kind.map_or(LinkKind::Unspecified, LinkKind::from) as i32,
+                    bond,
+                    bridge,
+                    vrf,
+                    slave_interfaces,
+                    master_interface: master_interface.unwrap_or_default(),
                 })
                 .await?
                 .interface
@@ -1314,6 +1620,17 @@ mod tests {
                 slaac_v6: false,
                 dns_servers: vec!["1.1.1.1".to_owned()],
                 routes: vec!["10.20.0.0/16@10.0.2.1:50".to_owned()],
+                link_kind: None,
+                bond_mode: None,
+                bond_miimon_ms: 0,
+                bond_xmit_hash: None,
+                bond_lacp_fast: false,
+                bond_min_links: 0,
+                bridge_stp: false,
+                bridge_vlan_filtering: false,
+                vrf_table: None,
+                slave_interfaces: Vec::new(),
+                master_interface: None,
             })),
         )
         .await

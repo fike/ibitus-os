@@ -355,6 +355,10 @@ pub enum NodeSubcommand {
     Day0Status,
     /// List compartmentalized System Cotes supervised by ipisd.
     SystemCotes,
+    /// Show hardware inventory (SMBIOS, CPU, memory, PCI, NICs, NVMe).
+    Inventory,
+    /// Show NUMA node topology, distances, and PCI locality.
+    Topology,
     /// Trigger a controlled host reboot via Cedar NodeAdmin.
     Reboot {
         /// Audit reason recorded in tecus WAL.
@@ -608,6 +612,18 @@ pub enum StorageImageSubcommand {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
+    /// Remove a single pulled image reference.
+    Remove {
+        /// Image reference to remove.
+        #[arg(long)]
+        image_ref: String,
+        /// Confirm destructive image removal without an interactive prompt.
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
+        /// Preview the operation without sending the RPC.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
 }
 
 /// ibctl storage operations.
@@ -615,6 +631,8 @@ pub enum StorageImageSubcommand {
 pub enum StorageSubcommand {
     /// Show /var/lib/ibitus filesystem capacity and encryption posture.
     Status,
+    /// Show content-addressed image store and layer disk usage.
+    Usage,
     /// Manage persisted volumes (list, create, delete).
     Volume(StorageVolumeArgs),
     /// Manage local OCI/WASI images (list, pull, prune).
@@ -646,6 +664,18 @@ pub enum StorageSubcommand {
     Images,
     /// Register/pull an image reference and SHA-256 digest.
     PullImage(Box<PullImageArgs>),
+    /// Remove a single pulled image reference.
+    RemoveImage {
+        /// Image reference to remove.
+        #[arg(long)]
+        image_ref: String,
+        /// Confirm destructive image removal without an interactive prompt.
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
+        /// Preview the operation without sending the RPC.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
     /// Prune unused image records.
     PruneImages {
         /// Prune all images instead of keeping first pinned entry.
@@ -680,16 +710,85 @@ pub struct PisanArgs {
     pub command: PisanSubcommand,
 }
 
+/// Link kind values accepted by ibctl pisan configure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LinkKindArg {
+    /// Physical NIC.
+    Physical,
+    /// 802.1Q VLAN interface.
+    Vlan,
+    /// Kernel link aggregation bond interface.
+    Bond,
+    /// Linux bridge interface.
+    Bridge,
+    /// Virtual routing and forwarding (VRF) interface.
+    Vrf,
+}
+
+impl From<LinkKindArg> for quatiara::v0::LinkKind {
+    fn from(arg: LinkKindArg) -> Self {
+        match arg {
+            LinkKindArg::Physical => Self::Physical,
+            LinkKindArg::Vlan => Self::Vlan,
+            LinkKindArg::Bond => Self::Bond,
+            LinkKindArg::Bridge => Self::Bridge,
+            LinkKindArg::Vrf => Self::Vrf,
+        }
+    }
+}
+
+/// Bond mode values accepted by ibctl pisan configure --bond-mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BondModeArg {
+    /// Active-backup failover bonding.
+    ActiveBackup,
+    /// XOR hash transmit balancing.
+    BalanceXor,
+    /// IEEE 802.3ad dynamic link aggregation (LACP).
+    Ieee8023ad,
+}
+
+impl From<BondModeArg> for quatiara::v0::BondMode {
+    fn from(arg: BondModeArg) -> Self {
+        match arg {
+            BondModeArg::ActiveBackup => Self::ActiveBackup,
+            BondModeArg::BalanceXor => Self::BalanceXor,
+            BondModeArg::Ieee8023ad => Self::Ieee8023ad,
+        }
+    }
+}
+
+/// Bond transmit hash policy values accepted by ibctl pisan configure --bond-xmit-hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BondXmitHashArg {
+    /// Layer 2 MAC hash.
+    Layer2,
+    /// Layer 2+3 MAC and IP hash.
+    Layer23,
+    /// Layer 3+4 IP and port hash.
+    Layer34,
+}
+
+impl From<BondXmitHashArg> for quatiara::v0::BondXmitHashPolicy {
+    fn from(arg: BondXmitHashArg) -> Self {
+        match arg {
+            BondXmitHashArg::Layer2 => Self::Layer2,
+            BondXmitHashArg::Layer23 => Self::Layer23,
+            BondXmitHashArg::Layer34 => Self::Layer34,
+        }
+    }
+}
+
 /// Arguments for ibctl pisan configure / interface configure.
 #[derive(Debug, Clone, Args)]
 #[command(
-    after_help = "Examples:\n  ibctl pisan configure --name eth0 --mtu 1500 --cidr 10.0.2.15/24 --dns 1.1.1.1 --route 0.0.0.0/0@10.0.2.1"
+    after_help = "Examples:\n  ibctl pisan configure --name eth0 --mtu 1500 --cidr 10.0.2.15/24 --dns 1.1.1.1 --route 0.0.0.0/0@10.0.2.1\n  ibctl pisan configure --name bond0 --link-kind bond --bond-mode ieee8023ad --slave eth0 --slave eth1"
 )]
 pub struct PisanConfigureArgs {
     /// Interface name (for example eth0).
     #[arg(long)]
     pub name: String,
-    /// Interface MTU (576..=9000, or 0 to keep current).
+    /// Interface MTU (576..=9216, or 0 to keep current).
     #[arg(long, default_value_t = 0)]
     pub mtu: u32,
     /// CIDR addresses (ip/prefix).
@@ -707,12 +806,45 @@ pub struct PisanConfigureArgs {
     /// DNS resolver IP address (repeatable).
     #[arg(long = "dns")]
     pub dns_servers: Vec<String>,
-    /// Static route formatted as `DST_CIDR@GW[:METRIC]` (repeatable).
+    /// Static route formatted as DST_CIDR@GW\[:METRIC\] (repeatable).
     #[arg(
         long = "route",
         help = "Static route formatted as DST_CIDR@GW[:METRIC] (repeatable)."
     )]
     pub routes: Vec<String>,
+    /// Interface link kind (physical, vlan, bond, bridge, vrf).
+    #[arg(long, value_enum)]
+    pub link_kind: Option<LinkKindArg>,
+    /// Bonding mode for link-kind=bond.
+    #[arg(long, value_enum)]
+    pub bond_mode: Option<BondModeArg>,
+    /// MII link monitoring interval in milliseconds for bonding.
+    #[arg(long, default_value_t = 0)]
+    pub bond_miimon_ms: u32,
+    /// Transmit hash policy for bonding.
+    #[arg(long, value_enum)]
+    pub bond_xmit_hash: Option<BondXmitHashArg>,
+    /// Enable fast LACP rate (1s) for 802.3ad bonding.
+    #[arg(long, default_value_t = false)]
+    pub bond_lacp_fast: bool,
+    /// Minimum active slave links for bonding.
+    #[arg(long, default_value_t = 0)]
+    pub bond_min_links: u32,
+    /// Enable Spanning Tree Protocol (STP) for link-kind=bridge.
+    #[arg(long, default_value_t = false)]
+    pub bridge_stp: bool,
+    /// Enable VLAN filtering for link-kind=bridge.
+    #[arg(long, default_value_t = false)]
+    pub bridge_vlan_filtering: bool,
+    /// Routing table ID for link-kind=vrf.
+    #[arg(long)]
+    pub vrf_table: Option<u32>,
+    /// Enslaved member interface name (repeatable).
+    #[arg(long = "slave")]
+    pub slave_interfaces: Vec<String>,
+    /// Optional master bridge or VRF interface name.
+    #[arg(long)]
+    pub master_interface: Option<String>,
 }
 
 /// Arguments for ibctl pisan wireguard-peer / wireguard add-peer.
@@ -941,9 +1073,75 @@ pub struct CotisAllocateArgs {
     /// PID cap.
     #[arg(long, default_value_t = 32)]
     pub pids_max: u32,
-    /// Cgroup v2 I/O weight (10..=1000).
+    /// Cgroup v2 I/O weight (1..=10000).
     #[arg(long, default_value_t = 100)]
     pub io_weight: u64,
+}
+
+/// Arguments for ibctl cotis exec.
+#[derive(Debug, Clone, Args)]
+#[command(
+    after_help = "Examples:\n  ibctl cotis exec --id app-01 --cmd /usr/libexec/ibitus/ibitus-cotis-probe -- --check"
+)]
+pub struct CotisExecArgs {
+    /// Target Cotis ID.
+    #[arg(long, alias = "cotis-id")]
+    pub id: String,
+    /// Executable and arguments inside the target Cotis.
+    #[arg(long = "cmd", required = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+    /// Optional trailing arguments appended after --cmd.
+    #[arg(last = true)]
+    pub command_args: Vec<String>,
+    /// Allocate a pseudo-terminal.
+    #[arg(long, default_value_t = false)]
+    pub tty: bool,
+    /// Forward stdin to the remote process.
+    #[arg(long, default_value_t = false)]
+    pub stdin: bool,
+    /// Remote execution timeout in seconds (0 uses daemon default).
+    #[arg(long, default_value_t = 60)]
+    pub exec_timeout_secs: u32,
+    /// Initial terminal columns when --tty is enabled (defaults to 80).
+    #[arg(long)]
+    pub cols: Option<u32>,
+    /// Initial terminal rows when --tty is enabled (defaults to 24).
+    #[arg(long)]
+    pub rows: Option<u32>,
+}
+
+/// Arguments for ibctl cotis attach.
+#[derive(Debug, Clone, Args)]
+pub struct CotisAttachArgs {
+    /// Target Cotis ID.
+    #[arg(long, alias = "cotis-id")]
+    pub id: String,
+    /// Allocate a pseudo-terminal.
+    #[arg(long, default_value_t = false)]
+    pub tty: bool,
+    /// Forward stdin to the attached Cotis.
+    #[arg(long, default_value_t = false)]
+    pub stdin: bool,
+    /// Initial terminal columns when --tty is enabled (defaults to 80).
+    #[arg(long)]
+    pub cols: Option<u32>,
+    /// Initial terminal rows when --tty is enabled (defaults to 24).
+    #[arg(long)]
+    pub rows: Option<u32>,
+}
+
+/// Arguments for ibctl cotis port-forward.
+#[derive(Debug, Clone, Args)]
+pub struct CotisPortForwardArgs {
+    /// Target Cotis ID.
+    #[arg(long, alias = "cotis-id")]
+    pub id: String,
+    /// Destination TCP port inside the target Cotis (1..=65535).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    pub port: u16,
+    /// Optional local loopback TCP address to listen on (bridges stdio when omitted).
+    #[arg(long)]
+    pub listen: Option<String>,
 }
 
 /// ibctl cotis operations.
@@ -998,6 +1196,33 @@ pub enum CotisSubcommand {
     },
     /// List all allocated/running Cotes.
     List,
+    /// Show CPU, memory, PID, blkio, and network stats for one or all Cotes.
+    Stats {
+        /// Optional Cotis ID (lists stats for all Cotes when omitted).
+        #[arg(long, alias = "cotis-id")]
+        id: Option<String>,
+    },
+    /// Stream stdout/stderr logs for a Cotis.
+    Logs {
+        /// Target Cotis ID.
+        #[arg(long, alias = "cotis-id")]
+        id: String,
+        /// Follow log output incrementally until Ctrl+C or EOF.
+        #[arg(long, default_value_t = false)]
+        follow: bool,
+        /// Number of trailing log lines to return (0 for all buffered).
+        #[arg(long, default_value_t = 100)]
+        tail: u32,
+        /// Only return log entries at or after this Unix timestamp in milliseconds.
+        #[arg(long, default_value_t = 0)]
+        since_unix_ms: u64,
+    },
+    /// Execute a command inside a running Cotis via ExecCotis.
+    Exec(Box<CotisExecArgs>),
+    /// Attach to stdin/stdout/stderr of a running Cotis via AttachCotis.
+    Attach(Box<CotisAttachArgs>),
+    /// Forward a local stdio stream or loopback TCP listener to a Cotis port.
+    PortForward(Box<CotisPortForwardArgs>),
     /// Snapshot a MicroVM Cotis state to disk.
     Snapshot {
         /// Cotis ID.

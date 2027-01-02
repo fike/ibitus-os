@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and attest (e.g. v0.2.0)"
+        description: "Existing release tag to build and attest (e.g. v0.3.0)"
         required: true
-        default: "v0.2.0"
+        default: "v0.3.0"
 
 concurrency:
   group: release-${{ inputs.tag || github.ref }}
@@ -42,14 +42,41 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          components: llvm-tools-preview
           targets: x86_64-unknown-linux-musl
 
-      - name: Run strict verification and release readiness gates
+      - name: Install cargo-deny, cargo-llvm-cov, and mdbook (SHA-256 verified)
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          CARGO_DENY_VERSION: "0.22.3"
+          CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+          CARGO_LLVM_COV_VERSION: v0.9.4
+          CARGO_LLVM_COV_SHA256: d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
+          MDBOOK_VERSION: v0.5.4
+          MDBOOK_SHA256: 3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7
         run: |
-          ./scripts/verify.sh --strict --skip-uirapia
-          ./scripts/release-check.sh --tag "$RELEASE_TAG" --skip-verify
+          install -d "${RUNNER_TEMP}/bin"
+          deny_dir="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          deny_arc="${deny_dir}.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${deny_arc}" \
+            -o "${RUNNER_TEMP}/${deny_arc}"
+          echo "${CARGO_DENY_SHA256}  ${RUNNER_TEMP}/${deny_arc}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${deny_arc}" -C "${RUNNER_TEMP}"
+          install -m 0755 "${RUNNER_TEMP}/${deny_dir}/cargo-deny" "${RUNNER_TEMP}/bin/cargo-deny"
+
+          cov_arc="cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/taiki-e/cargo-llvm-cov/releases/download/${CARGO_LLVM_COV_VERSION}/${cov_arc}" \
+            -o "${RUNNER_TEMP}/${cov_arc}"
+          echo "${CARGO_LLVM_COV_SHA256}  ${RUNNER_TEMP}/${cov_arc}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${cov_arc}" -C "${RUNNER_TEMP}/bin"
+          chmod 0755 "${RUNNER_TEMP}/bin/cargo-llvm-cov"
+
+          mdbook_arc="mdbook-${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/rust-lang/mdBook/releases/download/${MDBOOK_VERSION}/${mdbook_arc}" \
+            -o "${RUNNER_TEMP}/${mdbook_arc}"
+          echo "${MDBOOK_SHA256}  ${RUNNER_TEMP}/${mdbook_arc}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${mdbook_arc}" -C "${RUNNER_TEMP}/bin"
+          chmod 0755 "${RUNNER_TEMP}/bin/mdbook"
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
 
       - name: Install Uirapia v0.3.0 (SHA-256 verified)
         env:
@@ -66,11 +93,18 @@ jobs:
           install -m 0755 "${RUNNER_TEMP}/uirapia-${UIRAPIA_VERSION}-${UIRAPIA_TARGET}/uirapia" "${RUNNER_TEMP}/bin/uirapia"
           echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
 
-      - name: Build, package deterministic release archive & CycloneDX 1.6 SBOM
+      - name: Run strict verification and release readiness gates
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           uirapia advisories sync .
+          ./scripts/verify.sh --strict
+          ./scripts/release-check.sh --tag "$RELEASE_TAG" --skip-verify
+
+      - name: Build, package deterministic release archive & CycloneDX 1.6 SBOM
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
           ./scripts/package-release.sh --tag "$RELEASE_TAG" --out dist --offline
           ls -lh dist/
 
@@ -179,6 +213,16 @@ jobs:
             echo "ERROR: missing non-empty SHA256SUMS.txt.sigstore.json signature bundle" >&2
             exit 1
           fi
+
+          # Self-verify keyless Fulcio/OIDC signature and SLSA Build Provenance before upload.
+          cosign verify-blob \
+            --bundle SHA256SUMS.txt.sigstore.json \
+            --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            SHA256SUMS.txt
+          for asset in ibitus-os-*; do
+            gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY"
+          done
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" ibitus-os-* SHA256SUMS.txt SHA256SUMS.txt.sigstore.json --clobber

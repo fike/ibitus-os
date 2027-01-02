@@ -70,6 +70,15 @@ fn ibctl_binary_exits_zero_on_help_and_version_and_fails_cleanly_on_bad_flags() 
     assert_eq!(bad.status.code(), Some(2));
     assert!(!bad.stderr.is_empty());
 
+    let bad_json = Command::new(bin)
+        .args(["-ojson", "--no-such-flag"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_json.status.code(), Some(2));
+    let parsed_bad: serde_json::Value = serde_json::from_slice(&bad_json.stderr).unwrap();
+    assert_eq!(parsed_bad["code"], "usage_error");
+    assert_eq!(parsed_bad["exit_code"], 2);
+
     let ansi_err = Command::new(bin)
         .args([
             "--endpoint",
@@ -225,7 +234,46 @@ async fn ibctl_executes_node_and_pisasu_commands_with_global_flags_and_spiffe_pi
         .unwrap();
     assert!(info_tbl.contains("NODE_ID"));
     assert!(info_tbl.contains("node-cli-01"));
+    assert!(!info_tbl.contains("UPTIME_SECS"));
     assert!(!info_tbl.contains('\t'));
+
+    let info_wide = run(&https_endpoint, false, &["-o", "wide", "node", "info"])
+        .await
+        .unwrap();
+    assert!(info_wide.contains("UPTIME_SECS"));
+    assert_ne!(info_tbl, info_wide);
+
+    let health_tbl = run(&https_endpoint, false, &["node", "health"])
+        .await
+        .unwrap();
+    let health_wide = run(&https_endpoint, false, &["-o", "wide", "node", "health"])
+        .await
+        .unwrap();
+    assert!(!health_tbl.contains("IPISD_RSS_BYTES"));
+    assert!(health_wide.contains("LAST_PET"));
+    assert!(health_wide.contains("IPISD_RSS_BYTES"));
+
+    let cotes_tbl = run(&https_endpoint, false, &["node", "system-cotes"])
+        .await
+        .unwrap();
+    let cotes_wide = run(
+        &https_endpoint,
+        false,
+        &["-o", "wide", "node", "system-cotes"],
+    )
+    .await
+    .unwrap();
+    assert!(!cotes_tbl.contains("MEMORY_BYTES"));
+    assert!(cotes_wide.contains("MEMORY_BYTES"));
+
+    let status_tbl = run(&https_endpoint, false, &["pisasu", "status"])
+        .await
+        .unwrap();
+    let status_wide = run(&https_endpoint, false, &["-o", "wide", "pisasu", "status"])
+        .await
+        .unwrap();
+    assert!(!status_tbl.contains("ACTIVE_SLOT"));
+    assert!(status_wide.contains("ACTIVE_SLOT"));
 
     let health_json: serde_json::Value = serde_json::from_str(
         &run(

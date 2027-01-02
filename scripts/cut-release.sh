@@ -25,6 +25,7 @@ SHARED_SCRIPTS=(
   run-scorecard.sh
   upload-sarif.sh
   sync-agents.sh
+  test-sync-agents.sh
 )
 RUST_REPOS=(quatiara boasaba ibitus-os)
 RUST_SHARED_SCRIPTS=(run-tests.sh)
@@ -269,6 +270,7 @@ import os, re, subprocess, sys, tomllib
 ws, tag, semver = sys.argv[1], sys.argv[2], sys.argv[3]
 pending = 0
 quatiara_tag_sha = None
+quatiara_head_sha = None
 q_dir = os.path.join(ws, "quatiara")
 if os.path.isdir(os.path.join(q_dir, ".git")):
     res = subprocess.run(
@@ -278,6 +280,13 @@ if os.path.isdir(os.path.join(q_dir, ".git")):
     )
     if res.returncode == 0:
         quatiara_tag_sha = res.stdout.strip()
+    head_res = subprocess.run(
+        ["git", "-C", q_dir, "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if head_res.returncode == 0:
+        quatiara_head_sha = head_res.stdout.strip()
 
 def report(ok, label, detail):
     global pending
@@ -317,6 +326,8 @@ for repo in ("quatiara", "ibitus-os", "boasaba", "monangar"):
             pinned = bool(re.search(rf'tag\s*=\s*"{re.escape(tag)}"', snippet))
             if not pinned and quatiara_tag_sha:
                 pinned = bool(re.search(rf'rev\s*=\s*"{re.escape(quatiara_tag_sha)}"', snippet))
+            if not pinned and not quatiara_tag_sha and quatiara_head_sha:
+                pinned = bool(re.search(rf'rev\s*=\s*"{re.escape(quatiara_head_sha)}"', snippet))
             report(pinned, f"{repo}/{rel} quatiara pin", snippet)
 
 print(f"PENDING_COUNT={pending}")

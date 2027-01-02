@@ -7,19 +7,25 @@ use std::time::Duration;
 
 use quatiara::spiffe::SpiffeId as ValidatedSpiffeId;
 use quatiara::v0::{
-    CotisRecord, CotisSpec, CotisTier, DebugSessionInput, DebugSessionOpen, DebugSessionOutput,
-    DebugSessionResize, DiskCacheMode, PrivateMount, ResourceLimits, SpiffeId, debug_session_input,
-    debug_session_output,
+    AttachCotisInput, AttachCotisOpen, CotisLogStream, CotisRecord, CotisSpec, CotisStats,
+    CotisTier, DebugSessionInput, DebugSessionOpen, DebugSessionOutput, DebugSessionResize,
+    DiskCacheMode, ExecCotisInput, ExecCotisOpen, ExecCotisResize, PortForwardCotisInput,
+    PortForwardCotisOpen, PrivateMount, ResourceLimits, SpiffeId, attach_cotis_input,
+    attach_cotis_output, debug_session_input, debug_session_output, exec_cotis_input,
+    exec_cotis_output, port_forward_cotis_input, port_forward_cotis_output,
 };
 use quatiara::validation::validate_debug_ttl_seconds;
 use rustix::termios::{self, OptionalActions, Termios};
 
-use super::{CotisAllocateArgs, CotisSubcommand};
+use super::{
+    CotisAllocateArgs, CotisAttachArgs, CotisExecArgs, CotisPortForwardArgs, CotisSubcommand,
+};
 use crate::client::IbitusClient;
 use crate::error::IbctlError;
 use crate::format::{
     OutputFormat, RenderOptions, format_bytes_human, format_cotis_state, format_cotis_tier,
-    format_disk_cache_mode, format_output, render_table_with_options, sanitize_cell,
+    format_disk_cache_mode, format_output, format_output_with_wide, format_unix_ms_rfc3339,
+    render_table_with_options, sanitize_cell,
 };
 
 const DEFAULT_DEBUG_COLS: u32 = 80;
@@ -269,6 +275,95 @@ pub(super) async fn exec_cotis_to_writer(
                 return Err(IbctlError::DebugSessionExited(code));
             }
             Ok(())
+        }
+        CotisSubcommand::Logs {
+            id,
+            follow,
+            tail,
+            since_unix_ms,
+        } => {
+            let mut stream = client
+                .stream_cotis_logs(id, follow, tail, since_unix_ms)
+                .await?;
+            let deadline =
+                tokio::time::Instant::now().checked_add(Duration::from_secs(stream_timeout_secs));
+            loop {
+                tokio::select! {
+                    _ = async {
+                        if follow {
+                            let _ = tokio::signal::ctrl_c().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => break,
+                    res = async {
+                        match deadline {
+                            Some(dl) => tokio::time::timeout_at(dl, stream.message()).await,
+                            None => Ok(stream.message().await),
+                        }
+                    } => {
+                        match res {
+                            Ok(Ok(Some(entry))) => {
+                                let stream_name = match CotisLogStream::try_from(entry.stream) {
+                                    Ok(CotisLogStream::Stdout) => "stdout",
+                                    Ok(CotisLogStream::Stderr) => "stderr",
+                                    _ => "unknown",
+                                };
+                                let text = String::from_utf8_lossy(&entry.message);
+                                match opts.format {
+                                    OutputFormat::Json => {
+                                        let line = serde_json::to_string(&serde_json::json!({
+                                            "timestamp_unix_ms": entry.timestamp_unix_ms,
+                                            "stream": stream_name,
+                                            "message": text,
+                                            "partial": entry.partial,
+                                        }))?;
+                                        writeln!(writer, "{line}")?;
+                                    }
+                                    OutputFormat::Table | OutputFormat::Wide => {
+                                        let ts = format_unix_ms_rfc3339(entry.timestamp_unix_ms);
+                                        let clean = sanitize_cell(&text);
+                                        writeln!(writer, "{ts}  {stream_name}  {clean}")?;
+                                    }
+                                }
+                                writer.flush()?;
+                            }
+                            Ok(Ok(None)) => break,
+                            Ok(Err(status)) if status.code() == tonic::Code::DeadlineExceeded => break,
+                            Ok(Err(status)) => {
+                                return Err(crate::client::ClientError::from(status).into());
+                            }
+                            Err(_elapsed) => break,
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        CotisSubcommand::Exec(exec_args) => {
+            let code = run_cotis_exec(client, opts.format, *exec_args, writer, stream_timeout_secs)
+                .await?;
+            if code != 0 {
+                return Err(IbctlError::DebugSessionExited(code));
+            }
+            Ok(())
+        }
+        CotisSubcommand::Attach(attach_args) => {
+            let code = run_cotis_attach(
+                client,
+                opts.format,
+                *attach_args,
+                writer,
+                stream_timeout_secs,
+            )
+            .await?;
+            if code != 0 {
+                return Err(IbctlError::DebugSessionExited(code));
+            }
+            Ok(())
+        }
+        CotisSubcommand::PortForward(pf_args) => {
+            run_cotis_port_forward(client, *pf_args, writer, stream_timeout_secs).await
         }
         other => {
             let rendered = exec_cotis(client, opts, other).await?;
@@ -752,40 +847,100 @@ pub(super) async fn exec_cotis(
                         .spec
                         .as_ref()
                         .map_or("UNSPECIFIED", |s| format_cotis_tier(s.tier));
-                    let pids_max = c
-                        .spec
-                        .as_ref()
-                        .and_then(|s| s.limits.as_ref())
-                        .map_or(0, |l| l.pids_max);
+                    let limits = c.spec.as_ref().and_then(|s| s.limits.as_ref());
+                    let pids_max = limits.map_or(0, |l| l.pids_max);
+                    let memory_max_bytes = limits.map_or(0, |l| l.memory_max_bytes);
+                    let parent_id = c.spec.as_ref().map_or("", |s| s.parent_cotis_id.as_str());
                     serde_json::json!({
                         "cotis_id": id,
                         "tier": tier,
                         "state": format_cotis_state(c.state),
                         "pid": c.pid,
                         "pids_max": pids_max,
+                        "memory_max_bytes": memory_max_bytes,
+                        "created_unix_ms": c.created_unix_ms,
+                        "parent_cotis_id": parent_id,
                     })
                 })
                 .collect();
-            format_output(opts.format, &items, || {
-                let rows: Vec<Vec<String>> = r
-                    .cotes
-                    .iter()
-                    .map(|c| {
-                        let id = c.spec.as_ref().map_or("", |s| s.cotis_id.as_str());
-                        let tier = c
-                            .spec
-                            .as_ref()
-                            .map_or("UNSPECIFIED", |s| format_cotis_tier(s.tier));
-                        vec![
-                            id.to_owned(),
-                            tier.to_owned(),
-                            format_cotis_state(c.state).to_owned(),
-                            c.pid.to_string(),
-                        ]
-                    })
-                    .collect();
-                render_table_with_options(&["COTIS_ID", "TIER", "STATE", "PID"], &rows, opts)
-            })
+            format_output_with_wide(
+                opts,
+                &items,
+                || {
+                    let rows: Vec<Vec<String>> = r
+                        .cotes
+                        .iter()
+                        .map(|c| {
+                            let id = c.spec.as_ref().map_or("", |s| s.cotis_id.as_str());
+                            let tier = c
+                                .spec
+                                .as_ref()
+                                .map_or("UNSPECIFIED", |s| format_cotis_tier(s.tier));
+                            vec![
+                                id.to_owned(),
+                                tier.to_owned(),
+                                format_cotis_state(c.state).to_owned(),
+                                c.pid.to_string(),
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(&["COTIS_ID", "TIER", "STATE", "PID"], &rows, opts)
+                },
+                || {
+                    let rows: Vec<Vec<String>> = r
+                        .cotes
+                        .iter()
+                        .map(|c| {
+                            let spec = c.spec.as_ref();
+                            let id = spec.map_or("", |s| s.cotis_id.as_str());
+                            let tier = spec.map_or("UNSPECIFIED", |s| format_cotis_tier(s.tier));
+                            let limits = spec.and_then(|s| s.limits.as_ref());
+                            let pids_max = limits.map_or(0, |l| l.pids_max);
+                            let mem_max = limits.map_or(0, |l| l.memory_max_bytes);
+                            let parent = spec
+                                .map(|s| s.parent_cotis_id.as_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("-");
+                            vec![
+                                id.to_owned(),
+                                tier.to_owned(),
+                                format_cotis_state(c.state).to_owned(),
+                                c.pid.to_string(),
+                                pids_max.to_string(),
+                                format_bytes_human(mem_max),
+                                format_unix_ms_rfc3339(c.created_unix_ms),
+                                parent.to_owned(),
+                            ]
+                        })
+                        .collect();
+                    render_table_with_options(
+                        &[
+                            "COTIS_ID",
+                            "TIER",
+                            "STATE",
+                            "PID",
+                            "PIDS_MAX",
+                            "MEMORY_MAX",
+                            "CREATED",
+                            "PARENT_ID",
+                        ],
+                        &rows,
+                        opts,
+                    )
+                },
+            )
+        }
+        CotisSubcommand::Stats { id } => {
+            let stats_list: Vec<CotisStats> = match id {
+                Some(cotis_id) => client
+                    .cotis_stats(cotis_id)
+                    .await?
+                    .stats
+                    .into_iter()
+                    .collect(),
+                None => client.list_cotis_stats().await?.stats,
+            };
+            format_cotis_stats_list(opts, &stats_list)
         }
         CotisSubcommand::Snapshot { id, snapshot_id } => {
             let r = client.snapshot_cotis(id.clone(), snapshot_id).await?;
@@ -882,10 +1037,547 @@ pub(super) async fn exec_cotis(
         CotisSubcommand::DebugSession { .. }
         | CotisSubcommand::Debug {
             interactive: true, ..
-        } => Err(IbctlError::InvalidArgument(
-            "interactive debug session is not supported in buffered/fan-out mode".to_owned(),
+        }
+        | CotisSubcommand::Logs { .. }
+        | CotisSubcommand::Exec(_)
+        | CotisSubcommand::Attach(_)
+        | CotisSubcommand::PortForward(_) => Err(IbctlError::InvalidArgument(
+            "interactive/streaming cotis command is not supported in buffered/fan-out mode"
+                .to_owned(),
         )),
     }
+}
+
+fn format_cotis_stats_list(
+    opts: RenderOptions,
+    stats_list: &[CotisStats],
+) -> Result<String, IbctlError> {
+    let items: Vec<serde_json::Value> = stats_list
+        .iter()
+        .map(|s| {
+            let cpu = s.cpu.as_ref();
+            let mem = s.memory.as_ref();
+            let blk = s.blkio.as_ref();
+            let net = s.network.as_ref();
+            serde_json::json!({
+                "cotis_id": s.cotis_id,
+                "timestamp_unix_ms": s.timestamp_unix_ms,
+                "pids_current": s.pids_current,
+                "cpu_usage_nanos": cpu.map_or(0, |c| c.usage_nanos),
+                "cpu_throttled_periods": cpu.map_or(0, |c| c.throttled_periods),
+                "memory_current_bytes": mem.map_or(0, |m| m.current_bytes),
+                "memory_rss_bytes": mem.map_or(0, |m| m.rss_bytes),
+                "memory_oom_kills": mem.map_or(0, |m| m.oom_kills),
+                "blkio_read_bytes": blk.map_or(0, |b| b.read_bytes),
+                "blkio_write_bytes": blk.map_or(0, |b| b.write_bytes),
+                "net_rx_bytes": net.map_or(0, |n| n.rx_bytes),
+                "net_tx_bytes": net.map_or(0, |n| n.tx_bytes),
+            })
+        })
+        .collect();
+    format_output_with_wide(
+        opts,
+        &items,
+        || {
+            let rows: Vec<Vec<String>> = stats_list
+                .iter()
+                .map(|s| {
+                    let cpu_ns = s.cpu.as_ref().map_or(0, |c| c.usage_nanos);
+                    let mem_cur = s.memory.as_ref().map_or(0, |m| m.current_bytes);
+                    vec![
+                        s.cotis_id.clone(),
+                        s.pids_current.to_string(),
+                        cpu_ns.to_string(),
+                        format_bytes_human(mem_cur),
+                    ]
+                })
+                .collect();
+            render_table_with_options(
+                &["COTIS_ID", "PIDS", "CPU_NANOS", "MEM_CURRENT"],
+                &rows,
+                opts,
+            )
+        },
+        || {
+            let rows: Vec<Vec<String>> = stats_list
+                .iter()
+                .map(|s| {
+                    let cpu = s.cpu.as_ref();
+                    let mem = s.memory.as_ref();
+                    let blk = s.blkio.as_ref();
+                    let net = s.network.as_ref();
+                    vec![
+                        s.cotis_id.clone(),
+                        s.pids_current.to_string(),
+                        cpu.map_or(0, |c| c.usage_nanos).to_string(),
+                        cpu.map_or(0, |c| c.throttled_periods).to_string(),
+                        format_bytes_human(mem.map_or(0, |m| m.current_bytes)),
+                        format_bytes_human(mem.map_or(0, |m| m.rss_bytes)),
+                        mem.map_or(0, |m| m.oom_kills).to_string(),
+                        format_bytes_human(blk.map_or(0, |b| b.read_bytes)),
+                        format_bytes_human(blk.map_or(0, |b| b.write_bytes)),
+                        format_bytes_human(net.map_or(0, |n| n.rx_bytes)),
+                        format_bytes_human(net.map_or(0, |n| n.tx_bytes)),
+                    ]
+                })
+                .collect();
+            render_table_with_options(
+                &[
+                    "COTIS_ID",
+                    "PIDS",
+                    "CPU_NANOS",
+                    "THROTTLED",
+                    "MEM_CUR",
+                    "MEM_RSS",
+                    "OOM",
+                    "BLK_RD",
+                    "BLK_WR",
+                    "NET_RX",
+                    "NET_TX",
+                ],
+                &rows,
+                opts,
+            )
+        },
+    )
+}
+
+async fn run_cotis_exec(
+    client: &IbitusClient,
+    out: OutputFormat,
+    args: CotisExecArgs,
+    writer: &mut (dyn Write + Send),
+    stream_timeout_secs: u64,
+) -> Result<i32, IbctlError> {
+    let CotisExecArgs {
+        id,
+        mut command,
+        command_args,
+        tty,
+        stdin,
+        exec_timeout_secs,
+        cols,
+        rows,
+    } = args;
+    super::validate_allocate_command_tokens(&command)?;
+    command.extend(command_args);
+    let (cols, rows) = resolve_debug_dims(cols, rows);
+    let cols = cols.unwrap_or(DEFAULT_DEBUG_COLS).clamp(1, MAX_DEBUG_DIM);
+    let rows = rows.unwrap_or(DEFAULT_DEBUG_ROWS).clamp(1, MAX_DEBUG_DIM);
+    let (tx, rx) = tokio::sync::mpsc::channel::<ExecCotisInput>(64);
+    tx.send(ExecCotisInput {
+        frame: Some(exec_cotis_input::Frame::Open(ExecCotisOpen {
+            cotis_id: id,
+            command,
+            tty,
+            stdin,
+            stdout: true,
+            stderr: true,
+            timeout_seconds: exec_timeout_secs,
+            cols,
+            rows,
+        })),
+    })
+    .await
+    .map_err(|_| IbctlError::InvalidArgument("exec input channel closed".to_owned()))?;
+    let mut stream = client.exec_cotis(rx).await?;
+    let mut _raw_guard = if tty && stdin {
+        enter_raw_mode_if_tty()
+    } else {
+        None
+    };
+    if stdin {
+        let tx_stdin = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("ibctl-exec-stdin".to_owned())
+            .spawn(move || {
+                let mut reader = std::io::stdin().lock();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => {
+                            let _ = tx_stdin.blocking_send(ExecCotisInput {
+                                frame: Some(exec_cotis_input::Frame::Close(true)),
+                            });
+                            break;
+                        }
+                        Err(_) => break,
+                        Ok(n) => {
+                            if tx_stdin
+                                .blocking_send(ExecCotisInput {
+                                    frame: Some(exec_cotis_input::Frame::Stdin(buf[..n].to_vec())),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+    } else {
+        let _ = tx
+            .send(ExecCotisInput {
+                frame: Some(exec_cotis_input::Frame::Resize(ExecCotisResize {
+                    cols,
+                    rows,
+                })),
+            })
+            .await;
+    }
+    let deadline =
+        tokio::time::Instant::now().checked_add(Duration::from_secs(stream_timeout_secs));
+    let mut exit_code = 0i32;
+    let mut stdout_san = DebugStreamSanitizer::default();
+    let mut stderr_san = DebugStreamSanitizer::default();
+    loop {
+        let res = match deadline {
+            Some(dl) => tokio::time::timeout_at(dl, stream.message()).await,
+            None => Ok(stream.message().await),
+        };
+        match res {
+            Ok(Ok(Some(msg))) => match msg.frame {
+                Some(exec_cotis_output::Frame::Stdout(bytes)) => match out {
+                    OutputFormat::Json => {
+                        writeln!(
+                            writer,
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "type": "stdout",
+                                "data": String::from_utf8_lossy(&bytes),
+                            }))?
+                        )?;
+                    }
+                    OutputFormat::Table | OutputFormat::Wide => {
+                        writer.write_all(&stdout_san.sanitize(&bytes))?;
+                    }
+                },
+                Some(exec_cotis_output::Frame::Stderr(bytes)) => match out {
+                    OutputFormat::Json => {
+                        writeln!(
+                            writer,
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "type": "stderr",
+                                "data": String::from_utf8_lossy(&bytes),
+                            }))?
+                        )?;
+                    }
+                    OutputFormat::Table | OutputFormat::Wide => {
+                        let clean = stderr_san.sanitize(&bytes);
+                        let _ = std::io::stderr().write_all(&clean);
+                    }
+                },
+                Some(exec_cotis_output::Frame::ExitCode(code)) => {
+                    exit_code = code;
+                    if matches!(out, OutputFormat::Json) {
+                        writeln!(
+                            writer,
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "type": "exit_code",
+                                "exit_code": code,
+                            }))?
+                        )?;
+                    }
+                }
+                Some(exec_cotis_output::Frame::AuditEventId(aid)) => {
+                    if matches!(out, OutputFormat::Json) {
+                        writeln!(
+                            writer,
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "type": "audit_event_id",
+                                "audit_event_id": aid,
+                            }))?
+                        )?;
+                    }
+                }
+                None => {}
+            },
+            Ok(Ok(None)) => break,
+            Ok(Err(status)) => return Err(crate::client::ClientError::from(status).into()),
+            Err(_) => return Err(IbctlError::DebugSessionTimedOut(stream_timeout_secs)),
+        }
+        writer.flush()?;
+    }
+    Ok(exit_code)
+}
+
+async fn run_cotis_attach(
+    client: &IbitusClient,
+    out: OutputFormat,
+    args: CotisAttachArgs,
+    writer: &mut (dyn Write + Send),
+    stream_timeout_secs: u64,
+) -> Result<i32, IbctlError> {
+    let CotisAttachArgs {
+        id,
+        tty,
+        stdin,
+        cols,
+        rows,
+    } = args;
+    let (cols, rows) = resolve_debug_dims(cols, rows);
+    let cols = cols.unwrap_or(DEFAULT_DEBUG_COLS).clamp(1, MAX_DEBUG_DIM);
+    let rows = rows.unwrap_or(DEFAULT_DEBUG_ROWS).clamp(1, MAX_DEBUG_DIM);
+    let (tx, rx) = tokio::sync::mpsc::channel::<AttachCotisInput>(64);
+    tx.send(AttachCotisInput {
+        frame: Some(attach_cotis_input::Frame::Open(AttachCotisOpen {
+            cotis_id: id,
+            tty,
+            stdin,
+            stdout: true,
+            stderr: true,
+            cols,
+            rows,
+        })),
+    })
+    .await
+    .map_err(|_| IbctlError::InvalidArgument("attach input channel closed".to_owned()))?;
+    let mut stream = client.attach_cotis(rx).await?;
+    let mut _raw_guard = if tty && stdin {
+        enter_raw_mode_if_tty()
+    } else {
+        None
+    };
+    if stdin {
+        let tx_stdin = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("ibctl-attach-stdin".to_owned())
+            .spawn(move || {
+                let mut reader = std::io::stdin().lock();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => {
+                            let _ = tx_stdin.blocking_send(AttachCotisInput {
+                                frame: Some(attach_cotis_input::Frame::Close(true)),
+                            });
+                            break;
+                        }
+                        Err(_) => break,
+                        Ok(n) => {
+                            if tx_stdin
+                                .blocking_send(AttachCotisInput {
+                                    frame: Some(attach_cotis_input::Frame::Stdin(
+                                        buf[..n].to_vec(),
+                                    )),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+    }
+    let deadline =
+        tokio::time::Instant::now().checked_add(Duration::from_secs(stream_timeout_secs));
+    let mut exit_code = 0i32;
+    let mut stdout_san = DebugStreamSanitizer::default();
+    let mut stderr_san = DebugStreamSanitizer::default();
+    loop {
+        let res = match deadline {
+            Some(dl) => tokio::time::timeout_at(dl, stream.message()).await,
+            None => Ok(stream.message().await),
+        };
+        match res {
+            Ok(Ok(Some(msg))) => match msg.frame {
+                Some(attach_cotis_output::Frame::Stdout(bytes)) => match out {
+                    OutputFormat::Json => {
+                        writeln!(
+                            writer,
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "type": "stdout",
+                                "data": String::from_utf8_lossy(&bytes),
+                            }))?
+                        )?;
+                    }
+                    OutputFormat::Table | OutputFormat::Wide => {
+                        writer.write_all(&stdout_san.sanitize(&bytes))?;
+                    }
+                },
+                Some(attach_cotis_output::Frame::Stderr(bytes)) => match out {
+                    OutputFormat::Json => {
+                        writeln!(
+                            writer,
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "type": "stderr",
+                                "data": String::from_utf8_lossy(&bytes),
+                            }))?
+                        )?;
+                    }
+                    OutputFormat::Table | OutputFormat::Wide => {
+                        let clean = stderr_san.sanitize(&bytes);
+                        let _ = std::io::stderr().write_all(&clean);
+                    }
+                },
+                Some(attach_cotis_output::Frame::ExitCode(code)) => {
+                    exit_code = code;
+                    if matches!(out, OutputFormat::Json) {
+                        writeln!(
+                            writer,
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "type": "exit_code",
+                                "exit_code": code,
+                            }))?
+                        )?;
+                    }
+                }
+                Some(attach_cotis_output::Frame::AuditEventId(aid)) => {
+                    if matches!(out, OutputFormat::Json) {
+                        writeln!(
+                            writer,
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "type": "audit_event_id",
+                                "audit_event_id": aid,
+                            }))?
+                        )?;
+                    }
+                }
+                None => {}
+            },
+            Ok(Ok(None)) => break,
+            Ok(Err(status)) => return Err(crate::client::ClientError::from(status).into()),
+            Err(_) => return Err(IbctlError::DebugSessionTimedOut(stream_timeout_secs)),
+        }
+        writer.flush()?;
+    }
+    Ok(exit_code)
+}
+
+async fn run_cotis_port_forward(
+    client: &IbitusClient,
+    args: CotisPortForwardArgs,
+    writer: &mut (dyn Write + Send),
+    stream_timeout_secs: u64,
+) -> Result<(), IbctlError> {
+    if let Some(ref listen_addr) = args.listen {
+        let addr: std::net::SocketAddr = listen_addr.parse().map_err(|e| {
+            IbctlError::InvalidArgument(format!("invalid --listen address '{listen_addr}': {e}"))
+        })?;
+        if !addr.ip().is_loopback() {
+            return Err(IbctlError::InvalidArgument(format!(
+                "--listen address '{listen_addr}' must be a loopback address"
+            )));
+        }
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let (mut tcp, _) =
+            tokio::time::timeout(Duration::from_secs(stream_timeout_secs), listener.accept())
+                .await
+                .map_err(|_| IbctlError::DebugSessionTimedOut(stream_timeout_secs))??;
+        let (tx, rx) = tokio::sync::mpsc::channel::<PortForwardCotisInput>(64);
+        tx.send(PortForwardCotisInput {
+            frame: Some(port_forward_cotis_input::Frame::Open(
+                PortForwardCotisOpen {
+                    cotis_id: args.id,
+                    target_port: u32::from(args.port),
+                },
+            )),
+        })
+        .await
+        .map_err(|_| IbctlError::InvalidArgument("port-forward channel closed".to_owned()))?;
+        let mut stream = client.port_forward_cotis(rx).await?;
+        let (mut rd, mut wr) = tcp.split();
+        let mut buf = [0u8; 4096];
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        loop {
+            tokio::select! {
+                n = rd.read(&mut buf) => match n {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(PortForwardCotisInput {
+                            frame: Some(port_forward_cotis_input::Frame::Close(true)),
+                        }).await;
+                        break;
+                    }
+                    Ok(len) => {
+                        if tx.send(PortForwardCotisInput {
+                            frame: Some(port_forward_cotis_input::Frame::Data(buf[..len].to_vec())),
+                        }).await.is_err() {
+                            break;
+                        }
+                    }
+                },
+                msg = stream.message() => match msg {
+                    Ok(Some(out)) => match out.frame {
+                        Some(port_forward_cotis_output::Frame::Data(data)) => {
+                            if wr.write_all(&data).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(port_forward_cotis_output::Frame::Closed(true)) => break,
+                        _ => {}
+                    },
+                    Ok(None) => break,
+                    Err(status) => return Err(crate::client::ClientError::from(status).into()),
+                }
+            }
+        }
+        return Ok(());
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<PortForwardCotisInput>(64);
+    tx.send(PortForwardCotisInput {
+        frame: Some(port_forward_cotis_input::Frame::Open(
+            PortForwardCotisOpen {
+                cotis_id: args.id,
+                target_port: u32::from(args.port),
+            },
+        )),
+    })
+    .await
+    .map_err(|_| IbctlError::InvalidArgument("port-forward channel closed".to_owned()))?;
+    let mut stream = client.port_forward_cotis(rx).await?;
+    let tx_stdin = tx.clone();
+    let _ = std::thread::Builder::new()
+        .name("ibctl-pf-stdin".to_owned())
+        .spawn(move || {
+            let mut reader = std::io::stdin().lock();
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx_stdin.blocking_send(PortForwardCotisInput {
+                            frame: Some(port_forward_cotis_input::Frame::Close(true)),
+                        });
+                        break;
+                    }
+                    Err(_) => break,
+                    Ok(n) => {
+                        if tx_stdin
+                            .blocking_send(PortForwardCotisInput {
+                                frame: Some(port_forward_cotis_input::Frame::Data(
+                                    buf[..n].to_vec(),
+                                )),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    while let Some(msg) = stream
+        .message()
+        .await
+        .map_err(crate::client::ClientError::from)?
+    {
+        match msg.frame {
+            Some(port_forward_cotis_output::Frame::Data(data)) => {
+                writer.write_all(&data)?;
+                writer.flush()?;
+            }
+            Some(port_forward_cotis_output::Frame::Closed(true)) => break,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn format_cotis_record(opts: RenderOptions, rec: &CotisRecord) -> Result<String, IbctlError> {
@@ -901,6 +1593,8 @@ fn format_cotis_record(opts: RenderOptions, rec: &CotisRecord) -> Result<String,
     let cpu_period_micros = limits.map_or(0, |l| l.cpu_period_micros);
     let io_weight = limits.map_or(0, |l| l.io_weight);
 
+    let parent_cotis_id = spec.map_or("", |s| s.parent_cotis_id.as_str());
+
     let view = serde_json::json!({
         "cotis_id": cotis_id,
         "tier": tier,
@@ -913,21 +1607,63 @@ fn format_cotis_record(opts: RenderOptions, rec: &CotisRecord) -> Result<String,
         "io_weight": io_weight,
         "disk_cache_mode": disk_cache_mode,
         "created_unix_ms": rec.created_unix_ms,
+        "parent_cotis_id": parent_cotis_id,
     });
-    format_output(opts.format, &view, || {
-        render_table_with_options(
-            &["COTIS_ID", "TIER", "STATE", "PID", "MEMORY", "PIDS_MAX"],
-            &[vec![
-                cotis_id.to_owned(),
-                tier.to_owned(),
-                state.to_owned(),
-                rec.pid.to_string(),
-                format_bytes_human(memory_max_bytes),
-                pids_max.to_string(),
-            ]],
-            opts,
-        )
-    })
+    format_output_with_wide(
+        opts,
+        &view,
+        || {
+            render_table_with_options(
+                &["COTIS_ID", "TIER", "STATE", "PID", "MEMORY", "PIDS_MAX"],
+                &[vec![
+                    cotis_id.to_owned(),
+                    tier.to_owned(),
+                    state.to_owned(),
+                    rec.pid.to_string(),
+                    format_bytes_human(memory_max_bytes),
+                    pids_max.to_string(),
+                ]],
+                opts,
+            )
+        },
+        || {
+            render_table_with_options(
+                &[
+                    "COTIS_ID",
+                    "TIER",
+                    "STATE",
+                    "PID",
+                    "MEMORY",
+                    "PIDS_MAX",
+                    "CPU_QUOTA",
+                    "CPU_PERIOD",
+                    "IO_WEIGHT",
+                    "CACHE_MODE",
+                    "CREATED",
+                    "PARENT_ID",
+                ],
+                &[vec![
+                    cotis_id.to_owned(),
+                    tier.to_owned(),
+                    state.to_owned(),
+                    rec.pid.to_string(),
+                    format_bytes_human(memory_max_bytes),
+                    pids_max.to_string(),
+                    cpu_quota_micros.to_string(),
+                    cpu_period_micros.to_string(),
+                    io_weight.to_string(),
+                    disk_cache_mode.to_owned(),
+                    format_unix_ms_rfc3339(rec.created_unix_ms),
+                    if parent_cotis_id.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        parent_cotis_id.to_owned()
+                    },
+                ]],
+                opts,
+            )
+        },
+    )
 }
 
 #[cfg(test)]

@@ -108,7 +108,17 @@ where
         Err(err) => return Err(IbctlError::Clap(err)),
     };
     let mut stdout = TrackingWriter::new(std::io::stdout());
-    let res = Box::pin(execute_cli_to_writer(cli, &mut stdout)).await;
+    let stdin_is_tty = rustix::termios::isatty(std::io::stdin());
+    let stdout_is_tty = rustix::termios::isatty(std::io::stdout());
+    let color = detect_color_enabled();
+    let res = Box::pin(execute_cli_to_writer_with_tty(
+        cli,
+        &mut stdout,
+        stdin_is_tty,
+        stdout_is_tty,
+        color,
+    ))
+    .await;
     ignore_stdout_broken_pipe(res, stdout.broken_pipe)
 }
 
@@ -209,6 +219,10 @@ fn command_supports_fanout(cmd: &TopCommand) -> bool {
             c.command,
             CotisSubcommand::DebugSession { .. }
                 | CotisSubcommand::Debug { interactive: true, .. }
+                | CotisSubcommand::Exec(_)
+                | CotisSubcommand::Attach(_)
+                | CotisSubcommand::PortForward(_)
+                | CotisSubcommand::Logs { follow: true, .. }
         )
     )
 }
@@ -237,7 +251,8 @@ fn command_is_mutating(cmd: &TopCommand) -> bool {
             | StorageSubcommand::PullImage(_)
             | StorageSubcommand::EscrowKey { .. } => true,
             StorageSubcommand::DeleteVolume { dry_run: false, .. }
-            | StorageSubcommand::PruneImages { dry_run: false, .. } => true,
+            | StorageSubcommand::PruneImages { dry_run: false, .. }
+            | StorageSubcommand::RemoveImage { dry_run: false, .. } => true,
             StorageSubcommand::Volume(v) => matches!(
                 v.command,
                 StorageVolumeSubcommand::Create { .. }
@@ -247,6 +262,7 @@ fn command_is_mutating(cmd: &TopCommand) -> bool {
                 i.command,
                 StorageImageSubcommand::Pull(_)
                     | StorageImageSubcommand::Prune { dry_run: false, .. }
+                    | StorageImageSubcommand::Remove { dry_run: false, .. }
             ),
             _ => false,
         },
@@ -275,6 +291,9 @@ fn command_is_mutating(cmd: &TopCommand) -> bool {
                 | CotisSubcommand::Restore { .. }
                 | CotisSubcommand::Hotplug { .. }
                 | CotisSubcommand::Debug { .. }
+                | CotisSubcommand::Exec(_)
+                | CotisSubcommand::Attach(_)
+                | CotisSubcommand::PortForward(_)
         ),
         TopCommand::Reset(_) => true,
         TopCommand::Apply(a) => !a.dry_run,
@@ -324,6 +343,11 @@ fn destructive_target_info(cmd: &TopCommand) -> Option<(&'static str, String, bo
                 }
                 _ => None,
             },
+            StorageSubcommand::RemoveImage {
+                image_ref,
+                yes,
+                dry_run,
+            } => Some(("storage remove-image", image_ref.clone(), *yes, *dry_run)),
             StorageSubcommand::Image(i) => match &i.command {
                 StorageImageSubcommand::Prune {
                     all: true,
@@ -335,6 +359,11 @@ fn destructive_target_info(cmd: &TopCommand) -> Option<(&'static str, String, bo
                     *yes,
                     *dry_run,
                 )),
+                StorageImageSubcommand::Remove {
+                    image_ref,
+                    yes,
+                    dry_run,
+                } => Some(("storage image remove", image_ref.clone(), *yes, *dry_run)),
                 _ => None,
             },
             _ => None,
@@ -517,16 +546,28 @@ fn validate_cli_preconditions_with_io<R: std::io::BufRead, W: Write>(
     Ok(())
 }
 
-fn validate_cli_preconditions(cli: &IbctlCli) -> Result<(), IbctlError> {
-    let is_tty = rustix::termios::isatty(std::io::stdin());
-    let stdout_is_tty = rustix::termios::isatty(std::io::stdout());
-    validate_cli_preconditions_with_io(
-        cli,
-        is_tty,
-        stdout_is_tty,
-        std::io::stdin().lock(),
-        std::io::stderr(),
-    )
+fn validate_cli_preconditions_for_tty(
+    cli: &IbctlCli,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+) -> Result<(), IbctlError> {
+    if stdin_is_tty {
+        validate_cli_preconditions_with_io(
+            cli,
+            true,
+            stdout_is_tty,
+            std::io::stdin().lock(),
+            std::io::stderr(),
+        )
+    } else {
+        validate_cli_preconditions_with_io(
+            cli,
+            false,
+            stdout_is_tty,
+            std::io::empty(),
+            std::io::stderr(),
+        )
+    }
 }
 
 fn render_dry_run_preview(
@@ -854,15 +895,30 @@ fn resolve_single_connection(cli: &IbctlCli) -> Result<ResolvedConnection, Ibctl
     )
 }
 
-/// Connects to `oquenad` using `cli` options and streams output into `writer`.
+/// Connects to `oquenad` using `cli` options and streams output into `writer` using non-interactive
+/// TTY defaults (call [`run_from_args`] for interactive terminal detection).
 pub async fn execute_cli_to_writer(
     cli: IbctlCli,
     writer: &mut (dyn Write + Send),
 ) -> Result<(), IbctlError> {
+    Box::pin(execute_cli_to_writer_with_tty(
+        cli, writer, false, false, false,
+    ))
+    .await
+}
+
+/// Connects to `oquenad` using `cli` options and explicit TTY/color flags.
+pub async fn execute_cli_to_writer_with_tty(
+    cli: IbctlCli,
+    writer: &mut (dyn Write + Send),
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+    color: bool,
+) -> Result<(), IbctlError> {
     let opts = RenderOptions {
         format: cli.output,
         no_header: cli.no_header,
-        color: detect_color_enabled(),
+        color,
     };
 
     match &cli.command {
@@ -896,7 +952,7 @@ pub async fn execute_cli_to_writer(
         _ => {}
     }
 
-    validate_cli_preconditions(&cli)?;
+    validate_cli_preconditions_for_tty(&cli, stdin_is_tty, stdout_is_tty)?;
 
     let is_long_stream = matches!(
         &cli.command,
@@ -912,6 +968,10 @@ pub async fn execute_cli_to_writer(
             c.command,
             CotisSubcommand::DebugSession { .. }
                 | CotisSubcommand::Debug { interactive: true, .. }
+                | CotisSubcommand::Logs { follow: true, .. }
+                | CotisSubcommand::Exec(_)
+                | CotisSubcommand::Attach(_)
+                | CotisSubcommand::PortForward(_)
         )
     );
     let rpc_secs = match cli.timeout_secs {
@@ -994,7 +1054,6 @@ pub async fn execute_cli_to_writer(
 
     let conn = resolve_single_connection(&cli)?;
     let client = connect_for_resolved(&conn, rpc_secs).await?;
-    let stdout_is_tty = rustix::termios::isatty(std::io::stdout());
 
     match cli.command {
         TopCommand::Node(n) => {
