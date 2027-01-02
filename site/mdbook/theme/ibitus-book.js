@@ -238,33 +238,58 @@
   });
 })();
 
+(function initAccessibleSidebarToggle() {
+  const toggleLabel = document.getElementById("mdbook-sidebar-toggle");
+  const toggleAnchor = document.getElementById("mdbook-sidebar-toggle-anchor");
+  if (!toggleLabel || !toggleAnchor) return;
+
+  function syncExpanded() {
+    toggleLabel.setAttribute("aria-expanded", String(toggleAnchor.checked));
+  }
+
+  toggleAnchor.addEventListener("change", syncExpanded);
+  toggleLabel.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      toggleAnchor.checked = !toggleAnchor.checked;
+      toggleAnchor.dispatchEvent(new Event("change", { bubbles: true }));
+      syncExpanded();
+    }
+  });
+  syncExpanded();
+})();
+
 (function attachIbitusHomeLink() {
   const rightButtons = document.querySelector(".right-buttons");
-  if (!rightButtons) return;
+  if (rightButtons && !rightButtons.querySelector(".ibitus-home-link")) {
+    const rootPrefix = typeof path_to_root === "string" ? path_to_root : "";
+    const link = document.createElement("a");
+    link.className = "ibitus-home-link";
+    link.href = `${rootPrefix}../`;
 
-  const rootPrefix = typeof path_to_root === "string" ? path_to_root : "";
-  const link = document.createElement("a");
-  link.className = "ibitus-home-link";
-  link.href = `${rootPrefix}../`;
+    const label = document.createElement("span");
+    label.className = "ibitus-home-label";
 
-  const label = document.createElement("span");
-  label.className = "ibitus-home-label";
+    const arrow = document.createElement("span");
+    arrow.setAttribute("aria-hidden", "true");
+    arrow.textContent = "\u2190 ";
 
-  const arrow = document.createElement("span");
-  arrow.setAttribute("aria-hidden", "true");
-  arrow.textContent = "\u2190 ";
+    const full = document.createElement("span");
+    full.className = "ibitus-home-full";
+    full.textContent = "IbitusOS ";
 
-  const full = document.createElement("span");
-  full.className = "ibitus-home-full";
-  full.textContent = "IbitusOS ";
-
-  const tail = document.createTextNode("Home");
-  label.append(arrow, full, tail);
-  link.append(label);
-  rightButtons.prepend(link);
+    const tail = document.createTextNode("Home");
+    label.append(arrow, full, tail);
+    link.append(label);
+    rightButtons.prepend(link);
+  }
 
   const menuTitle = document.querySelector(".menu-title");
-  if (menuTitle && menuTitle.textContent.trim() === "IbitusOS Documentation") {
+  if (
+    menuTitle &&
+    !menuTitle.querySelector(".ibitus-title-suffix") &&
+    menuTitle.textContent.trim() === "IbitusOS Documentation"
+  ) {
     const brand = document.createTextNode("IbitusOS");
     const suffix = document.createElement("span");
     suffix.className = "ibitus-title-suffix";
@@ -390,11 +415,6 @@
   stage.setAttribute("role", "region");
   stage.setAttribute("aria-labelledby", "ibitus-zoom-title");
 
-  zoomImg = document.createElement("img");
-  zoomImg.className = "ibitus-zoom-img";
-  zoomImg.alt = "";
-  stage.append(zoomImg);
-
   dialog.append(header, stage);
   document.body.append(dialog);
 
@@ -418,8 +438,17 @@
     activeImage = img;
     const label = (img.getAttribute("alt") || "Architecture Diagram").trim();
     titleEl.textContent = label;
+    if (!zoomImg) {
+      zoomImg = document.createElement("img");
+      zoomImg.className = "ibitus-zoom-img";
+    }
+    const w = img.getAttribute("width");
+    const h = img.getAttribute("height");
+    if (w) zoomImg.setAttribute("width", w);
+    if (h) zoomImg.setAttribute("height", h);
     zoomImg.src = img.currentSrc || img.src;
     zoomImg.alt = label;
+    stage.replaceChildren(zoomImg);
     rawLink.href = img.getAttribute("src") || img.src;
     setMagnified(false);
 
@@ -430,7 +459,15 @@
   }
 
   for (const img of images) {
-    if (img.closest("a, button, .ibitus-chart-figure")) continue;
+    const existingFigure = img.closest(".ibitus-chart-figure");
+    if (existingFigure) {
+      const existingTrigger = existingFigure.querySelector(".ibitus-chart-trigger");
+      if (existingTrigger) {
+        existingTrigger.addEventListener("click", () => openImage(img, existingTrigger));
+      }
+      continue;
+    }
+    if (img.closest("a, button")) continue;
 
     const label = (img.getAttribute("alt") || "Architecture Diagram").trim();
     const figure = document.createElement("figure");
@@ -523,6 +560,10 @@
   dialog.addEventListener("close", () => {
     dialog.returnValue = "";
     activeImage = null;
+    if (zoomImg) {
+      zoomImg.remove();
+      zoomImg = null;
+    }
     setMagnified(false);
   });
 

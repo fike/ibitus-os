@@ -38,6 +38,7 @@ struct PosSpec {
 #[derive(Debug, Clone)]
 struct CmdNode {
     path: Vec<String>,
+    aliases: Vec<String>,
     about: String,
     options: Vec<OptSpec>,
     positionals: Vec<PosSpec>,
@@ -140,6 +141,7 @@ fn collect_tree(cmd: &Command, path: Vec<String>, inherited_globals: &[OptSpec])
 
     CmdNode {
         path,
+        aliases: cmd.get_visible_aliases().map(str::to_owned).collect(),
         about: cmd
             .get_about()
             .map_or_else(String::new, ToString::to_string),
@@ -318,6 +320,16 @@ fn render_bash(root: &CmdNode) -> String {
                     out,
                     "            \"{parent_joined}:{esc_sub}\") cmd_path=\"$cmd_path {esc_sub}\" ;;"
                 );
+                for alias in &sub.aliases {
+                    let alias_tok = sanitize_token(alias);
+                    if !alias_tok.is_empty() && alias_tok != sub_name {
+                        let esc_alias = escape_bash_double_quoted(&alias_tok);
+                        let _ = writeln!(
+                            out,
+                            "            \"{parent_joined}:{esc_alias}\") cmd_path=\"$cmd_path {esc_sub}\" ;;"
+                        );
+                    }
+                }
             }
         }
     }
@@ -414,16 +426,21 @@ fn render_bash(root: &CmdNode) -> String {
             }
         }
         flag_words.push("--help".to_owned());
-        let mut word_words: Vec<String> = node
-            .subcommands
-            .iter()
-            .filter_map(|s| {
-                s.path
-                    .last()
-                    .map(|x| escape_bash_double_quoted(&sanitize_token(x)))
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
+        let mut word_words = Vec::new();
+        for s in &node.subcommands {
+            if let Some(last) = s.path.last() {
+                let tok = sanitize_token(last);
+                if !tok.is_empty() {
+                    word_words.push(escape_bash_double_quoted(&tok));
+                }
+            }
+            for alias in &s.aliases {
+                let tok = sanitize_token(alias);
+                if !tok.is_empty() {
+                    word_words.push(escape_bash_double_quoted(&tok));
+                }
+            }
+        }
         for pos in &node.positionals {
             word_words.extend(
                 pos.possible_values
@@ -517,6 +534,15 @@ fn render_zsh(root: &CmdNode) -> String {
                 let name = sanitize_token(sub.path.last().map_or("", String::as_str));
                 let about = sanitize_zsh_desc(&sub.about);
                 let _ = writeln!(out, "                '{name}:{about}'");
+                for alias in &sub.aliases {
+                    let alias_tok = sanitize_token(alias);
+                    if !alias_tok.is_empty() && alias_tok != name {
+                        let _ = writeln!(
+                            out,
+                            "                '{alias_tok}:{about} (alias for {name})'"
+                        );
+                    }
+                }
             }
             let _ = writeln!(out, "            )");
             let _ = writeln!(out, "            _describe 'command' commands");
@@ -526,7 +552,14 @@ fn render_zsh(root: &CmdNode) -> String {
             for sub in &node.subcommands {
                 let name = sanitize_token(sub.path.last().map_or("", String::as_str));
                 let sub_fn = zsh_fn_name(&sub.path);
-                let _ = writeln!(out, "                {name}) {sub_fn} ;;");
+                let mut labels = vec![name.clone()];
+                for alias in &sub.aliases {
+                    let alias_tok = sanitize_token(alias);
+                    if !alias_tok.is_empty() && alias_tok != name {
+                        labels.push(alias_tok);
+                    }
+                }
+                let _ = writeln!(out, "                {}) {sub_fn} ;;", labels.join("|"));
             }
             let _ = writeln!(out, "            esac");
             let _ = writeln!(out, "            ;;");
@@ -559,19 +592,52 @@ fn render_zsh(root: &CmdNode) -> String {
     out
 }
 
-fn fish_condition(node: &CmdNode) -> String {
+fn collect_ancestor_alias_map(
+    node: &CmdNode,
+    out: &mut std::collections::BTreeMap<Vec<String>, Vec<String>>,
+) {
+    out.insert(node.path.clone(), node.aliases.clone());
+    for sub in &node.subcommands {
+        collect_ancestor_alias_map(sub, out);
+    }
+}
+
+fn fish_seg_cond(
+    prefix: &[String],
+    alias_map: &std::collections::BTreeMap<Vec<String>, Vec<String>>,
+) -> String {
+    let seg = prefix.last().map_or("", String::as_str);
+    let mut names = vec![seg];
+    if let Some(aliases) = alias_map.get(prefix) {
+        for a in aliases {
+            if a != seg {
+                names.push(a.as_str());
+            }
+        }
+    }
+    format!("__fish_seen_subcommand_from {}", names.join(" "))
+}
+
+fn fish_condition(
+    node: &CmdNode,
+    alias_map: &std::collections::BTreeMap<Vec<String>, Vec<String>>,
+) -> String {
     let mut parts = Vec::new();
-    for seg in node.path.iter().skip(1) {
-        parts.push(format!("__fish_seen_subcommand_from {seg}"));
+    for len in 2..=node.path.len() {
+        parts.push(fish_seg_cond(&node.path[..len], alias_map));
     }
     if node.path.len() == 1 {
         parts.push("__fish_use_subcommand".to_owned());
     } else if !node.subcommands.is_empty() {
-        let children: Vec<&str> = node
-            .subcommands
-            .iter()
-            .filter_map(|s| s.path.last().map(String::as_str))
-            .collect();
+        let mut children: Vec<&str> = Vec::new();
+        for s in &node.subcommands {
+            if let Some(last) = s.path.last() {
+                children.push(last.as_str());
+            }
+            for a in &s.aliases {
+                children.push(a.as_str());
+            }
+        }
         parts.push(format!(
             "not __fish_seen_subcommand_from {}",
             children.join(" ")
@@ -582,6 +648,8 @@ fn fish_condition(node: &CmdNode) -> String {
 
 fn render_fish(root: &CmdNode) -> String {
     let bin = root.path.first().map_or("ibctl", String::as_str);
+    let mut alias_map = std::collections::BTreeMap::new();
+    collect_ancestor_alias_map(root, &mut alias_map);
     let mut nodes = Vec::new();
     flatten_nodes(root, &mut nodes);
 
@@ -593,7 +661,7 @@ fn render_fish(root: &CmdNode) -> String {
     let _ = writeln!(out, "complete -c {bin} -e");
 
     for node in &nodes {
-        let cond = fish_condition(node);
+        let cond = fish_condition(node, &alias_map);
         for sub in &node.subcommands {
             let name = sub.path.last().map_or("", String::as_str);
             let about = sanitize_shell_single_quoted(&sub.about);
@@ -601,6 +669,16 @@ fn render_fish(root: &CmdNode) -> String {
                 out,
                 "complete -c {bin} -f -n '{cond}' -a '{name}' -d '{about}'"
             );
+            for alias in &sub.aliases {
+                let alias_tok = sanitize_token(alias);
+                if !alias_tok.is_empty() && alias_tok != name {
+                    let esc_alias = sanitize_shell_single_quoted(&alias_tok);
+                    let _ = writeln!(
+                        out,
+                        "complete -c {bin} -f -n '{cond}' -a '{esc_alias}' -d '{about} (alias for {name})'"
+                    );
+                }
+            }
         }
         for pos in &node.positionals {
             if !pos.possible_values.is_empty() {
@@ -618,8 +696,8 @@ fn render_fish(root: &CmdNode) -> String {
             None
         } else {
             let mut seg_conds = Vec::new();
-            for seg in node.path.iter().skip(1) {
-                seg_conds.push(format!("__fish_seen_subcommand_from {seg}"));
+            for len in 2..=node.path.len() {
+                seg_conds.push(fish_seg_cond(&node.path[..len], &alias_map));
             }
             Some(seg_conds.join("; and "))
         };
@@ -687,6 +765,16 @@ mod tests {
         assert!(bash.contains("--nodes"));
         assert!(bash.contains("--contexts-file"));
         assert!(bash.contains("bash zsh fish"));
+        for alias in ["update", "network", "identity", "wg"] {
+            assert!(
+                bash.contains(alias),
+                "bash completion missing alias {alias}"
+            );
+        }
+        assert!(bash.contains("\"ibctl:update\") cmd_path=\"$cmd_path pisasu\""));
+        assert!(bash.contains("\"ibctl:network\") cmd_path=\"$cmd_path pisan\""));
+        assert!(bash.contains("\"ibctl:identity\") cmd_path=\"$cmd_path aron\""));
+        assert!(bash.contains("\"ibctl pisan:wg\") cmd_path=\"$cmd_path wireguard\""));
 
         let mut bash_check = std::process::Command::new("bash")
             .arg("-n")
@@ -712,6 +800,13 @@ mod tests {
         assert!(zsh.contains("debug-session"));
         assert!(zsh.contains("--context"));
         assert!(zsh.contains("--nodes"));
+        for alias in ["update", "network", "identity", "wg"] {
+            assert!(zsh.contains(alias), "zsh completion missing alias {alias}");
+        }
+        assert!(zsh.contains("pisasu|update) _ibctl_pisasu ;;"));
+        assert!(zsh.contains("pisan|network) _ibctl_pisan ;;"));
+        assert!(zsh.contains("aron|identity) _ibctl_aron ;;"));
+        assert!(zsh.contains("wireguard|wg) _ibctl_pisan_wireguard ;;"));
         if std::path::Path::new("/usr/bin/zsh").exists() {
             let mut zsh_check = std::process::Command::new("/usr/bin/zsh")
                 .arg("-n")
@@ -733,6 +828,16 @@ mod tests {
         assert!(fish.contains("-l context"));
         assert!(fish.contains("-l nodes"));
         assert!(fish.contains("bash zsh fish"));
+        for alias in ["update", "network", "identity", "wg"] {
+            assert!(
+                fish.contains(&format!("-a '{alias}'")),
+                "fish completion missing alias {alias}"
+            );
+        }
+        assert!(fish.contains("__fish_seen_subcommand_from pisasu update"));
+        assert!(fish.contains("__fish_seen_subcommand_from pisan network"));
+        assert!(fish.contains("__fish_seen_subcommand_from aron identity"));
+        assert!(fish.contains("__fish_seen_subcommand_from wireguard wg"));
 
         // Ensure malicious command metadata is escaped and passes bash -n with zero control bytes.
         let evil = Command::new("evil-cli")

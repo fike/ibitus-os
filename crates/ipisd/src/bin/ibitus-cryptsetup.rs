@@ -285,13 +285,20 @@ fn cmd_open(args: &[String]) -> Result<(), String> {
         return Err("open expects exactly <device> <mapper_name>".to_owned());
     }
     validate_mapper_name(mapper_name)?;
+    let device = Path::new(device_str);
     let passphrase = match key_file.as_deref() {
-        Some("-") => read_secret_stdin(MAX_PASSPHRASE_BYTES)?,
+        Some("-") => {
+            if !device.exists() {
+                return Err(format!(
+                    "open LUKS device '{}': not found",
+                    device.display()
+                ));
+            }
+            read_secret_stdin(MAX_PASSPHRASE_BYTES)?
+        }
         Some(path) => read_secret_file(Path::new(path), MAX_PASSPHRASE_BYTES)?,
         None => return Err("open requires --key-file".to_owned()),
     };
-
-    let device = Path::new(device_str);
     let recovered = recover_volume_key(device, passphrase.as_slice())?;
     let total_len = device_total_len(device)?;
     if total_len < recovered.data_offset {
@@ -408,18 +415,20 @@ fn cmd_luks_add_key(args: &[String]) -> Result<(), String> {
         return Err("luksAddKey expects exactly <device> <new_keyfile|->".to_owned());
     }
 
+    let device = Path::new(device_str);
     let existing_pass = read_secret_file(&existing_kf, MAX_PASSPHRASE_BYTES)?;
     let new_pass = if new_kf_spec == "-" {
+        if !device.exists() {
+            return Err(format!(
+                "open LUKS device '{}': not found",
+                device.display()
+            ));
+        }
         read_secret_stdin(MAX_PASSPHRASE_BYTES)?
     } else {
         read_secret_file(Path::new(new_kf_spec), MAX_PASSPHRASE_BYTES)?
     };
-    add_keyslot_pbkdf2(
-        Path::new(device_str),
-        existing_pass.as_slice(),
-        new_pass.as_slice(),
-        slot,
-    )
+    add_keyslot_pbkdf2(device, existing_pass.as_slice(), new_pass.as_slice(), slot)
 }
 
 fn cmd_close(args: &[String]) -> Result<(), String> {

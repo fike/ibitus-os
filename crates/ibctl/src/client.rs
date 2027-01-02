@@ -12,40 +12,42 @@ use quatiara::v0::pisasu_service_client::PisasuServiceClient;
 use quatiara::v0::storage_service_client::StorageServiceClient;
 use quatiara::v0::{
     AllocateCotisRequest, AllocateCotisResponse, ApplyNodeConfigRequest, ApplyNodeConfigResponse,
-    AttachDebugCotisRequest, AttachDebugCotisResponse, BundleChunk, CommitUpdateRequest,
-    CommitUpdateResponse, ConfigureInterfaceRequest, ConfigureInterfaceResponse,
-    ConfigureWireGuardPeerRequest, ConfigureWireGuardPeerResponse, ConfirmBootHealthRequest,
-    ConfirmBootHealthResponse, CosignVerificationPolicy, CotisSpec, CreateVolumeRequest,
-    CreateVolumeResponse, DebugSessionInput, DebugSessionOutput, DeleteVolumeRequest,
-    DeleteVolumeResponse, DiffNodeConfigRequest, DiffNodeConfigResponse, EscrowRecoveryKeyRequest,
-    EscrowRecoveryKeyResponse, ExportMetricsSnapshotRequest, ExportMetricsSnapshotResponse,
-    FreeCotisRequest, FreeCotisResponse, FreezeCotisRequest, FreezeCotisResponse,
-    GenerateSupportBundleRequest, GetAttestationStatusRequest, GetAttestationStatusResponse,
-    GetCgroupStatsRequest, GetCgroupStatsResponse, GetClockReadinessRequest,
-    GetClockReadinessResponse, GetCotisRequest, GetCotisResponse, GetCotisStatsRequest,
-    GetCotisStatsResponse, GetDatapathStatsRequest, GetDatapathStatsResponse,
-    GetDay0SeedStatusRequest, GetDay0SeedStatusResponse, GetHardwareHealthRequest,
-    GetHardwareHealthResponse, GetHardwareInventoryRequest, GetHardwareInventoryResponse,
-    GetHealthRequest, GetHealthResponse, GetMeshStatusRequest, GetMeshStatusResponse,
-    GetNodeInfoRequest, GetNodeInfoResponse, GetSagaStatusRequest, GetSagaStatusResponse,
-    GetSlotStatusRequest, GetSlotStatusResponse, GetStatePartitionStatusRequest,
-    GetStatePartitionStatusResponse, GetStorageDiskUsageRequest, GetStorageDiskUsageResponse,
-    GetTelemetryExportConfigRequest, GetTelemetryExportConfigResponse, GetTopologyRequest,
-    GetTopologyResponse, GetTrustBundleRequest, GetTrustBundleResponse, HotplugResourcesRequest,
-    HotplugResourcesResponse, InstallPolicyBundleRequest, InstallPolicyBundleResponse,
-    ListCotesRequest, ListCotesResponse, ListCotisStatsRequest, ListCotisStatsResponse,
-    ListImagesRequest, ListImagesResponse, ListInterfacesRequest, ListInterfacesResponse,
-    ListProcessesRequest, ListProcessesResponse, ListSystemCotesRequest, ListSystemCotesResponse,
-    ListVolumesRequest, ListVolumesResponse, LogEntry, LsmEvent, MintJwtSvidRequest,
-    MintJwtSvidResponse, NodeConfig, NodeEvent, NodeEventKind, PacketFrame, PruneImagesRequest,
-    PruneImagesResponse, PullImageRequest, PullImageResponse, RebootRequest, RebootResponse,
-    RemoveWireGuardPeerRequest, RemoveWireGuardPeerResponse, ResetNodeRequest, ResetNodeResponse,
-    ResourceLimits, RestoreCotisRequest, RestoreCotisResponse, RollbackUpdateRequest,
-    RollbackUpdateResponse, ShutdownRequest, ShutdownResponse, SignedPolicyBundle,
-    SnapshotCotisRequest, SnapshotCotisResponse, StageUpdateRequest, StageUpdateResponse,
-    StartCotisRequest, StartCotisResponse, StartPacketCaptureRequest, StopCotisRequest,
-    StopCotisResponse, StreamKernelLogsRequest, StreamLsmEventsRequest, TelemetryFormat,
-    ThawCotisRequest, ThawCotisResponse, WatchEventsRequest,
+    AttachCotisInput, AttachCotisOutput, AttachDebugCotisRequest, AttachDebugCotisResponse,
+    BundleChunk, CommitUpdateRequest, CommitUpdateResponse, ConfigureInterfaceRequest,
+    ConfigureInterfaceResponse, ConfigureWireGuardPeerRequest, ConfigureWireGuardPeerResponse,
+    ConfirmBootHealthRequest, ConfirmBootHealthResponse, CosignVerificationPolicy, CotisLogEntry,
+    CotisSpec, CreateVolumeRequest, CreateVolumeResponse, DebugSessionInput, DebugSessionOutput,
+    DeleteVolumeRequest, DeleteVolumeResponse, DiffNodeConfigRequest, DiffNodeConfigResponse,
+    EscrowRecoveryKeyRequest, EscrowRecoveryKeyResponse, ExecCotisInput, ExecCotisOutput,
+    ExportMetricsSnapshotRequest, ExportMetricsSnapshotResponse, FreeCotisRequest,
+    FreeCotisResponse, FreezeCotisRequest, FreezeCotisResponse, GenerateSupportBundleRequest,
+    GetAttestationStatusRequest, GetAttestationStatusResponse, GetCgroupStatsRequest,
+    GetCgroupStatsResponse, GetClockReadinessRequest, GetClockReadinessResponse, GetCotisRequest,
+    GetCotisResponse, GetCotisStatsRequest, GetCotisStatsResponse, GetDatapathStatsRequest,
+    GetDatapathStatsResponse, GetDay0SeedStatusRequest, GetDay0SeedStatusResponse,
+    GetHardwareHealthRequest, GetHardwareHealthResponse, GetHardwareInventoryRequest,
+    GetHardwareInventoryResponse, GetHealthRequest, GetHealthResponse, GetMeshStatusRequest,
+    GetMeshStatusResponse, GetNodeInfoRequest, GetNodeInfoResponse, GetSagaStatusRequest,
+    GetSagaStatusResponse, GetSlotStatusRequest, GetSlotStatusResponse,
+    GetStatePartitionStatusRequest, GetStatePartitionStatusResponse, GetStorageDiskUsageRequest,
+    GetStorageDiskUsageResponse, GetTelemetryExportConfigRequest, GetTelemetryExportConfigResponse,
+    GetTopologyRequest, GetTopologyResponse, GetTrustBundleRequest, GetTrustBundleResponse,
+    HotplugResourcesRequest, HotplugResourcesResponse, InstallPolicyBundleRequest,
+    InstallPolicyBundleResponse, ListCotesRequest, ListCotesResponse, ListCotisStatsRequest,
+    ListCotisStatsResponse, ListImagesRequest, ListImagesResponse, ListInterfacesRequest,
+    ListInterfacesResponse, ListProcessesRequest, ListProcessesResponse, ListSystemCotesRequest,
+    ListSystemCotesResponse, ListVolumesRequest, ListVolumesResponse, LogEntry, LsmEvent,
+    MintJwtSvidRequest, MintJwtSvidResponse, NodeConfig, NodeEvent, NodeEventKind, PacketFrame,
+    PortForwardCotisInput, PortForwardCotisOutput, PruneImagesRequest, PruneImagesResponse,
+    PullImageRequest, PullImageResponse, RebootRequest, RebootResponse, RemoveImageRequest,
+    RemoveImageResponse, RemoveWireGuardPeerRequest, RemoveWireGuardPeerResponse, ResetNodeRequest,
+    ResetNodeResponse, ResourceLimits, RestoreCotisRequest, RestoreCotisResponse,
+    RollbackUpdateRequest, RollbackUpdateResponse, ShutdownRequest, ShutdownResponse,
+    SignedPolicyBundle, SnapshotCotisRequest, SnapshotCotisResponse, StageUpdateRequest,
+    StageUpdateResponse, StartCotisRequest, StartCotisResponse, StartPacketCaptureRequest,
+    StopCotisRequest, StopCotisResponse, StreamCotisLogsRequest, StreamKernelLogsRequest,
+    StreamLsmEventsRequest, TelemetryFormat, ThawCotisRequest, ThawCotisResponse,
+    WatchEventsRequest,
 };
 use rustls::ClientConfig;
 use thiserror::Error;
@@ -173,6 +175,19 @@ where
 #[derive(Clone)]
 pub struct IbitusClient {
     channel: Channel,
+}
+
+struct MpscStream<T>(tokio::sync::mpsc::Receiver<T>);
+
+impl<T> tonic::codegen::tokio_stream::Stream for MpscStream<T> {
+    type Item = T;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
 }
 
 impl IbitusClient {
@@ -501,6 +516,17 @@ impl IbitusClient {
     ) -> Result<PullImageResponse, ClientError> {
         self.pull_image_with_cosign(image_ref, expected_digest_sha256, None)
             .await
+    }
+
+    /// Invokes `StorageService.RemoveImage`.
+    pub async fn remove_image(
+        &self,
+        image_ref: String,
+    ) -> Result<RemoveImageResponse, ClientError> {
+        Ok(StorageServiceClient::new(self.channel.clone())
+            .remove_image(RemoveImageRequest { image_ref })
+            .await?
+            .into_inner())
     }
 
     /// Invokes `StorageService.PruneImages`.
@@ -843,21 +869,60 @@ impl IbitusClient {
         &self,
         input: tokio::sync::mpsc::Receiver<DebugSessionInput>,
     ) -> Result<tonic::Streaming<DebugSessionOutput>, ClientError> {
-        struct MpscStream<T>(tokio::sync::mpsc::Receiver<T>);
-
-        impl<T> tonic::codegen::tokio_stream::Stream for MpscStream<T> {
-            type Item = T;
-
-            fn poll_next(
-                mut self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Option<Self::Item>> {
-                self.0.poll_recv(cx)
-            }
-        }
-
         Ok(CotisServiceClient::new(self.channel.clone())
             .open_debug_session(MpscStream(input))
+            .await?
+            .into_inner())
+    }
+
+    /// Opens the bidirectional `CotisService.ExecCotis` command execution stream (`v0.3.0`).
+    pub async fn exec_cotis(
+        &self,
+        input: tokio::sync::mpsc::Receiver<ExecCotisInput>,
+    ) -> Result<tonic::Streaming<ExecCotisOutput>, ClientError> {
+        Ok(CotisServiceClient::new(self.channel.clone())
+            .exec_cotis(MpscStream(input))
+            .await?
+            .into_inner())
+    }
+
+    /// Opens the bidirectional `CotisService.AttachCotis` console attach stream (`v0.3.0`).
+    pub async fn attach_cotis(
+        &self,
+        input: tokio::sync::mpsc::Receiver<AttachCotisInput>,
+    ) -> Result<tonic::Streaming<AttachCotisOutput>, ClientError> {
+        Ok(CotisServiceClient::new(self.channel.clone())
+            .attach_cotis(MpscStream(input))
+            .await?
+            .into_inner())
+    }
+
+    /// Opens the `CotisService.StreamCotisLogs` server stream (`v0.3.0`).
+    pub async fn stream_cotis_logs(
+        &self,
+        cotis_id: String,
+        follow: bool,
+        tail_lines: u32,
+        since_unix_ms: u64,
+    ) -> Result<tonic::Streaming<CotisLogEntry>, ClientError> {
+        Ok(CotisServiceClient::new(self.channel.clone())
+            .stream_cotis_logs(StreamCotisLogsRequest {
+                cotis_id,
+                follow,
+                tail_lines,
+                since_unix_ms,
+            })
+            .await?
+            .into_inner())
+    }
+
+    /// Opens the bidirectional `CotisService.PortForwardCotis` TCP tunnel stream (`v0.3.0`).
+    pub async fn port_forward_cotis(
+        &self,
+        input: tokio::sync::mpsc::Receiver<PortForwardCotisInput>,
+    ) -> Result<tonic::Streaming<PortForwardCotisOutput>, ClientError> {
+        Ok(CotisServiceClient::new(self.channel.clone())
+            .port_forward_cotis(MpscStream(input))
             .await?
             .into_inner())
     }

@@ -352,6 +352,8 @@ main[tabindex="-1"]:focus {
   display: inline-flex;
   align-items: center;
   gap: 0.65rem;
+  min-block-size: 2.75rem;
+  padding-inline: 0.2rem;
   color: var(--ink);
   text-decoration: none;
   font-family: var(--font-display);
@@ -482,6 +484,45 @@ main[tabindex="-1"]:focus {
 
 .site-header.is-wide .site-menu::backdrop {
   display: none;
+}
+
+@media (width >= 52rem) {
+  .site-header:not(.is-narrow) .menu-button {
+    display: none;
+  }
+
+  .site-header:not(.is-narrow) .site-menu {
+    position: static;
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    inline-size: auto;
+    max-inline-size: none;
+    max-block-size: none;
+    overflow: visible;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  .site-header:not(.is-narrow) .site-menu a {
+    padding: 0.45rem 0.75rem;
+    border: 1px solid transparent;
+  }
+
+  .site-header:not(.is-narrow) .site-menu a:hover {
+    border-color: var(--rule);
+  }
+
+  .site-header:not(.is-narrow) .site-menu a[aria-current="location"] {
+    border-block-end: 2px solid var(--accent);
+    color: var(--ink);
+  }
+
+  .site-header:not(.is-narrow) .site-menu::backdrop {
+    display: none;
+  }
 }
 
 @media (width < 30rem) {
@@ -982,8 +1023,8 @@ main[tabindex="-1"]:focus {
   align-items: center;
   justify-content: center;
   gap: 0.35rem;
-  min-inline-size: 2.5rem;
-  min-block-size: 2.5rem;
+  min-inline-size: 2.75rem;
+  min-block-size: 2.75rem;
   padding: 0.35rem 0.75rem;
   border: 1px solid var(--control-border);
   background: var(--bg);
@@ -1176,6 +1217,11 @@ main[tabindex="-1"]:focus {
 .tablist button:hover {
   color: var(--ink);
   background: var(--surface);
+}
+
+.tablist button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
 }
 
 .tablist button[aria-selected="true"] {
@@ -1608,8 +1654,8 @@ main[tabindex="-1"]:focus {
   align-items: center;
   justify-content: center;
   gap: 0.35rem;
-  min-inline-size: 2.5rem;
-  min-block-size: 2.5rem;
+  min-inline-size: 2.75rem;
+  min-block-size: 2.75rem;
   padding: 0.35rem 0.75rem;
   border: 1px solid var(--control-border);
   background: var(--bg);

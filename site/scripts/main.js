@@ -64,6 +64,7 @@ function initSiteNav() {
     menu.removeAttribute("popover");
 
     header.classList.add("is-measuring", "is-wide");
+    header.classList.remove("is-narrow");
     const fits = inner.scrollWidth <= inner.clientWidth;
     lastMeasuredWidth = currentWidth;
 
@@ -72,6 +73,7 @@ function initSiteNav() {
       if (menuBtn) menuBtn.setAttribute("aria-expanded", "false");
     } else {
       header.classList.remove("is-wide");
+      header.classList.add("is-narrow");
       menu.setAttribute("popover", "auto");
       if (wasOpen) {
         openMenu();
