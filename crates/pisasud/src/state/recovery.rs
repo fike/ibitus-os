@@ -15,6 +15,7 @@ pub struct RollbackEspRecoveryRecord {
 impl PisasuState {
     /// Replays and compensates any incomplete `tecus` slot-mutation sagas persisted before a crash.
     pub fn recover_incomplete_sagas(&self) -> Result<RecoveryReport, SagaError> {
+        crate::ota::sweep_orphan_ota_temps(&self.state_dir.join("pisasu/ota-staging"));
         struct SlotRecoveryStep {
             name: &'static str,
             state_dir: PathBuf,

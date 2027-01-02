@@ -126,8 +126,13 @@ pub fn verify_cosign_policy(
         .next()
         .ok_or_else(|| StateError::PreconditionFailed("empty Fulcio cert_pem".to_owned()))?
         .map_err(|e| StateError::PreconditionFailed(format!("invalid Fulcio cert PEM: {e}")))?;
-    let (_, leaf_cert) = parse_x509_certificate(leaf_der.as_ref())
+    let (rem, leaf_cert) = parse_x509_certificate(leaf_der.as_ref())
         .map_err(|e| StateError::PreconditionFailed(format!("parse Fulcio leaf cert: {e}")))?;
+    if !rem.is_empty() {
+        return Err(StateError::PreconditionFailed(
+            "Fulcio leaf cert contains trailing DER bytes".to_owned(),
+        ));
+    }
     let check_time_secs = if policy.require_rekor_tlog {
         validate_rekor_bundle(
             bundle.rekor_bundle_json.as_deref(),
@@ -431,9 +436,14 @@ pub(super) fn verify_fulcio_keyless_cert_at(
     }
     let mut roots = Vec::with_capacity(root_ders.len());
     for der in &root_ders {
-        let (_, ca) = parse_x509_certificate(der.as_ref()).map_err(|e| {
+        let (rem, ca) = parse_x509_certificate(der.as_ref()).map_err(|e| {
             StateError::PreconditionFailed(format!("parse Fulcio root CA X.509: {e}"))
         })?;
+        if !rem.is_empty() {
+            return Err(StateError::PreconditionFailed(
+                "Fulcio root CA X.509 contains trailing DER bytes".to_owned(),
+            ));
+        }
         roots.push((der.as_ref(), ca));
     }
 
@@ -447,8 +457,13 @@ pub(super) fn verify_fulcio_keyless_cert_at(
     }
     let mut parsed_chain: Vec<X509Certificate<'_>> = Vec::with_capacity(chain_ders.len());
     for der in &chain_ders {
-        let (_, c) = parse_x509_certificate(der.as_ref())
+        let (rem, c) = parse_x509_certificate(der.as_ref())
             .map_err(|e| StateError::PreconditionFailed(format!("parse Fulcio X.509 cert: {e}")))?;
+        if !rem.is_empty() {
+            return Err(StateError::PreconditionFailed(
+                "Fulcio X.509 cert contains trailing DER bytes".to_owned(),
+            ));
+        }
         parsed_chain.push(c);
     }
 

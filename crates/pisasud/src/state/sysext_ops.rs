@@ -25,6 +25,11 @@ impl PisasuState {
         signature: &[u8],
     ) -> Result<crate::sysext::SysextEntry, StateError> {
         validate_identifier(name)?;
+        // Lock order: sysext_name_lock -> storage_lock (prevents concurrent mount/unmount races).
+        let name_lock = self.lock_sysext_name(name)?;
+        let _name_guard = name_lock
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?;
         let reg_path = self.state_dir.join("pisasu/sysexts.json");
         {
             let _guard = self
@@ -114,6 +119,11 @@ impl PisasuState {
     /// and cleans up its sealed staging copy.
     pub fn unmount_sysext_entry(&self, name: &str) -> Result<bool, StateError> {
         validate_identifier(name)?;
+        // Lock order: sysext_name_lock -> storage_lock.
+        let name_lock = self.lock_sysext_name(name)?;
+        let _name_guard = name_lock
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?;
         let _guard = self
             .storage_lock
             .lock()

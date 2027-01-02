@@ -11,3 +11,6 @@ pub mod server;
 pub mod service;
 pub mod state;
 pub mod sysext;
+
+/// Coordinates subprocess spawning around `escrow.rs`'s temporary `FD_CLOEXEC` clear window.
+pub(crate) static SUBPROCESS_SPAWN_GUARD: std::sync::RwLock<()> = std::sync::RwLock::new(());

@@ -140,6 +140,23 @@ fn reclaim_target_for_watermarks(
     Some(opts.target_reclaim_bytes.max(watermark_target))
 }
 
+fn snapshot_in_flight_pulls(map: &std::sync::Mutex<HashMap<String, usize>>) -> HashSet<String> {
+    let guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.keys().cloned().collect()
+}
+
+fn entry_matches_set(entry: &ImageEntry, set: &HashSet<String>) -> bool {
+    if set.contains(&entry.image_ref) || set.contains(&entry.digest_sha256) {
+        return true;
+    }
+    if let Some(hex) = normalized_hex(&entry.digest_sha256) {
+        return set.contains(&hex) || set.contains(&format!("sha256:{hex}"));
+    }
+    false
+}
+
 impl PisasuState {
     /// Returns live filesystem usage plus per-layer reference counts for `StorageService.GetStorageDiskUsage`.
     pub fn get_storage_disk_usage(&self) -> Result<GetStorageDiskUsageResponse, StateError> {
@@ -230,6 +247,16 @@ impl PisasuState {
             .storage_lock
             .lock()
             .map_err(|e| StateError::Io(e.to_string()))?;
+        let in_flight = snapshot_in_flight_pulls(&self.in_flight_pulls);
+        if in_flight.contains(target)
+            || target_hex.as_deref().is_some_and(|hex| {
+                in_flight.contains(hex) || in_flight.contains(&format!("sha256:{hex}"))
+            })
+        {
+            return Err(StateError::PreconditionFailed(format!(
+                "cannot remove image '{target}' while pull is in flight"
+            )));
+        }
         let reg_path = self.state_dir.join("images/registry.json");
         let blobs_sha256_dir = self.state_dir.join("images/blobs/sha256");
         let mut reg = load_image_registry(&reg_path)?;
@@ -244,8 +271,14 @@ impl PisasuState {
         };
 
         let target_entry = &reg.images[idx];
-        let used = collect_referenced_images(&self.state_dir.join("cotes"));
-        if used.contains(&target_entry.image_ref) || used.contains(&target_entry.digest_sha256) {
+        if entry_matches_set(target_entry, &in_flight) {
+            return Err(StateError::PreconditionFailed(format!(
+                "cannot remove image '{}' while pull is in flight",
+                target_entry.image_ref
+            )));
+        }
+        let used = collect_referenced_images(&self.state_dir.join("cotes"))?;
+        if entry_matches_set(target_entry, &used) {
             return Err(StateError::PreconditionFailed(format!(
                 "cannot remove image '{}' referenced by active Cotis",
                 target_entry.image_ref
@@ -262,22 +295,25 @@ impl PisasuState {
         reg.images.remove(idx);
         atomic_write_json(&reg_path, &reg)?;
 
+        // Defer blob unlinking while any PullImage is active so concurrent layer writes survive.
         let mut unlinked_any = false;
-        for (hex, cnt) in refs {
-            if cnt > 0 || validate_verity_hash(&hex).is_err() {
-                continue;
-            }
-            let blob_path = blobs_sha256_dir.join(&hex);
-            let Ok(meta) = fs::symlink_metadata(&blob_path) else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
-            }
-            match fs::remove_file(&blob_path) {
-                Ok(()) => unlinked_any = true,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(StateError::Io(err.to_string())),
+        if in_flight.is_empty() {
+            for (hex, cnt) in refs {
+                if cnt > 0 || validate_verity_hash(&hex).is_err() {
+                    continue;
+                }
+                let blob_path = blobs_sha256_dir.join(&hex);
+                let Ok(meta) = fs::symlink_metadata(&blob_path) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                match fs::remove_file(&blob_path) {
+                    Ok(()) => unlinked_any = true,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(StateError::Io(err.to_string())),
+                }
             }
         }
         if unlinked_any {
@@ -343,8 +379,9 @@ impl PisasuState {
             return Ok(ImagePruneOutcome::default());
         }
 
+        let in_flight = snapshot_in_flight_pulls(&self.in_flight_pulls);
         let referenced = if opts.unused_only {
-            collect_referenced_images(&self.state_dir.join("cotes"))
+            collect_referenced_images(&self.state_dir.join("cotes"))?
         } else {
             HashSet::new()
         };
@@ -353,7 +390,10 @@ impl PisasuState {
 
         let mut eligible: Vec<(u64, u64, String, usize)> = Vec::new();
         for (idx, entry) in reg.images.iter().enumerate() {
-            if opts.unused_only && referenced.contains(&entry.image_ref) {
+            if entry_matches_set(entry, &in_flight) {
+                continue;
+            }
+            if opts.unused_only && entry_matches_set(entry, &referenced) {
                 continue;
             }
             let effective_used = entry.last_used_unix_ms.max(entry.pulled_unix_ms);
@@ -415,26 +455,29 @@ impl PisasuState {
         // Crash-safe order: commit pruned registry BEFORE unlinking zero-ref blobs.
         atomic_write_json(&reg_path, &reg)?;
 
+        // Defer blob unlinking while any PullImage is active so concurrent layer writes survive.
         let mut unlinked_bytes = 0u64;
         let mut unlinked_any = false;
-        for (hex, cnt) in refs {
-            if cnt > 0 || validate_verity_hash(&hex).is_err() {
-                continue;
-            }
-            let blob_path = blobs_sha256_dir.join(&hex);
-            let Ok(meta) = fs::symlink_metadata(&blob_path) else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
-            }
-            match fs::remove_file(&blob_path) {
-                Ok(()) => {
-                    unlinked_any = true;
-                    unlinked_bytes = unlinked_bytes.saturating_add(meta.len());
+        if in_flight.is_empty() {
+            for (hex, cnt) in refs {
+                if cnt > 0 || validate_verity_hash(&hex).is_err() {
+                    continue;
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(StateError::Io(err.to_string())),
+                let blob_path = blobs_sha256_dir.join(&hex);
+                let Ok(meta) = fs::symlink_metadata(&blob_path) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                match fs::remove_file(&blob_path) {
+                    Ok(()) => {
+                        unlinked_any = true;
+                        unlinked_bytes = unlinked_bytes.saturating_add(meta.len());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(StateError::Io(err.to_string())),
+                }
             }
         }
         if unlinked_any {
@@ -710,5 +753,162 @@ mod tests {
         assert!(blobs.join(&shared).exists());
         assert!(blobs.join(&uniq_b).exists());
         assert_eq!(state.list_images().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn image_gc_fails_closed_on_unreadable_cotis_metadata_and_digest_pin() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().unwrap();
+        let state = open_test_state(dir.path());
+        let blobs = dir.path().join("images/blobs/sha256");
+        let dig_hex = "7".repeat(64);
+        write_blob(&blobs, &dig_hex, 128);
+        state
+            .record_pulled_image(ImageEntry {
+                image_ref: "oci://local/app:v2".to_owned(),
+                digest_sha256: format!("sha256:{dig_hex}"),
+                size_bytes: 128,
+                pulled_unix_ms: 100,
+                signature_verified: false,
+                verified_signer: String::new(),
+                layer_digests: vec![],
+                last_used_unix_ms: 100,
+            })
+            .unwrap();
+
+        let pod_dir = dir.path().join("cotes/pod-pin");
+        fs::create_dir_all(&pod_dir).unwrap();
+        let meta_path = pod_dir.join("meta.json");
+        fs::write(
+            &meta_path,
+            format!(r#"{{"spec":{{"image_ref":"oci://local/other@sha256:{dig_hex}"}}}}"#),
+        )
+        .unwrap();
+        // Embedded @sha256 digest pin protects the matching image record.
+        assert!(matches!(
+            state.remove_image("oci://local/app:v2"),
+            Err(StateError::PreconditionFailed(_))
+        ));
+        assert_eq!(
+            state
+                .prune_images_with_policy_at(
+                    ImagePruneOptions {
+                        unused_only: true,
+                        ..Default::default()
+                    },
+                    10_000,
+                    Some((900, 1_000)),
+                )
+                .unwrap()
+                .removed_count,
+            0
+        );
+
+        // Corrupt meta.json fails closed.
+        fs::write(&meta_path, b"{not-json").unwrap();
+        assert!(matches!(
+            state.remove_image("oci://local/app:v2"),
+            Err(StateError::Io(_))
+        ));
+        assert!(matches!(
+            state.prune_images_with_policy_at(
+                ImagePruneOptions {
+                    unused_only: true,
+                    ..Default::default()
+                },
+                10_000,
+                Some((900, 1_000)),
+            ),
+            Err(StateError::Io(_))
+        ));
+
+        // EACCES (0o000) fails closed for non-root callers (restore 0o755 before drop).
+        if rustix::process::geteuid().as_raw() != 0 {
+            let cotes_dir = dir.path().join("cotes");
+            fs::set_permissions(&cotes_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let rm_res = state.remove_image("oci://local/app:v2");
+            let prune_res = state.prune_images_with_policy_at(
+                ImagePruneOptions {
+                    unused_only: true,
+                    ..Default::default()
+                },
+                10_000,
+                Some((900, 1_000)),
+            );
+            fs::set_permissions(&cotes_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(rm_res, Err(StateError::Io(_))));
+            assert!(matches!(prune_res, Err(StateError::Io(_))));
+        }
+        assert!(blobs.join(&dig_hex).exists());
+        assert_eq!(state.list_images().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pin_in_flight_pull_blocks_remove_and_defers_blob_unlink() {
+        let dir = tempdir().unwrap();
+        let state = open_test_state(dir.path());
+        let blobs = dir.path().join("images/blobs/sha256");
+        let dig_a = "8".repeat(64);
+        let dig_b = "9".repeat(64);
+        write_blob(&blobs, &dig_a, 64);
+        write_blob(&blobs, &dig_b, 64);
+        state
+            .record_pulled_image(ImageEntry {
+                image_ref: "oci://local/a:1".to_owned(),
+                digest_sha256: format!("sha256:{dig_a}"),
+                size_bytes: 64,
+                pulled_unix_ms: 100,
+                signature_verified: false,
+                verified_signer: String::new(),
+                layer_digests: vec![],
+                last_used_unix_ms: 100,
+            })
+            .unwrap();
+        state
+            .record_pulled_image(ImageEntry {
+                image_ref: "oci://local/b:1".to_owned(),
+                digest_sha256: format!("sha256:{dig_b}"),
+                size_bytes: 64,
+                pulled_unix_ms: 100,
+                signature_verified: false,
+                verified_signer: String::new(),
+                layer_digests: vec![],
+                last_used_unix_ms: 100,
+            })
+            .unwrap();
+
+        let guard = state.pin_in_flight_pull("oci://local/a:1", &format!("sha256:{dig_a}"));
+        assert!(matches!(
+            state.remove_image("oci://local/a:1"),
+            Err(StateError::PreconditionFailed(_))
+        ));
+        assert!(matches!(
+            state.remove_image(&format!("sha256:{dig_a}")),
+            Err(StateError::PreconditionFailed(_))
+        ));
+        // Even unused_only=false skips pinned entry and defers blob unlinking while any pull runs.
+        let pruned = state
+            .prune_images_with_policy_at(
+                ImagePruneOptions {
+                    unused_only: false,
+                    ..Default::default()
+                },
+                10_000,
+                Some((900, 1_000)),
+            )
+            .unwrap();
+        assert_eq!(pruned.removed_count, 1);
+        assert_eq!(pruned.removed_digests, vec![format!("sha256:{dig_b}")]);
+        assert!(
+            blobs.join(&dig_b).exists(),
+            "blob unlink deferred during pull"
+        );
+        assert!(blobs.join(&dig_a).exists());
+
+        drop(guard);
+        let (removed, _) = state.remove_image("oci://local/a:1").unwrap();
+        assert!(removed);
+        assert!(!blobs.join(&dig_a).exists());
     }
 }

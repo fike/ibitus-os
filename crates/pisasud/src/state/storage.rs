@@ -214,6 +214,7 @@ impl PisasuState {
             size_bytes,
             mount_path: data_dir.display().to_string(),
             encrypted: part_info.encrypted,
+            forward_extensions: None,
         };
         if let Err(err) = atomic_write_json(&meta_path, &volume) {
             let _ = fs::remove_dir_all(&data_dir);
@@ -491,19 +492,42 @@ pub(super) fn collect_image_blob_digests(
     (true, digests)
 }
 
-pub(super) fn collect_referenced_images(cotes_dir: &Path) -> HashSet<String> {
+pub(super) fn collect_referenced_images(cotes_dir: &Path) -> Result<HashSet<String>, StateError> {
     let mut used = HashSet::new();
-    let Ok(entries) = fs::read_dir(cotes_dir) else {
-        return used;
+    let entries = match fs::read_dir(cotes_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(used),
+        Err(err) => {
+            return Err(StateError::Io(format!(
+                "read cotes dir '{}' for ImageGC failed closed: {err}",
+                cotes_dir.display()
+            )));
+        }
     };
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            StateError::Io(format!(
+                "enumerate cotes dir '{}' for ImageGC failed closed: {err}",
+                cotes_dir.display()
+            ))
+        })?;
         let meta_path = entry.path().join("meta.json");
-        let Ok(raw) = fs::read_to_string(&meta_path) else {
-            continue;
+        let raw = match fs::read_to_string(&meta_path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(StateError::Io(format!(
+                    "read Cotis metadata '{}' for ImageGC failed closed: {err}",
+                    meta_path.display()
+                )));
+            }
         };
-        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            continue;
-        };
+        let doc = serde_json::from_str::<serde_json::Value>(&raw).map_err(|err| {
+            StateError::Io(format!(
+                "parse Cotis metadata '{}' for ImageGC failed closed: {err}",
+                meta_path.display()
+            ))
+        })?;
         let img_ref = doc
             .get("spec")
             .and_then(|s| s.get("image_ref"))
@@ -513,9 +537,13 @@ pub(super) fn collect_referenced_images(cotes_dir: &Path) -> HashSet<String> {
             && !image_ref.is_empty()
         {
             used.insert(image_ref.to_owned());
+            if let Some((_, digest_hex)) = image_ref.rsplit_once("@sha256:") {
+                let norm = digest_hex.to_ascii_lowercase();
+                used.insert(format!("sha256:{norm}"));
+            }
         }
     }
-    used
+    Ok(used)
 }
 
 pub(super) fn pull_local_file_image(

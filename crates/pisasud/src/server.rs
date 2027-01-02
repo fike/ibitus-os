@@ -455,7 +455,10 @@ pub async fn run_cli(args: PisasudArgs) -> Result<(), String> {
             }
             Ok(None) => {}
             Err(err) => {
-                tracing::warn!(booted_slot = slot, error = %err, "pisasud reconcile_booted_slot failed");
+                tracing::error!(booted_slot = slot, error = %err, "pisasud reconcile_booted_slot failed");
+                return Err(format!(
+                    "pisasud reconcile_booted_slot({slot}) failed: {err}"
+                ));
             }
         }
     }

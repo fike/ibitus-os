@@ -98,7 +98,11 @@ impl SchemaMigrationStep for ImagesV1ToV2 {
             for entry in entries {
                 if let Some(entry_obj) = entry.as_object_mut()
                     && let Some(img_ref) = entry_obj.get("image_ref").and_then(Value::as_str)
-                    && let Some(Value::Object(meta)) = sig_map.get(img_ref)
+                    && let Some(digest) = entry_obj
+                        .get("digest_sha256")
+                        .and_then(Value::as_str)
+                        .filter(|d| !d.is_empty())
+                    && let Some(Value::Object(meta)) = sig_map.get(&format!("{img_ref}@{digest}"))
                 {
                     for (k, v) in meta {
                         let allowed = (k == "signature_verified" && v.is_boolean())
@@ -133,6 +137,11 @@ impl SchemaMigrationStep for ImagesV1ToV2 {
                             .get("image_ref")
                             .and_then(Value::as_str)
                             .map(str::to_owned)
+                        && let Some(digest) = entry_obj
+                            .get("digest_sha256")
+                            .and_then(Value::as_str)
+                            .filter(|d| !d.is_empty())
+                            .map(str::to_owned)
                     {
                         let mut meta = serde_json::Map::new();
                         if let Some(v) = sig_ver {
@@ -141,7 +150,7 @@ impl SchemaMigrationStep for ImagesV1ToV2 {
                         if let Some(v) = signer {
                             meta.insert("verified_signer".to_owned(), v);
                         }
-                        sig_map.insert(img_ref, Value::Object(meta));
+                        sig_map.insert(format!("{img_ref}@{digest}"), Value::Object(meta));
                     }
                 }
             }
@@ -265,7 +274,11 @@ impl SchemaMigrationStep for ImagesV2ToV3 {
             for entry in entries {
                 if let Some(entry_obj) = entry.as_object_mut()
                     && let Some(img_ref) = entry_obj.get("image_ref").and_then(Value::as_str)
-                    && let Some(Value::Object(meta)) = gc_map.get(img_ref)
+                    && let Some(digest) = entry_obj
+                        .get("digest_sha256")
+                        .and_then(Value::as_str)
+                        .filter(|d| !d.is_empty())
+                    && let Some(Value::Object(meta)) = gc_map.get(&format!("{img_ref}@{digest}"))
                 {
                     for (k, v) in meta {
                         let allowed = (k == "layer_digests" && v.is_array())
@@ -300,6 +313,11 @@ impl SchemaMigrationStep for ImagesV2ToV3 {
                             .get("image_ref")
                             .and_then(Value::as_str)
                             .map(str::to_owned)
+                        && let Some(digest) = entry_obj
+                            .get("digest_sha256")
+                            .and_then(Value::as_str)
+                            .filter(|d| !d.is_empty())
+                            .map(str::to_owned)
                     {
                         let mut meta = serde_json::Map::new();
                         if let Some(v) = layers {
@@ -308,7 +326,7 @@ impl SchemaMigrationStep for ImagesV2ToV3 {
                         if let Some(v) = last_used {
                             meta.insert("last_used_unix_ms".to_owned(), v);
                         }
-                        gc_map.insert(img_ref, Value::Object(meta));
+                        gc_map.insert(format!("{img_ref}@{digest}"), Value::Object(meta));
                     }
                 }
             }
@@ -462,20 +480,23 @@ mod tests {
     }
 
     #[test]
-    fn images_v1_to_v2_upgrade_allowlists_only_signature_fields() {
+    fn images_v1_to_v2_upgrade_allowlists_only_signature_fields_and_keys_by_digest() {
+        let digest_a = format!("sha256:{}", "a".repeat(64));
+        let digest_b = format!("sha256:{}", "b".repeat(64));
+        let sig_key = format!("oci://local/app:1@{digest_a}");
         let mut doc = serde_json::json!({
             "schema_version": 1,
             "images": [
                 {
                     "image_ref": "oci://local/app:1",
-                    "digest_sha256": format!("sha256:{}", "a".repeat(64)),
+                    "digest_sha256": digest_a,
                     "size_bytes": 1024,
                     "pulled_unix_ms": 100
                 }
             ],
             "_ibitus_forward_extensions": {
                 "entry_signatures": {
-                    "oci://local/app:1": {
+                    sig_key: {
                         "signature_verified": true,
                         "verified_signer": "ci@ibitus.internal",
                         "digest_sha256": "injected",
@@ -490,7 +511,18 @@ mod tests {
         let entry = &doc["images"][0];
         assert_eq!(entry["signature_verified"], true);
         assert_eq!(entry["verified_signer"], "ci@ibitus.internal");
-        assert_eq!(entry["digest_sha256"], format!("sha256:{}", "a".repeat(64)));
+        assert_eq!(entry["digest_sha256"], digest_a);
         assert!(entry.get("evil_field").is_none());
+
+        // Downgrading to v1, swapping digest on mutable tag, and re-upgrading must NOT inherit old signature.
+        images_registry().migrate_to(&mut doc, 1).unwrap();
+        doc["images"][0]["digest_sha256"] = serde_json::Value::String(digest_b.clone());
+        images_registry()
+            .migrate_to(&mut doc, IMAGES_SCHEMA_VERSION)
+            .unwrap();
+        let swapped = &doc["images"][0];
+        assert_eq!(swapped["digest_sha256"], digest_b);
+        assert!(swapped.get("signature_verified").is_none());
+        assert!(swapped.get("verified_signer").is_none());
     }
 }

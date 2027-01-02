@@ -319,6 +319,29 @@ async fn stage_and_verify_uri_to_file(
     )))
 }
 
+/// Removes orphaned regular `*.tmp` staging files left by crashed OTA downloads without
+/// following symlinks or deleting finalized files.
+pub fn sweep_orphan_ota_temps(staging_dir: &Path) {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(".tmp") {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_file()
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 /// Stages and SHA-256 verifies all three OTA artifacts (`rootfs`, `verity`, `uki`) into
 /// `staging_dir` BEFORE writing any target slot partition or ESP UKI.
 pub async fn stage_ota_bundle_to_slot(
@@ -328,6 +351,7 @@ pub async fn stage_ota_bundle_to_slot(
     staging_dir: &Path,
     client: &OciHttpClient,
 ) -> Result<PathBuf, StateError> {
+    sweep_orphan_ota_temps(staging_dir);
     let _prefix = slot_uki_prefix(target_slot)?;
     let (root_dst, verity_dst) = if target_slot == SlotId::B as i32 {
         (&ota_cfg.slot_targets.root_b, &ota_cfg.slot_targets.verity_b)
@@ -1810,5 +1834,26 @@ mod tests {
         let reverted = ibitus_tpm2_wire::PcrPolicyBundle::load_from_path(&esp_pol).unwrap();
         assert_eq!(reverted.entries.len(), 1);
         assert_eq!(reverted.entries[0].label, "slot-a");
+    }
+
+    #[test]
+    fn sweep_orphan_ota_temps_removes_only_regular_tmp_files() {
+        let dir = tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        let target = dir.path().join("outside.txt");
+        fs::write(&target, b"keep-me").unwrap();
+        let tmp_file = staging.join("ota-orphan.tmp");
+        let kept_file = staging.join("staged-ibitus-slot-b.efi");
+        let sym_tmp = staging.join("sym.tmp");
+        fs::write(&tmp_file, b"partial").unwrap();
+        fs::write(&kept_file, b"verified").unwrap();
+        std::os::unix::fs::symlink(&target, &sym_tmp).unwrap();
+
+        sweep_orphan_ota_temps(&staging);
+        assert!(!tmp_file.exists());
+        assert!(kept_file.exists());
+        assert!(sym_tmp.symlink_metadata().is_ok());
+        assert!(target.exists());
     }
 }

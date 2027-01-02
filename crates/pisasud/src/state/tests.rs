@@ -1121,3 +1121,235 @@ fn reconciles_post_first_boot_unconfirmed_and_confirmed_fallback_to_previous_slo
         assert_eq!(guard.schema_version, SLOTS_SCHEMA_VERSION);
     }
 }
+
+#[test]
+fn rollback_restores_snapshot_when_disk_schema_exceeds_supported_version_and_preserves_forward_ext()
+{
+    let dir = tempdir().unwrap();
+    let state = PisasuState::open(
+        dir.path(),
+        SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+        "0.2.0",
+        &"a".repeat(64),
+    )
+    .unwrap();
+    let img_path = dir.path().join("images/registry.json");
+    let vol_path = dir.path().join("volumes/v1.json");
+    fs::write(
+        &img_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 2,
+            "images": [{
+                "image_ref": "oci://local/app:v1",
+                "digest_sha256": format!("sha256:{}", "b".repeat(64)),
+                "size_bytes": 128,
+                "pulled_unix_ms": 10
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &vol_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 2,
+            "volume_id": "v1",
+            "size_bytes": 4096,
+            "mount_path": dir.path().join("volumes/v1").display().to_string(),
+            "encrypted": false
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let snap_id = state
+        .capture_pre_upgrade_snapshot(SlotId::B as i32)
+        .unwrap();
+
+    // Simulate a newer slot writing an unsupported schema_version = 99 > current_version (3).
+    fs::write(
+        &img_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 99,
+            "future_field": true,
+            "images": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let report = state
+        .apply_backward_migration_for_rollback(&snap_id, 1)
+        .unwrap();
+    assert!(
+        report
+            .downgraded_files
+            .contains(&"images/registry.json".to_owned())
+    );
+    let restored: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&img_path).unwrap()).unwrap();
+    assert_eq!(restored["schema_version"], 1);
+    assert_eq!(restored["images"][0]["image_ref"], "oci://local/app:v1");
+
+    // Verify _ibitus_forward_extensions round-trips on SlotState, ImageRegistry, and StoredVolume.
+    let ext = serde_json::json!({ "future_flag": "keep-me" });
+    let mut slots_val = serde_json::to_value(&*state.slots.lock().unwrap()).unwrap();
+    slots_val["_ibitus_forward_extensions"] = ext.clone();
+    let slots_rt: SlotState = serde_json::from_value(slots_val).unwrap();
+    assert_eq!(
+        serde_json::to_value(&slots_rt).unwrap()["_ibitus_forward_extensions"],
+        ext
+    );
+    let img_rt: ImageRegistry = serde_json::from_value(serde_json::json!({
+        "schema_version": IMAGES_SCHEMA_VERSION,
+        "images": [],
+        "_ibitus_forward_extensions": ext
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&img_rt).unwrap()["_ibitus_forward_extensions"],
+        ext
+    );
+    let vol_rt: StoredVolume = serde_json::from_value(serde_json::json!({
+        "schema_version": VOLUME_SCHEMA_VERSION,
+        "volume_id": "v1",
+        "size_bytes": 4096,
+        "mount_path": "/tmp/v1",
+        "encrypted": false,
+        "_ibitus_forward_extensions": ext
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&vol_rt).unwrap()["_ibitus_forward_extensions"],
+        ext
+    );
+}
+
+#[test]
+fn concurrent_mount_sysext_verified_serializes_per_name_without_unmount() {
+    use aws_lc_rs::digest;
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use std::collections::BTreeMap;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BarrierMounter {
+        entered: AtomicUsize,
+        unmounted: AtomicUsize,
+        ready: Barrier,
+        release: Barrier,
+    }
+
+    impl crate::sysext::SysextMounter for BarrierMounter {
+        fn mount_erofs_ro(
+            &self,
+            _name: &str,
+            _verified_image: &Path,
+            _verity_root_hash: &str,
+            _mount_path: &Path,
+        ) -> Result<(), StateError> {
+            if self.entered.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = self.ready.wait();
+                let _ = self.release.wait();
+            }
+            Ok(())
+        }
+
+        fn unmount(&self, _name: &str, _mount_path: &Path) -> Result<(), StateError> {
+            self.unmounted.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let allowed = dir.path().join("allowed");
+    fs::create_dir_all(&allowed).unwrap();
+    let mut erofs = vec![0x12u8; 4_096];
+    erofs[crate::sysext::EROFS_SUPER_OFFSET..crate::sysext::EROFS_SUPER_OFFSET + 4]
+        .copy_from_slice(&crate::sysext::EROFS_SUPER_MAGIC_LE);
+    let img_path = allowed.join("race-ext.erofs");
+    let verity_path = allowed.join("race-ext.verity");
+    fs::write(&img_path, &erofs).unwrap();
+
+    let rng = SystemRandom::new();
+    let salt_rand: aws_lc_rs::rand::Random<[u8; 32]> = aws_lc_rs::rand::generate(&rng).unwrap();
+    let salt = salt_rand.expose();
+    let mut sb = vec![0u8; 4_096];
+    sb[0..8].copy_from_slice(crate::sysext::DM_VERITY_SUPER_MAGIC);
+    sb[8..12].copy_from_slice(&1u32.to_le_bytes());
+    sb[12..16].copy_from_slice(&1u32.to_le_bytes());
+    sb[32..38].copy_from_slice(b"sha256");
+    sb[64..68].copy_from_slice(&4_096u32.to_le_bytes());
+    sb[68..72].copy_from_slice(&4_096u32.to_le_bytes());
+    sb[72..80].copy_from_slice(&1u64.to_le_bytes());
+    sb[80..82].copy_from_slice(&32u16.to_le_bytes());
+    sb[88..120].copy_from_slice(&salt);
+    fs::write(&verity_path, &sb).unwrap();
+
+    let mut root_ctx = digest::Context::new(&digest::SHA256);
+    root_ctx.update(&salt);
+    root_ctx.update(&erofs);
+    let root_digest = root_ctx.finish();
+    let mut root_hex = String::with_capacity(64);
+    for b in root_digest.as_ref() {
+        let _ = write!(root_hex, "{b:02x}");
+    }
+
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let mut signers = BTreeMap::new();
+    signers.insert(
+        "det-1".to_owned(),
+        STANDARD.encode(kp.public_key().as_ref()),
+    );
+    let img_digest = digest::digest(&digest::SHA256, &erofs);
+    let msg =
+        crate::sysext::canonical_sysext_signing_message("race-ext", &root_hex, img_digest.as_ref());
+    let sig = kp.sign(&msg);
+
+    let mounter = Arc::new(BarrierMounter {
+        entered: AtomicUsize::new(0),
+        unmounted: AtomicUsize::new(0),
+        ready: Barrier::new(2),
+        release: Barrier::new(2),
+    });
+    let state = Arc::new(
+        PisasuState::open(
+            dir.path().join("state"),
+            SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+            "0.2.0",
+            &"1".repeat(64),
+        )
+        .unwrap()
+        .with_sysext_anchors(crate::ota::OtaTrustAnchors { signers })
+        .with_sysext_allowed_root(&allowed)
+        .with_sysext_mounter(mounter.clone()),
+    );
+
+    let (r1, r2) = std::thread::scope(|s| {
+        let st1 = Arc::clone(&state);
+        let st2 = Arc::clone(&state);
+        let img1 = img_path.clone();
+        let img2 = img_path.clone();
+        let root1 = root_hex.clone();
+        let root2 = root_hex.clone();
+        let sig1 = sig.as_ref().to_vec();
+        let sig2 = sig.as_ref().to_vec();
+        let m_rel = Arc::clone(&mounter);
+        let h1 = s.spawn(move || st1.mount_sysext_verified("race-ext", &img1, &root1, &sig1));
+        m_rel.ready.wait();
+        let h2 = s.spawn(move || st2.mount_sysext_verified("race-ext", &img2, &root2, &sig2));
+        // Give the second thread time to block on sysext_name_lock before releasing the first.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        m_rel.release.wait();
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
+
+    assert!(r1.is_ok());
+    assert!(matches!(r2, Err(StateError::AlreadyExists(_))));
+    assert_eq!(mounter.entered.load(Ordering::SeqCst), 1);
+    assert_eq!(mounter.unmounted.load(Ordering::SeqCst), 0);
+}

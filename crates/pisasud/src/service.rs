@@ -444,6 +444,26 @@ impl PisasuService for PisasudUpdateService {
             }));
         }
 
+        // Invalidate the inactive slot before streaming so a partial write can never leave it bootable.
+        {
+            let mut guard = self
+                .state
+                .slots
+                .lock()
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let mut next = guard.clone();
+            let target_idx = slot_index(inactive_slot);
+            next.slots[target_idx].bootable = false;
+            next.slots[target_idx].boot_attempts_remaining = 0;
+            if next.next_boot_slot == Some(inactive_slot) {
+                next.next_boot_slot = None;
+            }
+            next.staged_slot = 0;
+            next.staged_saga_id = None;
+            atomic_write_json(&self.state.slots_path(), &next).map_err(map_state_err)?;
+            *guard = next;
+        }
+
         let staging_dir = self.state.state_dir.join("pisasu/ota-staging");
         let staged_pol_cleanup =
             crate::ota::staged_pcr_policy_path(&staging_dir, inactive_slot).ok();
@@ -645,16 +665,9 @@ impl PisasuService for PisasudUpdateService {
                 )
             }
         };
-        if let Some((ref snap_id, target_ver)) = post_reboot_snap {
-            let st_mig = Arc::clone(&self.state);
-            let snap_id_owned = snap_id.clone();
-            let _ = run_storage_blocking(move || {
-                st_mig.apply_backward_migration_for_rollback(&snap_id_owned, target_ver)
-            })
-            .await?;
-        }
         struct RollbackContext {
             esp_recovery: Option<crate::state::RollbackEspRecoveryRecord>,
+            migrated_backups: Vec<(PathBuf, Option<Vec<u8>>)>,
             prev_slots: Option<SlotState>,
             delete_pending_commit: bool,
         }
@@ -769,6 +782,42 @@ impl PisasuService for PisasudUpdateService {
                     .and_then(|rec| serde_json::to_value(rec).ok())
             }
         }
+        struct RollbackMigrationStep {
+            state: Arc<PisasuState>,
+            post_reboot_snap: Option<(String, u32)>,
+        }
+        impl SagaStep<RollbackContext> for RollbackMigrationStep {
+            fn name(&self) -> &'static str {
+                "rollback_state_schema"
+            }
+            fn execute(&self, ctx: &mut RollbackContext) -> Result<(), String> {
+                let Some((snap_id, target_ver)) = &self.post_reboot_snap else {
+                    return Ok(());
+                };
+                let (_report, backups) = self
+                    .state
+                    .apply_backward_migration_for_rollback_with_backups(snap_id, *target_ver)
+                    .map_err(|e| e.to_string())?;
+                ctx.migrated_backups = backups;
+                Ok(())
+            }
+            fn compensate(&self, ctx: &mut RollbackContext) -> Result<(), String> {
+                if !ctx.migrated_backups.is_empty() {
+                    let backups = std::mem::take(&mut ctx.migrated_backups);
+                    self.state
+                        .restore_migration_backups(&backups)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+            fn context_json(&self, _ctx: &RollbackContext) -> Option<serde_json::Value> {
+                self.post_reboot_snap
+                    .as_ref()
+                    .map(|(id, target_ver)| {
+                        serde_json::json!({ "snapshot_id": id, "target_version": target_ver })
+                    })
+            }
+        }
         struct RollbackSlotStep {
             state: Arc<PisasuState>,
             reason: Option<String>,
@@ -832,22 +881,32 @@ impl PisasuService for PisasudUpdateService {
         }
 
         let st_uki = Arc::clone(&self.state);
+        let st_mig = Arc::clone(&self.state);
         let st_slot = Arc::clone(&self.state);
         let (outcome, delete_pending_commit) = self
             .state
             .saga_runner
             .execute_blocking(move |runner| {
                 let uki_step = RollbackEspUkiStep { state: st_uki };
+                let mig_step = RollbackMigrationStep {
+                    state: st_mig,
+                    post_reboot_snap,
+                };
                 let slot_step = RollbackSlotStep {
                     state: st_slot,
                     reason,
                 };
                 let mut ctx = RollbackContext {
                     esp_recovery: None,
+                    migrated_backups: Vec::new(),
                     prev_slots: None,
                     delete_pending_commit: false,
                 };
-                let res = runner.execute("rollback_update", &[&uki_step, &slot_step], &mut ctx)?;
+                let res = runner.execute(
+                    "rollback_update",
+                    &[&uki_step, &mig_step, &slot_step],
+                    &mut ctx,
+                )?;
                 Ok::<_, tecus::SagaError>((res, ctx.delete_pending_commit))
             })
             .await
@@ -1226,6 +1285,9 @@ impl StorageService for PisasudStorageService {
         request: Request<PullImageRequest>,
     ) -> Result<Response<PullImageResponse>, Status> {
         let req = request.into_inner();
+        let _pull_pin = self
+            .state
+            .pin_in_flight_pull(&req.image_ref, &req.expected_digest_sha256);
         let entry = if crate::oci::looks_like_remote_registry(&req.image_ref) {
             let oci_ref = crate::oci::parse_oci_reference(&req.image_ref).map_err(map_state_err)?;
             let effective_policy = crate::oci::resolve_effective_cosign_policy(
