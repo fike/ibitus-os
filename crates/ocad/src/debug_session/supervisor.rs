@@ -78,7 +78,6 @@ pub(super) fn validate_debug_open(
         return Err(Status::invalid_argument(err.to_string()));
     }
 
-    let now = now_unix_ms();
     let (session, cancel_rx) = {
         let mut sessions = runtime
             .debug_sessions
@@ -99,7 +98,8 @@ pub(super) fn validate_debug_open(
                 open.debug_cotis_id
             )));
         };
-        if existing.expires_unix_ms <= now {
+        let now_mono = tokio::time::Instant::now();
+        if now_mono >= existing.expires_monotonic {
             let target_id = existing.target_cotis_id.clone();
             sessions.remove(&open.debug_cotis_id);
             if let Ok(mut reapers) = runtime.debug_reapers.lock()
@@ -201,7 +201,13 @@ pub(super) fn validate_debug_open(
         }
     };
 
-    let remaining_ms = session.expires_unix_ms.saturating_sub(now);
+    let remaining_ms = u64::try_from(
+        session
+            .expires_monotonic
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
     let requested_ms = u64::from(open.ttl_seconds.min(900)).saturating_mul(1000);
     let effective_ms = requested_ms.min(remaining_ms).max(1);
 

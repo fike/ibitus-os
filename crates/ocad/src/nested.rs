@@ -512,6 +512,34 @@ fn remove_synthetic_regular_files_only(dir: &Path) {
     }
 }
 
+fn wait_cgroup_unpopulated_and_remove(dir: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        if let Ok(events) = fs::read_to_string(dir.join("cgroup.events"))
+            && events.lines().any(|l| l.trim() == "populated 0")
+        {
+            match fs::remove_dir(dir) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(e)
+                    if matches!(e.raw_os_error(), Some(libc::EBUSY) | Some(libc::ENOTEMPTY))
+                        && std::time::Instant::now() < deadline => {}
+                Err(_) => return,
+            }
+        } else {
+            match fs::remove_dir(dir) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(e)
+                    if matches!(e.raw_os_error(), Some(libc::EBUSY) | Some(libc::ENOTEMPTY))
+                        && std::time::Instant::now() < deadline => {}
+                Err(_) => return,
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Removes a workload cgroup directory (and its `sandbox.scope` leaf if present).
 /// Under synthetic non-kernel test roots, removes only regular files (never child subdirectories)
 /// so leaked nested child cgroup directories remain visibly detectable.
@@ -520,8 +548,11 @@ pub fn remove_cgroup_leaf_dir(cgroup_root: &Path, cg_dir: &Path) {
         return;
     }
     if cgroup_root == Path::new("/sys/fs/cgroup") {
-        let _ = fs::remove_dir(cg_dir.join(SANDBOX_SCOPE_NAME));
-        let _ = fs::remove_dir(cg_dir);
+        let scope_dir = cg_dir.join(SANDBOX_SCOPE_NAME);
+        if scope_dir.exists() {
+            wait_cgroup_unpopulated_and_remove(&scope_dir);
+        }
+        wait_cgroup_unpopulated_and_remove(cg_dir);
         return;
     }
     let workloads_root = cgroup_root.join("workloads");

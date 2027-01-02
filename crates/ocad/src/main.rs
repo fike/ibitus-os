@@ -50,11 +50,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if raw_args.get(1).map(String::as_str) == Some("--cotis-exec-trampoline") {
-        if let Err(err) = run_exec_trampoline_main(raw_args.get(2..).unwrap_or(&[])) {
-            eprintln!("ocad exec trampoline error: {err}");
-            return ExitCode::FAILURE;
-        }
-        return ExitCode::SUCCESS;
+        return match run_exec_trampoline_main(raw_args.get(2..).unwrap_or(&[])) {
+            Ok(code) => ExitCode::from(u8::try_from(code & 0xFF).unwrap_or(1)),
+            Err(err) => {
+                eprintln!("ocad exec trampoline error: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     ibitus_cotis_rt::init_json_tracing("ocad");

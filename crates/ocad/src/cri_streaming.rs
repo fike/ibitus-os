@@ -2,6 +2,7 @@
 //! CRI v1 streaming handlers (`StreamCotisLogs`, `ExecCotis`, `AttachCotis`, `PortForwardCotis`),
 //! dual stdout/stderr CRI log capture, and safe `setns` helpers (`#20`).
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::SocketAddr;
@@ -17,10 +18,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ibitus_cotis_rt::now_unix_ms;
 use quatiara::v0::{
-    AttachCotisInput, AttachCotisOutput, CotisLogEntry, CotisLogStream, CotisState, ExecCotisInput,
-    ExecCotisOutput, PortForwardCotisInput, PortForwardCotisOutput, StreamCotisLogsRequest,
-    attach_cotis_input, attach_cotis_output, exec_cotis_input, exec_cotis_output,
-    port_forward_cotis_input, port_forward_cotis_output,
+    AttachCotisInput, AttachCotisOutput, CotisLogEntry, CotisLogStream, CotisState, CotisTier,
+    ExecCotisInput, ExecCotisOutput, PortForwardCotisInput, PortForwardCotisOutput,
+    StreamCotisLogsRequest, attach_cotis_input, attach_cotis_output, exec_cotis_input,
+    exec_cotis_output, port_forward_cotis_input, port_forward_cotis_output,
 };
 use quatiara::validation::{validate_port, validate_tail_lines, validate_workload_command};
 use rustix::event::{PollFd, PollFlags, poll};
@@ -38,7 +39,11 @@ use tonic::{Status, Streaming};
 use crate::debug_session::allocate_pty_or_fallback;
 use crate::policy::{append_audit_event, validate_executable_path_with_policy};
 use crate::runtime::{OcadRuntime, preserve_llvm_profile_env};
-use crate::trampoline::{build_tier1_seccomp_filter, drop_privileges_to_uid_gid};
+use crate::trampoline::{
+    ExecValidationPolicy, Tier1LandlockPolicy, apply_tier1_landlock, audit_cloexec_fds_in,
+    build_tier1_seccomp_filter, drop_privileges_to_uid_gid,
+    open_and_validate_workload_exec_with_policy,
+};
 
 /// Pinned streaming return type for `StreamCotisLogs`.
 pub type CotisLogOutputStream =
@@ -309,6 +314,11 @@ pub async fn handle_stream_cotis_logs(
     rt: Arc<OcadRuntime>,
     req: StreamCotisLogsRequest,
 ) -> Result<CotisLogOutputStream, Status> {
+    let permit = rt
+        .cri_stream_sem
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Status::resource_exhausted("maximum concurrent CRI streams reached"))?;
     validate_tail_lines(req.tail_lines).map_err(|e| Status::invalid_argument(e.to_string()))?;
     let (mut rx, active) = {
         let mut map = rt
@@ -333,6 +343,7 @@ pub async fn handle_stream_cotis_logs(
     let since_ms = req.since_unix_ms;
     let cid = req.cotis_id;
     tokio::spawn(async move {
+        let _permit = permit;
         for item in history {
             if tx.send(Ok(item)).await.is_err() {
                 return;
@@ -344,6 +355,7 @@ pub async fn handle_stream_cotis_logs(
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         loop {
             tokio::select! {
+                _ = tx.closed() => break,
                 recv = rx.recv() => {
                     match recv {
                         Ok(item) => {
@@ -453,6 +465,85 @@ fn spawn_pipe_forwarder(
     })
 }
 
+fn spawn_stdin_writer(
+    mut writer: impl Write + Send + 'static,
+) -> (mpsc::Sender<Vec<u8>>, std::thread::JoinHandle<()>) {
+    let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(32);
+    let jh = std::thread::spawn(move || {
+        while let Some(bytes) = in_rx.blocking_recv() {
+            if writer.write_all(&bytes).is_err() {
+                break;
+            }
+        }
+        drop(writer);
+    });
+    (in_tx, jh)
+}
+
+fn verify_pid_in_cgroup_text(cgroup_text: &str, expected_rel: &Path) -> Result<(), String> {
+    let rel_str = expected_rel.to_string_lossy().trim_matches('/').to_owned();
+    let expected = if rel_str.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{rel_str}")
+    };
+    let expected_scope = format!("{expected}/sandbox.scope");
+    for line in cgroup_text.lines() {
+        if let Some(actual) = line.strip_prefix("0::") {
+            let trimmed = actual.trim();
+            if trimmed == expected || trimmed == expected_scope {
+                return Ok(());
+            }
+            return Err(format!(
+                "PID cgroup '{trimmed}' does not match expected '{expected}'"
+            ));
+        }
+    }
+    Err("missing unified cgroup v2 ('0::') entry".to_owned())
+}
+
+fn verify_pid_in_cgroup(pid: u32, cg_dir: &Path, cgroup_root: &Path) -> Result<(), String> {
+    let rel = cg_dir.strip_prefix(cgroup_root).map_err(|_| {
+        format!(
+            "cgroup dir '{}' is outside root '{}'",
+            cg_dir.display(),
+            cgroup_root.display()
+        )
+    })?;
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .map_err(|e| format!("read /proc/{pid}/cgroup: {e}"))?;
+    verify_pid_in_cgroup_text(&text, rel)
+}
+
+fn pin_and_verify_target_pid(pid: u32, cg_dir: Option<&Path>) -> Result<OwnedFd, String> {
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+    let raw_pid = i32::try_from(pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| format!("invalid target PID {pid}"))?;
+    let typed_pid = Pid::from_raw(raw_pid).ok_or_else(|| format!("invalid target PID {pid}"))?;
+    let pidfd = pidfd_open(typed_pid, PidfdFlags::empty())
+        .map_err(|e| format!("pidfd_open target {pid}: {e}"))?;
+    if let Some(dir) = cg_dir {
+        verify_pid_in_cgroup(pid, dir, Path::new("/sys/fs/cgroup"))?;
+    }
+    Ok(pidfd)
+}
+
+fn ensure_pidfd_alive(pidfd: &OwnedFd, pid: u32) -> Result<(), String> {
+    use rustix::event::Timespec;
+    let mut pfd = [PollFd::new(pidfd, PollFlags::IN)];
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if poll(&mut pfd, Some(&zero)).is_ok_and(|n| n > 0 && pfd[0].revents().contains(PollFlags::IN))
+    {
+        return Err(format!("target PID {pid} exited before setns"));
+    }
+    Ok(())
+}
+
 /// Handles bidirectional `CotisService.ExecCotis` with strict executable allowlisting,
 /// optional PTY allocation/resize, timeout enforcement, and audit recording.
 pub async fn handle_exec_cotis(
@@ -460,6 +551,11 @@ pub async fn handle_exec_cotis(
     caller: Option<String>,
     mut in_stream: Streaming<ExecCotisInput>,
 ) -> Result<ExecCotisOutputStream, Status> {
+    let permit = rt
+        .cri_stream_sem
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Status::resource_exhausted("maximum concurrent CRI streams reached"))?;
     let first = tokio::time::timeout(FIRST_FRAME_TIMEOUT, in_stream.message())
         .await
         .map_err(|_| Status::deadline_exceeded("timed out waiting for ExecCotisOpen"))?
@@ -488,6 +584,11 @@ pub async fn handle_exec_cotis(
             .get_mut(&open.cotis_id)
             .ok_or_else(|| Status::not_found(format!("unknown Cotis '{}'", open.cotis_id)))?;
         OcadRuntime::refresh_liveness(entry);
+        if CotisTier::try_from(entry.spec.tier) != Ok(CotisTier::Oci) {
+            return Err(Status::failed_precondition(
+                "ExecCotis is only supported for CotisTier::Oci workloads",
+            ));
+        }
         if entry.state != CotisState::Running {
             return Err(Status::failed_precondition(format!(
                 "Cotis '{}' is not running",
@@ -577,14 +678,29 @@ pub async fn handle_exec_cotis(
         (in_w, child, out_jh, err_jh)
     };
 
+    let (in_tx, in_jh) = match stdin_w {
+        Some(w) => {
+            let (itx, ijh) = spawn_stdin_writer(w);
+            (Some(itx), Some(ijh))
+        }
+        None => (None, None),
+    };
     tokio::spawn(async move {
+        let _permit = permit;
         let mut child = child;
-        let mut stdin_w = stdin_w;
+        let mut in_tx = in_tx;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(timeout_secs));
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         let exit_code = loop {
             tokio::select! {
+                _ = tx.closed() => {
+                    drop(in_tx.take());
+                    let _ = child.kill();
+                    let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+                    break 0;
+                }
                 _ = tokio::time::sleep_until(deadline) => {
+                    drop(in_tx.take());
                     let _ = child.kill();
                     let _ = tokio::task::spawn_blocking(move || child.wait()).await;
                     break EXEC_TIMEOUT_EXIT_CODE;
@@ -592,10 +708,10 @@ pub async fn handle_exec_cotis(
                 msg = in_stream.message() => {
                     match msg {
                         Ok(Some(ExecCotisInput { frame: Some(exec_cotis_input::Frame::Stdin(bytes)) })) => {
-                            if let Some(ref mut w) = stdin_w
-                                && w.write_all(&bytes).is_err()
+                            if let Some(ref sender) = in_tx
+                                && sender.send(bytes).await.is_err()
                             {
-                                stdin_w = None;
+                                in_tx = None;
                             }
                         }
                         Ok(Some(ExecCotisInput { frame: Some(exec_cotis_input::Frame::Resize(r)) })) => {
@@ -604,7 +720,7 @@ pub async fn handle_exec_cotis(
                             }
                         }
                         Ok(Some(ExecCotisInput { frame: Some(exec_cotis_input::Frame::Close(true)) })) | Ok(None) | Err(_) => {
-                            drop(stdin_w.take());
+                            drop(in_tx.take());
                             let _ = child.kill();
                             let _ = tokio::task::spawn_blocking(move || child.wait()).await;
                             break 0;
@@ -621,7 +737,10 @@ pub async fn handle_exec_cotis(
                 }
             }
         };
-        drop(stdin_w);
+        drop(in_tx);
+        if let Some(jh) = in_jh {
+            let _ = tokio::task::spawn_blocking(move || jh.join()).await;
+        }
         if let Some(jh) = out_jh {
             let _ = tokio::task::spawn_blocking(move || jh.join()).await;
         }
@@ -644,6 +763,11 @@ pub async fn handle_attach_cotis(
     caller: Option<String>,
     mut in_stream: Streaming<AttachCotisInput>,
 ) -> Result<AttachCotisOutputStream, Status> {
+    let permit = rt
+        .cri_stream_sem
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Status::resource_exhausted("maximum concurrent CRI streams reached"))?;
     let first = tokio::time::timeout(FIRST_FRAME_TIMEOUT, in_stream.message())
         .await
         .map_err(|_| Status::deadline_exceeded("timed out waiting for AttachCotisOpen"))?
@@ -666,6 +790,11 @@ pub async fn handle_attach_cotis(
             .get_mut(&open.cotis_id)
             .ok_or_else(|| Status::not_found(format!("unknown Cotis '{}'", open.cotis_id)))?;
         OcadRuntime::refresh_liveness(entry);
+        if CotisTier::try_from(entry.spec.tier) != Ok(CotisTier::Oci) {
+            return Err(Status::failed_precondition(
+                "AttachCotis is only supported for CotisTier::Oci workloads",
+            ));
+        }
         if entry.state != CotisState::Running {
             return Err(Status::failed_precondition(format!(
                 "Cotis '{}' is not running",
@@ -697,9 +826,11 @@ pub async fn handle_attach_cotis(
     let want_out = open.stdout || (!open.stdout && !open.stderr);
     let want_err = open.stderr;
     tokio::spawn(async move {
+        let _permit = permit;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         loop {
             tokio::select! {
+                _ = tx.closed() => break,
                 msg = in_stream.message() => {
                     if let Ok(Some(AttachCotisInput { frame: Some(attach_cotis_input::Frame::Close(true)) })) | Ok(None) | Err(_) = msg {
                         break;
@@ -753,6 +884,11 @@ pub async fn handle_port_forward_cotis(
     caller: Option<String>,
     mut in_stream: Streaming<PortForwardCotisInput>,
 ) -> Result<PortForwardCotisOutputStream, Status> {
+    let permit = rt
+        .cri_stream_sem
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Status::resource_exhausted("maximum concurrent CRI streams reached"))?;
     let first = tokio::time::timeout(FIRST_FRAME_TIMEOUT, in_stream.message())
         .await
         .map_err(|_| Status::deadline_exceeded("timed out waiting for PortForwardCotisOpen"))?
@@ -777,6 +913,11 @@ pub async fn handle_port_forward_cotis(
             .get_mut(&open.cotis_id)
             .ok_or_else(|| Status::not_found(format!("unknown Cotis '{}'", open.cotis_id)))?;
         OcadRuntime::refresh_liveness(entry);
+        if CotisTier::try_from(entry.spec.tier) != Ok(CotisTier::Oci) {
+            return Err(Status::failed_precondition(
+                "PortForwardCotis is only supported for CotisTier::Oci workloads",
+            ));
+        }
         if entry.state != CotisState::Running {
             return Err(Status::failed_precondition(format!(
                 "Cotis '{}' is not running",
@@ -807,10 +948,13 @@ pub async fn handle_port_forward_cotis(
 
     if rt.isolate_namespaces {
         let pid = target_pid.ok_or_else(|| Status::failed_precondition("missing workload PID"))?;
+        let cg_dir = rt.workload_cgroup_dir(&open.cotis_id);
         let mut cmd = Command::new(&rt.trampoline_bin);
         cmd.arg("--cotis-portforward-trampoline")
             .arg("--target-pid")
             .arg(pid.to_string())
+            .arg("--cgroup-dir")
+            .arg(&cg_dir)
             .arg("--port")
             .arg(port.to_string())
             .env_clear()
@@ -821,7 +965,13 @@ pub async fn handle_port_forward_cotis(
         let mut child = cmd
             .spawn()
             .map_err(|e| Status::internal(format!("spawn portforward trampoline: {e}")))?;
-        let mut stdin_w = child.stdin.take();
+        let (in_tx, in_jh) = match child.stdin.take() {
+            Some(w) => {
+                let (itx, ijh) = spawn_stdin_writer(w);
+                (Some(itx), Some(ijh))
+            }
+            None => (None, None),
+        };
         let stdout_r = child.stdout.take();
         let tx_out = tx.clone();
         let jh = stdout_r.map(|mut r| {
@@ -847,22 +997,34 @@ pub async fn handle_port_forward_cotis(
             })
         });
         tokio::spawn(async move {
-            while let Ok(Some(msg)) = in_stream.message().await {
-                match msg.frame {
-                    Some(port_forward_cotis_input::Frame::Data(bytes)) => {
-                        if let Some(ref mut w) = stdin_w
-                            && w.write_all(&bytes).is_err()
-                        {
-                            break;
+            let _permit = permit;
+            let mut in_tx = in_tx;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    msg = in_stream.message() => {
+                        match msg {
+                            Ok(Some(PortForwardCotisInput { frame: Some(port_forward_cotis_input::Frame::Data(bytes)) })) => {
+                                if let Some(ref sender) = in_tx
+                                    && sender.send(bytes).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(Some(PortForwardCotisInput { frame: Some(port_forward_cotis_input::Frame::Close(true)) })) | Ok(None) | Err(_) => {
+                                break;
+                            }
+                            _ => {}
                         }
                     }
-                    Some(port_forward_cotis_input::Frame::Close(true)) => break,
-                    _ => {}
                 }
             }
-            drop(stdin_w);
+            drop(in_tx.take());
             let _ = child.kill();
             let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+            if let Some(h) = in_jh {
+                let _ = tokio::task::spawn_blocking(move || h.join()).await;
+            }
             if let Some(h) = jh {
                 let _ = tokio::task::spawn_blocking(move || h.join()).await;
             }
@@ -882,9 +1044,11 @@ pub async fn handle_port_forward_cotis(
         .map_err(|e| Status::unavailable(format!("port-forward connect {addr}: {e}")))?;
     let (mut tcp_r, mut tcp_w) = stream.into_split();
     tokio::spawn(async move {
+        let _permit = permit;
         let mut buf = vec![0u8; MAX_EXEC_CHUNK_BYTES];
         loop {
             tokio::select! {
+                _ = tx.closed() => break,
                 read_res = tcp_r.read(&mut buf) => {
                     match read_res {
                         Ok(0) | Err(_) => break,
@@ -923,10 +1087,112 @@ pub async fn handle_port_forward_cotis(
     Ok(Box::pin(ReceiverStream::new(rx)))
 }
 
+fn drain_pending_nonblock(writer: &mut impl Write, pending: &mut VecDeque<u8>) -> Result<(), ()> {
+    while !pending.is_empty() {
+        let (front, _) = pending.as_slices();
+        match writer.write(front) {
+            Ok(0) => return Err(()),
+            Ok(n) => {
+                pending.drain(..n);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+fn relay_nonblocking_bidirectional<R1, W1, R2, W2>(
+    a_in: &mut R1,
+    b_out: &mut W1,
+    b_in: &mut R2,
+    a_out: &mut W2,
+) where
+    R1: Read + AsFd,
+    W1: Write + AsFd,
+    R2: Read + AsFd,
+    W2: Write + AsFd,
+{
+    let mut to_b = VecDeque::<u8>::new();
+    let mut to_a = VecDeque::<u8>::new();
+    let mut a_eof = false;
+    let mut b_eof = false;
+    let mut buf = [0u8; MAX_EXEC_CHUNK_BYTES];
+    loop {
+        if (a_eof && to_b.is_empty()) || (b_eof && to_a.is_empty()) {
+            break;
+        }
+        let a_in_flags = if !a_eof && to_b.len() < MAX_EXEC_CHUNK_BYTES * 4 {
+            PollFlags::IN
+        } else {
+            PollFlags::empty()
+        };
+        let b_in_flags = if !b_eof && to_a.len() < MAX_EXEC_CHUNK_BYTES * 4 {
+            PollFlags::IN
+        } else {
+            PollFlags::empty()
+        };
+        let b_out_flags = if !to_b.is_empty() {
+            PollFlags::OUT
+        } else {
+            PollFlags::empty()
+        };
+        let a_out_flags = if !to_a.is_empty() {
+            PollFlags::OUT
+        } else {
+            PollFlags::empty()
+        };
+        let (ai, bo, bi, ao) = {
+            let mut fds = [
+                PollFd::new(&*a_in, a_in_flags),
+                PollFd::new(&*b_out, b_out_flags),
+                PollFd::new(&*b_in, b_in_flags),
+                PollFd::new(&*a_out, a_out_flags),
+            ];
+            if poll(&mut fds, None).is_err() {
+                break;
+            }
+            (
+                fds[0].revents(),
+                fds[1].revents(),
+                fds[2].revents(),
+                fds[3].revents(),
+            )
+        };
+        if !ai.is_empty() {
+            match a_in.read(&mut buf) {
+                Ok(0) => a_eof = true,
+                Ok(n) => to_b.extend(buf.get(..n).unwrap_or(&[])),
+                Err(e)
+                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        if !bi.is_empty() {
+            match b_in.read(&mut buf) {
+                Ok(0) => b_eof = true,
+                Ok(n) => to_a.extend(buf.get(..n).unwrap_or(&[])),
+                Err(e)
+                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        if (!to_b.is_empty() || !bo.is_empty()) && drain_pending_nonblock(b_out, &mut to_b).is_err()
+        {
+            break;
+        }
+        if (!to_a.is_empty() || !ao.is_empty()) && drain_pending_nonblock(a_out, &mut to_a).is_err()
+        {
+            break;
+        }
+    }
+}
+
 /// Safe `setns(CLONE_NEWNET)` loopback relay helper (`ocad --cotis-portforward-trampoline`).
 pub fn run_portforward_trampoline_main(args: &[String]) -> Result<(), String> {
     let _ = set_parent_process_death_signal(Some(rustix::process::Signal::KILL));
-    let (mut target_pid, mut port) = (None::<u32>, None::<u16>);
+    let (mut target_pid, mut port, mut cgroup_dir) = (None::<u32>, None::<u16>, None::<PathBuf>);
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -938,6 +1204,13 @@ pub fn run_portforward_trampoline_main(args: &[String]) -> Result<(), String> {
                         .parse::<u32>()
                         .map_err(|e| format!("invalid --target-pid: {e}"))?,
                 );
+            }
+            "--cgroup-dir" => {
+                i += 1;
+                cgroup_dir = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing --cgroup-dir value".to_owned())?,
+                ));
             }
             "--port" => {
                 i += 1;
@@ -954,67 +1227,43 @@ pub fn run_portforward_trampoline_main(args: &[String]) -> Result<(), String> {
     }
     let pid = target_pid.ok_or_else(|| "missing --target-pid".to_owned())?;
     let port = port.ok_or_else(|| "missing --port".to_owned())?;
-    let ns_fd = File::open(format!("/proc/{pid}/ns/net"))
-        .map_err(|e| format!("open netns for pid {pid}: {e}"))?;
+    let pidfd = pin_and_verify_target_pid(pid, cgroup_dir.as_deref())?;
+    let ns_fd = rustix::fs::open(
+        format!("/proc/{pid}/ns/net").as_str(),
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|e| format!("open netns for pid {pid}: {e}"))?;
+    ensure_pidfd_alive(&pidfd, pid)?;
     move_into_link_name_space(ns_fd.as_fd(), Some(LinkNameSpaceType::Network))
         .map_err(|e| format!("setns(CLONE_NEWNET): {e}"))?;
     drop(ns_fd);
+    drop(pidfd);
     drop_privileges_to_uid_gid(65534, 65534, false, true)?;
     set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
 
-    let mut sock = std::net::TcpStream::connect_timeout(
+    let sock_r = std::net::TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], port)),
         PORTFORWARD_CONNECT_TIMEOUT,
     )
     .map_err(|e| format!("connect loopback:{port}: {e}"))?;
-    let _ = sock.set_nonblocking(true);
-    let stdin = std::io::stdin();
+    let _ = sock_r.set_nonblocking(true);
+    let mut sock_r = sock_r;
+    let mut sock_w = sock_r
+        .try_clone()
+        .map_err(|e| format!("clone loopback socket: {e}"))?;
+    let mut stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     set_nonblock(stdin.as_fd());
-    let mut buf = [0u8; MAX_EXEC_CHUNK_BYTES];
-    loop {
-        let (in_ev, sock_ev) = {
-            let mut fds = [
-                PollFd::new(&stdin, PollFlags::IN),
-                PollFd::new(&sock, PollFlags::IN),
-            ];
-            if poll(&mut fds, None).is_err() {
-                break;
-            }
-            (fds[0].revents(), fds[1].revents())
-        };
-        if !in_ev.is_empty() {
-            match stdin.lock().read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if sock.write_all(buf.get(..n).unwrap_or(&[])).is_err() {
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(_) => break,
-            }
-        }
-        if !sock_ev.is_empty() {
-            match sock.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if stdout.write_all(buf.get(..n).unwrap_or(&[])).is_err()
-                        || stdout.flush().is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(_) => break,
-            }
-        }
-    }
+    set_nonblock(stdout.as_fd());
+    relay_nonblocking_bidirectional(&mut stdin, &mut sock_w, &mut sock_r, &mut stdout);
     Ok(())
 }
 
-/// Safe `setns` exec helper (`ocad --cotis-exec-trampoline`).
-pub fn run_exec_trampoline_main(args: &[String]) -> Result<(), String> {
+/// Safe fail-closed `setns` exec helper (`ocad --cotis-exec-trampoline`) entering all 6 target
+/// namespaces, verifying `cgroup`/`pidfd`/CLOEXEC/exec path, applying Landlock + seccomp, and
+/// spawning the command inside the joined `CLONE_NEWPID` namespace.
+pub fn run_exec_trampoline_main(args: &[String]) -> Result<i32, String> {
     let _ = set_parent_process_death_signal(Some(rustix::process::Signal::KILL));
     let mut target_pid = None::<u32>;
     let mut cgroup_dir = None::<PathBuf>;
@@ -1047,41 +1296,98 @@ pub fn run_exec_trampoline_main(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let pid = target_pid.ok_or_else(|| "missing --target-pid".to_owned())?;
+    let cg_dir = cgroup_dir.ok_or_else(|| "missing --cgroup-dir".to_owned())?;
     let cmd = args.get(cmd_start.unwrap_or(args.len())..).unwrap_or(&[]);
     validate_workload_command(cmd).map_err(|e| e.to_string())?;
     let bin = cmd
         .first()
         .ok_or_else(|| "missing exec command".to_owned())?;
     validate_executable_path_with_policy(bin, true).map_err(|e| e.to_string())?;
-    if let Some(cg) = cgroup_dir {
+
+    let pidfd = pin_and_verify_target_pid(pid, Some(&cg_dir))?;
+    {
         let mut f = OpenOptions::new()
             .append(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(cg.join("cgroup.procs"))
+            .open(cg_dir.join("cgroup.procs"))
             .map_err(|e| format!("attach exec cgroup: {e}"))?;
-        let _ = f.write_all(format!("{}\n", std::process::id()).as_bytes());
+        f.write_all(format!("{}\n", std::process::id()).as_bytes())
+            .map_err(|e| format!("write exec cgroup.procs: {e}"))?;
     }
-    for (ns_name, ns_type) in [
+
+    let ns_specs = [
         ("ipc", LinkNameSpaceType::InterProcessCommunication),
         ("uts", LinkNameSpaceType::HostNameAndNISDomainName),
         ("net", LinkNameSpaceType::Network),
+        ("cgroup", LinkNameSpaceType::ControlGroup),
         ("pid", LinkNameSpaceType::ProcessID),
-    ] {
-        if let Ok(fd) = File::open(format!("/proc/{pid}/ns/{ns_name}")) {
-            move_into_link_name_space(fd.as_fd(), Some(ns_type))
-                .map_err(|e| format!("setns({ns_name}): {e}"))?;
-        }
+        ("mnt", LinkNameSpaceType::Mount),
+    ];
+    let mut ns_fds = Vec::with_capacity(ns_specs.len());
+    for (ns_name, ns_type) in ns_specs {
+        let fd = rustix::fs::open(
+            format!("/proc/{pid}/ns/{ns_name}").as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|e| format!("open target namespace '{ns_name}': {e}"))?;
+        ns_fds.push((ns_name, fd, ns_type));
     }
+    ensure_pidfd_alive(&pidfd, pid)?;
+    for (ns_name, fd, ns_type) in ns_fds {
+        move_into_link_name_space(fd.as_fd(), Some(ns_type))
+            .map_err(|e| format!("setns({ns_name}): {e}"))?;
+    }
+    drop(pidfd);
+    std::env::set_current_dir("/").map_err(|e| format!("chdir /: {e}"))?;
+
+    // Validate workload executable strictly inside the joined mount namespace.
+    let validated_exec = open_and_validate_workload_exec_with_policy(
+        bin,
+        ExecValidationPolicy::for_isolate_namespaces(true),
+    )?;
+    drop(validated_exec);
+    audit_cloexec_fds_in(
+        Path::new("/proc/self/fd"),
+        Path::new("/proc/self/fdinfo"),
+        &[],
+    )?;
+
     drop_privileges_to_uid_gid(65534, 65534, false, true)?;
     set_no_new_privs(true).map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
+    let landlock_policy = Tier1LandlockPolicy {
+        require_enforcement: true,
+        ro_exec_paths: vec![
+            PathBuf::from(bin),
+            PathBuf::from("/usr"),
+            PathBuf::from("/lib"),
+            PathBuf::from("/lib64"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/sbin"),
+        ],
+        ro_paths: vec![
+            PathBuf::from("/proc"),
+            PathBuf::from("/etc"),
+            PathBuf::from("/dev/urandom"),
+            PathBuf::from("/dev/random"),
+            PathBuf::from("/dev/zero"),
+            PathBuf::from("/dev/full"),
+        ],
+        rw_paths: vec![PathBuf::from("/tmp"), PathBuf::from("/dev/null")],
+        allowed_tcp_bind_ports: Vec::new(),
+        allowed_tcp_connect_ports: Vec::new(),
+    };
+    let _ = apply_tier1_landlock(&landlock_policy)?;
     let bpf = build_tier1_seccomp_filter()?;
     seccompiler::apply_filter(&bpf).map_err(|e| format!("apply exec seccomp: {e}"))?;
-    use std::os::unix::process::CommandExt as _;
-    let err = Command::new(bin)
+
+    // Safe zero-unsafe re-fork so the child actually enters the joined CLONE_NEWPID namespace.
+    let status = Command::new(bin)
         .args(cmd.get(1..).unwrap_or(&[]))
         .env_clear()
-        .exec();
-    Err(format!("exec '{bin}' failed: {err}"))
+        .status()
+        .map_err(|e| format!("spawn '{bin}' inside target namespaces: {e}"))?;
+    Ok(status.code().unwrap_or(1))
 }
 
 #[cfg(test)]
@@ -1229,6 +1535,7 @@ mod tests {
             crate::runtime::ManagedWorkload {
                 spec: quatiara::v0::CotisSpec {
                     cotis_id: "stopped-1".to_owned(),
+                    tier: CotisTier::Oci as i32,
                     ..Default::default()
                 },
                 state: CotisState::Stopped,
@@ -1246,6 +1553,7 @@ mod tests {
             crate::runtime::ManagedWorkload {
                 spec: quatiara::v0::CotisSpec {
                     cotis_id: "live-1".to_owned(),
+                    tier: CotisTier::Oci as i32,
                     ..Default::default()
                 },
                 state: CotisState::Running,
@@ -1498,5 +1806,59 @@ mod tests {
 
         let _ = stop_tx.send(());
         let _ = srv.await;
+    }
+
+    #[test]
+    fn verifies_pid_cgroup_and_nonblocking_relay_roundtrips_large_payload() {
+        assert!(
+            verify_pid_in_cgroup_text("0::/workloads/app-1\n", Path::new("workloads/app-1"))
+                .is_ok()
+        );
+        assert!(
+            verify_pid_in_cgroup_text(
+                "0::/workloads/app-1/sandbox.scope\n",
+                Path::new("workloads/app-1")
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_pid_in_cgroup_text("0::/workloads/other\n", Path::new("workloads/app-1"))
+                .is_err()
+        );
+        assert!(
+            verify_pid_in_cgroup_text("1:cpu:/workloads/app-1\n", Path::new("workloads/app-1"))
+                .is_err()
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client_a = std::net::TcpStream::connect(addr).unwrap();
+        let (mut server_a, _) = listener.accept().unwrap();
+        let mut client_b = std::net::TcpStream::connect(addr).unwrap();
+        let (mut server_b, _) = listener.accept().unwrap();
+        client_a.set_nonblocking(true).unwrap();
+        server_a.set_nonblocking(true).unwrap();
+        client_b.set_nonblocking(true).unwrap();
+        server_b.set_nonblocking(true).unwrap();
+
+        let payload = vec![0x5Au8; 128 * 1024];
+        let payload_tx = payload.clone();
+        let relay = std::thread::spawn(move || {
+            let mut sa_w = server_a.try_clone().unwrap();
+            let mut sb_w = server_b.try_clone().unwrap();
+            relay_nonblocking_bidirectional(&mut server_a, &mut sb_w, &mut server_b, &mut sa_w);
+        });
+        let writer = std::thread::spawn(move || {
+            client_a.set_nonblocking(false).unwrap();
+            client_a.write_all(&payload_tx).unwrap();
+            client_a.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+        client_b.set_nonblocking(false).unwrap();
+        let mut received = Vec::new();
+        client_b.read_to_end(&mut received).unwrap();
+        writer.join().unwrap();
+        relay.join().unwrap();
+        assert_eq!(received.len(), payload.len());
+        assert_eq!(received, payload);
     }
 }

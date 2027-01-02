@@ -127,8 +127,11 @@ pub struct DebugSession {
     pub target_cotis_id: String,
     /// Approved debug container/tool reference.
     pub debug_image_ref: String,
-    /// Expiration timestamp in Unix milliseconds.
+    /// Expiration timestamp in Unix milliseconds (display/wire metadata).
     pub expires_unix_ms: u64,
+    /// Monotonic expiration deadline immune to wall-clock adjustments.
+    #[serde(skip, default = "tokio::time::Instant::now")]
+    pub expires_monotonic: tokio::time::Instant,
     /// Verified SPIFFE ID of the caller that created this session via `AttachDebugCotis`.
     #[serde(default)]
     pub creator_spiffe_id: Option<String>,
@@ -473,6 +476,8 @@ pub struct OcadRuntime {
     pub debug_reapers: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     /// Live cancellation channels for currently attached `OpenDebugSession` streams.
     pub active_debug_cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+    /// Bounded concurrency permit pool across CRI streaming handlers.
+    pub cri_stream_sem: Arc<tokio::sync::Semaphore>,
     log_drainers: Arc<Mutex<HashMap<String, LogDrainerHandle>>>,
     active_log_drainers: Arc<AtomicUsize>,
 }
@@ -531,6 +536,7 @@ impl OcadRuntime {
             debug_sessions: Arc::new(Mutex::new(HashMap::new())),
             debug_reapers: Arc::new(Mutex::new(HashMap::new())),
             active_debug_cancels: Arc::new(Mutex::new(HashMap::new())),
+            cri_stream_sem: Arc::new(tokio::sync::Semaphore::new(64)),
             log_drainers: Arc::new(Mutex::new(HashMap::new())),
             active_log_drainers: Arc::new(AtomicUsize::new(0)),
         })
@@ -1061,7 +1067,7 @@ impl OcadRuntime {
                 self.kill_workload_cgroup(&spec.cotis_id);
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = fs::remove_dir(&cg_dir);
+                crate::nested::remove_cgroup_leaf_dir(&self.cgroup_root, &cg_dir);
                 return Err(format!("spawn workload log drainer: {err}"));
             }
         };
@@ -1076,7 +1082,7 @@ impl OcadRuntime {
             self.kill_workload_cgroup(&spec.cotis_id);
             let _ = child.kill();
             let _ = child.wait();
-            let _ = fs::remove_dir(&cg_dir);
+            crate::nested::remove_cgroup_leaf_dir(&self.cgroup_root, &cg_dir);
             return Err("log_drainers lock poisoned".to_owned());
         }
 
@@ -1086,7 +1092,7 @@ impl OcadRuntime {
                 let _ = child.kill();
                 let _ = child.wait();
                 self.join_log_drainer_blocking(&spec.cotis_id);
-                let _ = fs::remove_dir(&cg_dir);
+                crate::nested::remove_cgroup_leaf_dir(&self.cgroup_root, &cg_dir);
                 return Err(format!("write trampoline config to stdin: {err}"));
             }
         } else {

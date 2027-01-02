@@ -427,11 +427,7 @@ pub(super) fn setup_isolated_rootfs_and_pivot(cfg: &TrampolineConfig) -> Result<
             )
         })?;
 
-        let remount_flags = if bind.read_only {
-            MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV
-        } else {
-            MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV
-        };
+        let remount_flags = bind_remount_flags(bind.read_only);
         let target_canonical = fs::read_link(&dst_proc)
             .map_err(|e| format!("resolve bind target '{}': {e}", bind.destination.display()))?;
         let target_str = target_canonical.to_string_lossy().into_owned();
@@ -554,6 +550,15 @@ pub(super) enum ProcHardeningOp {
     MaskFileDevNull(PathBuf),
 }
 
+/// Computes remount flags for Tier 1 bind mounts (W^X: `NOEXEC` on writable bind mounts).
+pub(crate) fn bind_remount_flags(read_only: bool) -> MountFlags {
+    if read_only {
+        MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV
+    } else {
+        MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC
+    }
+}
+
 pub(super) fn plan_proc_hardening(root: &Path) -> Result<Vec<ProcHardeningOp>, String> {
     let mut ops = Vec::new();
     for &raw_path in READONLY_PROC_PATHS {
@@ -624,4 +629,19 @@ pub(super) fn harden_proc_mounts() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_remount_flags_enforces_noexec_on_writable_binds() {
+        let ro = bind_remount_flags(true);
+        assert!(ro.contains(MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV));
+        assert!(!ro.contains(MountFlags::NOEXEC));
+        let rw = bind_remount_flags(false);
+        assert!(!rw.contains(MountFlags::RDONLY));
+        assert!(rw.contains(MountFlags::NOEXEC | MountFlags::NOSUID | MountFlags::NODEV));
+    }
 }

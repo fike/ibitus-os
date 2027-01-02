@@ -144,6 +144,11 @@ pub fn derive_tier1_landlock_policy(cfg: &TrampolineConfig) -> Tier1LandlockPoli
     }
 }
 
+/// Landlock access rights granted to Tier 1 writable paths (W^X: strips `Execute`, `MakeChar`, `MakeBlock`).
+pub(crate) fn tier1_rw_landlock_access(abi: ABI) -> landlock::BitFlags<AccessFs> {
+    AccessFs::from_all(abi) & !(AccessFs::Execute | AccessFs::MakeChar | AccessFs::MakeBlock)
+}
+
 /// Applies `policy` to the current thread using Landlock ABI v6 best-effort negotiation and
 /// enforces fail-closed verification via [`evaluate_landlock_negotiation`].
 pub fn apply_tier1_landlock(
@@ -185,7 +190,7 @@ pub fn apply_tier1_landlock(
         .map_err(|e| format!("landlock add ro rules: {e}"))?
         .add_rules(path_beneath_rules(
             &policy.rw_paths,
-            AccessFs::from_all(abi),
+            tier1_rw_landlock_access(abi),
         ))
         .map_err(|e| format!("landlock add rw rules: {e}"))?;
 
@@ -219,4 +224,18 @@ pub fn apply_tier1_landlock(
         RulesetStatus::NotEnforced => LandlockEnforcementStatus::NotEnforced,
     };
     evaluate_landlock_negotiation(mapped, policy.require_enforcement)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier1_rw_landlock_enforces_wx_no_device_nodes() {
+        let rw = tier1_rw_landlock_access(ABI::V6);
+        assert!(!rw.contains(AccessFs::Execute));
+        assert!(!rw.contains(AccessFs::MakeChar));
+        assert!(!rw.contains(AccessFs::MakeBlock));
+        assert!(rw.contains(AccessFs::ReadFile | AccessFs::WriteFile));
+    }
 }
