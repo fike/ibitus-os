@@ -53,6 +53,22 @@ pub fn authorize_request_with_context(
         .get::<PeerIdentity>()
         .ok_or_else(|| Status::unauthenticated("missing verified SPIFFE mTLS peer identity"))?;
 
+    if let Some(not_after_secs) = peer.cert_not_after_unix_secs {
+        let now_secs = now_unix_ms() / 1000;
+        if now_secs >= not_after_secs {
+            return Err(Status::unauthenticated(
+                "peer X.509-SVID has expired; reconnect with a renewed certificate",
+            ));
+        }
+    }
+    if let Some(ref active_epoch) = peer.active_ca_epoch
+        && active_epoch.load(std::sync::atomic::Ordering::SeqCst) != peer.accepted_ca_epoch
+    {
+        return Err(Status::unauthenticated(
+            "CA trust bundle rotated; reconnect with a valid certificate",
+        ));
+    }
+
     let target_td = target.trust_domain();
     if peer.spiffe_id.trust_domain() != target_td {
         let detail = format!(

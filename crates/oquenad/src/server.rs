@@ -32,7 +32,7 @@ use crate::gateway::{
     OquenadStorageService,
 };
 use crate::service::{NodeState, OquenadNodeService, OquenadPisasuService};
-use crate::tls::{PeerIdentity, extract_spiffe_id};
+use crate::tls::{PeerIdentity, extract_spiffe_id_and_expiry};
 
 /// Maximum duration permitted per client TLS 1.3 handshake before connection termination (Slowloris defense).
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -161,6 +161,7 @@ pub fn serve_uds(
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let (accept_stop_tx, mut accept_stop_rx) = oneshot::channel::<()>();
 
+    let ca_epoch = state.ca_epoch();
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -179,6 +180,7 @@ pub fn serve_uds(
                                         tx.clone(),
                                         handshake_permit,
                                         conn_permit,
+                                        Arc::clone(&ca_epoch),
                                     );
                                 }
                                 (Err(_), _) => {
@@ -226,6 +228,7 @@ pub fn serve_tcp(
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let (accept_stop_tx, mut accept_stop_rx) = oneshot::channel::<()>();
 
+    let ca_epoch = state.ca_epoch();
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -245,6 +248,7 @@ pub fn serve_tcp(
                                         tx.clone(),
                                         handshake_permit,
                                         conn_permit,
+                                        Arc::clone(&ca_epoch),
                                     );
                                 }
                                 (Err(_), _) => {
@@ -283,6 +287,7 @@ fn spawn_tls_handshake<IO>(
     tx: mpsc::Sender<Result<MtlsStream<IO>, std::io::Error>>,
     handshake_permit: OwnedSemaphorePermit,
     conn_permit: OwnedSemaphorePermit,
+    ca_epoch: Arc<std::sync::atomic::AtomicU64>,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -312,11 +317,13 @@ fn spawn_tls_handshake<IO>(
             .peer_certificates()
             .and_then(|certs| certs.first())
             .ok_or_else(|| "client presented no X.509 certificate".to_owned())
-            .and_then(|leaf| extract_spiffe_id(leaf.as_ref()).map_err(|e| e.to_string()));
+            .and_then(|leaf| {
+                extract_spiffe_id_and_expiry(leaf.as_ref()).map_err(|e| e.to_string())
+            });
 
         match spiffe_res {
-            Ok(spiffe_id) => {
-                let peer = PeerIdentity::from_spiffe_id(spiffe_id);
+            Ok((spiffe_id, not_after_secs)) => {
+                let peer = PeerIdentity::from_mtls_handshake(spiffe_id, not_after_secs, ca_epoch);
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
                     tx.send(Ok(MtlsStream {
@@ -357,7 +364,6 @@ where
             .concurrency_limit_per_connection(MAX_CONCURRENT_REQUESTS_PER_CONN)
             .load_shed(true)
             .max_concurrent_streams(Some(HTTP2_MAX_CONCURRENT_STREAMS))
-            .timeout(GRPC_REQUEST_TIMEOUT)
             .http2_keepalive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(HTTP2_KEEPALIVE_TIMEOUT))
             .tcp_nodelay(true)

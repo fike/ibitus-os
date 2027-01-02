@@ -690,12 +690,26 @@ pub fn apply_datacenter_link(
     state: &PisanState,
     spec: &DatacenterLinkSpec,
 ) -> Result<AppliedDatacenterLink, String> {
+    let (applied, _created) = apply_datacenter_link_with_created(state, spec)?;
+    Ok(applied)
+}
+
+pub(crate) fn apply_datacenter_link_with_created(
+    state: &PisanState,
+    spec: &DatacenterLinkSpec,
+) -> Result<(AppliedDatacenterLink, bool), String> {
     spec.validate()?;
     let _guard = state
         .lock
         .lock()
         .map_err(|_| "pisand state lock poisoned".to_owned())?;
 
+    let existed_before = state
+        .netlink
+        .get_link_info(&spec.name)
+        .ok()
+        .flatten()
+        .is_some();
     let ifindex = match &spec.kind {
         DatacenterLinkKind::Bond(cfg) => state.netlink.create_bond_link(&spec.name, cfg),
         DatacenterLinkKind::Bridge(cfg) => state.netlink.create_bridge_link(&spec.name, cfg),
@@ -703,27 +717,65 @@ pub fn apply_datacenter_link(
     }
     .map_err(|e| format!("create {} '{}': {e}", spec.kind.as_kind_str(), spec.name))?;
 
+    let mut enslaved_slaves: Vec<u32> = Vec::new();
+    let mut master_enslaved = false;
+    let rollback = |master_enslaved: bool, enslaved_slaves: &[u32]| {
+        if master_enslaved {
+            let _ = state.netlink.enslave_link(ifindex, 0, false);
+        }
+        for &slave_idx in enslaved_slaves {
+            let _ = state.netlink.enslave_link(slave_idx, 0, false);
+        }
+        if !existed_before {
+            let _ = state.netlink.delete_link(ifindex);
+        }
+    };
+
     let down_before_enslave = matches!(spec.kind, DatacenterLinkKind::Bond(_));
     for slave in &spec.slaves {
-        let slave_ifindex = resolve_ifindex(state, slave)?;
-        state
+        let slave_ifindex = match resolve_ifindex(state, slave) {
+            Ok(idx) => idx,
+            Err(err) => {
+                rollback(master_enslaved, &enslaved_slaves);
+                return Err(err);
+            }
+        };
+        if let Err(e) = state
             .netlink
             .enslave_link(slave_ifindex, ifindex, down_before_enslave)
-            .map_err(|e| format!("enslave '{slave}' -> '{}': {e}", spec.name))?;
+        {
+            rollback(master_enslaved, &enslaved_slaves);
+            return Err(format!("enslave '{slave}' -> '{}': {e}", spec.name));
+        }
+        enslaved_slaves.push(slave_ifindex);
     }
 
     if let Some(master_name) = &spec.master {
-        let master_ifindex = resolve_ifindex(state, master_name)?;
-        state
-            .netlink
-            .enslave_link(ifindex, master_ifindex, false)
-            .map_err(|e| format!("enslave '{}' -> master '{master_name}': {e}", spec.name))?;
+        let master_ifindex = match resolve_ifindex(state, master_name) {
+            Ok(idx) => idx,
+            Err(err) => {
+                rollback(master_enslaved, &enslaved_slaves);
+                return Err(err);
+            }
+        };
+        if let Err(e) = state.netlink.enslave_link(ifindex, master_ifindex, false) {
+            rollback(master_enslaved, &enslaved_slaves);
+            return Err(format!(
+                "enslave '{}' -> master '{master_name}': {e}",
+                spec.name
+            ));
+        }
+        master_enslaved = true;
     }
 
-    state
-        .netlink
-        .apply_interface(ifindex, spec.mtu, Some(spec.admin_up), &spec.cidrs)
-        .map_err(|e| format!("configure '{}': {e}", spec.name))?;
+    if let Err(e) =
+        state
+            .netlink
+            .apply_interface(ifindex, spec.mtu, Some(spec.admin_up), &spec.cidrs)
+    {
+        rollback(master_enslaved, &enslaved_slaves);
+        return Err(format!("configure '{}': {e}", spec.name));
+    }
 
     let applied = AppliedDatacenterLink {
         name: spec.name.clone(),
@@ -739,10 +791,16 @@ pub fn apply_datacenter_link(
             .map(|(ip, prefix)| format!("{ip}/{prefix}"))
             .collect(),
     };
-    let mut map = load_datacenter_map(&state.state_dir)?;
-    map.insert(applied.name.clone(), applied.clone());
-    save_datacenter_map(&state.state_dir, &map)?;
-    Ok(applied)
+    let save_res = (|| -> Result<(), String> {
+        let mut map = load_datacenter_map(&state.state_dir)?;
+        map.insert(applied.name.clone(), applied.clone());
+        save_datacenter_map(&state.state_dir, &map)
+    })();
+    if let Err(err) = save_res {
+        rollback(master_enslaved, &enslaved_slaves);
+        return Err(err);
+    }
+    Ok((applied, !existed_before))
 }
 
 #[cfg(test)]
@@ -956,5 +1014,25 @@ mod tests {
         let mut low_v6_mtu = base;
         low_v6_mtu.mtu = 1200;
         assert!(low_v6_mtu.validate().is_err());
+    }
+
+    #[test]
+    fn apply_datacenter_link_rolls_back_created_link_on_slave_failure() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nl = Arc::new(crate::netlink::RecordingNetlinkDriver::default());
+        let state = PisanState::new(dir.path(), Arc::clone(&nl) as Arc<dyn NetlinkDriver>).unwrap();
+        let spec = DatacenterLinkSpec {
+            name: "bond9".to_owned(),
+            mtu: 1500,
+            admin_up: true,
+            kind: DatacenterLinkKind::Bond(BondConfig::default()),
+            slaves: vec!["nonexistent0".to_owned()],
+            master: None,
+            cidrs: vec![],
+        };
+        assert!(apply_datacenter_link(&state, &spec).is_err());
+        assert!(nl.get_link_info("bond9").unwrap().is_none());
     }
 }

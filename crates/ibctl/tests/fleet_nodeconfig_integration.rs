@@ -490,6 +490,7 @@ async fn ibctl_doctor_passes_when_all_seven_healthy_and_prints_report_before_fai
             stratum: 2,
             offset_micros: 15,
             synchronized: true,
+            monotonic_uptime_secs: None,
         },
     )
     .unwrap();

@@ -247,12 +247,15 @@ pub fn leaf_is_missing_or_expired(cert_pem: Option<&[u8]>, now_secs: u64) -> boo
 
 /// Composite [`SvidAuthority`] that keeps strict mTLS (`primary`) while the active X.509-SVID
 /// is valid and switches to `reenroll` (local `unix://` or TPM-AK-attested PQ-TLS 1.3 HTTPS)
+const CA_ROTATION_REENROLL_THRESHOLD: u32 = 3;
+
 /// when the leaf is missing, expired, or within `expiry_grace_secs` of `notAfter` on failure.
 pub struct ReenrollAwareAuthority {
     primary: Arc<dyn SvidAuthority>,
     reenroll: Arc<dyn SvidAuthority>,
     clock: Arc<dyn ClockProbe>,
     expiry_grace_secs: u64,
+    consecutive_primary_failures: std::sync::atomic::AtomicU32,
 }
 
 impl ReenrollAwareAuthority {
@@ -268,6 +271,7 @@ impl ReenrollAwareAuthority {
             reenroll,
             clock,
             expiry_grace_secs: DEFAULT_REENROLL_EXPIRY_GRACE_SECS,
+            consecutive_primary_failures: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -304,19 +308,28 @@ impl SvidAuthority for ReenrollAwareAuthority {
             .renew_svid(csr_der, node_spiffe, current_cert_pem)
             .await
         {
-            Ok(bundle) => Ok(bundle),
+            Ok(bundle) => {
+                self.consecutive_primary_failures
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                Ok(bundle)
+            }
             Err(primary_err) => {
+                let failures = self
+                    .consecutive_primary_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    .saturating_add(1);
                 let near_expiry = current_cert_pem
                     .and_then(|pem| inspect_leaf_validity(pem).ok())
                     .is_some_and(|(_, not_after)| {
                         now.saturating_add(self.expiry_grace_secs) >= not_after
                     });
-                if near_expiry {
+                if near_expiry || failures >= CA_ROTATION_REENROLL_THRESHOLD {
                     tracing::warn!(
                         error = %primary_err,
                         spiffe_id = %node_spiffe,
                         grace_secs = self.expiry_grace_secs,
-                        "primary mTLS renewal failed near leaf expiry; falling back to re-enrollment authority"
+                        consecutive_failures = failures,
+                        "primary mTLS renewal failed; falling back to re-enrollment authority"
                     );
                     return self
                         .reenroll

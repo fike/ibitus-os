@@ -437,7 +437,7 @@ pub fn commit_generation_dir_atomic(
     mkdirat(
         root_fd.as_fd(),
         gen_name.as_str(),
-        Mode::from_raw_mode(0o755),
+        Mode::from_raw_mode(0o750),
     )
     .map_err(|e| SvidError::Io(format!("mkdirat '{gen_name}': {e}")))?;
     let gen_fd = match openat_dir_nofollow(root_fd.as_fd(), std::ffi::OsStr::new(&gen_name)) {

@@ -70,9 +70,16 @@ where
         .policy_bundle_path
         .clone()
         .unwrap_or_else(|| cfg.state_dir.join("oquenad/policy-bundle.json"));
+    let policy_anchors_path = cfg
+        .policy_trust_anchors_path
+        .clone()
+        .unwrap_or_else(|| cfg.state_dir.join("oquenad/policy-trust-anchors.json"));
     let policy = Arc::new(DynamicPolicyCache {
         baseline,
         bundle_path: policy_bundle_path,
+        anchors_path: policy_anchors_path,
+        trust_domain: cfg.trust_domain.clone(),
+        node_id: cfg.node_id.clone(),
         cached: Mutex::new(None),
     });
 
@@ -137,17 +144,206 @@ where
     })
 }
 
+const POLICY_BUNDLE_DOMAIN: &[u8] = b"ibitus-policy-bundle-v2\0";
+const MAX_TRUST_ANCHORS_BYTES: u64 = 64 * 1024;
+
 #[derive(Deserialize)]
 pub(super) struct PersistedDynamicPolicy {
+    #[serde(default)]
+    revision: u64,
     policy_cedar: String,
     #[serde(default)]
+    signer_key_id: String,
+    #[serde(default)]
+    signature_algorithm: String,
+    #[serde(default)]
+    signature_b64: String,
+    #[serde(default)]
+    issued_unix_ms: u64,
+    #[serde(default)]
     expires_unix_ms: u64,
+    #[serde(default)]
+    break_glass_approvals: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct PolicyAnchorsWrapper {
+    #[serde(default)]
+    signers: BTreeMap<String, String>,
+}
+
+fn decode_b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64_standard(input: &str) -> Result<Vec<u8>, MetricsError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || !trimmed.len().is_multiple_of(4) {
+        return Err(MetricsError::Policy("invalid base64 length".to_owned()));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = idx + 1 == bytes.len() / 4;
+        let a = decode_b64_val(chunk[0])
+            .ok_or_else(|| MetricsError::Policy("invalid base64 byte".to_owned()))?;
+        let b = decode_b64_val(chunk[1])
+            .ok_or_else(|| MetricsError::Policy("invalid base64 byte".to_owned()))?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err(MetricsError::Policy("invalid base64 padding".to_owned()));
+            }
+            break;
+        }
+        let c = decode_b64_val(chunk[2])
+            .ok_or_else(|| MetricsError::Policy("invalid base64 byte".to_owned()))?;
+        out.push(((b & 0x0F) << 4) | (c >> 2));
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err(MetricsError::Policy("invalid base64 padding".to_owned()));
+            }
+            break;
+        }
+        let d = decode_b64_val(chunk[3])
+            .ok_or_else(|| MetricsError::Policy("invalid base64 byte".to_owned()))?;
+        out.push(((c & 0x03) << 6) | d);
+    }
+    Ok(out)
+}
+
+fn decode_ed25519_pubkey(raw: &str) -> Result<[u8; 32], MetricsError> {
+    let trimmed = raw.trim();
+    let bytes = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = Vec::with_capacity(32);
+        let b = trimmed.as_bytes();
+        for pair in b.as_chunks::<2>().0 {
+            let s = std::str::from_utf8(pair)
+                .map_err(|_| MetricsError::Policy("invalid pubkey hex".to_owned()))?;
+            let v = u8::from_str_radix(s, 16)
+                .map_err(|_| MetricsError::Policy("invalid pubkey hex".to_owned()))?;
+            out.push(v);
+        }
+        out
+    } else {
+        decode_base64_standard(trimmed)?
+    };
+    bytes
+        .try_into()
+        .map_err(|_| MetricsError::Policy("Ed25519 public key must be 32 bytes".to_owned()))
+}
+
+fn push_len_prefixed(msg: &mut Vec<u8>, value: &str, label: &str) -> Result<(), MetricsError> {
+    if value.is_empty() || value.contains('\0') {
+        return Err(MetricsError::Policy(format!(
+            "{label} must be non-empty without NUL"
+        )));
+    }
+    let len = u32::try_from(value.len())
+        .map_err(|_| MetricsError::Policy(format!("{label} exceeds u32 length")))?;
+    msg.extend_from_slice(&len.to_be_bytes());
+    msg.extend_from_slice(value.as_bytes());
+    Ok(())
+}
+
+fn verify_dynamic_policy_signature(
+    doc: &PersistedDynamicPolicy,
+    anchors_path: &Path,
+    trust_domain: &str,
+    node_id: &str,
+) -> Result<(), MetricsError> {
+    use aws_lc_rs::digest;
+    use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
+
+    if doc.revision == 0 {
+        return Err(MetricsError::Policy(
+            "dynamic policy bundle revision must be >= 1".to_owned(),
+        ));
+    }
+    if !doc.signature_algorithm.eq_ignore_ascii_case("ed25519") {
+        return Err(MetricsError::Policy(format!(
+            "unsupported dynamic policy signature_algorithm '{}'",
+            doc.signature_algorithm
+        )));
+    }
+    let fd = open(
+        anchors_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        MetricsError::Policy(format!(
+            "open policy trust anchors '{}' (fail-closed): {e}",
+            anchors_path.display()
+        ))
+    })?;
+    let file = std::fs::File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|e| MetricsError::Policy(format!("stat policy trust anchors: {e}")))?;
+    if !meta.file_type().is_file() || meta.len() > MAX_TRUST_ANCHORS_BYTES {
+        return Err(MetricsError::Policy(
+            "policy trust anchors must be a regular file <= 64 KiB".to_owned(),
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_TRUST_ANCHORS_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| MetricsError::Policy(format!("read policy trust anchors: {e}")))?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_TRUST_ANCHORS_BYTES {
+        return Err(MetricsError::Policy(
+            "policy trust anchors exceeded 64 KiB".to_owned(),
+        ));
+    }
+    let signer_map: BTreeMap<String, String> =
+        if let Ok(wrapped) = serde_json::from_slice::<PolicyAnchorsWrapper>(&raw) {
+            wrapped.signers
+        } else {
+            serde_json::from_slice::<BTreeMap<String, String>>(&raw)
+                .map_err(|e| MetricsError::Policy(format!("parse policy trust anchors: {e}")))?
+        };
+    let pub_raw = signer_map.get(&doc.signer_key_id).ok_or_else(|| {
+        MetricsError::Policy(format!(
+            "unknown dynamic policy signer_key_id '{}'",
+            doc.signer_key_id
+        ))
+    })?;
+    let pub_key = decode_ed25519_pubkey(pub_raw)?;
+    let sig_bytes = decode_base64_standard(&doc.signature_b64)?;
+    if sig_bytes.len() != 64 {
+        return Err(MetricsError::Policy(
+            "dynamic policy Ed25519 signature must be 64 bytes".to_owned(),
+        ));
+    }
+    let cedar_hash = digest::digest(&digest::SHA256, doc.policy_cedar.as_bytes());
+    let mut msg = Vec::with_capacity(
+        POLICY_BUNDLE_DOMAIN.len() + 4 + trust_domain.len() + 4 + node_id.len() + 8 + 32 + 17,
+    );
+    msg.extend_from_slice(POLICY_BUNDLE_DOMAIN);
+    push_len_prefixed(&mut msg, trust_domain, "trust_domain")?;
+    push_len_prefixed(&mut msg, node_id, "node_id")?;
+    msg.extend_from_slice(&doc.revision.to_be_bytes());
+    msg.extend_from_slice(cedar_hash.as_ref());
+    msg.extend_from_slice(&doc.issued_unix_ms.to_be_bytes());
+    msg.extend_from_slice(&doc.expires_unix_ms.to_be_bytes());
+    msg.push(u8::from(!doc.break_glass_approvals.is_empty()));
+    UnparsedPublicKey::new(&ED25519, &pub_key)
+        .verify(&msg, &sig_bytes)
+        .map_err(|_| MetricsError::Policy("dynamic policy Ed25519 signature invalid".to_owned()))
 }
 
 pub(super) type PolicyFileSig = (u64, u64, u64, i64, i64);
 
 pub(super) struct CachedPolicyBundle {
     sig: PolicyFileSig,
+    anchors_sig: Option<PolicyFileSig>,
     expires_unix_ms: u64,
     evaluator: Arc<PolicyEvaluator>,
 }
@@ -155,7 +351,24 @@ pub(super) struct CachedPolicyBundle {
 pub(super) struct DynamicPolicyCache {
     baseline: Arc<PolicyEvaluator>,
     bundle_path: PathBuf,
+    anchors_path: PathBuf,
+    trust_domain: String,
+    node_id: String,
     cached: Mutex<Option<CachedPolicyBundle>>,
+}
+
+fn stat_policy_sig(path: &Path) -> Option<PolicyFileSig> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    Some((
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    ))
 }
 
 impl DynamicPolicyCache {
@@ -205,6 +418,7 @@ impl DynamicPolicyCache {
             meta.mtime(),
             meta.mtime_nsec(),
         );
+        let anchors_sig = stat_policy_sig(&self.anchors_path);
         let now_ms = now_unix_ms();
 
         {
@@ -214,6 +428,7 @@ impl DynamicPolicyCache {
             };
             if let Some(entry) = guard.as_ref()
                 && entry.sig == sig
+                && entry.anchors_sig == anchors_sig
             {
                 if entry.expires_unix_ms != 0 && now_ms >= entry.expires_unix_ms {
                     return Ok(Arc::clone(&self.baseline));
@@ -234,6 +449,12 @@ impl DynamicPolicyCache {
         }
         let doc: PersistedDynamicPolicy = serde_json::from_slice(&buf)
             .map_err(|e| MetricsError::Policy(format!("parse dynamic policy bundle: {e}")))?;
+        verify_dynamic_policy_signature(
+            &doc,
+            &self.anchors_path,
+            &self.trust_domain,
+            &self.node_id,
+        )?;
 
         let eval = if doc.expires_unix_ms != 0 && now_ms >= doc.expires_unix_ms {
             Arc::clone(&self.baseline)
@@ -250,6 +471,7 @@ impl DynamicPolicyCache {
         };
         *guard = Some(CachedPolicyBundle {
             sig,
+            anchors_sig,
             expires_unix_ms: doc.expires_unix_ms,
             evaluator: Arc::clone(&eval),
         });
@@ -257,8 +479,8 @@ impl DynamicPolicyCache {
     }
 }
 
-type TlsFileFp = (u64, u64, u64, i64, i64, i64, i64);
-type TlsBundleFingerprint = Option<(TlsFileFp, TlsFileFp, TlsFileFp)>;
+pub(super) type TlsFileFp = (u64, u64, u64, i64, i64, i64, i64);
+pub(super) type TlsBundleFingerprint = Option<(TlsFileFp, TlsFileFp, TlsFileFp)>;
 
 fn stat_tls_file_fp(path: &Path) -> Option<TlsFileFp> {
     let fd = open(
@@ -282,7 +504,7 @@ fn stat_tls_file_fp(path: &Path) -> Option<TlsFileFp> {
     ))
 }
 
-fn read_tls_bundle_fingerprint(
+pub(super) fn read_tls_bundle_fingerprint(
     ca_path: &Path,
     cert_path: &Path,
     key_path: &Path,

@@ -98,6 +98,8 @@ pub struct NodeState {
     pub backends: BackendEndpoints,
     /// Pooled HTTP/2 UDS client channel cache for sibling System Cotes.
     pub backend_pool: Arc<BackendPool>,
+    /// Shared CA trust-bundle epoch incremented when CA bundle rotates.
+    ca_epoch: Arc<AtomicU64>,
     /// Target paths for remote cryptographic wipe and factory reset (`ResetNode`).
     pub reset_config: ResetConfig,
 }
@@ -160,6 +162,17 @@ impl NodeState {
         self.telemetry_sysroot = root.into();
         self.boot_telemetry = OnceLock::new();
         self
+    }
+
+    /// Configures the shared CA trust-bundle rotation epoch counter wired to `ReloadableTlsHandles`.
+    pub fn set_ca_epoch(&mut self, epoch: Arc<AtomicU64>) {
+        self.ca_epoch = epoch;
+    }
+
+    /// Returns the shared CA trust-bundle rotation epoch counter.
+    #[must_use]
+    pub fn ca_epoch(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.ca_epoch)
     }
 
     /// Overrides target paths used by `NodeService.ResetNode` (tests/custom deployments).
@@ -290,6 +303,50 @@ impl NodeState {
         let s_persist = crate::node_config::PersistNodeConfigRecoveryStep {
             state_dir: &self.state_dir,
         };
+        struct ResetRecoveryNoopStep {
+            name: &'static str,
+            destructive: bool,
+        }
+        impl SagaStep<()> for ResetRecoveryNoopStep {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            fn execute(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate(&self, _ctx: &mut ()) -> Result<(), String> {
+                Ok(())
+            }
+            fn compensate_recovered(
+                &self,
+                _ctx: &mut (),
+                _persisted_context: Option<&serde_json::Value>,
+            ) -> Result<(), String> {
+                if self.destructive {
+                    tracing::warn!(
+                        step = self.name,
+                        "recovered incomplete destructive node_factory_reset step; manual verification required"
+                    );
+                }
+                Ok(())
+            }
+        }
+        let s_reset_intent = ResetRecoveryNoopStep {
+            name: "record_reset_intent",
+            destructive: false,
+        };
+        let s_reset_maint = ResetRecoveryNoopStep {
+            name: "write_maintenance_mode",
+            destructive: false,
+        };
+        let s_reset_tpm = ResetRecoveryNoopStep {
+            name: "clear_tpm_seal",
+            destructive: true,
+        };
+        let s_reset_wipe = ResetRecoveryNoopStep {
+            name: "crypto_erase_state",
+            destructive: true,
+        };
         let mut registry: std::collections::HashMap<&str, &dyn SagaStep<()>> =
             std::collections::HashMap::new();
         registry.insert(s_confirm.name(), &s_confirm);
@@ -301,6 +358,10 @@ impl NodeState {
         registry.insert(s_vols.name(), &s_vols);
         registry.insert(s_policy.name(), &s_policy);
         registry.insert(s_persist.name(), &s_persist);
+        registry.insert(s_reset_intent.name(), &s_reset_intent);
+        registry.insert(s_reset_maint.name(), &s_reset_maint);
+        registry.insert(s_reset_tpm.name(), &s_reset_tpm);
+        registry.insert(s_reset_wipe.name(), &s_reset_wipe);
         let mut ctx = ();
         self.saga_runner
             .recover_incomplete_report(&registry, &mut ctx)
@@ -357,6 +418,7 @@ impl NodeState {
             boot_telemetry_lock: tokio::sync::Mutex::new(()),
             backends,
             backend_pool: Arc::new(BackendPool::new()),
+            ca_epoch: Arc::new(AtomicU64::new(0)),
             reset_config: ResetConfig::default(),
         })
     }

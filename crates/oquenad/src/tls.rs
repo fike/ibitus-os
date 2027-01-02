@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! TLS 1.3 mTLS configuration, atomic certificate and CA hot-reloading, and SPIFFE SAN extraction.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+
+use aws_lc_rs::digest;
 
 use quatiara::spiffe::{SpiffeError, SpiffeId};
 use rustls::client::WebPkiServerVerifier;
@@ -26,23 +29,61 @@ use x509_parser::parse_x509_certificate;
 use x509_parser::time::ASN1Time;
 
 /// Verified mTLS peer identity injected into `tonic::Request::extensions()`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct PeerIdentity {
     /// Validated SPIFFE ID extracted from the peer certificate's URI SAN.
     pub spiffe_id: SpiffeId,
     /// Role strings derived from the SPIFFE ID path (e.g. `/role/operator/...` -> `["operator"]`).
     pub roles: Vec<String>,
+    /// Optional peer leaf X.509 `notAfter` Unix epoch timestamp (seconds) enforced on each RPC.
+    pub cert_not_after_unix_secs: Option<u64>,
+    /// CA trust-bundle epoch observed at TLS handshake time.
+    pub accepted_ca_epoch: u64,
+    /// Shared live CA trust-bundle epoch incremented whenever the CA bundle changes.
+    pub active_ca_epoch: Option<Arc<AtomicU64>>,
 }
 
+impl PartialEq for PeerIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.spiffe_id == other.spiffe_id
+            && self.roles == other.roles
+            && self.cert_not_after_unix_secs == other.cert_not_after_unix_secs
+            && self.accepted_ca_epoch == other.accepted_ca_epoch
+    }
+}
+
+impl Eq for PeerIdentity {}
+
 impl PeerIdentity {
-    /// Constructs a `PeerIdentity` from a validated `SpiffeId`.
+    /// Constructs a `PeerIdentity` from a validated `SpiffeId` (tests / maintenance mode).
     #[must_use]
     pub fn from_spiffe_id(spiffe_id: SpiffeId) -> Self {
         let mut roles = Vec::new();
         if let Some(role) = spiffe_id.role_from_path() {
             roles.push(role.to_owned());
         }
-        Self { spiffe_id, roles }
+        Self {
+            spiffe_id,
+            roles,
+            cert_not_after_unix_secs: None,
+            accepted_ca_epoch: 0,
+            active_ca_epoch: None,
+        }
+    }
+
+    /// Constructs a `PeerIdentity` pinned to leaf `notAfter` and the active CA rotation epoch.
+    #[must_use]
+    pub fn from_mtls_handshake(
+        spiffe_id: SpiffeId,
+        cert_not_after_unix_secs: u64,
+        active_ca_epoch: Arc<AtomicU64>,
+    ) -> Self {
+        let accepted_ca_epoch = active_ca_epoch.load(Ordering::SeqCst);
+        let mut peer = Self::from_spiffe_id(spiffe_id);
+        peer.cert_not_after_unix_secs = Some(cert_not_after_unix_secs);
+        peer.accepted_ca_epoch = accepted_ca_epoch;
+        peer.active_ca_epoch = Some(active_ca_epoch);
+        peer
     }
 }
 
@@ -75,6 +116,7 @@ pub fn install_crypto_provider() {
 pub(crate) struct SharedTlsState {
     certified_key: Arc<CertifiedKey>,
     client_verifier: Arc<dyn ClientCertVerifier>,
+    ca_sha256: [u8; 32],
 }
 
 #[derive(Debug)]
@@ -278,9 +320,23 @@ pub struct ReloadableTlsHandles {
     pub ca_verifier: Arc<ReloadableClientCertVerifier>,
     shared: Arc<RwLock<SharedTlsState>>,
     provider: Arc<CryptoProvider>,
+    ca_epoch: Arc<AtomicU64>,
+}
+
+fn sha256_ca(ca_pem: &[u8]) -> [u8; 32] {
+    let d = digest::digest(&digest::SHA256, ca_pem);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
 }
 
 impl ReloadableTlsHandles {
+    /// Returns the shared CA rotation epoch counter incremented whenever `ca_pem` changes.
+    #[must_use]
+    pub fn ca_epoch(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.ca_epoch)
+    }
+
     /// Validates candidate server certificate/key chain against `ca_pem` and candidate CA bundle,
     /// then swaps BOTH atomically under a single `RwLock` write acquisition.
     pub fn reload_atomic(
@@ -297,12 +353,18 @@ impl ReloadableTlsHandles {
             load_certified_key_for_ca(cert_pem, key_pem, ca_pem, Arc::clone(&self.provider))
                 .map_err(|e| TlsError::Rustls(format!("invalid server cert/key: {e}")))?,
         );
+        let next_ca_hash = sha256_ca(ca_pem);
         let mut guard = self
             .shared
             .write()
             .map_err(|_| TlsError::Rustls("shared TLS state lock poisoned".to_owned()))?;
+        let ca_changed = guard.ca_sha256 != next_ca_hash;
         guard.certified_key = next_key;
         guard.client_verifier = next_verifier;
+        guard.ca_sha256 = next_ca_hash;
+        if ca_changed {
+            self.ca_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 }
@@ -358,6 +420,7 @@ pub fn build_mtls_server_config_reloadable(
     let shared = Arc::new(RwLock::new(SharedTlsState {
         certified_key: initial_key,
         client_verifier: initial_verifier,
+        ca_sha256: sha256_ca(ca_pem),
     }));
     let ca_verifier = Arc::new(ReloadableClientCertVerifier::from_shared(
         Arc::clone(&shared),
@@ -383,8 +446,25 @@ pub fn build_mtls_server_config_reloadable(
             ca_verifier,
             shared,
             provider,
+            ca_epoch: Arc::new(AtomicU64::new(0)),
         },
     ))
+}
+
+/// Extracts the single SPIFFE ID URI and leaf `notAfter` Unix epoch timestamp (seconds).
+pub fn extract_spiffe_id_and_expiry(cert_der: &[u8]) -> Result<(SpiffeId, u64), TlsError> {
+    let (rem, cert) =
+        parse_x509_certificate(cert_der).map_err(|e| TlsError::InvalidSpiffeCert(e.to_string()))?;
+    if !rem.is_empty() {
+        return Err(TlsError::InvalidSpiffeCert(
+            "certificate DER contains trailing bytes".to_owned(),
+        ));
+    }
+    let not_after = u64::try_from(cert.validity().not_after.timestamp()).map_err(|_| {
+        TlsError::InvalidSpiffeCert("peer certificate notAfter before Unix epoch".to_owned())
+    })?;
+    let spiffe_id = extract_spiffe_id_from_parsed(&cert)?;
+    Ok((spiffe_id, not_after))
 }
 
 /// Extracts and validates the single SPIFFE ID URI from an X.509 leaf certificate DER payload,
@@ -397,7 +477,12 @@ pub fn extract_spiffe_id(cert_der: &[u8]) -> Result<SpiffeId, TlsError> {
             "certificate DER contains trailing bytes".to_owned(),
         ));
     }
+    extract_spiffe_id_from_parsed(&cert)
+}
 
+fn extract_spiffe_id_from_parsed(
+    cert: &x509_parser::certificate::X509Certificate<'_>,
+) -> Result<SpiffeId, TlsError> {
     let san = cert
         .subject_alternative_name()
         .map_err(|e| TlsError::InvalidSpiffeCert(e.to_string()))?
@@ -979,6 +1064,93 @@ mod tests {
                     spiffe_key.serialize_pem().as_bytes(),
                 )
                 .is_err()
+        );
+
+        // Server-cert-only rotation preserves ca_epoch; CA rotation increments it and auth rejects old peers.
+        let epoch = handles.ca_epoch();
+        assert_eq!(epoch.load(Ordering::SeqCst), 0);
+        let peer_ok = PeerIdentity::from_mtls_handshake(
+            SpiffeId::parse("spiffe://ibitus.internal/role/operator/alice").unwrap(),
+            u64::MAX,
+            Arc::clone(&epoch),
+        );
+        let mut ext = tonic::Extensions::new();
+        ext.insert(peer_ok);
+        let eval = quatiara::policy::PolicyEvaluator::for_trust_domain("ibitus.internal").unwrap();
+        let target = quatiara::policy::TargetResource::node("n1", "ibitus.internal");
+        assert!(
+            crate::auth::authorize_request(
+                &eval,
+                &ext,
+                quatiara::policy::Action::NodeRead,
+                &target
+            )
+            .is_ok()
+        );
+        // Same CA bundle -> epoch unchanged.
+        handles
+            .reload_atomic(
+                ca1_cert.pem().as_bytes(),
+                spiffe_leaf.pem().as_bytes(),
+                spiffe_key.serialize_pem().as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(epoch.load(Ordering::SeqCst), 0);
+        assert!(
+            crate::auth::authorize_request(
+                &eval,
+                &ext,
+                quatiara::policy::Action::NodeRead,
+                &target
+            )
+            .is_ok()
+        );
+        // New CA bundle -> epoch increments, existing peer rejected Unauthenticated.
+        let ca2_leaf_key = KeyPair::generate().unwrap();
+        let mut ca2_leaf_params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        ca2_leaf_params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        let ca2_leaf = ca2_leaf_params
+            .signed_by(&ca2_leaf_key, &Issuer::from_params(&ca2_params, &ca2_key))
+            .unwrap();
+        handles
+            .reload_atomic(
+                ca2_cert.pem().as_bytes(),
+                ca2_leaf.pem().as_bytes(),
+                ca2_leaf_key.serialize_pem().as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(epoch.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            crate::auth::authorize_request(
+                &eval,
+                &ext,
+                quatiara::policy::Action::NodeRead,
+                &target
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::Unauthenticated
+        );
+        // Expired peer cert rejected Unauthenticated.
+        let expired_peer = PeerIdentity::from_mtls_handshake(
+            SpiffeId::parse("spiffe://ibitus.internal/role/operator/alice").unwrap(),
+            1,
+            Arc::clone(&epoch),
+        );
+        let mut exp_ext = tonic::Extensions::new();
+        exp_ext.insert(expired_peer);
+        assert_eq!(
+            crate::auth::authorize_request(
+                &eval,
+                &exp_ext,
+                quatiara::policy::Action::NodeRead,
+                &target
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::Unauthenticated
         );
     }
 }

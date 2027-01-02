@@ -212,9 +212,9 @@ fn open_regular_tls_file(
             meta.len()
         ));
     }
-    if enforce_private_mode && (meta.mode() & 0o077) != 0 {
+    if enforce_private_mode && (meta.mode() & 0o027) != 0 {
         return Err(format!(
-            "TLS private key '{}' must not be group/other accessible (mode {:04o}; require 0600 or 0400)",
+            "TLS private key '{}' must not be group-writable or world accessible (mode {:04o}; require 0600, 0400, 0640, or 0440)",
             path.display(),
             meta.mode() & 0o777
         ));
@@ -365,7 +365,10 @@ pub(crate) async fn reload_tls_from_paths(
         .map(|_| ())
 }
 
-async fn build_node_state(args: &OquenadArgs) -> Result<Arc<NodeState>, String> {
+async fn build_node_state(
+    args: &OquenadArgs,
+    ca_epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
+) -> Result<Arc<NodeState>, String> {
     let store = Arc::new(JsonlSagaStore::open(&args.wal_path).map_err(|e| e.to_string())?);
     let runner = SagaRunner::new(store);
     let backends = BackendEndpoints {
@@ -395,6 +398,9 @@ async fn build_node_state(args: &OquenadArgs) -> Result<Arc<NodeState>, String> 
         maintenance_marker_path: args.maintenance_marker.clone(),
         tpm_device: args.tpm_device.clone(),
     });
+    if let Some(epoch) = ca_epoch {
+        node_state.set_ca_epoch(epoch);
+    }
 
     if let Some(anchors_path) = &args.policy_trust_anchors {
         let anchors = PolicyTrustAnchors::load_from_path(anchors_path)?;
@@ -468,7 +474,7 @@ async fn start_listeners(
             .map_err(|e| e.to_string())?;
     drop(key_pem);
 
-    let state = build_node_state(args).await?;
+    let state = build_node_state(args, Some(tls_handles.ca_epoch())).await?;
 
     let mut handles = Vec::new();
     if let Some(uds_path) = &args.uds {
@@ -515,8 +521,28 @@ where
     F: std::future::Future<Output = ()>,
 {
     tokio::pin!(shutdown);
-    if args.allow_maintenance_mode && args.maintenance_marker.is_file() {
-        let maint_state = build_node_state(&args).await?;
+    let enter_maintenance = if args.allow_maintenance_mode {
+        match fs::symlink_metadata(&args.maintenance_marker) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing symlink maintenance marker '{}'",
+                    args.maintenance_marker.display()
+                ));
+            }
+            Ok(meta) => meta.file_type().is_file(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(format!(
+                    "stat maintenance marker '{}': {err}",
+                    args.maintenance_marker.display()
+                ));
+            }
+        }
+    } else {
+        false
+    };
+    if enter_maintenance {
+        let maint_state = build_node_state(&args, None).await?;
         let outcome =
             crate::maintenance::serve_maintenance_phase(&args, maint_state, &mut shutdown).await?;
         if outcome == crate::maintenance::MaintenanceOutcome::Shutdown {
@@ -1212,6 +1238,42 @@ mod tests {
                 .is_err()
         );
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 0640 group-read-only key permitted for UID 1001/1002 SVID rotation; 0660 rejected.
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_file_fingerprint(&key, MAX_TLS_KEY_BYTES, true).is_ok());
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(read_file_fingerprint(&key, MAX_TLS_KEY_BYTES, true).is_err());
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Symlinked maintenance marker rejected fail-closed.
+        let real_marker = dir.path().join("real.maint");
+        fs::write(&real_marker, b"maint").unwrap();
+        let sym_marker = dir.path().join("sym.maint");
+        std::os::unix::fs::symlink(&real_marker, &sym_marker).unwrap();
+        let maint_args = OquenadArgs::try_parse_from([
+            "oquenad",
+            "--listen",
+            "127.0.0.1:0",
+            "--ca-cert",
+            ca.to_str().unwrap(),
+            "--server-cert",
+            cert.to_str().unwrap(),
+            "--server-key",
+            key.to_str().unwrap(),
+            "--allow-maintenance-mode",
+            "--maintenance-marker",
+            sym_marker.to_str().unwrap(),
+            "--wal-path",
+            dir.path().join("wal-maint.jsonl").to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(
+            run_cli_with_shutdown(maint_args, std::future::pending())
+                .await
+                .unwrap_err()
+                .contains("symlink maintenance marker")
+        );
 
         // Symlinked key rejected (O_NOFOLLOW).
         let sym_key = dir.path().join("sym.key");

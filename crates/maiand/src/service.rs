@@ -85,6 +85,8 @@ pub struct MaiandConfig {
     pub trust_domain: String,
     /// Optional override for dynamic Cedar policy bundle path (defaults to `<state_dir>/oquenad/policy-bundle.json`).
     pub policy_bundle_path: Option<PathBuf>,
+    /// Optional Ed25519 trust-anchor keyring JSON path verifying dynamic Cedar policy bundles.
+    pub policy_trust_anchors_path: Option<PathBuf>,
     /// Telemetry exporter configuration (OpenMetrics HTTPS scrape and OTLP/gRPC push).
     pub telemetry: TelemetryExportConfig,
     /// Kernel-verified `SO_PEERCRED` UID(s) trusted to pass `x-ibitus-allow-unsanitized: true`
@@ -113,6 +115,7 @@ impl Default for MaiandConfig {
             node_id: "ibitus-node-01".to_owned(),
             trust_domain: "ibitus.internal".to_owned(),
             policy_bundle_path: None,
+            policy_trust_anchors_path: None,
             telemetry: TelemetryExportConfig::default(),
             trusted_gateway_uids: Vec::new(),
             trusted_gateway_cgroups: Vec::new(),

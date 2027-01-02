@@ -200,6 +200,20 @@ impl PisanState {
         self.dns.set_resolv_conf_path(path);
     }
 
+    /// Resumes background DHCPv4 renewal loops for leases persisted in `dhcp-leases.json`.
+    pub async fn resume_persisted_dhcp_leases(&self) -> Result<usize, String> {
+        self.dhcp_manager
+            .resume_persisted_leases(
+                &self.sys_net_root,
+                &self.dhcp_transport,
+                &self.netlink,
+                &self.dns,
+                self.dhcp_initial_timeout,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// Aborts any active DHCPv4 and SLAAC background loops owned by this state.
     pub async fn shutdown_background_tasks(&self) {
         self.dhcp_manager.shutdown_all().await;
@@ -547,18 +561,25 @@ impl PisanService for PisandServiceImpl {
             let dc_up = dc_spec.admin_up;
             let dc_cidrs = req.cidr_addrs.clone();
             let applied = run_blocking(move || {
-                let link = crate::datacenter::apply_datacenter_link(&st_dc, &dc_spec)
-                    .map_err(Status::invalid_argument)?;
-                if !parsed_routes.is_empty() {
-                    st_dc
+                let (link, created) =
+                    crate::datacenter::apply_datacenter_link_with_created(&st_dc, &dc_spec)
+                        .map_err(Status::invalid_argument)?;
+                if !parsed_routes.is_empty()
+                    && let Err(e) = st_dc
                         .netlink
                         .apply_static_routes(link.ifindex, &parsed_routes)
-                        .map_err(|e| Status::internal(e.to_string()))?;
+                {
+                    if created {
+                        let _ = st_dc.netlink.delete_link(link.ifindex);
+                    }
+                    return Err(Status::internal(e.to_string()));
                 }
-                st_dc
-                    .dns
-                    .set_static(&dc_name, &parsed_dns)
-                    .map_err(|e| Status::internal(e.to_string()))?;
+                if let Err(e) = st_dc.dns.set_static(&dc_name, &parsed_dns) {
+                    if created {
+                        let _ = st_dc.netlink.delete_link(link.ifindex);
+                    }
+                    return Err(Status::internal(e.to_string()));
+                }
                 let current = st_dc.current_interfaces()?;
                 if let Some(found) = current.into_iter().find(|i| i.name == link.name) {
                     return Ok(found);
@@ -624,17 +645,29 @@ impl PisanService for PisandServiceImpl {
                         Status::not_found(format!("network interface '{req_name}' not found"))
                     })?;
 
-                let (target_name, target_ifindex, existing) =
+                let (target_name, target_ifindex, existing, vlan_created) =
                     if let Some(vlan_name) = vlan_iface_name {
                         let existing_vlan = current.iter().find(|i| i.name == vlan_name).cloned();
+                        let created = existing_vlan.is_none();
                         let vlan_ifindex = st
                             .netlink
                             .create_vlan_link(parent.ifindex, vlan_id, &vlan_name)
                             .map_err(|e| Status::internal(e.to_string()))?;
-                        (vlan_name, vlan_ifindex, existing_vlan)
+                        (vlan_name, vlan_ifindex, existing_vlan, created)
                     } else {
-                        (parent.name.clone(), parent.ifindex, Some(parent.clone()))
+                        (
+                            parent.name.clone(),
+                            parent.ifindex,
+                            Some(parent.clone()),
+                            false,
+                        )
                     };
+
+                let cleanup_vlan = |created: bool| {
+                    if vlan_id != 0 && created {
+                        let _ = st.netlink.delete_link(target_ifindex);
+                    }
+                };
 
                 let existing_cidrs = existing
                     .as_ref()
@@ -651,6 +684,7 @@ impl PisanService for PisandServiceImpl {
                         .iter()
                         .any(|c| parse_cidr(c).is_ok_and(|(ip, _)| matches!(ip, IpAddr::V6(_))));
                 if req_mtu != 0 && req_mtu < 1280 && has_ipv6 {
+                    cleanup_vlan(vlan_created);
                     return Err(Status::invalid_argument(
                         "IPv6 requires MTU >= 1280 (RFC 8200)",
                     ));
@@ -668,12 +702,16 @@ impl PisanService for PisandServiceImpl {
                     None
                 };
 
-                st.netlink
-                    .apply_interface(target_ifindex, req_mtu, set_up, &cidrs_for_nl)
-                    .map_err(|e| Status::internal(e.to_string()))?;
+                if let Err(e) =
+                    st.netlink
+                        .apply_interface(target_ifindex, req_mtu, set_up, &cidrs_for_nl)
+                {
+                    cleanup_vlan(vlan_created);
+                    return Err(Status::internal(e.to_string()));
+                }
 
                 if let Some(ref master_name) = master_iface {
-                    let master_ifindex = current
+                    let Some(master_ifindex) = current
                         .iter()
                         .find(|i| i.name == *master_name)
                         .map(|i| i.ifindex)
@@ -684,23 +722,34 @@ impl PisanService for PisandServiceImpl {
                                 .flatten()
                                 .map(|(idx, _)| idx)
                         })
-                        .ok_or_else(|| {
-                            Status::not_found(format!("master interface '{master_name}' not found"))
-                        })?;
-                    st.netlink
+                    else {
+                        cleanup_vlan(vlan_created);
+                        return Err(Status::not_found(format!(
+                            "master interface '{master_name}' not found"
+                        )));
+                    };
+                    if let Err(e) = st
+                        .netlink
                         .enslave_link(target_ifindex, master_ifindex, false)
-                        .map_err(|e| Status::internal(e.to_string()))?;
+                    {
+                        cleanup_vlan(vlan_created);
+                        return Err(Status::internal(e.to_string()));
+                    }
                 }
 
-                if !routes_for_nl.is_empty() {
-                    st.netlink
+                if !routes_for_nl.is_empty()
+                    && let Err(e) = st
+                        .netlink
                         .apply_static_routes(target_ifindex, &routes_for_nl)
-                        .map_err(|e| Status::internal(e.to_string()))?;
+                {
+                    cleanup_vlan(vlan_created);
+                    return Err(Status::internal(e.to_string()));
                 }
 
-                st.dns
-                    .set_static(&target_name, &parsed_dns)
-                    .map_err(|e| Status::internal(e.to_string()))?;
+                if let Err(e) = st.dns.set_static(&target_name, &parsed_dns) {
+                    cleanup_vlan(vlan_created);
+                    return Err(Status::internal(e.to_string()));
+                }
 
                 let mac = read_interface_mac(&st.sys_net_root, &target_name);
                 Ok((

@@ -16,8 +16,10 @@ pub struct SvidRotatorConfig {
     pub require_server_auth: bool,
     /// Active server/node X.509-SVID certificate PEM path (`0644`).
     pub cert_path: PathBuf,
-    /// Active private key PEM path (`0600`).
+    /// Active private key PEM path (`0600` or `0640`).
     pub key_path: PathBuf,
+    /// File mode applied when writing `key_path` (`0o600` default or `0o640` for shared group read).
+    pub key_file_mode: u32,
     /// Active SPIFFE trust bundle CA certificate(s) PEM path (`0644`).
     pub ca_path: PathBuf,
     /// Runtime SVID status JSON path (`0644`, default `/run/ibitus/arond-svid-status.json`).
@@ -49,6 +51,7 @@ impl SvidRotatorConfig {
             require_server_auth: true,
             cert_path: cert_path.into(),
             key_path: key_path.into(),
+            key_file_mode: 0o600,
             ca_path: ca_path.into(),
             status_path: status_path.into(),
             generation_root: None,
@@ -295,14 +298,18 @@ impl SvidRotator {
                 &link_name,
                 &[
                     (ca_name, &bundle.ca_pem, 0o644),
-                    (key_name, key_pem.as_bytes(), 0o600),
+                    (key_name, key_pem.as_bytes(), self.config.key_file_mode),
                     (cert_name, &bundle.cert_pem, 0o644),
                 ],
             )?;
         } else {
             commit_rotated_files_atomic(&[
                 (&self.config.ca_path, &bundle.ca_pem, 0o644),
-                (&self.config.key_path, key_pem.as_bytes(), 0o600),
+                (
+                    &self.config.key_path,
+                    key_pem.as_bytes(),
+                    self.config.key_file_mode,
+                ),
                 (&self.config.cert_path, &bundle.cert_pem, 0o644),
             ])?;
         }
@@ -379,35 +386,60 @@ impl SvidRotator {
         Ok(())
     }
 
-    /// Runs the periodic renewal loop until `shutdown` resolves.
+    /// Runs the periodic renewal loop until `shutdown` resolves, backing off with jitter on errors.
     pub async fn run<F>(self: Arc<Self>, shutdown: F)
     where
         F: Future<Output = ()>,
     {
         let _ = self.sync_status_from_disk(None);
-        if let Err(err) = self.maybe_rotate().await {
-            tracing::warn!(error = %err, "initial SVID rotation check failed");
+        let mut consecutive_failures = 0u32;
+        match self.maybe_rotate().await {
+            Ok(_) => {}
+            Err(err) => {
+                consecutive_failures = 1;
+                tracing::warn!(error = %err, "initial SVID rotation check failed");
+            }
         }
-
-        let mut ticker = tokio::time::interval(self.config.poll_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
 
         tokio::pin!(shutdown);
         loop {
+            let wait = if consecutive_failures == 0 {
+                self.config.poll_interval
+            } else {
+                compute_backoff_with_jitter(consecutive_failures)
+            };
             tokio::select! {
                 _ = &mut shutdown => {
                     tracing::info!("shutting down SVID rotator loop");
                     break;
                 }
-                _ = ticker.tick() => {
-                    if let Err(err) = self.maybe_rotate().await {
-                        tracing::warn!(error = %err, "SVID rotation attempt failed");
+                () = tokio::time::sleep(wait) => {
+                    match self.maybe_rotate().await {
+                        Ok(_) => consecutive_failures = 0,
+                        Err(err) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            tracing::warn!(
+                                error = %err,
+                                consecutive_failures,
+                                "SVID rotation attempt failed"
+                            );
+                        }
                     }
                 }
             }
         }
     }
+}
+
+pub(super) fn compute_backoff_with_jitter(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(5);
+    let base_secs = (10u64.saturating_mul(1u64 << shift)).min(300);
+    let raw = generate::<[u8; 4]>(&SystemRandom::new())
+        .map(|r| u32::from_le_bytes(r.expose()))
+        .unwrap_or(0);
+    let jitter_pct = 80u64.saturating_add(u64::from(raw % 41));
+    let ms = base_secs.saturating_mul(1_000).saturating_mul(jitter_pct) / 100;
+    Duration::from_millis(ms.min(300_000))
 }
 
 /// Computes the Unix epoch deadline (seconds) when renewal triggers:

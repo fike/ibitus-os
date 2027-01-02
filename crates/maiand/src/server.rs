@@ -130,6 +130,10 @@ pub struct MaiandArgs {
     #[arg(long)]
     pub policy_bundle: Option<PathBuf>,
 
+    /// Optional Ed25519 trust-anchor keyring JSON path verifying dynamic Cedar policy bundles.
+    #[arg(long)]
+    pub policy_trust_anchors: Option<PathBuf>,
+
     /// Hardened UDS permissions (`0600` or `0660`).
     #[arg(long, default_value = "0600")]
     pub socket_mode: String,
@@ -328,6 +332,7 @@ where
         node_id: args.node_id,
         trust_domain: args.trust_domain,
         policy_bundle_path: args.policy_bundle,
+        policy_trust_anchors_path: args.policy_trust_anchors,
         telemetry: TelemetryExportConfig {
             openmetrics_listen: args.openmetrics_listen,
             openmetrics_interval_seconds: args.openmetrics_interval_seconds,
@@ -423,6 +428,23 @@ where
         return Err(format!("initial event poll join error: {e}"));
     }
 
+    let poller_state = Arc::clone(&state);
+    let mut poller_shutdown = shutdown_rx.clone();
+    let poller_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                () = wait_shutdown(&mut poller_shutdown) => break,
+                _ = ticker.tick() => {
+                    let st = Arc::clone(&poller_state);
+                    let _ = tokio::task::spawn_blocking(move || st.poll_events_once(false)).await;
+                }
+            }
+        }
+    });
+
     let exp_shutdown = shutdown_rx.clone();
     let mut uds_shutdown = shutdown_rx;
     let handle = serve_state_with_policy_seeded(listener, state, policy, async move {
@@ -439,6 +461,8 @@ where
         },
         wait_and_shutdown_exporters(exp_shutdown, om_handle, otlp_handle),
     );
+    poller_handle.abort();
+    let _ = poller_handle.await;
     waiter_task.abort();
     if wait_res.is_err() {
         cleanup_uds_if_socket(&uds_path);
@@ -490,6 +514,7 @@ mod tests {
             gateway_peer_uids: vec![],
             gateway_peer_cgroups: vec![],
             policy_bundle: None,
+            policy_trust_anchors: None,
             socket_mode: "0600".to_owned(),
         }
     }

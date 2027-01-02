@@ -421,21 +421,105 @@ async fn openmetrics_enforces_dynamic_cedar_500_on_panic_write_timeout_and_cardi
         }
     };
 
-    // 1. Dynamic forbid revoking HardwareRead flips auditor from 200 -> 403.
+    // 1. Dynamic forbid (Ed25519-signed) revoking HardwareRead flips auditor from 200 -> 403.
+    use aws_lc_rs::signature::KeyPair as _;
     assert!(scrape(addr).await.starts_with("HTTP/1.1 200 OK"));
-    let revoke_json = serde_json::json!({
-        "policy_cedar": "forbid (principal, action == Ibitus::Action::\"HardwareRead\", resource is Ibitus::Node);",
-        "expires_unix_ms": now_unix_ms().saturating_add(60_000)
-    });
-    fs::write(&bundle_path, serde_json::to_vec(&revoke_json).unwrap()).unwrap();
+    let pol_pkcs8 =
+        aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new())
+            .unwrap();
+    let pol_kp = aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(pol_pkcs8.as_ref()).unwrap();
+    let hex_enc = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let b64_enc = |bytes: &[u8]| -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(char::from(TBL[((n >> 18) & 0x3F) as usize]));
+            out.push(char::from(TBL[((n >> 12) & 0x3F) as usize]));
+            if chunk.len() > 1 {
+                out.push(char::from(TBL[((n >> 6) & 0x3F) as usize]));
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(char::from(TBL[(n & 0x3F) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    };
+    let sign_dynamic = |rev: u64, cedar: &str, issued: u64, expires: u64| -> Vec<u8> {
+        let h = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cedar.as_bytes());
+        let td = "ibitus.internal";
+        let nid = "ibitus-node-01";
+        let mut msg = Vec::new();
+        msg.extend_from_slice(b"ibitus-policy-bundle-v2\0");
+        msg.extend_from_slice(&(td.len() as u32).to_be_bytes());
+        msg.extend_from_slice(td.as_bytes());
+        msg.extend_from_slice(&(nid.len() as u32).to_be_bytes());
+        msg.extend_from_slice(nid.as_bytes());
+        msg.extend_from_slice(&rev.to_be_bytes());
+        msg.extend_from_slice(h.as_ref());
+        msg.extend_from_slice(&issued.to_be_bytes());
+        msg.extend_from_slice(&expires.to_be_bytes());
+        msg.push(0);
+        let sig = pol_kp.sign(&msg);
+        serde_json::to_vec(&serde_json::json!({
+            "revision": rev,
+            "policy_cedar": cedar,
+            "signer_key_id": "k1",
+            "signature_algorithm": "ed25519",
+            "signature_b64": b64_enc(sig.as_ref()),
+            "issued_unix_ms": issued,
+            "expires_unix_ms": expires,
+            "break_glass_approvals": []
+        }))
+        .unwrap()
+    };
+    let anchors_path = bundle_dir.join("policy-trust-anchors.json");
+    fs::write(
+        &anchors_path,
+        serde_json::json!({ "signers": { "k1": hex_enc(pol_kp.public_key().as_ref()) } })
+            .to_string(),
+    )
+    .unwrap();
+    let forbid_cedar =
+        "forbid (principal, action == Ibitus::Action::\"HardwareRead\", resource is Ibitus::Node);";
+    let now_ms = now_unix_ms();
+    fs::write(
+        &bundle_path,
+        sign_dynamic(1, forbid_cedar, now_ms, now_ms.saturating_add(60_000)),
+    )
+    .unwrap();
     assert!(scrape(addr).await.starts_with("HTTP/1.1 403 Forbidden"));
 
-    // 2. Expired dynamic bundle reverts to baseline (200 OK).
-    let expired_json = serde_json::json!({
-        "policy_cedar": "forbid (principal, action == Ibitus::Action::\"HardwareRead\", resource is Ibitus::Node);",
-        "expires_unix_ms": 1u64
-    });
-    fs::write(&bundle_path, serde_json::to_vec(&expired_json).unwrap()).unwrap();
+    // Unsigned or tampered dynamic bundle fails closed (403 Forbidden).
+    fs::write(
+        &bundle_path,
+        serde_json::to_vec(&serde_json::json!({
+            "policy_cedar": forbid_cedar,
+            "expires_unix_ms": now_ms.saturating_add(60_000)
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(scrape(addr).await.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 2. Signed expired dynamic bundle reverts to baseline (200 OK).
+    let expired_json = sign_dynamic(2, forbid_cedar, 0, 1);
+    fs::write(&bundle_path, &expired_json).unwrap();
     assert!(scrape(addr).await.starts_with("HTTP/1.1 200 OK"));
 
     // 3. Corrupted and symlinked policy-bundle.json both fail closed (403 Forbidden).
@@ -443,7 +527,7 @@ async fn openmetrics_enforces_dynamic_cedar_500_on_panic_write_timeout_and_cardi
     assert!(scrape(addr).await.starts_with("HTTP/1.1 403 Forbidden"));
     fs::remove_file(&bundle_path).unwrap();
     let outside = dir.path().join("outside-policy.json");
-    fs::write(&outside, serde_json::to_vec(&expired_json).unwrap()).unwrap();
+    fs::write(&outside, &expired_json).unwrap();
     std::os::unix::fs::symlink(&outside, &bundle_path).unwrap();
     assert!(scrape(addr).await.starts_with("HTTP/1.1 403 Forbidden"));
 

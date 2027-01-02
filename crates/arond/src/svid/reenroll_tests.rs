@@ -584,3 +584,225 @@ async fn expired_leaf_reenrolls_over_pq_https_and_uds_and_blocks_unsynced_clock(
     assert!(deny_uds.renew_svid(b"csr", &spiffe, None).await.is_err());
     let _ = uds_task.await;
 }
+
+#[tokio::test]
+async fn reenroll_falls_back_after_three_failures_badnonce_retries_trailing_der_and_backoff() {
+    use std::sync::atomic::AtomicBool;
+
+    // 1. Backoff with ±20% jitter stays within 8s..=300s bounds.
+    for attempt in [1u32, 2, 3, 5, 10] {
+        let d = rotator::compute_backoff_with_jitter(attempt);
+        assert!(d >= Duration::from_secs(8), "backoff too short: {d:?}");
+        assert!(d <= Duration::from_secs(300), "backoff too long: {d:?}");
+    }
+
+    // 2. ReenrollAwareAuthority falls back after 3 consecutive primary failures and resets on Ok.
+    struct FlakyPrimary {
+        fail: AtomicBool,
+        calls: AtomicUsize,
+        bundle: RenewedSvidBundle,
+    }
+    #[tonic::async_trait]
+    impl SvidAuthority for FlakyPrimary {
+        async fn renew_svid(
+            &self,
+            _: &[u8],
+            _: &SpiffeId,
+            _: Option<&[u8]>,
+        ) -> Result<RenewedSvidBundle, SvidError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                Err(SvidError::Authority("ca rotated".to_owned()))
+            } else {
+                Ok(self.bundle.clone())
+            }
+        }
+    }
+    struct CountReenroll {
+        calls: AtomicUsize,
+        bundle: RenewedSvidBundle,
+    }
+    #[tonic::async_trait]
+    impl SvidAuthority for CountReenroll {
+        async fn renew_svid(
+            &self,
+            _: &[u8],
+            _: &SpiffeId,
+            _: Option<&[u8]>,
+        ) -> Result<RenewedSvidBundle, SvidError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.bundle.clone())
+        }
+    }
+
+    let ca = ReenrollTestCa::new("wave8f-ca");
+    let now_secs = 1_760_000_000u64;
+    let spiffe = SpiffeId::parse("spiffe://ibitus.internal/system/oquenad").unwrap();
+    let (valid_cert, _valid_key) = ca.sign_leaf(
+        &spiffe.to_string(),
+        now_secs - 60,
+        now_secs + 86_400,
+        &["localhost"],
+    );
+    let sample_bundle = RenewedSvidBundle {
+        cert_pem: valid_cert.clone(),
+        ca_pem: ca.ca_pem.clone(),
+        expires_unix_ms: (now_secs + 86_400) * 1000,
+    };
+
+    let primary = Arc::new(FlakyPrimary {
+        fail: AtomicBool::new(true),
+        calls: AtomicUsize::new(0),
+        bundle: sample_bundle.clone(),
+    });
+    let reenroll = Arc::new(CountReenroll {
+        calls: AtomicUsize::new(0),
+        bundle: sample_bundle.clone(),
+    });
+    let aware = ReenrollAwareAuthority::new(
+        primary.clone(),
+        reenroll.clone(),
+        Arc::new(FixedClockProbe {
+            now: now_secs,
+            offset_micros: 0,
+            max_micros: 500_000,
+        }),
+    );
+    // Calls 1 and 2 fail without falling back; call 3 hits threshold and succeeds via reenroll.
+    assert!(
+        aware
+            .renew_svid(b"csr", &spiffe, Some(&valid_cert))
+            .await
+            .is_err()
+    );
+    assert_eq!(reenroll.calls.load(Ordering::SeqCst), 0);
+    assert!(
+        aware
+            .renew_svid(b"csr", &spiffe, Some(&valid_cert))
+            .await
+            .is_err()
+    );
+    assert_eq!(reenroll.calls.load(Ordering::SeqCst), 0);
+    assert!(
+        aware
+            .renew_svid(b"csr", &spiffe, Some(&valid_cert))
+            .await
+            .is_ok()
+    );
+    assert_eq!(reenroll.calls.load(Ordering::SeqCst), 1);
+
+    // Primary Ok resets consecutive failure counter.
+    primary.fail.store(false, Ordering::SeqCst);
+    assert!(
+        aware
+            .renew_svid(b"csr", &spiffe, Some(&valid_cert))
+            .await
+            .is_ok()
+    );
+    primary.fail.store(true, Ordering::SeqCst);
+    assert!(
+        aware
+            .renew_svid(b"csr", &spiffe, Some(&valid_cert))
+            .await
+            .is_err()
+    );
+    assert_eq!(reenroll.calls.load(Ordering::SeqCst), 1);
+
+    // 3. Trailing DER bytes rejected by inspect_leaf_validity.
+    let mut der = CertificateDer::pem_slice_iter(&valid_cert)
+        .next()
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    der.push(0x00);
+    let mut trailing_pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    let b64 = STANDARD.encode(&der);
+    for line in b64.as_bytes().chunks(64) {
+        trailing_pem.push_str(std::str::from_utf8(line).unwrap());
+        trailing_pem.push('\n');
+    }
+    trailing_pem.push_str("-----END CERTIFICATE-----\n");
+    assert!(inspect_leaf_validity(trailing_pem.as_bytes()).is_err());
+
+    // 4. AcmeMtlsAuthority retries once on HTTP 400 badNonce using fresh Replay-Nonce.
+    let dir = tempdir().unwrap();
+    let uds_path = dir.path().join("badnonce.sock");
+    let uds_listener = UnixListener::bind(&uds_path).unwrap();
+    let resp_cert = String::from_utf8(valid_cert).unwrap();
+    let resp_ca = String::from_utf8(ca.ca_pem).unwrap();
+    let srv_task = tokio::spawn(async move {
+        let mut renew_attempts = 0usize;
+        for _ in 0..3 {
+            let Ok((mut s, _)) = uds_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 32 * 1024];
+            let mut total = 0usize;
+            loop {
+                let n = s.read(&mut buf[total..]).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                total += n;
+                if let Some(hdr_end) = find_header_end(&buf[..total]) {
+                    let hdr_s = std::str::from_utf8(&buf[..hdr_end]).unwrap();
+                    let cl: usize = hdr_s
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if total >= hdr_end + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let first = std::str::from_utf8(&buf[..total]).unwrap();
+            if first.starts_with("GET /directory ") {
+                let body = br#"{"newNonce":"/new-nonce","renew":"/renew"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nReplay-Nonce: first-n\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            } else if first.starts_with("POST /renew ") {
+                renew_attempts += 1;
+                if renew_attempts == 1 {
+                    let body = br#"{"type":"urn:ietf:params:acme:error:badNonce"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nReplay-Nonce: fresh-n\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                } else {
+                    assert!(first.contains("Replay-Nonce: fresh-n"));
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "cert_pem": resp_cert,
+                        "ca_pem": resp_ca,
+                    }))
+                    .unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                }
+            }
+            let _ = s.shutdown().await;
+        }
+        renew_attempts
+    });
+    let client = AcmeMtlsAuthority::new(
+        AcmeEndpoint::parse(&format!("unix://{}", uds_path.display())).unwrap(),
+        None,
+    )
+    .unwrap();
+    assert!(client.renew_svid(b"csr", &spiffe, None).await.is_ok());
+    assert_eq!(srv_task.await.unwrap(), 2);
+}

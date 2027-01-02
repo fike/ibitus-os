@@ -60,9 +60,13 @@ pub struct ArondArgs {
     #[arg(long)]
     pub svid_cert: Option<PathBuf>,
 
-    /// Optional PEM private key file rotated alongside `--svid-cert` (`0600`).
+    /// Optional PEM private key file rotated alongside `--svid-cert` (`0600` or `0640`).
     #[arg(long)]
     pub svid_key: Option<PathBuf>,
+
+    /// File mode applied to rotated `--svid-key` files (`0600` or `0640`).
+    #[arg(long, default_value = "0600")]
+    pub svid_key_mode: String,
 
     /// Standardized runtime SVID status JSON path (`0644`).
     #[arg(long, default_value = DEFAULT_SVID_STATUS_PATH)]
@@ -493,9 +497,19 @@ where
             );
         }
         let poll_secs = args.svid_poll_interval_secs.max(1);
+        let key_file_mode = match args.svid_key_mode.as_str() {
+            "0600" | "600" => 0o600,
+            "0640" | "640" => 0o640,
+            other => {
+                return Err(format!(
+                    "invalid --svid-key-mode '{other}' (expected '0600' or '0640')"
+                ));
+            }
+        };
         let rot_cfg = SvidRotatorConfig {
             dns_names: args.svid_dns_names,
             ip_sans: args.svid_ip_sans,
+            key_file_mode,
             renew_before_secs: args.svid_renew_before_secs,
             poll_interval: Duration::from_secs(poll_secs),
             ..SvidRotatorConfig::new(
@@ -562,14 +576,29 @@ where
                 let out_path = status_out.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     let now_secs = SystemClockProbe::default().now_unix_secs();
-                    let snap = crate::clock::poll_ntp_ctl_once(
+                    match crate::clock::poll_ntp_ctl_once(
                         &ctl_path,
                         cfg_path.as_deref(),
                         Duration::from_secs(crate::clock::DEFAULT_NTP_POLL_TIMEOUT_SECS),
                         now_secs,
-                    )?;
-                    crate::clock::write_ntpd_status_atomic(&out_path, &snap)?;
-                    Ok::<bool, String>(snap.synchronized)
+                    ) {
+                        Ok(snap) => {
+                            crate::clock::write_ntpd_status_atomic(&out_path, &snap)?;
+                            Ok::<bool, String>(snap.synchronized)
+                        }
+                        Err(err) => {
+                            let unsync = crate::clock::NtpdStatusSnapshot {
+                                updated_unix_secs: now_secs,
+                                nts_peers_active: 0,
+                                stratum: 16,
+                                offset_micros: 0,
+                                synchronized: false,
+                                monotonic_uptime_secs: Some(crate::clock::monotonic_now_secs()),
+                            };
+                            let _ = crate::clock::write_ntpd_status_atomic(&out_path, &unsync);
+                            Err(err)
+                        }
+                    }
                 })
                 .await;
 
@@ -701,6 +730,7 @@ mod tests {
             ca_cert: dir.path().join("ca.pem"),
             svid_cert: None,
             svid_key: None,
+            svid_key_mode: "0600".to_owned(),
             svid_status_path: dir.path().join("arond-svid-status.json"),
             acme_endpoint: None,
             acme_peer_uids: vec![],

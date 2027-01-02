@@ -60,7 +60,10 @@ impl PisasuService for OquenadPisasuService {
                 .channel(&self.state.backends.pisasud, "pisasud")?;
             return PisasuServiceClient::new(ch)
                 .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-                .get_slot_status(request.into_inner())
+                .get_slot_status(crate::backend::with_rpc_timeout(
+                    request.into_inner(),
+                    crate::backend::FAST_RPC_TIMEOUT,
+                ))
                 .await;
         }
 
@@ -119,7 +122,10 @@ impl PisasuService for OquenadPisasuService {
                 .channel(&self.state.backends.pisasud, "pisasud")?;
             return PisasuServiceClient::new(ch)
                 .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-                .stage_update(req)
+                .stage_update(crate::backend::with_rpc_timeout(
+                    req,
+                    crate::backend::LONG_RPC_TIMEOUT,
+                ))
                 .await;
         }
         Err(Status::unimplemented(
@@ -149,7 +155,10 @@ impl PisasuService for OquenadPisasuService {
                 .channel(&self.state.backends.pisasud, "pisasud")?;
             return PisasuServiceClient::new(ch)
                 .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-                .commit_update(request.into_inner())
+                .commit_update(crate::backend::with_rpc_timeout(
+                    request.into_inner(),
+                    crate::backend::FAST_RPC_TIMEOUT,
+                ))
                 .await;
         }
         Err(Status::unimplemented(
@@ -170,7 +179,10 @@ impl PisasuService for OquenadPisasuService {
                 .channel(&self.state.backends.pisasud, "pisasud")?;
             return PisasuServiceClient::new(ch)
                 .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-                .rollback_update(request.into_inner())
+                .rollback_update(crate::backend::with_rpc_timeout(
+                    request.into_inner(),
+                    crate::backend::FAST_RPC_TIMEOUT,
+                ))
                 .await;
         }
         Err(Status::unimplemented(
@@ -191,7 +203,10 @@ impl PisasuService for OquenadPisasuService {
                 .channel(&self.state.backends.pisasud, "pisasud")?;
             return PisasuServiceClient::new(ch)
                 .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-                .confirm_boot_health(request.into_inner())
+                .confirm_boot_health(crate::backend::with_rpc_timeout(
+                    request.into_inner(),
+                    crate::backend::FAST_RPC_TIMEOUT,
+                ))
                 .await;
         }
 
@@ -274,7 +289,10 @@ impl PisasuService for OquenadPisasuService {
                 .channel(&self.state.backends.pisasud, "pisasud")?;
             return PisasuServiceClient::new(ch)
                 .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-                .get_saga_status(req)
+                .get_saga_status(crate::backend::with_rpc_timeout(
+                    req,
+                    crate::backend::FAST_RPC_TIMEOUT,
+                ))
                 .await;
         }
 
@@ -293,7 +311,10 @@ impl PisasuService for OquenadPisasuService {
             .channel(&self.state.backends.pisasud, "pisasud")?;
         PisasuServiceClient::new(ch)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .list_sysexts(request.into_inner())
+            .list_sysexts(crate::backend::with_rpc_timeout(
+                request.into_inner(),
+                crate::backend::FAST_RPC_TIMEOUT,
+            ))
             .await
     }
 
@@ -333,7 +354,10 @@ impl PisasuService for OquenadPisasuService {
             .channel(&self.state.backends.pisasud, "pisasud")?;
         PisasuServiceClient::new(ch)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .mount_sysext(req)
+            .mount_sysext(crate::backend::with_rpc_timeout(
+                req,
+                crate::backend::LONG_RPC_TIMEOUT,
+            ))
             .await
     }
 
@@ -349,7 +373,10 @@ impl PisasuService for OquenadPisasuService {
             .channel(&self.state.backends.pisasud, "pisasud")?;
         PisasuServiceClient::new(ch)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .unmount_sysext(request.into_inner())
+            .unmount_sysext(crate::backend::with_rpc_timeout(
+                request.into_inner(),
+                crate::backend::FAST_RPC_TIMEOUT,
+            ))
             .await
     }
 }
