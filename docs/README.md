@@ -8,12 +8,12 @@ Welcome to the canonical **IbitusOS** engineering documentation: an immutable, z
 
 - **New to IbitusOS (5 min):** Read [IbitusOS in 5 Minutes](./tutorials/ibitusos-in-5-minutes.md) for the plain-English overview, comparison vs. Talos/Bottlerocket/hardened Debian, and Old Tupi name cheat sheet.
 - **Booting a real VM today:** Follow [Quickstart: Boot IbitusOS PoC-1 in QEMU/KVM](./tutorials/quickstart-poc1.md).
-- **Operating a `v0.2.0` node day to day:** Jump to [Day-2 Node Operations](./how-to/day2-node-operations.md) and [CLI, PID 1 & All 6 System Cotes](./reference/cli-and-daemons.md).
+- **Operating a node day to day:** Jump to [Day-2 Node Operations](./how-to/day2-node-operations.md) and [CLI, PID 1 & All 7 System Cotes](./reference/cli-and-daemons.md).
 - **Connecting Kubernetes/Nomad or auditing security:** Go to [Boasaba](./how-to/external-orchestrators-boasaba.md), [Security Assurance Case](./security/assurance-case.md), or [Threat Model](./security/threat-model.md).
 
-> **Implementation honesty (`v0.2.0`):**
-> - **Shipped & verified:** `quatiara` contracts, all 11 `ibitus-os` crates (`ipisd`, `ibitus-cotis-rt`, `ibitus-tpm2-wire`, `tecus`, `oquenad`, `pisasud`, `arond`, `pisand`, `ocad` + `ibitus-cotis-probe`, `maiand`, `ibctl`), `monangar` (8 GiB GPT A/B, 3-fail rollback, `ntpd-rs 1.9.0`, Day-0 seed, LUKS2 TPM2 unseal, signed `sysext`), and live `boasaba::BoasabaClient` mTLS bridging.
-> - **Planned (Phases 2–4):** Hardware hypervisors (`Firecracker`, `Cloud Hypervisor`), `Wasmtime` WASI 0.3, `raicus` eBPF programs, `asoium` L4 proxy, dual-SPIRE HA server clusters, full remote TUF orchestration, and Horizon 2 Asterinas/OSTD research.
+> **Implementation honesty (`v0.3.0` verified on `main`, pre-tag):**
+> - **Verified on `main`:** `quatiara` (71 RPCs, 25 Actions, 5 roles incl. `orchestrator`), all **11 `ibitus-os` crates** (`ipisd` `epoll`/`pidfd` PID 1, `ibitus-cotis-rt`, `ibitus-tpm2-wire` `IBTPMv3`, `tecus`, `oquenad`, `pisasud`, `arond` + `ntp-ctl` producer & offline SVID re-enrollment, `pisand` LACP/VLAN/bridge/VRF, `ocad` default-deny seccomp + Landlock W^X + `overlayfs` + Nested Cotes, `maiand`, `ibctl`), **`boasaba` + `boasaba-cri` CRI v1 daemon**, and `monangar` (10/10 QEMU/KVM E2Es, `ibctl doctor --profile prod 7/7 PASS`, unattended NVMe ISO/PXE installer, Day-0 Maintenance Mode, 11 deterministic release assets, C11 hardened `storage-utils`).
+> - **Planned (`v0.4.0+` / Phases 2–4):** Hardware hypervisors (`Firecracker`, `Cloud Hypervisor`), `Wasmtime` WASI 0.3, `raicus` eBPF programs, `asoium` L4 proxy, dual-SPIRE HA server clusters, full remote TUF orchestration, literal 24h wall-clock soak (`monangar#45`), and Horizon 2 Asterinas/OSTD research.
 
 ## Tutorials (Learning-Oriented)
 
@@ -33,8 +33,8 @@ Welcome to the canonical **IbitusOS** engineering documentation: an immutable, z
 
 ## Reference (Specification-Oriented)
 
-- [CLI, PID 1 & All 6 System Cotes](./reference/cli-and-daemons.md): Exact flags, environment variables, `system-cotes.toml` schema, `ibitus-cotis-rt` / `tecus` constants, and exit invariants verified against source.
-- [Quatiara Contracts, WIT World, Cedar Schema & Tecus WAL](./reference/contracts-quatiara.md): All 8 `.proto` files (7 gRPC services, 61 RPCs), `ibitus:cotis@0.1.0` WASI 0.3 world, Cedar entity schema (`immutable-forbid.cedar`), and `tecus` WAL v1 + bidirectional migrations.
+- [CLI, PID 1 & All 7 System Cotes](./reference/cli-and-daemons.md): Exact flags, environment variables, `system-cotes.toml` schema, `ibitus-cotis-rt` / `tecus` constants, and exit invariants verified against source.
+- [Quatiara Contracts, WIT World, Cedar Schema & Tecus WAL](./reference/contracts-quatiara.md): All 8 `.proto` files (7 gRPC services, 71 RPCs), `ibitus:cotis@0.1.0` WASI 0.3 world, Cedar entity schema (25 Actions, 5 roles, `immutable-forbid.cedar`), and `tecus` WAL v1 + bidirectional migrations.
 - [Repository Topology & Old Tupi Taxonomy](./reference/taxonomy-and-repositories.md): Naming etymology across all 17 taxonomy entries and four-repository separation.
 - [PoC Gates (PoC-1 to PoC-5) & Measured Status](./reference/poc-gates-and-status.md): Quantitative acceptance criteria and observed QEMU/KVM PoC-1 metrics.
 

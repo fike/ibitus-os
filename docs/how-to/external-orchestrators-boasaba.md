@@ -27,4 +27,13 @@ If you run Kubernetes or Nomad, **Boasaba** translates your cluster's pod/sandbo
 - `virtio_fs_dax = true` **fails closed** (`BridgeError::InvalidMount`) unless **both** `m.read_only == true` and the target tier is a MicroVM (`MicrovmEphemeral` / `MicrovmStateful`). It never silently clears `virtio_fs_dax`.
 - Legacy 9P transport is never selected.
 
-> **Current scope note (`v0.2.0`):** `boasaba` provides the `#![forbid(unsafe_code)]` fail-closed `TierMapper`, `DefaultCriTranslator`, LibFuzzer target, and live **TLS 1.3 mTLS** `BoasabaClient` (`src/client.rs`, `93.43%` line coverage, `181/221` mutants caught) driving Protobuf service `ibitus.v0.CotisService` (Rust module `quatiara::v0`) on `oquenad`/`ocad`. Tier 2 Firecracker/Cloud Hypervisor VMMs and Tier 3 WASI 0.3 execution inside `ocad` remain scheduled for Phase 3.
+## Running the `boasaba-cri` Daemon (Kubernetes CRI v1, `v0.3.0` pre-tag)
+
+Alongside the Rust library crate, `boasaba` ships the standalone **`boasaba-cri`** daemon (`src/bin/boasaba-cri.rs`) exposing Kubernetes CRI v1 `RuntimeService` and `ImageService` over a hardened `SO_PEERCRED`-checked UNIX Domain Socket (`--listen /run/boasaba/cri.sock`) using the least-privilege Cedar role **`orchestrator`**:
+
+- **Core flags:** `--endpoint <URL>`, `--ca-cert`, `--client-cert`, `--client-key`, `--trust-domain`, `--sni`, `--spiffe-only`, `--trust-anchor <KID=BASE64_32B_KEY>`, `--default-runtime-handler` (default `ibitus-firecracker`), `--streaming-addr <LOOPBACK:PORT>` (`exec`/`attach`/`port-forward`), `--state-dir <DIR>` (`cri-state.json` restart persistence), and `--allowed-peer-uid <UID>`.
+- **Fail-closed image & stream rules:** `PullImage` requires an explicit SHA-256 digest (`@sha256:...`), `RemoveImage` calls dedicated `StorageService.RemoveImage` (never destructive global prune), SVID/CA files hot-reload automatically across rotations, `oquenad` restarts trigger reconnect, and streaming errors propagate cleanly (never silent `200 OK`).
+- **Protocol skew (`v0.2.0 <-> v0.3.0`):** Optional `v0.3.0` RPCs (`ListCotisStats`, etc.) return actionable `Unimplemented` diagnostics when talking to an `oquenad v0.2.0` node.
+- **Live `critest v1.32.0` status:** `2/2` non-pull `Runtime info` conformance specs PASS against live `oquenad`/`ocad`/`pisasud`; unpinned `Image Manager` pulls are intentionally refused by the mandatory SHA-256 digest invariant.
+
+> **Current scope note (`v0.3.0` verified on `main`, pre-tag):** `boasaba` provides the `#![forbid(unsafe_code)]` library crate (`TierMapper`, `DefaultCriTranslator`, LibFuzzer target, `BoasabaClient`) and the `boasaba-cri` daemon (`87.59%` line coverage, `31/0` `tier_mapper.rs`/`skew.rs` mutants caught). Tier 2 Firecracker/Cloud Hypervisor VMMs and Tier 3 WASI 0.3 execution inside `ocad` remain scheduled for `v0.4.0+`.
