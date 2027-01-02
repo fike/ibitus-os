@@ -1,19 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Synchronous LUKS2 primary binary header and JSON metadata validation.
+//! Synchronous LUKS2 primary and secondary binary header and JSON metadata validation.
+
+use std::io::{Seek, SeekFrom};
 
 use super::*;
 
+/// Candidate byte offsets scanned for a LUKS2 secondary (`SKUL\xba\xbe`) backup header.
+const LUKS2_SECONDARY_OFFSETS: &[u64] = &[
+    0x4000, 0x8000, 0x10000, 0x20000, 0x40000, 0x80000, 0x100000, 0x200000, 0x400000,
+];
+
 /// Parses and SHA-256-verifies a LUKS2 primary binary header and JSON metadata area.
 pub fn parse_luks2_header(raw: &[u8]) -> Result<Luks2HeaderInfo, LuksError> {
+    parse_luks2_header_at_offset(raw, 0)
+}
+
+fn parse_luks2_header_at_offset(
+    raw: &[u8],
+    expected_offset: u64,
+) -> Result<Luks2HeaderInfo, LuksError> {
     if raw.len() < LUKS2_BINARY_HEADER_LEN {
         return Err(LuksError::InvalidHeader(
             "header shorter than 4096 bytes".to_owned(),
         ));
     }
+    let expected_magic = if expected_offset == 0 {
+        LUKS2_MAGIC
+    } else {
+        LUKS2_SECONDARY_MAGIC
+    };
     let magic = raw
         .get(0..6)
         .ok_or_else(|| LuksError::InvalidHeader("missing magic".to_owned()))?;
-    if magic != LUKS2_MAGIC {
+    if magic != expected_magic {
         return Err(LuksError::InvalidHeader("bad LUKS2 magic".to_owned()));
     }
     let version = read_u16_be(raw, 6).ok_or_else(|| LuksError::InvalidHeader("version".into()))?;
@@ -37,6 +56,14 @@ pub fn parse_luks2_header(raw: &[u8]) -> Result<Luks2HeaderInfo, LuksError> {
         return Err(LuksError::InvalidHeader(format!(
             "header buffer ({}) smaller than declared hdr_size ({hdr_size})",
             raw.len()
+        )));
+    }
+    // LUKS2 binary header `hdr_offset` sits at byte offset 256..264 (label is 24..72).
+    let hdr_offset =
+        read_u64_be(raw, 256).ok_or_else(|| LuksError::InvalidHeader("hdr_offset".into()))?;
+    if hdr_offset != expected_offset {
+        return Err(LuksError::InvalidHeader(format!(
+            "LUKS2 hdr_offset {hdr_offset} does not match expected offset {expected_offset}"
         )));
     }
 
@@ -142,31 +169,17 @@ pub fn parse_luks2_header(raw: &[u8]) -> Result<Luks2HeaderInfo, LuksError> {
     })
 }
 
-/// Returns `true` when `path` begins with the LUKS2 magic and version 2 marker.
-pub fn is_luks2_device(path: &Path) -> Result<bool, LuksError> {
-    let fd = open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| LuksError::Io {
-        path: path.to_path_buf(),
-        source: io::Error::from(e),
-    })?;
-    let st = fstat(&fd).map_err(|e| LuksError::Io {
-        path: path.to_path_buf(),
-        source: io::Error::from(e),
-    })?;
-    let ft = FileType::from_raw_mode(st.st_mode);
-    if ft != FileType::RegularFile && ft != FileType::BlockDevice {
-        return Err(LuksError::InvalidHeader(format!(
-            "LUKS2 target '{}' is neither regular file nor block device",
-            path.display()
-        )));
+fn has_magic_v2_at(
+    file: &mut File,
+    path: &Path,
+    offset: u64,
+    magic: &[u8; 6],
+) -> Result<bool, LuksError> {
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return Ok(false);
     }
-    let mut file = File::from(fd);
     let mut prefix = Vec::with_capacity(8);
-    io::Read::by_ref(&mut file)
+    io::Read::by_ref(file)
         .take(8)
         .read_to_end(&mut prefix)
         .map_err(|source| LuksError::Io {
@@ -174,35 +187,22 @@ pub fn is_luks2_device(path: &Path) -> Result<bool, LuksError> {
             source,
         })?;
     Ok(prefix.len() == 8
-        && prefix.get(0..6) == Some(LUKS2_MAGIC.as_slice())
+        && prefix.get(0..6) == Some(magic.as_slice())
         && read_u16_be(&prefix, 6) == Some(2))
 }
 
-/// Reads the LUKS2 primary header from a device or image file (bounded to [`MAX_LUKS2_HEADER_BYTES`]).
-pub fn read_luks2_header_from_path(path: &Path) -> Result<Luks2HeaderInfo, LuksError> {
-    let fd = open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| LuksError::Io {
-        path: path.to_path_buf(),
-        source: io::Error::from(e),
-    })?;
-    let st = fstat(&fd).map_err(|e| LuksError::Io {
-        path: path.to_path_buf(),
-        source: io::Error::from(e),
-    })?;
-    let ft = FileType::from_raw_mode(st.st_mode);
-    if ft != FileType::RegularFile && ft != FileType::BlockDevice {
-        return Err(LuksError::InvalidHeader(format!(
-            "LUKS2 target '{}' is neither regular file nor block device",
-            path.display()
-        )));
-    }
-    let mut file = File::from(fd);
+fn read_and_parse_header_at(
+    file: &mut File,
+    path: &Path,
+    offset: u64,
+) -> Result<Luks2HeaderInfo, LuksError> {
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|source| LuksError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
     let mut buf = Vec::with_capacity(LUKS2_BINARY_HEADER_LEN);
-    io::Read::by_ref(&mut file)
+    io::Read::by_ref(file)
         .take(u64::try_from(LUKS2_BINARY_HEADER_LEN).unwrap_or(4_096))
         .read_to_end(&mut buf)
         .map_err(|source| LuksError::Io {
@@ -225,7 +225,7 @@ pub fn read_luks2_header_from_path(path: &Path) -> Result<Luks2HeaderInfo, LuksE
     }
     let remaining = hdr_size_u64.saturating_sub(u64::try_from(buf.len()).unwrap_or(4_096));
     let mut rest = Vec::with_capacity(usize::try_from(remaining).unwrap_or(0));
-    io::Read::by_ref(&mut file)
+    io::Read::by_ref(file)
         .take(remaining)
         .read_to_end(&mut rest)
         .map_err(|source| LuksError::Io {
@@ -233,7 +233,78 @@ pub fn read_luks2_header_from_path(path: &Path) -> Result<Luks2HeaderInfo, LuksE
             source,
         })?;
     buf.extend_from_slice(&rest);
-    parse_luks2_header(&buf)
+    parse_luks2_header_at_offset(&buf, offset)
+}
+
+/// Returns `true` when `path` contains a LUKS2 v2 primary (`LUKS\xba\xbe`) or secondary
+/// (`SKUL\xba\xbe`) header marker.
+pub fn is_luks2_device(path: &Path) -> Result<bool, LuksError> {
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| LuksError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::from(e),
+    })?;
+    let st = fstat(&fd).map_err(|e| LuksError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::from(e),
+    })?;
+    let ft = FileType::from_raw_mode(st.st_mode);
+    if ft != FileType::RegularFile && ft != FileType::BlockDevice {
+        return Err(LuksError::InvalidHeader(format!(
+            "LUKS2 target '{}' is neither regular file nor block device",
+            path.display()
+        )));
+    }
+    let mut file = File::from(fd);
+    if has_magic_v2_at(&mut file, path, 0, LUKS2_MAGIC)? {
+        return Ok(true);
+    }
+    for &offset in LUKS2_SECONDARY_OFFSETS {
+        if has_magic_v2_at(&mut file, path, offset, LUKS2_SECONDARY_MAGIC)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Reads and verifies the LUKS2 header from a device or image file, falling back to the first
+/// valid secondary (`SKUL\xba\xbe`) header when the primary header at offset `0` is corrupted.
+pub fn read_luks2_header_from_path(path: &Path) -> Result<Luks2HeaderInfo, LuksError> {
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| LuksError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::from(e),
+    })?;
+    let st = fstat(&fd).map_err(|e| LuksError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::from(e),
+    })?;
+    let ft = FileType::from_raw_mode(st.st_mode);
+    if ft != FileType::RegularFile && ft != FileType::BlockDevice {
+        return Err(LuksError::InvalidHeader(format!(
+            "LUKS2 target '{}' is neither regular file nor block device",
+            path.display()
+        )));
+    }
+    let mut file = File::from(fd);
+    let primary_err = match read_and_parse_header_at(&mut file, path, 0) {
+        Ok(info) => return Ok(info),
+        Err(err) => err,
+    };
+    for &offset in LUKS2_SECONDARY_OFFSETS {
+        if let Ok(info) = read_and_parse_header_at(&mut file, path, offset) {
+            return Ok(info);
+        }
+    }
+    Err(primary_err)
 }
 
 pub(super) fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -383,5 +454,27 @@ mod tests {
         symlink(&img, &sym).unwrap();
         assert!(is_luks2_device(&sym).is_err());
         assert!(read_luks2_header_from_path(&sym).is_err());
+
+        // Corrupted primary header falls back to valid secondary header at 0x4000.
+        let mut sec_img = vec![0xFFu8; 0x4000 + MIN_LUKS2_HEADER_BYTES];
+        let mut sec_hdr = build_valid_header(&json);
+        sec_hdr[0..6].copy_from_slice(LUKS2_SECONDARY_MAGIC);
+        sec_hdr[256..264].copy_from_slice(&0x4000u64.to_be_bytes());
+        seal_luks2_checksum(&mut sec_hdr);
+        sec_img[0x4000..0x4000 + MIN_LUKS2_HEADER_BYTES].copy_from_slice(&sec_hdr);
+        let sec_path = dir.path().join("secondary.luks");
+        fs::write(&sec_path, &sec_img).unwrap();
+        assert!(is_luks2_device(&sec_path).unwrap());
+        let sec_info = read_luks2_header_from_path(&sec_path).unwrap();
+        assert_eq!(sec_info.label, "ibitus-vol");
+        assert_eq!(sec_info.tpm2_pcrs, vec![7, 11]);
+
+        // Mismatched hdr_offset in secondary header is rejected.
+        let mut bad_off = sec_hdr.clone();
+        bad_off[256..264].copy_from_slice(&0x8000u64.to_be_bytes());
+        seal_luks2_checksum(&mut bad_off);
+        sec_img[0x4000..0x4000 + MIN_LUKS2_HEADER_BYTES].copy_from_slice(&bad_off);
+        fs::write(&sec_path, &sec_img).unwrap();
+        assert!(read_luks2_header_from_path(&sec_path).is_err());
     }
 }

@@ -126,6 +126,8 @@ pub fn seal_pcr_bound_v2(
     parse_tpm_header(&srk_resp, TPM_ST_SESSIONS)?;
     let srk_handle = read_u32_be(&srk_resp, 10)
         .ok_or_else(|| LuksError::MalformedTpmResponse("missing SRK handle".to_owned()))?;
+    let (srk_pub_x, srk_pub_y, srk_name) =
+        parse_create_primary_ecc_and_name(&srk_resp).map_err(|e| map_wire_err(e, None))?;
 
     let seal_res = (|| -> Result<Vec<u8>, LuksError> {
         let rng = SystemRandom::new();
@@ -172,68 +174,70 @@ pub fn seal_pcr_bound_v2(
         let _ = transport.transact(&build_flush_context_cmd(trial_sess));
         let policy_digest = policy_digest?;
 
-        let mut create_cmd = Zeroizing::new(Vec::with_capacity(128 + secret.len()));
-        create_cmd.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
-        create_cmd.extend_from_slice(&0u32.to_be_bytes());
-        create_cmd.extend_from_slice(&TPM_CC_CREATE.to_be_bytes());
-        create_cmd.extend_from_slice(&srk_handle.to_be_bytes());
-        push_auth_session(create_cmd.as_mut(), TPM_RH_PW);
-        let sens_len = u16::try_from(4 + secret.len())
-            .map_err(|_| LuksError::InvalidSealedBlob("secret overflow".to_owned()))?;
-        let data_len = u16::try_from(secret.len())
-            .map_err(|_| LuksError::InvalidSealedBlob("secret overflow".to_owned()))?;
-        create_cmd.extend_from_slice(&sens_len.to_be_bytes());
-        create_cmd.extend_from_slice(&0u16.to_be_bytes()); // userAuth
-        create_cmd.extend_from_slice(&data_len.to_be_bytes());
-        create_cmd.extend_from_slice(secret);
+        // Encrypt TPM2_Create sensitive payload over an ECDH-salted AES-128-CFB HMAC session.
+        let (eph_x, eph_y, salt) = derive_ecc_session_salt(&rng, &srk_pub_x, &srk_pub_y)
+            .map_err(|e| map_wire_err(e, None))?;
+        let caller_entropy = aws_lc_rs::rand::generate::<[u8; 16]>(&rng)
+            .map_err(|e| LuksError::MalformedTpmResponse(format!("session entropy RNG: {e}")))?
+            .expose();
+        let sess_resp = transport.transact(&build_start_auth_session_salted_cmd(
+            srk_handle,
+            TPM_SE_HMAC,
+            &caller_entropy,
+            &eph_x,
+            &eph_y,
+        ))?;
+        let (session_handle, start_nonce_tpm) =
+            parse_start_auth_session_salted_response(&sess_resp)
+                .map_err(|e| map_wire_err(e, None))?;
+        let session_key = kdfa_sha256(salt.as_slice(), b"ATH\0", &start_nonce_tpm, &caller_entropy)
+            .map_err(|e| map_wire_err(e, None))?;
 
-        let pol_len = u16::try_from(policy_digest.len())
-            .map_err(|_| LuksError::MalformedTpmResponse("policy digest overflow".to_owned()))?;
-        let mut pub_area = Vec::with_capacity(16 + policy_digest.len());
-        pub_area.extend_from_slice(&TPM_ALG_KEYEDHASH.to_be_bytes());
-        pub_area.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-        // fixedTPM | fixedParent | adminWithPolicy (strictly NO userWithAuth).
-        pub_area.extend_from_slice(&0x0000_0092u32.to_be_bytes());
-        pub_area.extend_from_slice(&pol_len.to_be_bytes());
-        pub_area.extend_from_slice(&policy_digest);
-        pub_area.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
-        pub_area.extend_from_slice(&0u16.to_be_bytes());
-        let pub_area_len = u16::try_from(pub_area.len())
-            .map_err(|_| LuksError::MalformedTpmResponse("pub area overflow".to_owned()))?;
-        create_cmd.extend_from_slice(&pub_area_len.to_be_bytes());
-        create_cmd.extend_from_slice(&pub_area);
-        create_cmd.extend_from_slice(&0u16.to_be_bytes()); // outsideInfo
-        create_cmd.extend_from_slice(&0u32.to_be_bytes()); // creationPCR
-        write_cmd_len(create_cmd.as_mut_slice())?;
+        let enc_res = (|| -> Result<Vec<u8>, LuksError> {
+            let create_nonce_caller = aws_lc_rs::rand::generate::<[u8; 16]>(&rng)
+                .map_err(|e| LuksError::MalformedTpmResponse(format!("create nonce RNG: {e}")))?
+                .expose();
+            let create_cmd = build_create_sealed_encrypted_cmd(&EncryptedCreateParams {
+                srk_handle,
+                srk_name: &srk_name,
+                session_handle,
+                session_key: &session_key,
+                nonce_caller: &create_nonce_caller,
+                nonce_tpm: &start_nonce_tpm,
+                plaintext: secret,
+                auth_policy: &policy_digest,
+            })
+            .map_err(|e| map_wire_err(e, None))?;
+            let create_resp = transport.transact(create_cmd.as_slice())?;
+            let (priv_blob, pub_blob) =
+                parse_create_encrypted_response(&create_resp, &session_key, &create_nonce_caller)
+                    .map_err(|e| map_wire_err(e, None))?;
+            let pcr_count = u8::try_from(pcr_indices.len())
+                .map_err(|_| LuksError::InvalidSealedBlob("PCR count overflow".to_owned()))?;
+            let pub_blob_len = u16::try_from(pub_blob.len())
+                .map_err(|_| LuksError::MalformedTpmResponse("pub_blob overflow".to_owned()))?;
+            let priv_blob_len = u16::try_from(priv_blob.len())
+                .map_err(|_| LuksError::MalformedTpmResponse("priv_blob overflow".to_owned()))?;
 
-        let create_resp = transport.transact(create_cmd.as_slice())?;
-        parse_tpm_header(&create_resp, TPM_ST_SESSIONS)?;
-        let mut coff = 14usize;
-        let priv_blob = read_tpm2b(&create_resp, &mut coff)?;
-        let pub_blob = read_tpm2b(&create_resp, &mut coff)?;
-        let pcr_count = u8::try_from(pcr_indices.len())
-            .map_err(|_| LuksError::InvalidSealedBlob("PCR count overflow".to_owned()))?;
-        let pub_blob_len = u16::try_from(pub_blob.len())
-            .map_err(|_| LuksError::MalformedTpmResponse("pub_blob overflow".to_owned()))?;
-        let priv_blob_len = u16::try_from(priv_blob.len())
-            .map_err(|_| LuksError::MalformedTpmResponse("priv_blob overflow".to_owned()))?;
-
-        let mut blob = Vec::with_capacity(
-            SEALED_BLOB_V2_MAGIC.len()
-                + 1
-                + pcr_indices.len()
-                + 4
-                + pub_blob.len()
-                + priv_blob.len(),
-        );
-        blob.extend_from_slice(SEALED_BLOB_V2_MAGIC);
-        blob.push(pcr_count);
-        blob.extend_from_slice(&pcr_indices);
-        blob.extend_from_slice(&pub_blob_len.to_be_bytes());
-        blob.extend_from_slice(pub_blob);
-        blob.extend_from_slice(&priv_blob_len.to_be_bytes());
-        blob.extend_from_slice(priv_blob);
-        Ok(blob)
+            let mut blob = Vec::with_capacity(
+                SEALED_BLOB_V2_MAGIC.len()
+                    + 1
+                    + pcr_indices.len()
+                    + 4
+                    + pub_blob.len()
+                    + priv_blob.len(),
+            );
+            blob.extend_from_slice(SEALED_BLOB_V2_MAGIC);
+            blob.push(pcr_count);
+            blob.extend_from_slice(&pcr_indices);
+            blob.extend_from_slice(&pub_blob_len.to_be_bytes());
+            blob.extend_from_slice(&pub_blob);
+            blob.extend_from_slice(&priv_blob_len.to_be_bytes());
+            blob.extend_from_slice(&priv_blob);
+            Ok(blob)
+        })();
+        let _ = transport.transact(&build_flush_context_cmd(session_handle));
+        enc_res
     })();
     let _ = transport.transact(&build_flush_context_cmd(srk_handle));
     seal_res

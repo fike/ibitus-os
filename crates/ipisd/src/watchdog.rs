@@ -158,6 +158,8 @@ pub struct WatchdogFeeder<W: WatchdogDevice> {
     last_pet_instant: Option<Instant>,
     last_error_persist: Option<Instant>,
     last_error_detail: Option<String>,
+    consecutive_errors: u32,
+    next_retry_instant: Option<Instant>,
     status: WatchdogStatus,
 }
 
@@ -173,6 +175,8 @@ impl<W: WatchdogDevice> WatchdogFeeder<W> {
             last_pet_instant: None,
             last_error_persist: None,
             last_error_detail: None,
+            consecutive_errors: 0,
+            next_retry_instant: None,
             status: WatchdogStatus {
                 healthy: false,
                 device: label,
@@ -195,6 +199,9 @@ impl<W: WatchdogDevice> WatchdogFeeder<W> {
         if self.status.disarmed {
             return None;
         }
+        if let Some(retry_at) = self.next_retry_instant {
+            return Some(retry_at.saturating_duration_since(now));
+        }
         let Some(prev) = self.last_pet_instant else {
             return Some(Duration::ZERO);
         };
@@ -208,9 +215,13 @@ impl<W: WatchdogDevice> WatchdogFeeder<W> {
         if self.status.disarmed {
             return Ok(false);
         }
-        let due = self
-            .last_pet_instant
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.interval);
+        if self.next_retry_instant.is_some_and(|t| now < t) {
+            return Ok(false);
+        }
+        let due = self.next_retry_instant.is_some()
+            || self
+                .last_pet_instant
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= self.interval);
         if !due {
             return Ok(false);
         }
@@ -219,6 +230,8 @@ impl<W: WatchdogDevice> WatchdogFeeder<W> {
                 self.last_pet_instant = Some(now);
                 self.last_error_persist = None;
                 self.last_error_detail = None;
+                self.consecutive_errors = 0;
+                self.next_retry_instant = None;
                 self.status.healthy = true;
                 self.status.last_pet_unix_ms = unix_ms;
                 self.status.detail = "ok".to_owned();
@@ -226,6 +239,13 @@ impl<W: WatchdogDevice> WatchdogFeeder<W> {
                 Ok(true)
             }
             Err(err) => {
+                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                let shift = self.consecutive_errors.saturating_sub(1).min(6);
+                let backoff = Duration::from_millis(100)
+                    .saturating_mul(1u32 << shift)
+                    .min(self.interval.max(Duration::from_secs(1)))
+                    .min(Duration::from_secs(5));
+                self.next_retry_instant = Some(now + backoff);
                 let detail = format!("pet failed: {err}");
                 let changed = self.last_error_detail.as_deref() != Some(detail.as_str());
                 let due_persist = self
@@ -479,5 +499,50 @@ mod tests {
         let parsed: WatchdogStatus = serde_json::from_slice(&fs::read(&unavail).unwrap()).unwrap();
         assert!(!parsed.healthy);
         assert_eq!(parsed.detail, "missing");
+    }
+
+    #[test]
+    fn feeder_backs_off_on_consecutive_pet_errors_and_resets_on_recovery() {
+        let dir = tempdir().unwrap();
+        let status_path = dir.path().join("wd-backoff.json");
+        let mock = MockWatchdog {
+            pets: 0,
+            disarms: 0,
+            rearms: 0,
+            fail_next: true,
+        };
+        let mut feeder = WatchdogFeeder::new(mock, status_path, Duration::from_secs(5));
+        let t0 = Instant::now();
+
+        assert!(feeder.pet_if_due(t0, 1).is_err());
+        assert_eq!(feeder.next_pet_in(t0), Some(Duration::from_millis(100)));
+        assert!(
+            !feeder
+                .pet_if_due(t0 + Duration::from_millis(50), 2)
+                .unwrap()
+        );
+
+        let t1 = t0 + Duration::from_millis(100);
+        assert!(feeder.pet_if_due(t1, 3).is_err());
+        assert_eq!(feeder.next_pet_in(t1), Some(Duration::from_millis(200)));
+
+        let t2 = t1 + Duration::from_millis(200);
+        assert!(feeder.pet_if_due(t2, 4).is_err());
+        assert_eq!(feeder.next_pet_in(t2), Some(Duration::from_millis(400)));
+
+        let mut cursor = t2 + Duration::from_millis(400);
+        for _ in 0..5 {
+            assert!(feeder.pet_if_due(cursor, 5).is_err());
+            let next = feeder.next_pet_in(cursor).unwrap();
+            assert!(next > Duration::ZERO);
+            assert!(next <= Duration::from_secs(5));
+            cursor += next;
+        }
+        assert_eq!(feeder.next_pet_in(cursor), Some(Duration::ZERO));
+
+        feeder.device.fail_next = false;
+        assert!(feeder.pet_if_due(cursor, 6).unwrap());
+        assert!(feeder.status().healthy);
+        assert_eq!(feeder.next_pet_in(cursor), Some(Duration::from_secs(5)));
     }
 }

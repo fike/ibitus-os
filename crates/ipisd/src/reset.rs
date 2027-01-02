@@ -163,9 +163,21 @@ pub fn execute_privileged_reset(
     req: &ResetRequest,
     cfg: &HostResetConfig,
 ) -> Result<PowerAction, String> {
+    let mut noop = || {};
+    execute_privileged_reset_with_pet(req, cfg, &mut noop)
+}
+
+/// Executes privileged factory-reset steps while invoking `pet` around potentially slow
+/// shredding, TPM clear, and LUKS2 crypto-erase steps so the hardware watchdog stays fed.
+pub fn execute_privileged_reset_with_pet(
+    req: &ResetRequest,
+    cfg: &HostResetConfig,
+    pet: &mut dyn FnMut(),
+) -> Result<PowerAction, String> {
     let mut errors = Vec::new();
     let rng = SystemRandom::new();
 
+    pet();
     if req.reboot_to_maintenance {
         let payload = serde_json::json!({
             "maintenance": true,
@@ -189,23 +201,29 @@ pub fn execute_privileged_reset(
             cfg.state_dir.join("pisasu/recovery-escrow.json"),
             cfg.state_dir.join("aron/jwt-signer.sealed"),
             cfg.state_dir.join("aron/jwt-signer.pkcs8"),
+            cfg.state_dir.join("aron/ak.blob"),
             cfg.state_dir.join("aron/ak.sealed"),
             cfg.state_dir.join("oquenad/server.key"),
         ];
         for path in &targets {
+            pet();
             if let Err(err) = shred_and_unlink_path(path, &rng) {
                 errors.push(err);
             }
+            pet();
         }
+        pet();
         if let Err(err) = clear_tpm_device(&cfg.tpm_device) {
             errors.push(err);
         }
+        pet();
     }
 
     if req.wipe_state_partition {
-        if let Err(err) = wipe_state_directory(&cfg.state_dir, &rng) {
+        if let Err(err) = wipe_state_directory_with_pet(&cfg.state_dir, &rng, pet) {
             errors.push(err);
         }
+        pet();
         rustix::fs::sync();
         if cfg.state_dir.exists() && is_mountpoint_active(&cfg.state_dir) {
             match unmount(&cfg.state_dir, UnmountFlags::empty()) {
@@ -219,9 +237,11 @@ pub fn execute_privileged_reset(
         {
             errors.push(err);
         }
+        pet();
         if let Err(err) = crypto_erase_luks2_header(&cfg.state_device, &cfg.blkdiscard_bin, &rng) {
             errors.push(err);
         }
+        pet();
     }
 
     rustix::fs::sync();
@@ -419,7 +439,11 @@ fn shred_and_unlink_path(path: &Path, rng: &SystemRandom) -> Result<bool, String
     Ok(true)
 }
 
-fn wipe_state_directory(state_dir: &Path, rng: &SystemRandom) -> Result<usize, String> {
+fn wipe_state_directory_with_pet(
+    state_dir: &Path,
+    rng: &SystemRandom,
+    pet: &mut dyn FnMut(),
+) -> Result<usize, String> {
     let dirfd = match open_dir_nofollow(state_dir) {
         Ok(fd) => fd,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
@@ -428,7 +452,7 @@ fn wipe_state_directory(state_dir: &Path, rng: &SystemRandom) -> Result<usize, S
         }
     };
     let mut errors = Vec::new();
-    let removed = wipe_dirfd_contents(dirfd.as_fd(), state_dir, rng, &mut errors);
+    let removed = wipe_dirfd_contents(dirfd.as_fd(), state_dir, rng, pet, &mut errors);
     if let Err(err) = fsync(dirfd.as_fd()) {
         errors.push(format!("fsync state_dir '{}': {err}", state_dir.display()));
     }
@@ -442,6 +466,7 @@ fn wipe_dirfd_contents(
     dirfd: BorrowedFd<'_>,
     label: &Path,
     rng: &SystemRandom,
+    pet: &mut dyn FnMut(),
     errors: &mut Vec<String>,
 ) -> usize {
     let names = match read_dir_names(dirfd) {
@@ -453,6 +478,7 @@ fn wipe_dirfd_contents(
     };
     let mut removed = 0usize;
     for name in names {
+        pet();
         let entry_path = label.join(&name);
         let st = match statat(dirfd, &name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(s) => s,
@@ -475,6 +501,7 @@ fn wipe_dirfd_contents(
                     child.as_fd(),
                     &entry_path,
                     rng,
+                    pet,
                     errors,
                 ));
                 drop(child);
@@ -901,6 +928,7 @@ mod tests {
         fs::create_dir_all(state_dir.join("aron")).unwrap();
         fs::create_dir_all(state_dir.join("oquenad")).unwrap();
         fs::write(state_dir.join("aron/jwt-signer.sealed"), b"sealed-secret").unwrap();
+        fs::write(state_dir.join("aron/ak.blob"), b"ak-blob-secret").unwrap();
         fs::write(state_dir.join("oquenad/server.key"), b"key-bytes").unwrap();
         fs::write(state_dir.join("extra.bin"), b"payload").unwrap();
 
@@ -944,10 +972,19 @@ mod tests {
             reboot_to_maintenance: true,
             reason: "factory-reset-test".to_owned(),
         };
-        let action = execute_privileged_reset(&req, &cfg).unwrap();
+        let mut pet_calls = 0usize;
+        let action = execute_privileged_reset_with_pet(&req, &cfg, &mut || {
+            pet_calls = pet_calls.saturating_add(1);
+        })
+        .unwrap();
+        assert!(
+            pet_calls > 10,
+            "expected repeated watchdog pet calls during reset"
+        );
         assert_eq!(action, PowerAction::Reboot);
         assert!(marker.exists());
         assert!(!esp_blob.exists());
+        assert!(!state_dir.join("aron/ak.blob").exists());
         assert!(state_dir.is_dir());
         assert!(fs::read_dir(&state_dir).unwrap().next().is_none());
         assert_eq!(fs::read(&outside).unwrap(), b"keep-me");

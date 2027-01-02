@@ -134,6 +134,51 @@ impl LuksActivator for CryptsetupActivator {
     }
 }
 
+impl CryptsetupActivator {
+    /// Closes an active `/dev/mapper/<mapper_name>` device-mapper target with bounded timeout.
+    pub fn close_luks2(&self, mapper_name: &str) -> Result<(), LuksError> {
+        validate_mapper_name(mapper_name)?;
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(["close", "--disable-udev", "--", mapper_name])
+            .env_clear()
+            .env("DM_DISABLE_UDEV", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| LuksError::Activation(format!("spawn cryptsetup close: {e}")))?;
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(LuksError::Activation(format!(
+                        "cryptsetup close timed out after {}s",
+                        self.timeout.as_secs()
+                    )));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(LuksError::Activation(format!("wait cryptsetup close: {e}")));
+                }
+            }
+        };
+        if !status.success() {
+            return Err(LuksError::Activation(format!(
+                "cryptsetup close exited with {status}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Validates a LUKS2 header, unseals the `IBTPMv2\0` blob via `unsealer`, activates
 /// `/dev/mapper/<mapper_name>` via stdin-only `activator`, and persists status JSON (`0o644`).
 pub fn unlock_luks2_state_device(
