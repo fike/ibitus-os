@@ -1184,13 +1184,36 @@ mod tests {
         // 4. cmd_seal_tpm2 exercises --swtpm-sock end-to-end against loopback MSSIM mock.
         let sock = dir.path().join("cli-mock-tpm.sock");
         let listener = UnixListener::bind(&sock).unwrap();
+        let expected_secret = fs::read(&kf1).unwrap();
         let srv = std::thread::spawn(move || {
+            use aws_lc_rs::agreement;
+            use aws_lc_rs::cipher::{AES_128, DecryptingKey, DecryptionContext, UnboundCipherKey};
+            use aws_lc_rs::hmac;
+            use aws_lc_rs::iv::{FixedLength, IV_LEN_128_BIT};
             use ibitus_tpm2_wire::{
-                SWTPM_CMD_SEND_COMMAND, TPM_CC_CREATE, TPM_CC_CREATE_PRIMARY, TPM_CC_FLUSH_CONTEXT,
+                SWTPM_CMD_SEND_COMMAND, TPM_ALG_AES, TPM_ALG_CFB, TPM_ALG_ECC, TPM_ALG_NULL,
+                TPM_ALG_SHA256, TPM_CC_CREATE, TPM_CC_CREATE_PRIMARY, TPM_CC_FLUSH_CONTEXT,
                 TPM_CC_POLICY_GET_DIGEST, TPM_CC_POLICY_PCR, TPM_CC_START_AUTH_SESSION,
-                TPM_CC_STARTUP, TPM_ST_NO_SESSIONS, TPM_ST_SESSIONS,
+                TPM_CC_STARTUP, TPM_ECC_NIST_P256, TPM_SE_HMAC, TPM_ST_NO_SESSIONS,
+                TPM_ST_SESSIONS, kdfa_sha256,
+            };
+            let read_u16 = |b: &[u8], off: &mut usize| -> Vec<u8> {
+                let len = usize::from(u16::from_be_bytes([b[*off], b[*off + 1]]));
+                *off += 2;
+                let s = b[*off..*off + len].to_vec();
+                *off += len;
+                s
+            };
+            let set_len = |out: &mut [u8]| {
+                let l = u32::try_from(out.len()).unwrap();
+                out[2..6].copy_from_slice(&l.to_be_bytes());
             };
             let (mut stream, _) = listener.accept().unwrap();
+            let mut srk_priv: Option<agreement::PrivateKey> = None;
+            let mut srk_pub_x = [0u8; 32];
+            let mut srk_pub_y = [0u8; 32];
+            let mut session_key: Option<zeroize::Zeroizing<[u8; 32]>> = None;
+            let mut start_nonce_tpm = [0u8; 16];
             loop {
                 let mut hdr = [0u8; 9];
                 if stream.read_exact(&mut hdr).is_err() {
@@ -1212,16 +1235,85 @@ mod tests {
                         resp.extend_from_slice(&0u32.to_be_bytes());
                     }
                     TPM_CC_CREATE_PRIMARY => {
+                        let pk = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
+                        let pub_b = pk.compute_public_key().unwrap();
+                        srk_pub_x.copy_from_slice(&pub_b.as_ref()[1..33]);
+                        srk_pub_y.copy_from_slice(&pub_b.as_ref()[33..65]);
+                        srk_priv = Some(pk);
+                        let mut public = Vec::new();
+                        public.extend_from_slice(&TPM_ALG_ECC.to_be_bytes());
+                        public.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+                        public.extend_from_slice(&0x0003_0072u32.to_be_bytes());
+                        public.extend_from_slice(&0u16.to_be_bytes());
+                        public.extend_from_slice(&TPM_ALG_AES.to_be_bytes());
+                        public.extend_from_slice(&128u16.to_be_bytes());
+                        public.extend_from_slice(&TPM_ALG_CFB.to_be_bytes());
+                        public.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
+                        public.extend_from_slice(&TPM_ECC_NIST_P256.to_be_bytes());
+                        public.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
+                        public.extend_from_slice(&32u16.to_be_bytes());
+                        public.extend_from_slice(&srk_pub_x);
+                        public.extend_from_slice(&32u16.to_be_bytes());
+                        public.extend_from_slice(&srk_pub_y);
                         resp.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
-                        resp.extend_from_slice(&14u32.to_be_bytes());
+                        resp.extend_from_slice(&0u32.to_be_bytes());
                         resp.extend_from_slice(&0u32.to_be_bytes());
                         resp.extend_from_slice(&0x8000_0001u32.to_be_bytes());
+                        resp.extend_from_slice(&((2 + public.len()) as u32).to_be_bytes());
+                        resp.extend_from_slice(&(public.len() as u16).to_be_bytes());
+                        resp.extend_from_slice(&public);
+                        set_len(&mut resp);
                     }
                     TPM_CC_START_AUTH_SESSION => {
-                        resp.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-                        resp.extend_from_slice(&14u32.to_be_bytes());
-                        resp.extend_from_slice(&0u32.to_be_bytes());
-                        resp.extend_from_slice(&0x0300_0001u32.to_be_bytes());
+                        let mut off = 18usize;
+                        let nonce_caller = read_u16(&cmd, &mut off);
+                        let enc_salt = read_u16(&cmd, &mut off);
+                        let session_type = cmd[off];
+                        if session_type == TPM_SE_HMAC {
+                            let mut soff = 0usize;
+                            let eph_x = read_u16(&enc_salt, &mut soff);
+                            let eph_y = read_u16(&enc_salt, &mut soff);
+                            let mut eph_pt = Vec::with_capacity(65);
+                            eph_pt.push(0x04);
+                            eph_pt.extend_from_slice(&eph_x);
+                            eph_pt.extend_from_slice(&eph_y);
+                            let peer_pub =
+                                agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, eph_pt);
+                            let priv_k = srk_priv.take().unwrap();
+                            let salt = agreement::agree(&priv_k, &peer_pub, (), |z_x| {
+                                let mut ctx = digest::Context::new(&digest::SHA256);
+                                ctx.update(&1u32.to_be_bytes());
+                                ctx.update(z_x);
+                                ctx.update(b"SECRET\0");
+                                ctx.update(&eph_x);
+                                ctx.update(&srk_pub_x);
+                                let arr: [u8; 32] = ctx.finish().as_ref().try_into().unwrap();
+                                Ok(zeroize::Zeroizing::new(arr))
+                            })
+                            .unwrap();
+                            start_nonce_tpm = [0x44u8; 16];
+                            session_key = Some(
+                                kdfa_sha256(
+                                    salt.as_slice(),
+                                    b"ATH\0",
+                                    &start_nonce_tpm,
+                                    &nonce_caller,
+                                )
+                                .unwrap(),
+                            );
+                            resp.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+                            resp.extend_from_slice(&0u32.to_be_bytes());
+                            resp.extend_from_slice(&0u32.to_be_bytes());
+                            resp.extend_from_slice(&0x0300_0002u32.to_be_bytes());
+                            resp.extend_from_slice(&16u16.to_be_bytes());
+                            resp.extend_from_slice(&start_nonce_tpm);
+                            set_len(&mut resp);
+                        } else {
+                            resp.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+                            resp.extend_from_slice(&14u32.to_be_bytes());
+                            resp.extend_from_slice(&0u32.to_be_bytes());
+                            resp.extend_from_slice(&0x0300_0001u32.to_be_bytes());
+                        }
                     }
                     TPM_CC_POLICY_GET_DIGEST => {
                         let pol = [0x19u8; 32];
@@ -1233,17 +1325,59 @@ mod tests {
                         resp.extend_from_slice(&pol);
                     }
                     TPM_CC_CREATE => {
+                        assert!(
+                            !cmd.windows(expected_secret.len())
+                                .any(|w| w == expected_secret.as_slice()),
+                            "TPM2_Create must not send plaintext keyfile bytes on the wire"
+                        );
+                        let mut aoff = 22usize;
+                        let nc = read_u16(&cmd, &mut aoff);
+                        let attrs = cmd[aoff];
+                        let auth_len = u32::from_be_bytes(cmd[14..18].try_into().unwrap()) as usize;
+                        let mut poff = 18 + auth_len;
+                        let mut sens = read_u16(&cmd, &mut poff);
+                        let sk = session_key.as_ref().unwrap();
+                        let kv =
+                            kdfa_sha256(sk.as_slice(), b"CFB\0", &nc, &start_nonce_tpm).unwrap();
+                        let iv: [u8; IV_LEN_128_BIT] = kv[16..32].try_into().unwrap();
+                        DecryptingKey::cfb128(UnboundCipherKey::new(&AES_128, &kv[0..16]).unwrap())
+                            .unwrap()
+                            .decrypt(&mut sens, DecryptionContext::Iv128(FixedLength::from(&iv)))
+                            .unwrap();
+                        let slen = usize::from(u16::from_be_bytes([sens[2], sens[3]]));
+                        assert_eq!(&sens[4..4 + slen], expected_secret.as_slice());
+
                         let priv_b = b"cli-priv";
                         let pub_b = b"cli-pub";
-                        let total = u32::try_from(14 + 2 + priv_b.len() + 2 + pub_b.len()).unwrap();
+                        let mut params = Vec::new();
+                        params.extend_from_slice(&(priv_b.len() as u16).to_be_bytes());
+                        params.extend_from_slice(priv_b);
+                        params.extend_from_slice(&(pub_b.len() as u16).to_be_bytes());
+                        params.extend_from_slice(pub_b);
+                        let rn = [0xA9u8; 16];
+                        let mut rp = digest::Context::new(&digest::SHA256);
+                        rp.update(&0u32.to_be_bytes());
+                        rp.update(&TPM_CC_CREATE.to_be_bytes());
+                        rp.update(&params);
+                        let h = rp.finish();
+                        let mut mac_msg = Vec::with_capacity(32 + 16 + nc.len() + 1);
+                        mac_msg.extend_from_slice(h.as_ref());
+                        mac_msg.extend_from_slice(&rn);
+                        mac_msg.extend_from_slice(&nc);
+                        mac_msg.push(attrs);
+                        let mac =
+                            hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, sk.as_slice()), &mac_msg);
                         resp.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
-                        resp.extend_from_slice(&total.to_be_bytes());
                         resp.extend_from_slice(&0u32.to_be_bytes());
                         resp.extend_from_slice(&0u32.to_be_bytes());
-                        resp.extend_from_slice(&(priv_b.len() as u16).to_be_bytes());
-                        resp.extend_from_slice(priv_b);
-                        resp.extend_from_slice(&(pub_b.len() as u16).to_be_bytes());
-                        resp.extend_from_slice(pub_b);
+                        resp.extend_from_slice(&(params.len() as u32).to_be_bytes());
+                        resp.extend_from_slice(&params);
+                        resp.extend_from_slice(&16u16.to_be_bytes());
+                        resp.extend_from_slice(&rn);
+                        resp.push(attrs);
+                        resp.extend_from_slice(&32u16.to_be_bytes());
+                        resp.extend_from_slice(mac.as_ref());
+                        set_len(&mut resp);
                     }
                     other => panic!("unexpected mock TPM cmd 0x{other:08x}"),
                 }

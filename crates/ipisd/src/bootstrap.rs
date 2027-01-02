@@ -394,14 +394,23 @@ pub fn mount_state_partition_with_luks(
             match mount(&mapper_dev, target, "ext4", flags, None) {
                 Ok(()) => {}
                 Err(rustix::io::Errno::BUSY) => {
-                    verify_mount_source(target, &mapper_dev, Path::new("/proc/self/mountinfo"))?;
-                    mount_remount(target, flags, "").map_err(|err| BootError::Mount {
-                        target: target.display().to_string(),
-                        fstype: "ext4".to_owned(),
-                        message: format!("remount on EBUSY failed: {err}"),
-                    })?;
+                    if let Err(err) =
+                        verify_mount_source(target, &mapper_dev, Path::new("/proc/self/mountinfo"))
+                    {
+                        let _ = activator.close_luks2(DEFAULT_STATE_MAPPER_NAME);
+                        return Err(err);
+                    }
+                    if let Err(err) = mount_remount(target, flags, "") {
+                        let _ = activator.close_luks2(DEFAULT_STATE_MAPPER_NAME);
+                        return Err(BootError::Mount {
+                            target: target.display().to_string(),
+                            fstype: "ext4".to_owned(),
+                            message: format!("remount on EBUSY failed: {err}"),
+                        });
+                    }
                 }
                 Err(err) => {
+                    let _ = activator.close_luks2(DEFAULT_STATE_MAPPER_NAME);
                     return Err(BootError::Mount {
                         target: target.display().to_string(),
                         fstype: "ext4".to_owned(),
@@ -415,6 +424,8 @@ pub fn mount_state_partition_with_luks(
                 DEFAULT_LUKS_PCRS,
                 DEFAULT_STATE_MAPPER_NAME,
             ) {
+                let _ = unmount(target, rustix::mount::UnmountFlags::empty());
+                let _ = activator.close_luks2(DEFAULT_STATE_MAPPER_NAME);
                 return Err(BootError::DirIo {
                     path: target.join("pisasu/luks-tpm2.token"),
                     source: err,
@@ -792,14 +803,15 @@ pub fn ensure_runtime_dirs(run_root: &Path, state_root: &Path) -> Result<(), Boo
 
     if state_root.exists() {
         for sub in [
-            "pisasu", "pisan", "aron", "cotes", "volumes", "images", "tecus", "ntpd-rs",
+            "pisasu", "pisan", "aron", "arond", "certs", "cotes", "volumes", "images", "tecus",
+            "ntpd-rs", "maiand",
         ] {
             let dir = state_root.join(sub);
             fs::create_dir_all(&dir).map_err(|source| BootError::DirIo {
                 path: dir.clone(),
                 source,
             })?;
-            let mode = if sub == "aron" || sub == "pisan" {
+            let mode = if sub == "aron" || sub == "pisan" || sub == "maiand" {
                 0o700
             } else {
                 0o750
@@ -894,7 +906,7 @@ pub fn prepare_cotis_runtime_ownership(
     }
     let oquenad_state = state_root.join("oquenad");
     if state_root.exists() {
-        mk_chmod(&oquenad_state, 0o0700)?;
+        mk_chmod(&oquenad_state, 0o2750)?;
     }
 
     if geteuid().as_raw() != 0 || !specs.iter().any(|s| s.uid.is_some()) {
@@ -934,7 +946,8 @@ pub fn prepare_cotis_runtime_ownership(
                     do_chown(&run_tecus, u, g, Some(0o0750))?;
                 }
                 if oquenad_state.exists() {
-                    do_chown(&oquenad_state, u, g, Some(0o0700))?;
+                    // SGID ipc_gid so maiand can read policy-bundle.json while server.key stays 0600.
+                    do_chown(&oquenad_state, u, ipc_gid, Some(0o2750))?;
                     let server_key = oquenad_state.join("server.key");
                     if server_key.exists() {
                         do_chown(&server_key, u, g, Some(0o0600))?;
@@ -946,6 +959,12 @@ pub fn prepare_cotis_runtime_ownership(
                 let aron_dir = state_root.join("aron");
                 if aron_dir.exists() {
                     do_chown(&aron_dir, u, g, Some(0o0700))?;
+                }
+                for shared in ["arond", "certs"] {
+                    let p = state_root.join(shared);
+                    if p.exists() {
+                        do_chown(&p, u, ipc_gid, Some(0o2750))?;
+                    }
                 }
                 let tpm = dev_root.join("tpmrm0");
                 if tpm.exists() {
@@ -1037,6 +1056,10 @@ pub fn prepare_cotis_runtime_ownership(
                 }
             }
             "maiand" => {
+                let maiand_dir = state_root.join("maiand");
+                if maiand_dir.exists() {
+                    do_chown(&maiand_dir, u, g, Some(0o0700))?;
+                }
                 let kmsg = dev_root.join("kmsg");
                 if kmsg.exists() {
                     do_chown(&kmsg, 0, g, Some(0o0640))?;
@@ -1051,7 +1074,8 @@ pub fn prepare_cotis_runtime_ownership(
             "ocad" => {
                 let cotes_dir = state_root.join("cotes");
                 if cotes_dir.exists() {
-                    do_chown(&cotes_dir, u, g, Some(0o0750))?;
+                    // SGID ipc_gid so pisasud (ImageGC) can enumerate active Cotis references.
+                    do_chown(&cotes_dir, u, ipc_gid, Some(0o2750))?;
                 }
                 apply_ocad_cgroup_delegation(cgroup_root, u, g, ipc_gid, do_chown)?;
             }
@@ -1584,7 +1608,10 @@ mod tests {
         assert_eq!(mode_of(&run_root.join("ibitus/ntpd-rs")), 0o0750);
         assert_eq!(mode_of(&run_root.join("ibitus/oquenad")), 0o2750);
         assert_eq!(mode_of(&run_root.join("ibitus/rootless-none")), 0o0750);
-        assert_eq!(mode_of(&state_root.join("oquenad")), 0o0700);
+        assert_eq!(mode_of(&state_root.join("oquenad")), 0o2750);
+        assert_eq!(mode_of(&state_root.join("certs")), 0o0750);
+        assert_eq!(mode_of(&state_root.join("arond")), 0o0750);
+        assert_eq!(mode_of(&state_root.join("maiand")), 0o0700);
 
         let nonroot_arond = vec![SystemCotisSpec {
             name: "arond".to_owned(),

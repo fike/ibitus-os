@@ -46,7 +46,7 @@ use crate::luks::{
 use crate::manifest::validate_exec_path;
 use crate::reset::{
     DEFAULT_RESET_REQUEST_PATH, HostResetConfig, check_reset_request_owned,
-    execute_privileged_reset,
+    execute_privileged_reset_with_pet,
 };
 use crate::runtime_mounts::provision_cni_kubelet_runtime_mounts;
 use crate::watchdog::{
@@ -341,45 +341,6 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     // Create /run/ibitus early so watchdog status can be persisted before ESP/LUKS2 unlock.
     let _ = fs::create_dir_all("/run/ibitus");
 
-    let mut watchdog = match LinuxWatchdog::open(&cfg.watchdog_device) {
-        Ok(wd) => {
-            let mut feeder = WatchdogFeeder::new(
-                wd,
-                PathBuf::from(DEFAULT_WATCHDOG_STATUS_PATH),
-                std::time::Duration::from_millis(DEFAULT_WATCHDOG_PET_INTERVAL_MS),
-            );
-            if let Err(err) = feeder.pet_if_due(std::time::Instant::now(), now_unix_ms()) {
-                if cfg.require_watchdog {
-                    return Err(format!(
-                        "required watchdog '{}' initial pet failed: {err}",
-                        cfg.watchdog_device.display()
-                    ));
-                }
-                eprintln!("ipisd warning: initial watchdog pet failed: {err}");
-            }
-            println!("ipisd: watchdog active ({})", cfg.watchdog_device.display());
-            Some(feeder)
-        }
-        Err(err) if cfg.require_watchdog => {
-            return Err(format!(
-                "required watchdog '{}' unavailable: {err}",
-                cfg.watchdog_device.display()
-            ));
-        }
-        Err(err) => {
-            write_unavailable_watchdog_status(
-                Path::new(DEFAULT_WATCHDOG_STATUS_PATH),
-                &cfg.watchdog_device,
-                &err.to_string(),
-            );
-            eprintln!(
-                "ipisd warning: watchdog '{}' unavailable: {err}",
-                cfg.watchdog_device.display()
-            );
-            None
-        }
-    };
-
     let pisasud_spec = manifest.cotes.iter().find(|s| s.name == "pisasud");
     let esp_uid = pisasud_spec.and_then(|s| s.uid).or(cfg.pisasud_uid);
     let esp_gid = pisasud_spec
@@ -414,10 +375,6 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
         StateMountOutcome::Luks2Ext4 => println!("ipisd: state partition mounted (luks2+ext4)"),
         StateMountOutcome::TmpfsFallback => println!("ipisd: state partition mounted (tmpfs)"),
         StateMountOutcome::Skipped => {}
-    }
-
-    if let Some(ref mut feeder) = watchdog {
-        let _ = feeder.pet_if_due(std::time::Instant::now(), now_unix_ms());
     }
 
     ensure_runtime_dirs(Path::new("/run"), state_path).map_err(|e| e.to_string())?;
@@ -547,6 +504,47 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
     let watch_dirs = collect_event_watch_dirs(&manifest.cotes);
     let mut event_loop = Pid1EventLoop::new(&watch_dirs)?;
 
+    // Open and initially pet the hardware watchdog only after slow mount/LUKS2/TPM2/EK steps
+    // finish so PBKDF2/retries cannot trigger a premature hardware reset before System Cotes start.
+    let mut watchdog = match LinuxWatchdog::open(&cfg.watchdog_device) {
+        Ok(wd) => {
+            let mut feeder = WatchdogFeeder::new(
+                wd,
+                PathBuf::from(DEFAULT_WATCHDOG_STATUS_PATH),
+                std::time::Duration::from_millis(DEFAULT_WATCHDOG_PET_INTERVAL_MS),
+            );
+            if let Err(err) = feeder.pet_if_due(std::time::Instant::now(), now_unix_ms()) {
+                if cfg.require_watchdog {
+                    return Err(format!(
+                        "required watchdog '{}' initial pet failed: {err}",
+                        cfg.watchdog_device.display()
+                    ));
+                }
+                eprintln!("ipisd warning: initial watchdog pet failed: {err}");
+            }
+            println!("ipisd: watchdog active ({})", cfg.watchdog_device.display());
+            Some(feeder)
+        }
+        Err(err) if cfg.require_watchdog => {
+            return Err(format!(
+                "required watchdog '{}' unavailable: {err}",
+                cfg.watchdog_device.display()
+            ));
+        }
+        Err(err) => {
+            write_unavailable_watchdog_status(
+                Path::new(DEFAULT_WATCHDOG_STATUS_PATH),
+                &cfg.watchdog_device,
+                &err.to_string(),
+            );
+            eprintln!(
+                "ipisd warning: watchdog '{}' unavailable: {err}",
+                cfg.watchdog_device.display()
+            );
+            None
+        }
+    };
+
     let cote_count = manifest.cotes.len();
     let mut supervisor = Supervisor::new(
         RustixProcessDriver::new_with_cgroup_root("/sys/fs/cgroup"),
@@ -573,18 +571,28 @@ pub fn run_from_args(args: &[String]) -> Result<(), String> {
             if let Some(ref mut feeder) = watchdog {
                 let _ = feeder.pet_if_due(std::time::Instant::now(), now_unix_ms());
             }
-            let action = match execute_privileged_reset(&reset_req, &host_reset_cfg) {
-                Ok(act) => act,
-                Err(err) => {
-                    eprintln!("ipisd error: privileged reset failed ({err})");
-                    if reset_req.reboot_to_maintenance {
-                        PowerAction::Reboot
-                    } else {
-                        PowerAction::PowerOff
+            let action =
+                match execute_privileged_reset_with_pet(&reset_req, &host_reset_cfg, &mut || {
+                    if let Some(ref mut feeder) = watchdog {
+                        let _ = feeder.pet_if_due(std::time::Instant::now(), now_unix_ms());
                     }
-                }
+                }) {
+                    Ok(act) => act,
+                    Err(err) => {
+                        eprintln!("ipisd error: privileged reset failed ({err})");
+                        if reset_req.reboot_to_maintenance {
+                            PowerAction::Reboot
+                        } else {
+                            PowerAction::PowerOff
+                        }
+                    }
+                };
+            let reset_recovery: &[MountRecoverySpec] = if reset_req.wipe_state_partition {
+                &[]
+            } else {
+                &recovery_mounts
             };
-            finish_host_power_action(action, &mut watchdog, &mut supervisor, &recovery_mounts);
+            finish_host_power_action(action, &mut watchdog, &mut supervisor, reset_recovery);
         } else if let Some(action) = pending_signal_action
             .take()
             .or_else(|| check_power_request_owned(power_request_dir_path, &oquenad_power_uids))

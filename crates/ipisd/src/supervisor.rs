@@ -579,6 +579,9 @@ impl<D: ProcessDriver> Supervisor<D> {
             self.record_failure(idx, now, None);
             return Err(SupervisorError::Cgroup(err));
         }
+        if let Some(ref ready_path) = spec.ready_path {
+            cleanup_stale_ready_path(Path::new(ready_path), Path::new("/run/ibitus"));
+        }
         let pid = match self.driver.spawn(&spec) {
             Ok(pid) => pid,
             Err(message) => {
@@ -871,6 +874,20 @@ impl<D: ProcessDriver> Supervisor<D> {
 pub fn exponential_backoff_ms(consecutive_failures: u32) -> u64 {
     let shift = consecutive_failures.saturating_sub(1).min(7);
     50u64.checked_shl(shift).unwrap_or(5_000).min(5_000)
+}
+
+fn cleanup_stale_ready_path(path: &Path, allowed_root: &Path) {
+    use std::os::unix::fs::FileTypeExt;
+    if !path.starts_with(allowed_root) {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let ft = meta.file_type();
+    if ft.is_socket() || ft.is_file() {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(test)]
@@ -1528,5 +1545,35 @@ mod tests {
                     EventKind::ReadinessTimeout { dependency } if dependency == "arond"
                 )
         }));
+    }
+
+    #[test]
+    fn cleanup_stale_ready_path_removes_socket_and_file_only_under_allowed_root() {
+        let dir = tempdir().unwrap();
+        let allowed = dir.path().join("run-ibitus");
+        let svc_dir = allowed.join("arond");
+        std::fs::create_dir_all(&svc_dir).unwrap();
+
+        let sock_path = svc_dir.join("arond.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        assert!(sock_path.exists());
+        cleanup_stale_ready_path(&sock_path, &allowed);
+        assert!(!sock_path.exists());
+
+        let file_path = svc_dir.join("observe");
+        std::fs::write(&file_path, b"stale").unwrap();
+        cleanup_stale_ready_path(&file_path, &allowed);
+        assert!(!file_path.exists());
+
+        let outside = dir.path().join("outside.sock");
+        std::fs::write(&outside, b"keep").unwrap();
+        cleanup_stale_ready_path(&outside, &allowed);
+        assert!(outside.exists());
+
+        let link = svc_dir.join("link.sock");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        cleanup_stale_ready_path(&link, &allowed);
+        assert!(link.symlink_metadata().is_ok());
+        assert!(outside.exists());
     }
 }

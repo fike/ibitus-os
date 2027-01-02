@@ -104,6 +104,10 @@ pub fn blocked_cotis_syscalls(desired_caps: CapabilitySet) -> Vec<i64> {
         libc::SYS_migrate_pages,
         libc::SYS_move_pages,
         libc::SYS_set_mempolicy_home_node,
+        libc::SYS_keyctl,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_personality,
+        libc::SYS_memfd_create,
     ];
     #[cfg(target_arch = "x86_64")]
     syscalls.extend_from_slice(&[
@@ -328,6 +332,7 @@ pub fn derive_cotis_landlock_profile(
 
     match cotis_name.as_str() {
         "oquenad" => {
+            push_unique(&mut ro_paths, PathBuf::from("/var/lib/ibitus/certs"));
             for p in [
                 "/run/ibitus/oquenad",
                 "/run/ibitus/audit",
@@ -345,6 +350,8 @@ pub fn derive_cotis_landlock_profile(
                 "/run/ibitus/ntpd-rs",
                 "/run/ibitus/ntp-daemon",
                 "/var/lib/ibitus/aron",
+                "/var/lib/ibitus/arond",
+                "/var/lib/ibitus/certs",
                 "/dev/tpmrm0",
             ] {
                 push_unique(&mut rw_paths, PathBuf::from(p));
@@ -352,7 +359,9 @@ pub fn derive_cotis_landlock_profile(
         }
         "pisand" => {
             for p in [
-                "/run/ibitus",
+                "/run/ibitus/pisand",
+                "/run/ibitus/cni",
+                "/run/ibitus/resolv.conf",
                 "/run/netns",
                 "/etc/cni/net.d",
                 "/var/lib/ibitus/pisan",
@@ -363,8 +372,21 @@ pub fn derive_cotis_landlock_profile(
             }
         }
         "maiand" => {
-            push_unique(&mut rw_paths, PathBuf::from("/run/ibitus/maiand"));
-            push_unique(&mut ro_paths, PathBuf::from("/dev/kmsg"));
+            for p in [
+                "/dev/kmsg",
+                "/var/lib/ibitus/pisasu",
+                "/var/lib/ibitus/certs",
+                "/var/lib/ibitus/oquenad",
+            ] {
+                push_unique(&mut ro_paths, PathBuf::from(p));
+            }
+            for p in [
+                "/run/ibitus/maiand",
+                "/var/lib/ibitus/maiand",
+                "/sys/fs/pstore",
+            ] {
+                push_unique(&mut rw_paths, PathBuf::from(p));
+            }
         }
         "ntp-daemon" | "ntpd-rs" => {
             for p in [
@@ -413,6 +435,11 @@ pub fn derive_cotis_landlock_profile(
     }
 }
 
+/// Landlock access rights granted to writable paths (W^X: strips `Execute`, `MakeChar`, `MakeBlock`).
+pub(crate) fn rw_landlock_access(abi: ABI) -> landlock::BitFlags<AccessFs> {
+    AccessFs::from_all(abi) & !(AccessFs::Execute | AccessFs::MakeChar | AccessFs::MakeBlock)
+}
+
 /// Applies `profile` to the current thread using Landlock ABI v6 best-effort negotiation.
 pub fn apply_cotis_landlock(profile: &CotisLandlockProfile) -> Result<LandlockOutcome, String> {
     let abi = ABI::V6;
@@ -447,7 +474,7 @@ pub fn apply_cotis_landlock(profile: &CotisLandlockProfile) -> Result<LandlockOu
             .map_err(|e| format!("landlock add ro rules: {e}"))?
             .add_rules(path_beneath_rules(
                 &profile.rw_paths,
-                AccessFs::from_all(abi),
+                rw_landlock_access(abi),
             ))
             .map_err(|e| format!("landlock add rw rules: {e}"))?
             .restrict_self()
@@ -474,6 +501,17 @@ mod tests {
         assert!(unpriv.contains(&libc::SYS_mount));
         assert!(unpriv.contains(&libc::SYS_adjtimex));
         assert!(unpriv.contains(&libc::SYS_syslog));
+        assert!(unpriv.contains(&libc::SYS_keyctl));
+        assert!(unpriv.contains(&libc::SYS_pidfd_getfd));
+        assert!(unpriv.contains(&libc::SYS_personality));
+        assert!(unpriv.contains(&libc::SYS_memfd_create));
+        assert!(!unpriv.contains(&libc::SYS_clone3));
+
+        let rw_mask = rw_landlock_access(ABI::V6);
+        assert!(!rw_mask.contains(AccessFs::Execute));
+        assert!(!rw_mask.contains(AccessFs::MakeChar));
+        assert!(!rw_mask.contains(AccessFs::MakeBlock));
+        assert!(rw_mask.contains(AccessFs::ReadFile | AccessFs::WriteFile));
 
         let sys_admin = blocked_cotis_syscalls(CapabilitySet::SYS_ADMIN);
         assert!(sys_admin.contains(&libc::SYS_io_uring_setup));
@@ -546,6 +584,11 @@ mod tests {
         assert_eq!(oquenad.mode, LandlockMode::FilesystemAndScope);
         assert!(
             oquenad
+                .ro_paths
+                .contains(&PathBuf::from("/var/lib/ibitus/certs"))
+        );
+        assert!(
+            oquenad
                 .rw_paths
                 .contains(&PathBuf::from("/run/ibitus/power"))
         );
@@ -575,6 +618,16 @@ mod tests {
                 .rw_paths
                 .contains(&PathBuf::from("/var/lib/ibitus/aron"))
         );
+        assert!(
+            arond
+                .rw_paths
+                .contains(&PathBuf::from("/var/lib/ibitus/arond"))
+        );
+        assert!(
+            arond
+                .rw_paths
+                .contains(&PathBuf::from("/var/lib/ibitus/certs"))
+        );
         assert!(arond.rw_paths.contains(&PathBuf::from("/dev/tpmrm0")));
         assert!(!arond.rw_paths.contains(&PathBuf::from("/run/ibitus/power")));
 
@@ -586,6 +639,18 @@ mod tests {
             &[],
             &[],
         );
+        assert!(
+            pisand
+                .rw_paths
+                .contains(&PathBuf::from("/run/ibitus/pisand"))
+        );
+        assert!(pisand.rw_paths.contains(&PathBuf::from("/run/ibitus/cni")));
+        assert!(
+            pisand
+                .rw_paths
+                .contains(&PathBuf::from("/run/ibitus/resolv.conf"))
+        );
+        assert!(!pisand.rw_paths.contains(&PathBuf::from("/run/ibitus")));
         assert!(pisand.rw_paths.contains(&PathBuf::from("/run/netns")));
         assert!(pisand.rw_paths.contains(&PathBuf::from("/etc/cni/net.d")));
         assert!(!pisand.rw_paths.contains(&PathBuf::from("/boot/efi")));
@@ -601,9 +666,30 @@ mod tests {
         assert!(maiand.ro_paths.contains(&PathBuf::from("/dev/kmsg")));
         assert!(
             maiand
+                .ro_paths
+                .contains(&PathBuf::from("/var/lib/ibitus/pisasu"))
+        );
+        assert!(
+            maiand
+                .ro_paths
+                .contains(&PathBuf::from("/var/lib/ibitus/certs"))
+        );
+        assert!(
+            maiand
+                .ro_paths
+                .contains(&PathBuf::from("/var/lib/ibitus/oquenad"))
+        );
+        assert!(
+            maiand
                 .rw_paths
                 .contains(&PathBuf::from("/run/ibitus/maiand"))
         );
+        assert!(
+            maiand
+                .rw_paths
+                .contains(&PathBuf::from("/var/lib/ibitus/maiand"))
+        );
+        assert!(maiand.rw_paths.contains(&PathBuf::from("/sys/fs/pstore")));
 
         let ntp = derive_cotis_landlock_profile(
             "/usr/libexec/ibitus/ntp-daemon",

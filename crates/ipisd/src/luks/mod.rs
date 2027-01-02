@@ -17,16 +17,16 @@ use std::time::{Duration, Instant};
 use aws_lc_rs::digest;
 use aws_lc_rs::rand::SystemRandom;
 use ibitus_tpm2_wire::{
-    self as tpm2, FileTpmTransport as WireFileTpmTransport, TPM_ALG_KEYEDHASH, TPM_ALG_NULL,
-    TPM_ALG_SHA256, TPM_CC_CREATE, TPM_CC_POLICY_GET_DIGEST, TPM_CC_START_AUTH_SESSION,
-    TPM_RH_NULL, TPM_RH_PW, TPM_SE_POLICY, TPM_SE_TRIAL, TPM_ST_NO_SESSIONS, TPM_ST_SESSIONS,
-    TPMA_SESSION_CONTINUE, TPMA_SESSION_ENCRYPT, TpmWireError,
-    UnixSocketTpmTransport as WireUnixSocketTpmTransport, build_create_primary_srk_cmd,
-    build_flush_context_cmd, build_load_cmd, build_policy_pcr_cmd,
-    build_policy_pcr_with_digest_cmd, build_start_auth_session_salted_cmd,
-    build_unseal_encrypted_cmd, compute_session_hmac, compute_unseal_cp_hash,
-    derive_ecc_session_salt, kdfa_sha256, parse_create_primary_ecc_point, parse_load_item_name,
-    parse_start_auth_session_salted_response, parse_unseal_encrypted_response, push_auth_session,
+    self as tpm2, EncryptedCreateParams, FileTpmTransport as WireFileTpmTransport, TPM_ALG_NULL,
+    TPM_ALG_SHA256, TPM_CC_POLICY_GET_DIGEST, TPM_CC_START_AUTH_SESSION, TPM_RH_NULL, TPM_SE_HMAC,
+    TPM_SE_POLICY, TPM_SE_TRIAL, TPM_ST_NO_SESSIONS, TPM_ST_SESSIONS, TPMA_SESSION_CONTINUE,
+    TPMA_SESSION_ENCRYPT, TpmWireError, UnixSocketTpmTransport as WireUnixSocketTpmTransport,
+    build_create_primary_srk_cmd, build_create_sealed_encrypted_cmd, build_flush_context_cmd,
+    build_load_cmd, build_policy_pcr_cmd, build_policy_pcr_with_digest_cmd,
+    build_start_auth_session_salted_cmd, build_unseal_encrypted_cmd, compute_session_hmac,
+    compute_unseal_cp_hash, derive_ecc_session_salt, kdfa_sha256, parse_create_encrypted_response,
+    parse_create_primary_ecc_and_name, parse_create_primary_ecc_point, parse_load_item_name,
+    parse_start_auth_session_salted_response, parse_unseal_encrypted_response,
 };
 use rustix::fs::{FileType, Mode, OFlags, fstat, open};
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,8 @@ use header::*;
 
 /// LUKS2 primary header magic bytes (`"LUKS\xba\xbe"`).
 pub const LUKS2_MAGIC: &[u8; 6] = b"LUKS\xba\xbe";
+/// LUKS2 secondary header magic bytes (`"SKUL\xba\xbe"`).
+pub const LUKS2_SECONDARY_MAGIC: &[u8; 6] = b"SKUL\xba\xbe";
 /// Fixed size in bytes of the LUKS2 binary header preceding the JSON metadata area.
 pub const LUKS2_BINARY_HEADER_LEN: usize = 4_096;
 /// Minimum valid LUKS2 total header size (`16 KiB`).
