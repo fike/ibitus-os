@@ -964,6 +964,7 @@ async fn require_nts_starts_fail_closed_and_transitions_ready_when_status_snapsh
         stratum: 2,
         offset_micros: 1_200,
         synchronized: true,
+        monotonic_uptime_secs: None,
     };
     write_ntpd_status_atomic(&status_path, &snap).unwrap();
 

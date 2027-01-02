@@ -51,6 +51,16 @@ pub struct NtpdStatusSnapshot {
     pub offset_micros: i64,
     /// Whether `ntpd-rs` considers the system clock synchronized.
     pub synchronized: bool,
+    /// Optional `CLOCK_MONOTONIC` uptime in seconds captured when this snapshot was sampled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monotonic_uptime_secs: Option<u64>,
+}
+
+/// Returns current Linux `CLOCK_MONOTONIC` uptime in seconds.
+#[must_use]
+pub fn monotonic_now_secs() -> u64 {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    u64::try_from(ts.tv_sec.max(0)).unwrap_or(0)
 }
 
 /// Safely reads and parses an `ntpd-rs` status snapshot using `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
@@ -309,6 +319,7 @@ pub fn parse_ntp_ctl_plain(output: &str, now_unix_secs: u64) -> Result<NtpdStatu
         stratum,
         offset_micros,
         synchronized,
+        monotonic_uptime_secs: Some(monotonic_now_secs()),
     })
 }
 
@@ -429,10 +440,32 @@ pub fn is_ntpd_snapshot_verified(
     now_unix_secs: u64,
     max_skew_micros: i64,
 ) -> bool {
-    let age_ok = snapshot.updated_unix_secs > 0
-        && snapshot.updated_unix_secs <= now_unix_secs.saturating_add(5)
-        && now_unix_secs.saturating_sub(snapshot.updated_unix_secs)
-            <= MAX_NTPD_STATUS_STALENESS_SECS;
+    is_ntpd_snapshot_verified_at(
+        snapshot,
+        now_unix_secs,
+        monotonic_now_secs(),
+        max_skew_micros,
+    )
+}
+
+/// Evaluates whether `snapshot` is fresh using `CLOCK_MONOTONIC` delta when present (immune to
+/// backward wall-clock steps), falling back to `updated_unix_secs` when absent.
+#[must_use]
+pub fn is_ntpd_snapshot_verified_at(
+    snapshot: &NtpdStatusSnapshot,
+    now_unix_secs: u64,
+    now_monotonic_secs: u64,
+    max_skew_micros: i64,
+) -> bool {
+    let age_ok = if let Some(mono_secs) = snapshot.monotonic_uptime_secs {
+        mono_secs <= now_monotonic_secs
+            && now_monotonic_secs.saturating_sub(mono_secs) <= MAX_NTPD_STATUS_STALENESS_SECS
+    } else {
+        snapshot.updated_unix_secs > 0
+            && snapshot.updated_unix_secs <= now_unix_secs.saturating_add(5)
+            && now_unix_secs.saturating_sub(snapshot.updated_unix_secs)
+                <= MAX_NTPD_STATUS_STALENESS_SECS
+    };
     snapshot.synchronized
         && snapshot.nts_peers_active >= 1
         && snapshot.stratum > 0
@@ -865,8 +898,31 @@ mod tests {
             stratum: 2,
             offset_micros: 1_500,
             synchronized: true,
+            monotonic_uptime_secs: None,
         };
         assert!(is_ntpd_snapshot_verified(&good, now, 500_000));
+        // Monotonic freshness remains valid even if wall clock steps backwards.
+        let mono_now = monotonic_now_secs();
+        let mono_good = NtpdStatusSnapshot {
+            updated_unix_secs: now.saturating_add(3600),
+            monotonic_uptime_secs: Some(mono_now.saturating_sub(10)),
+            ..good.clone()
+        };
+        assert!(is_ntpd_snapshot_verified_at(
+            &mono_good, now, mono_now, 500_000
+        ));
+        let mono_stale = NtpdStatusSnapshot {
+            monotonic_uptime_secs: Some(
+                mono_now.saturating_sub(MAX_NTPD_STATUS_STALENESS_SECS + 1),
+            ),
+            ..mono_good
+        };
+        assert!(!is_ntpd_snapshot_verified_at(
+            &mono_stale,
+            now,
+            mono_now,
+            500_000
+        ));
         write_ntpd_status_atomic(&status_path, &good).unwrap();
 
         let probe_ok = SystemClockProbe {

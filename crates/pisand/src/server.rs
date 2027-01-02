@@ -123,6 +123,9 @@ pub async fn run_cli(args: PisandArgs) -> Result<(), String> {
     let state = Arc::new(
         PisanState::new(&args.state_dir, netlink)?.with_peer_policies(read_policy, mutate_policy),
     );
+    if let Err(err) = state.resume_persisted_dhcp_leases().await {
+        tracing::warn!(error = %err, "failed resuming persisted DHCPv4 leases on startup");
+    }
 
     let handle = serve_uds_with_policy(listener, Arc::clone(&state), policy, shutdown_signal());
     tracing::info!(uds = %args.uds.display(), socket_mode = %args.socket_mode, "pisand ready");

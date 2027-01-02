@@ -691,6 +691,10 @@ pub(super) fn verify_persisted_break_glass_if_present(
 /// Reloads `<state_dir>/oquenad/policy-bundle.json` on startup if it exists and validates
 /// cleanly against `state.policy_trust_anchors`. Always loads the persisted revision floor first
 /// so missing, corrupt, or expired bundles never reset `active_policy_revision` to `0`.
+///
+/// Expired persisted bundles (normal or break-glass) with a valid Ed25519 signature and
+/// non-regressing revision keep the baseline evaluator active and preserve the revision floor
+/// instead of crash-looping `oquenad` on restart.
 pub(crate) fn reload_persisted_policy_bundle_for_state(state: &NodeState) -> Result<bool, String> {
     let floor = sync_policy_revision_floor_for_state(state)?;
     let path = policy_bundle_path(&state.state_dir);
@@ -707,15 +711,34 @@ pub(crate) fn reload_persisted_policy_bundle_for_state(state: &NodeState) -> Res
     let proto = persisted.to_proto()?;
     let now_ms = now_unix_ms();
     let min_exclusive = floor.saturating_sub(1);
-    let compiled = validate_and_compile_policy_bundle(
+    if proto.revision == 0 || proto.revision <= min_exclusive {
+        return Err(format!(
+            "policy bundle revision {} must be strictly greater than active revision {min_exclusive}",
+            proto.revision
+        ));
+    }
+    let compiled = match verify_policy_bundle_signature_and_compile(
         &proto,
         &state.policy_trust_anchors,
         &state.trust_domain,
         &state.node_id,
-        min_exclusive,
         now_ms,
     )
-    .map_err(|s| s.message().to_owned())?;
+    .map_err(|s| s.message().to_owned())?
+    {
+        CompiledBundleStatus::Active(compiled) => compiled,
+        CompiledBundleStatus::Expired => {
+            let next_rev = persist_policy_revision_floor(&state.state_dir, proto.revision, false)?;
+            swap_evaluator(state, Arc::clone(&state.baseline_evaluator), next_rev, 0)?;
+            tracing::warn!(
+                revision = next_rev,
+                expired_unix_ms = proto.expires_unix_ms,
+                now_unix_ms = now_ms,
+                "persisted Cedar policy bundle expired; retaining baseline evaluator and revision floor"
+            );
+            return Ok(false);
+        }
+    };
     verify_persisted_break_glass_if_present(
         &proto,
         &state.policy_trust_anchors,

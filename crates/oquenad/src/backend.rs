@@ -46,6 +46,19 @@ impl BackendEndpoints {
     }
 }
 
+/// Default per-RPC timeout for fast unary backend calls.
+pub const FAST_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Extended per-RPC timeout for long-running storage/OTA unary RPCs (`StageUpdate`, `PullImage`, `PruneImages`).
+pub const LONG_RPC_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Wraps a unary backend payload with an explicit per-RPC deadline.
+#[must_use]
+pub fn with_rpc_timeout<T>(payload: T, timeout: Duration) -> tonic::Request<T> {
+    let mut req = tonic::Request::new(payload);
+    req.set_timeout(timeout);
+    req
+}
+
 /// Thread-safe lazy HTTP/2 UDS channel cache preventing per-RPC `Endpoint` churn.
 #[derive(Debug, Default)]
 pub struct BackendPool {
@@ -81,7 +94,6 @@ impl BackendPool {
                 Status::internal("failed to initialize backend channel")
             })?
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(30))
             .http2_keep_alive_interval(Duration::from_secs(30))
             .keep_alive_timeout(Duration::from_secs(10))
             .connect_with_connector_lazy(service_fn(move |_| {

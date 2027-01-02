@@ -302,6 +302,7 @@ struct MaintenanceNodeService {
     tpm_ek_fingerprint: String,
     cert_sha256: String,
     maintenance_marker: std::path::PathBuf,
+    provisioning_started: Arc<std::sync::atomic::AtomicBool>,
     provisioned_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
@@ -434,12 +435,43 @@ impl NodeService for MaintenanceNodeService {
         &self,
         request: Request<ApplyNodeConfigRequest>,
     ) -> Result<Response<ApplyNodeConfigResponse>, Status> {
+        use std::sync::atomic::Ordering;
+
         let req = request.into_inner();
         let is_dry_run = req.dry_run;
-        let ext = self.maintenance_extensions()?;
-        let resp = crate::node_config::apply_node_config(&self.state, &ext, req).await?;
+        if !is_dry_run
+            && self
+                .provisioning_started
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return Err(Status::failed_precondition(
+                "maintenance provisioning already in progress",
+            ));
+        }
+        let ext = match self.maintenance_extensions() {
+            Ok(ext) => ext,
+            Err(err) => {
+                if !is_dry_run {
+                    self.provisioning_started.store(false, Ordering::SeqCst);
+                }
+                return Err(err);
+            }
+        };
+        let resp = match crate::node_config::apply_node_config(&self.state, &ext, req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if !is_dry_run {
+                    self.provisioning_started.store(false, Ordering::SeqCst);
+                }
+                return Err(err);
+            }
+        };
         if !is_dry_run {
-            self.write_provisioned_marker().map_err(Status::internal)?;
+            if let Err(err) = self.write_provisioned_marker() {
+                self.provisioning_started.store(false, Ordering::SeqCst);
+                return Err(Status::internal(err));
+            }
             match fs::remove_file(&self.maintenance_marker) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -572,6 +604,7 @@ where
         tpm_ek_fingerprint: cert.tpm_ek_fingerprint.clone(),
         cert_sha256: cert.cert_sha256.clone(),
         maintenance_marker: args.maintenance_marker.clone(),
+        provisioning_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         provisioned_tx: Arc::new(Mutex::new(Some(provisioned_tx))),
     };
 
@@ -596,13 +629,19 @@ where
                 tokio::select! {
                     _ = &mut acc_rx => break,
                     res = listener.accept() => {
-                        if let Ok((stream, _)) = res
-                            && let (Ok(cp), Ok(hp)) = (
-                                Arc::clone(&ac).try_acquire_owned(),
-                                Arc::clone(&hs).try_acquire_owned(),
-                            )
-                        {
-                            spawn_maintenance_handshake(stream, acceptor.clone(), tx.clone(), hp, cp);
+                        match res {
+                            Ok((stream, _)) => {
+                                if let (Ok(cp), Ok(hp)) = (
+                                    Arc::clone(&ac).try_acquire_owned(),
+                                    Arc::clone(&hs).try_acquire_owned(),
+                                ) {
+                                    spawn_maintenance_handshake(stream, acceptor.clone(), tx.clone(), hp, cp);
+                                }
+                            }
+                            Err(err) => {
+                                warn!("transient maintenance UDS accept error: {err}");
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
                         }
                     }
                 }
@@ -629,14 +668,20 @@ where
                 tokio::select! {
                     _ = &mut acc_rx => break,
                     res = listener.accept() => {
-                        if let Ok((stream, _)) = res
-                            && let (Ok(cp), Ok(hp)) = (
-                                Arc::clone(&ac).try_acquire_owned(),
-                                Arc::clone(&hs).try_acquire_owned(),
-                            )
-                        {
-                            let _ = stream.set_nodelay(true);
-                            spawn_maintenance_handshake(stream, acceptor.clone(), tx.clone(), hp, cp);
+                        match res {
+                            Ok((stream, _)) => {
+                                if let (Ok(cp), Ok(hp)) = (
+                                    Arc::clone(&ac).try_acquire_owned(),
+                                    Arc::clone(&hs).try_acquire_owned(),
+                                ) {
+                                    let _ = stream.set_nodelay(true);
+                                    spawn_maintenance_handshake(stream, acceptor.clone(), tx.clone(), hp, cp);
+                                }
+                            }
+                            Err(err) => {
+                                warn!("transient maintenance TCP accept error: {err}");
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
                         }
                     }
                 }
@@ -679,9 +724,16 @@ where
         let _ = tx.send(());
     }
     for jh in joins {
-        jh.await
-            .map_err(|e| format!("maintenance task join error: {e}"))?
-            .map_err(|e| format!("maintenance server transport error: {e}"))?;
+        let abort_handle = jh.abort_handle();
+        match tokio::time::timeout(Duration::from_secs(5), jh).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => return Err(format!("maintenance server transport error: {e}")),
+            Ok(Err(e)) => return Err(format!("maintenance task join error: {e}")),
+            Err(_) => {
+                warn!("maintenance server shutdown drain exceeded 5s; aborting stalled task");
+                abort_handle.abort();
+            }
+        }
     }
     Ok(outcome)
 }

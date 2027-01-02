@@ -501,7 +501,7 @@ impl SvidAuthority for AcmeMtlsAuthority {
             SvidError::Authority(format!("invalid ACME directory JSON response: {e}"))
         })?;
 
-        let nonce = if let Some(n) = dir_resp.headers.get("replay-nonce")
+        let mut nonce = if let Some(n) = dir_resp.headers.get("replay-nonce")
             && !n.is_empty()
         {
             n.clone()
@@ -533,6 +533,13 @@ impl SvidAuthority for AcmeMtlsAuthority {
                 })?
         };
 
+        let nonce_target_fallback = directory
+            .new_nonce
+            .as_deref()
+            .map(|raw| normalize_endpoint_path(raw, &base))
+            .transpose()?
+            .unwrap_or_else(|| format!("{base}/new-nonce"));
+
         let renew_target = if self.is_server_auth_only() {
             directory
                 .reenroll
@@ -559,61 +566,96 @@ impl SvidAuthority for AcmeMtlsAuthority {
             })?),
             None => None,
         };
-        let tpm_attestation = if let Some((tpm, pcr_mask)) = &self.tpm_reenroll {
-            let tpm_bg = Arc::clone(tpm);
-            let mask = *pcr_mask;
-            let nonce_bg = nonce.clone();
-            let csr_bg = csr_der.to_vec();
-            let proof = tokio::task::spawn_blocking(move || {
-                build_tpm_reenroll_attestation(tpm_bg.as_ref(), mask, &nonce_bg, &csr_bg)
-            })
-            .await
-            .map_err(|e| {
-                SvidError::Authority(format!("TPM re-enrollment task join error: {e}"))
-            })??;
-            Some(proof)
-        } else {
-            None
-        };
-        let req_payload = AcmeRenewRequest {
-            spiffe_id: &spiffe_str,
-            csr_der_b64: STANDARD.encode(csr_der),
-            current_cert_pem: current_pem_str,
-            tpm_attestation: tpm_attestation.clone(),
-        };
-        let req_json = serde_json::to_vec(&req_payload)
-            .map_err(|e| SvidError::Authority(format!("serialize ACME renew request: {e}")))?;
 
-        let mut extra_headers_owned: Vec<(&str, String)> = vec![
-            ("Replay-Nonce", nonce.clone()),
-            ("X-Ibitus-Spiffe-Id", spiffe_str.clone()),
-        ];
-        if let Some(proof) = tpm_attestation {
-            extra_headers_owned.push(("X-Ibitus-Tpm-Ak-Key-Id", proof.ak_key_id));
-            extra_headers_owned.push(("X-Ibitus-Tpm-Quote", proof.tpms_attest_b64));
-            extra_headers_owned.push(("X-Ibitus-Nonce", proof.qualifying_data_hex));
-        } else if let Some((quote_b64, quote_nonce_hex)) = self
-            .tpm_quote_provider
-            .as_ref()
-            .and_then(|provider| provider(&nonce))
-        {
-            extra_headers_owned.push(("X-Ibitus-Tpm-Quote", quote_b64));
-            extra_headers_owned.push(("X-Ibitus-Nonce", quote_nonce_hex));
+        let mut last_resp = None;
+        for attempt in 0..2 {
+            let tpm_attestation = if let Some((tpm, pcr_mask)) = &self.tpm_reenroll {
+                let tpm_bg = Arc::clone(tpm);
+                let mask = *pcr_mask;
+                let nonce_bg = nonce.clone();
+                let csr_bg = csr_der.to_vec();
+                let proof = tokio::task::spawn_blocking(move || {
+                    build_tpm_reenroll_attestation(tpm_bg.as_ref(), mask, &nonce_bg, &csr_bg)
+                })
+                .await
+                .map_err(|e| {
+                    SvidError::Authority(format!("TPM re-enrollment task join error: {e}"))
+                })??;
+                Some(proof)
+            } else {
+                None
+            };
+            let req_payload = AcmeRenewRequest {
+                spiffe_id: &spiffe_str,
+                csr_der_b64: STANDARD.encode(csr_der),
+                current_cert_pem: current_pem_str,
+                tpm_attestation: tpm_attestation.clone(),
+            };
+            let req_json = serde_json::to_vec(&req_payload)
+                .map_err(|e| SvidError::Authority(format!("serialize ACME renew request: {e}")))?;
+
+            let mut extra_headers_owned: Vec<(&str, String)> = vec![
+                ("Replay-Nonce", nonce.clone()),
+                ("X-Ibitus-Spiffe-Id", spiffe_str.clone()),
+            ];
+            if let Some(proof) = tpm_attestation {
+                extra_headers_owned.push(("X-Ibitus-Tpm-Ak-Key-Id", proof.ak_key_id));
+                extra_headers_owned.push(("X-Ibitus-Tpm-Quote", proof.tpms_attest_b64));
+                extra_headers_owned.push(("X-Ibitus-Nonce", proof.qualifying_data_hex));
+            } else if let Some((quote_b64, quote_nonce_hex)) = self
+                .tpm_quote_provider
+                .as_ref()
+                .and_then(|provider| provider(&nonce))
+            {
+                extra_headers_owned.push(("X-Ibitus-Tpm-Quote", quote_b64));
+                extra_headers_owned.push(("X-Ibitus-Nonce", quote_nonce_hex));
+            }
+            let header_refs: Vec<(&str, &str)> = extra_headers_owned
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect();
+
+            let renew_resp = self
+                .send_http1(
+                    tls_cfg.as_ref(),
+                    "POST",
+                    &renew_target,
+                    &header_refs,
+                    &req_json,
+                )
+                .await?;
+            if attempt == 0 && renew_resp.status_code == 400 {
+                let body_lower = String::from_utf8_lossy(&renew_resp.body).to_ascii_lowercase();
+                let header_nonce = renew_resp
+                    .headers
+                    .get("replay-nonce")
+                    .filter(|v| !v.is_empty())
+                    .cloned();
+                let is_bad_nonce = body_lower.contains("badnonce")
+                    || body_lower.contains("bad nonce")
+                    || header_nonce.is_some();
+                if is_bad_nonce {
+                    if let Some(fresh) = header_nonce {
+                        nonce = fresh;
+                        continue;
+                    }
+                    let nr = self
+                        .send_http1(tls_cfg.as_ref(), "HEAD", &nonce_target_fallback, &[], &[])
+                        .await?;
+                    if (nr.status_code == 200 || nr.status_code == 204)
+                        && let Some(fresh) =
+                            nr.headers.get("replay-nonce").filter(|v| !v.is_empty())
+                    {
+                        nonce = fresh.clone();
+                        continue;
+                    }
+                }
+            }
+            last_resp = Some(renew_resp);
+            break;
         }
-        let header_refs: Vec<(&str, &str)> = extra_headers_owned
-            .iter()
-            .map(|(k, v)| (*k, v.as_str()))
-            .collect();
-
-        let renew_resp = self
-            .send_http1(
-                tls_cfg.as_ref(),
-                "POST",
-                &renew_target,
-                &header_refs,
-                &req_json,
-            )
-            .await?;
+        let renew_resp = last_resp
+            .ok_or_else(|| SvidError::Authority("ACME renew failed without response".to_owned()))?;
         if renew_resp.status_code != 200 && renew_resp.status_code != 201 {
             return Err(SvidError::Authority(format!(
                 "ACME renew returned HTTP {}",

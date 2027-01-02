@@ -231,7 +231,10 @@ impl StorageService for OquenadStorageService {
         authz_node(&self.state, request.extensions(), Action::StorageRead)?;
         self.client()
             .await?
-            .get_state_partition_status(request.into_inner())
+            .get_state_partition_status(crate::backend::with_rpc_timeout(
+                request.into_inner(),
+                crate::backend::FAST_RPC_TIMEOUT,
+            ))
             .await
     }
 
@@ -260,7 +263,13 @@ impl StorageService for OquenadStorageService {
             quatiara::validation::validate_sha256_hex(hex)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
         }
-        self.client().await?.pull_image(req).await
+        self.client()
+            .await?
+            .pull_image(crate::backend::with_rpc_timeout(
+                req,
+                crate::backend::LONG_RPC_TIMEOUT,
+            ))
+            .await
     }
 
     async fn list_images(
@@ -268,7 +277,13 @@ impl StorageService for OquenadStorageService {
         request: Request<ListImagesRequest>,
     ) -> Result<Response<ListImagesResponse>, Status> {
         authz_node(&self.state, request.extensions(), Action::StorageRead)?;
-        self.client().await?.list_images(request.into_inner()).await
+        self.client()
+            .await?
+            .list_images(crate::backend::with_rpc_timeout(
+                request.into_inner(),
+                crate::backend::FAST_RPC_TIMEOUT,
+            ))
+            .await
     }
 
     async fn prune_images(
@@ -282,7 +297,13 @@ impl StorageService for OquenadStorageService {
             req.low_threshold_percent,
         )
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        self.client().await?.prune_images(req).await
+        self.client()
+            .await?
+            .prune_images(crate::backend::with_rpc_timeout(
+                req,
+                crate::backend::LONG_RPC_TIMEOUT,
+            ))
+            .await
     }
 
     async fn get_storage_disk_usage(
@@ -292,7 +313,10 @@ impl StorageService for OquenadStorageService {
         authz_node(&self.state, request.extensions(), Action::StorageRead)?;
         self.client()
             .await?
-            .get_storage_disk_usage(request.into_inner())
+            .get_storage_disk_usage(crate::backend::with_rpc_timeout(
+                request.into_inner(),
+                crate::backend::FAST_RPC_TIMEOUT,
+            ))
             .await
     }
 
@@ -305,7 +329,13 @@ impl StorageService for OquenadStorageService {
         if req.image_ref.trim().is_empty() {
             return Err(Status::invalid_argument("image_ref is required"));
         }
-        self.client().await?.remove_image(req).await
+        self.client()
+            .await?
+            .remove_image(crate::backend::with_rpc_timeout(
+                req,
+                crate::backend::FAST_RPC_TIMEOUT,
+            ))
+            .await
     }
 
     async fn create_volume(
@@ -315,7 +345,10 @@ impl StorageService for OquenadStorageService {
         authz_node(&self.state, request.extensions(), Action::StorageManage)?;
         self.client()
             .await?
-            .create_volume(request.into_inner())
+            .create_volume(crate::backend::with_rpc_timeout(
+                request.into_inner(),
+                crate::backend::FAST_RPC_TIMEOUT,
+            ))
             .await
     }
 
@@ -326,7 +359,10 @@ impl StorageService for OquenadStorageService {
         authz_node(&self.state, request.extensions(), Action::StorageManage)?;
         self.client()
             .await?
-            .delete_volume(request.into_inner())
+            .delete_volume(crate::backend::with_rpc_timeout(
+                request.into_inner(),
+                crate::backend::FAST_RPC_TIMEOUT,
+            ))
             .await
     }
 
@@ -337,7 +373,10 @@ impl StorageService for OquenadStorageService {
         authz_node(&self.state, request.extensions(), Action::StorageRead)?;
         self.client()
             .await?
-            .list_volumes(request.into_inner())
+            .list_volumes(crate::backend::with_rpc_timeout(
+                request.into_inner(),
+                crate::backend::FAST_RPC_TIMEOUT,
+            ))
             .await
     }
 
@@ -356,7 +395,13 @@ impl StorageService for OquenadStorageService {
                 "wrapping_public_key_pem must be 1..=16384 bytes",
             ));
         }
-        self.client().await?.escrow_recovery_key(req).await
+        self.client()
+            .await?
+            .escrow_recovery_key(crate::backend::with_rpc_timeout(
+                req,
+                crate::backend::FAST_RPC_TIMEOUT,
+            ))
+            .await
     }
 }
 
@@ -926,7 +971,9 @@ impl CotisService for OquenadCotisService {
         // Validate non-zero patch fields via quatiara::validation::validate_resource_limits
         // while allowing partial updates (0 = keep existing limit unchanged, matching ocad).
         let probe = quatiara::v0::ResourceLimits {
-            memory_max_bytes: limits.memory_max_bytes.max(1),
+            memory_max_bytes: limits
+                .memory_max_bytes
+                .max(quatiara::validation::MIN_MEMORY_MAX_BYTES),
             pids_max: limits.pids_max.max(1),
             cpu_quota_micros: if limits.cpu_quota_micros == 0 && limits.cpu_period_micros > 0 {
                 1_000
@@ -1022,6 +1069,9 @@ impl CotisService for OquenadCotisService {
                         let _ = fwd_tx.send(DebugSessionInput {
                             frame: Some(debug_session_input::Frame::Close(true)),
                         }).await;
+                        break;
+                    }
+                    () = fwd_tx.closed() => {
                         break;
                     }
                     msg = in_stream.message() => {
@@ -1712,6 +1762,26 @@ mod tests {
                         cotis_id: "app-01".to_owned(),
                         updated_limits: Some(quatiara::v0::ResourceLimits {
                             memory_max_bytes: 64 * 1024 * 1024,
+                            ..Default::default()
+                        }),
+                    },
+                    "/role/operator/alice",
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unavailable
+        );
+        // Partial hotplug with memory_max_bytes == 0 and valid CPU update passes validation.
+        assert_eq!(
+            cotis
+                .hotplug_resources(mk_req(
+                    HotplugResourcesRequest {
+                        cotis_id: "app-01".to_owned(),
+                        updated_limits: Some(quatiara::v0::ResourceLimits {
+                            memory_max_bytes: 0,
+                            cpu_quota_micros: 50_000,
+                            cpu_period_micros: 100_000,
                             ..Default::default()
                         }),
                     },

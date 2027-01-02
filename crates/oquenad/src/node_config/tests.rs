@@ -1850,3 +1850,782 @@ async fn hardening_97_2_sr11_interface_undo_vlan_drifts_dirfs_remove_and_break_g
     assert_eq!(fs::read(&p_path).unwrap(), b"{\"old\":true}\n");
     assert_eq!(state.active_policy_revision.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn reload_persisted_policy_bundle_keeps_baseline_on_expired_and_fails_on_tampered() {
+    let dir = tempdir().unwrap();
+    let (kp, anchors) = test_signer("pol-exp");
+    let bg_pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let bg_kp = Ed25519KeyPair::from_pkcs8(bg_pkcs8.as_ref()).unwrap();
+    let mut bg_map = BTreeMap::new();
+    bg_map.insert(
+        "op-1".to_owned(),
+        BreakGlassApproverKey {
+            spiffe_id: SpiffeId::parse("spiffe://ibitus.internal/role/operator/alice").unwrap(),
+            public_key: bg_kp.public_key().as_ref().try_into().unwrap(),
+        },
+    );
+    let anchors = anchors.with_break_glass_approvers(bg_map);
+    let state = NodeState::new_synthetic(
+        "node-1",
+        "ibitus.internal",
+        SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+    )
+    .unwrap()
+    .with_state_dir(dir.path())
+    .with_policy_trust_anchors(anchors);
+
+    let bundle_path = policy_bundle_path(dir.path());
+    fs::create_dir_all(bundle_path.parent().unwrap()).unwrap();
+
+    let now = now_unix_ms();
+    // 1. Expired normal bundle (signed cleanly, non-regressing revision) -> Ok(false), keeps baseline & floor.
+    let exp_normal = sign_bundle_default(
+        "pol-exp",
+        &kp,
+        4,
+        "forbid(principal, action, resource);",
+        now.saturating_sub(120_000),
+        now.saturating_sub(60_000),
+    );
+    fs::write(
+        &bundle_path,
+        serde_json::to_vec(&PersistedPolicyBundle::from(&exp_normal)).unwrap(),
+    )
+    .unwrap();
+    assert!(!state.reload_persisted_policy_bundle().unwrap());
+    assert_eq!(state.active_policy_revision.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        state.active_policy_expires_unix_ms.load(Ordering::SeqCst),
+        0
+    );
+
+    // 2. Expired break-glass bundle -> Ok(false), no crash-loop, floor raised to 5.
+    let mut exp_bg = sign_bundle(
+        "pol-exp",
+        &kp,
+        "node-1",
+        5,
+        "forbid(principal, action, resource);",
+        (now.saturating_sub(120_000), now.saturating_sub(60_000)),
+        true,
+    );
+    let bg_msg = canonical_break_glass_signing_message(&BreakGlassSigningInput {
+        trust_domain: "ibitus.internal",
+        node_id: "node-1",
+        revision: 5,
+        policy_cedar: &exp_bg.policy_cedar,
+        issued_unix_ms: exp_bg.issued_unix_ms,
+        expires_unix_ms: exp_bg.expires_unix_ms,
+        approver_spiffe: "spiffe://ibitus.internal/role/operator/alice",
+        key_id: "op-1",
+        ticket_id: "INC-EXP-1",
+        approved_unix_ms: now.saturating_sub(90_000),
+    })
+    .unwrap();
+    exp_bg.break_glass_approvals.push(BreakGlassApproval {
+        approver: Some(ProtoSpiffeId {
+            trust_domain: "ibitus.internal".to_owned(),
+            path: "/role/operator/alice".to_owned(),
+        }),
+        key_id: "op-1".to_owned(),
+        ticket_id: "INC-EXP-1".to_owned(),
+        approved_unix_ms: now.saturating_sub(90_000),
+        signature: bg_kp.sign(&bg_msg).as_ref().to_vec(),
+    });
+    fs::write(
+        &bundle_path,
+        serde_json::to_vec(&PersistedPolicyBundle::from(&exp_bg)).unwrap(),
+    )
+    .unwrap();
+    assert!(!state.reload_persisted_policy_bundle().unwrap());
+    assert_eq!(state.active_policy_revision.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        state.active_policy_expires_unix_ms.load(Ordering::SeqCst),
+        0
+    );
+
+    // 3. Revision regression fails closed even if expired.
+    let regressed = sign_bundle_default(
+        "pol-exp",
+        &kp,
+        4,
+        "forbid(principal, action, resource);",
+        now.saturating_sub(120_000),
+        now.saturating_sub(60_000),
+    );
+    fs::write(
+        &bundle_path,
+        serde_json::to_vec(&PersistedPolicyBundle::from(&regressed)).unwrap(),
+    )
+    .unwrap();
+    assert!(state.reload_persisted_policy_bundle().is_err());
+
+    // 4. Tampered signature fails closed.
+    let mut tampered = sign_bundle_default(
+        "pol-exp",
+        &kp,
+        6,
+        "forbid(principal, action, resource);",
+        now.saturating_sub(120_000),
+        now.saturating_sub(60_000),
+    );
+    tampered.signature[0] ^= 0xFF;
+    fs::write(
+        &bundle_path,
+        serde_json::to_vec(&PersistedPolicyBundle::from(&tampered)).unwrap(),
+    )
+    .unwrap();
+    assert!(state.reload_persisted_policy_bundle().is_err());
+}
+
+#[tokio::test]
+async fn policy_rs_mutation_boundaries_kill_all_viable_mutants() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(state_dir.join("oquenad")).unwrap();
+
+    // 1. hex_encode_lower exact output.
+    assert_eq!(hex_encode_lower(&[0x00, 0x0f, 0x1a, 0xff]), "000f1aff");
+
+    // 2. load_persisted_node_config: missing -> None, present -> exact fields, corrupt -> Internal.
+    assert!(load_persisted_node_config(&state_dir).unwrap().is_none());
+    let sample_cfg = PersistedNodeConfig {
+        schema_version: 1,
+        node_id: "node-mut-cfg".to_owned(),
+        trust_domain: "ibitus.internal".to_owned(),
+        policy_revision: 7,
+        ..PersistedNodeConfig::default()
+    };
+    fs::write(
+        node_config_path(&state_dir),
+        serde_json::to_vec(&sample_cfg).unwrap(),
+    )
+    .unwrap();
+    let loaded_cfg = load_persisted_node_config(&state_dir).unwrap().unwrap();
+    assert_eq!(loaded_cfg.node_id, "node-mut-cfg");
+    assert_eq!(loaded_cfg.policy_revision, 7);
+    fs::write(node_config_path(&state_dir), b"{bad json").unwrap();
+    assert_eq!(
+        load_persisted_node_config(&state_dir).unwrap_err().code(),
+        tonic::Code::Internal
+    );
+
+    // 3. Replay store boundaries: exact expiry == now_ms, retention pruning, duplicate rejection, capacity == MAX.
+    let now = 1_760_000_000_000u64;
+    let pkcs_pol = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let kp_pol = Ed25519KeyPair::from_pkcs8(pkcs_pol.as_ref()).unwrap();
+    let pkcs1 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let kp1 = Ed25519KeyPair::from_pkcs8(pkcs1.as_ref()).unwrap();
+    let pkcs2 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let kp2 = Ed25519KeyPair::from_pkcs8(pkcs2.as_ref()).unwrap();
+    let long_key_id = "k".repeat(128);
+    let anchors = PolicyTrustAnchors::from_keyrings(
+        BTreeMap::from([(
+            "pol-root".to_owned(),
+            kp_pol.public_key().as_ref().try_into().unwrap(),
+        )]),
+        BTreeMap::from([
+            (
+                "op-alice".to_owned(),
+                BreakGlassApproverKey {
+                    spiffe_id: SpiffeId::parse("spiffe://ibitus.internal/role/operator/alice")
+                        .unwrap(),
+                    public_key: kp1.public_key().as_ref().try_into().unwrap(),
+                },
+            ),
+            (
+                long_key_id.clone(),
+                BreakGlassApproverKey {
+                    spiffe_id: SpiffeId::parse("spiffe://ibitus.internal/role/operator/alice")
+                        .unwrap(),
+                    public_key: kp1.public_key().as_ref().try_into().unwrap(),
+                },
+            ),
+            (
+                "op-bob".to_owned(),
+                BreakGlassApproverKey {
+                    spiffe_id: SpiffeId::parse("spiffe://ibitus.internal/role/operator/bob")
+                        .unwrap(),
+                    public_key: kp2.public_key().as_ref().try_into().unwrap(),
+                },
+            ),
+        ]),
+    );
+
+    // Helper to sign break-glass approval for tests.
+    let mk_bg = |bundle: &SignedPolicyBundle,
+                 path: &str,
+                 key_id: &str,
+                 ticket_id: &str,
+                 approved_ms: u64,
+                 kp: &Ed25519KeyPair| {
+        let full = format!("spiffe://ibitus.internal{path}");
+        let msg = canonical_break_glass_signing_message(&BreakGlassSigningInput {
+            trust_domain: "ibitus.internal",
+            node_id: "node-mut",
+            revision: bundle.revision,
+            policy_cedar: &bundle.policy_cedar,
+            issued_unix_ms: bundle.issued_unix_ms,
+            expires_unix_ms: bundle.expires_unix_ms,
+            approver_spiffe: &full,
+            key_id,
+            ticket_id,
+            approved_unix_ms: approved_ms,
+        })
+        .unwrap();
+        BreakGlassApproval {
+            approver: Some(ProtoSpiffeId {
+                trust_domain: "ibitus.internal".to_owned(),
+                path: path.to_owned(),
+            }),
+            key_id: key_id.to_owned(),
+            ticket_id: ticket_id.to_owned(),
+            approved_unix_ms: approved_ms,
+            signature: kp.sign(&msg).as_ref().to_vec(),
+        }
+    };
+
+    let seed_bundle = sign_bundle(
+        "pol-root",
+        &kp_pol,
+        "node-mut",
+        1,
+        "",
+        (now - 1_000, now + 60_000),
+        true,
+    );
+    let mk_verified = |ticket: &str| {
+        let approval = mk_bg(
+            &seed_bundle,
+            "/role/operator/alice",
+            "op-alice",
+            ticket,
+            now,
+            &kp1,
+        );
+        verify_single_break_glass_approval(
+            &approval,
+            &seed_bundle,
+            &anchors,
+            "ibitus.internal",
+            "node-mut",
+            now,
+        )
+        .unwrap()
+    };
+
+    let replay_path = break_glass_replay_path(&state_dir);
+    let seed_entries = serde_json::json!({
+        "entries": [
+            { "ticket_id": "T-EXPIRED", "approver_pubkey_hex": "aa", "bundle_revision": 1, "expires_unix_ms": now - 1 },
+            { "ticket_id": "T-EXACT", "approver_pubkey_hex": "bb", "bundle_revision": 1, "expires_unix_ms": now },
+            { "ticket_id": "T-ACTIVE", "approver_pubkey_hex": "cc", "bundle_revision": 1, "expires_unix_ms": now + 10_000 }
+        ]
+    });
+    fs::write(&replay_path, serde_json::to_vec(&seed_entries).unwrap()).unwrap();
+    // Exact expiry == now_ms must NOT block replay check.
+    check_break_glass_replay(&state_dir, &[mk_verified("T-EXACT")], now).unwrap();
+    // Active entry MUST block replay check.
+    assert_eq!(
+        check_break_glass_replay(&state_dir, &[mk_verified("T-ACTIVE")], now)
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    // Recording a new ticket prunes both T-EXPIRED and T-EXACT while keeping T-ACTIVE.
+    record_break_glass_replay(&state_dir, &[mk_verified("T-NEW")], 2, now + 60_000, now).unwrap();
+    let after_store: serde_json::Value =
+        serde_json::from_slice(&fs::read(&replay_path).unwrap()).unwrap();
+    let tickets: Vec<&str> = after_store["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["ticket_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(tickets, vec!["T-ACTIVE", "T-NEW"]);
+    assert_eq!(
+        after_store["entries"][1]["approver_pubkey_hex"].as_str(),
+        Some(hex_encode_lower(kp1.public_key().as_ref()).as_str())
+    );
+    // Duplicate active ticket in record_break_glass_replay fails.
+    assert!(
+        record_break_glass_replay(&state_dir, &[mk_verified("T-ACTIVE")], 3, now + 60_000, now)
+            .is_err()
+    );
+
+    // Capacity boundary: MAX_BREAK_GLASS_REPLAY_ENTRIES exact succeeds; +1 fails.
+    let cap_entries: Vec<serde_json::Value> = (0..(MAX_BREAK_GLASS_REPLAY_ENTRIES - 1))
+        .map(|i| {
+            serde_json::json!({
+                "ticket_id": format!("CAP-{i}"),
+                "approver_pubkey_hex": "00",
+                "bundle_revision": 1,
+                "expires_unix_ms": now + 60_000
+            })
+        })
+        .collect();
+    fs::write(
+        &replay_path,
+        serde_json::to_vec(&serde_json::json!({ "entries": cap_entries })).unwrap(),
+    )
+    .unwrap();
+    record_break_glass_replay(&state_dir, &[mk_verified("CAP-LAST")], 2, now + 60_000, now)
+        .unwrap();
+    assert!(
+        record_break_glass_replay(
+            &state_dir,
+            &[mk_verified("CAP-OVERFLOW")],
+            3,
+            now + 60_000,
+            now,
+        )
+        .is_err()
+    );
+
+    // 4. Policy bundle signing, size, skew, zero-timestamp, and non-expiring boundaries.
+
+    // Exact MAX_POLICY_CEDAR_BYTES succeeds; +1 fails.
+    let exact_cedar = format!("// {}", "a".repeat(MAX_POLICY_CEDAR_BYTES - 3));
+    assert_eq!(exact_cedar.len(), MAX_POLICY_CEDAR_BYTES);
+    let exact_size_bundle = sign_bundle(
+        "pol-root",
+        &kp_pol,
+        "node-mut",
+        1,
+        &exact_cedar,
+        (now - 1_000, now + 60_000),
+        false,
+    );
+    assert!(matches!(
+        verify_policy_bundle_signature_and_compile(
+            &exact_size_bundle,
+            &anchors,
+            "ibitus.internal",
+            "node-mut",
+            now,
+        )
+        .unwrap(),
+        CompiledBundleStatus::Active(_)
+    ));
+    let over_cedar = format!("{exact_cedar}a");
+    let over_size_bundle = sign_bundle(
+        "pol-root",
+        &kp_pol,
+        "node-mut",
+        1,
+        &over_cedar,
+        (now - 1_000, now + 60_000),
+        false,
+    );
+    assert_eq!(
+        verify_policy_bundle_signature_and_compile(
+            &over_size_bundle,
+            &anchors,
+            "ibitus.internal",
+            "node-mut",
+            now,
+        )
+        .err()
+        .unwrap()
+        .code(),
+        tonic::Code::InvalidArgument
+    );
+
+    // Exact issued_unix_ms == now + MAX_CLOCK_SKEW_MS succeeds.
+    let exact_skew = sign_bundle(
+        "pol-root",
+        &kp_pol,
+        "node-mut",
+        2,
+        "",
+        (now + MAX_CLOCK_SKEW_MS, now + MAX_CLOCK_SKEW_MS + 60_000),
+        false,
+    );
+    assert!(matches!(
+        verify_policy_bundle_signature_and_compile(
+            &exact_skew,
+            &anchors,
+            "ibitus.internal",
+            "node-mut",
+            now,
+        )
+        .unwrap(),
+        CompiledBundleStatus::Active(_)
+    ));
+
+    // Normal bundle with issued_unix_ms == 0 && expires_unix_ms == 0 stays Active (not Expired).
+    let permanent_bundle = sign_bundle("pol-root", &kp_pol, "node-mut", 3, "", (0, 0), false);
+    assert!(matches!(
+        verify_policy_bundle_signature_and_compile(
+            &permanent_bundle,
+            &anchors,
+            "ibitus.internal",
+            "node-mut",
+            now,
+        )
+        .unwrap(),
+        CompiledBundleStatus::Active(_)
+    ));
+    // verify_persisted_break_glass_if_present succeeds immediately for empty approvals.
+    verify_persisted_break_glass_if_present(
+        &permanent_bundle,
+        &anchors,
+        "ibitus.internal",
+        "node-mut",
+        now,
+    )
+    .unwrap();
+
+    // Break-glass bundle with issued_unix_ms == 0 && expires_unix_ms > 0 MUST fail (kills || -> &&).
+    let mut bg_zero_issued = sign_bundle(
+        "pol-root",
+        &kp_pol,
+        "node-mut",
+        4,
+        "",
+        (0, now + 60_000),
+        true,
+    );
+    bg_zero_issued.break_glass_approvals.push(mk_bg(
+        &bg_zero_issued,
+        "/role/operator/alice",
+        "op-alice",
+        "INC-ZERO",
+        now,
+        &kp1,
+    ));
+    assert_eq!(
+        verify_policy_bundle_signature_and_compile(
+            &bg_zero_issued,
+            &anchors,
+            "ibitus.internal",
+            "node-mut",
+            now,
+        )
+        .err()
+        .unwrap()
+        .code(),
+        tonic::Code::InvalidArgument
+    );
+
+    // 5. verify_break_glass_approvals_sync: exact MAX_BREAK_GLASS_APPROVALS, exact MAX_CLOCK_SKEW_MS,
+    // and effective_ttl_ms using (expires - now_ms) when issued_unix_ms is in the future within skew.
+    let mut bg_exact_caps = sign_bundle(
+        "pol-root",
+        &kp_pol,
+        "node-mut",
+        5,
+        "",
+        (now + MAX_CLOCK_SKEW_MS, now + MAX_CLOCK_SKEW_MS + 60_000),
+        true,
+    );
+    let a_valid = mk_bg(
+        &bg_exact_caps,
+        "/role/operator/alice",
+        "op-alice",
+        "INC-CAP",
+        now,
+        &kp1,
+    );
+    let b_valid = mk_bg(
+        &bg_exact_caps,
+        "/role/operator/bob",
+        "op-bob",
+        "INC-CAP",
+        now,
+        &kp2,
+    );
+    bg_exact_caps.break_glass_approvals = vec![b_valid];
+    bg_exact_caps
+        .break_glass_approvals
+        .resize(MAX_BREAK_GLASS_APPROVALS, a_valid);
+    // Exact MAX_BREAK_GLASS_APPROVALS, exact MAX_CLOCK_SKEW_MS, and exact quorum == 2 accepted (kills >, >, <).
+    verify_persisted_break_glass_if_present(
+        &bg_exact_caps,
+        &anchors,
+        "ibitus.internal",
+        "node-mut",
+        now,
+    )
+    .unwrap();
+
+    // Future issued_unix_ms within skew where (expires - issued) = 896s <= 900s but (expires - now) = 901s > 900s
+    // MUST fail TTL check (kills policy.rs:476:85 `-` -> `/`).
+    let mut bg_skew_ttl = sign_bundle(
+        "pol-root",
+        &kp_pol,
+        "node-mut",
+        5,
+        "",
+        (now + 5_000, now + 901_000),
+        true,
+    );
+    bg_skew_ttl.break_glass_approvals = vec![
+        mk_bg(
+            &bg_skew_ttl,
+            "/role/operator/alice",
+            "op-alice",
+            "INC-SKEW-TTL",
+            now,
+            &kp1,
+        ),
+        mk_bg(
+            &bg_skew_ttl,
+            "/role/operator/bob",
+            "op-bob",
+            "INC-SKEW-TTL",
+            now,
+            &kp2,
+        ),
+    ];
+    assert!(
+        verify_persisted_break_glass_if_present(
+            &bg_skew_ttl,
+            &anchors,
+            "ibitus.internal",
+            "node-mut",
+            now,
+        )
+        .is_err()
+    );
+
+    // 6. verify_single_break_glass_approval individual guard matrix.
+    let mut bg_single = sign_bundle(
+        "pol-root",
+        &kp_pol,
+        "node-mut",
+        6,
+        "",
+        (now - 1_000, now + 60_000),
+        true,
+    );
+    bg_single.break_glass_approvals.clear();
+    let long_ticket = "t".repeat(128);
+    let exact_ticket = mk_bg(
+        &bg_single,
+        "/role/operator/alice",
+        "op-alice",
+        &long_ticket,
+        now,
+        &kp1,
+    );
+    let exact_key = mk_bg(
+        &bg_single,
+        "/role/operator/alice",
+        &long_key_id,
+        "INC-OK",
+        now - MAX_BREAK_GLASS_APPROVAL_AGE_MS,
+        &kp1,
+    );
+    assert!(
+        verify_single_break_glass_approval(
+            &exact_ticket,
+            &bg_single,
+            &anchors,
+            "ibitus.internal",
+            "node-mut",
+            now,
+        )
+        .is_some()
+    );
+    assert!(
+        verify_single_break_glass_approval(
+            &exact_key,
+            &bg_single,
+            &anchors,
+            "ibitus.internal",
+            "node-mut",
+            now,
+        )
+        .is_some()
+    );
+    let mut empty_key_id = mk_bg(
+        &bg_single,
+        "/role/operator/alice",
+        "op-alice",
+        "INC-1",
+        now,
+        &kp1,
+    );
+    empty_key_id.key_id.clear();
+    let invalid_approvals = [
+        empty_key_id,
+        mk_bg(
+            &bg_single,
+            "/role/operator/alice",
+            "op-alice",
+            &"t".repeat(129),
+            now,
+            &kp1,
+        ),
+        mk_bg(
+            &bg_single,
+            "/role/operator/alice",
+            &"k".repeat(129),
+            "INC-1",
+            now,
+            &kp1,
+        ),
+        mk_bg(
+            &bg_single,
+            "/role/operator/alice",
+            "op-alice",
+            " INC-1 ",
+            now,
+            &kp1,
+        ),
+        mk_bg(
+            &bg_single,
+            "/role/operator/alice",
+            " op-alice ",
+            "INC-1",
+            now,
+            &kp1,
+        ),
+        mk_bg(
+            &bg_single,
+            "/role/operator/alice",
+            "op-alice",
+            "INC\x071",
+            now,
+            &kp1,
+        ),
+        mk_bg(
+            &bg_single,
+            "/role/operator/alice",
+            "op\x07alice",
+            "INC-1",
+            now,
+            &kp1,
+        ),
+        mk_bg(
+            &bg_single,
+            "/role/operator/alice",
+            "op-alice",
+            "INC-1",
+            0,
+            &kp1,
+        ),
+        mk_bg(
+            &bg_single,
+            "/role/operator/alice",
+            "op-alice",
+            "INC-1",
+            now + 1,
+            &kp1,
+        ),
+    ];
+    for (idx, bad) in invalid_approvals.iter().enumerate() {
+        assert!(
+            verify_single_break_glass_approval(
+                bad,
+                &bg_single,
+                &anchors,
+                "ibitus.internal",
+                "node-mut",
+                now,
+            )
+            .is_none(),
+            "expected invalid_approvals[{idx}] to be rejected"
+        );
+    }
+
+    // Kill subtle trimmed-signature and zero-timestamp mutants (policy.rs:609, 610, 613).
+    let mut padded_ticket = mk_bg(
+        &bg_single,
+        "/role/operator/alice",
+        "op-alice",
+        "INC-1",
+        now,
+        &kp1,
+    );
+    padded_ticket.ticket_id = " INC-1 ".to_owned();
+    assert!(
+        verify_single_break_glass_approval(
+            &padded_ticket,
+            &bg_single,
+            &anchors,
+            "ibitus.internal",
+            "node-mut",
+            now,
+        )
+        .is_none()
+    );
+    let mut padded_key = mk_bg(
+        &bg_single,
+        "/role/operator/alice",
+        "op-alice",
+        "INC-1",
+        now,
+        &kp1,
+    );
+    padded_key.key_id = " op-alice ".to_owned();
+    assert!(
+        verify_single_break_glass_approval(
+            &padded_key,
+            &bg_single,
+            &anchors,
+            "ibitus.internal",
+            "node-mut",
+            now,
+        )
+        .is_none()
+    );
+    let small_now = 500_000u64;
+    let bg_small = sign_bundle(
+        "pol-root",
+        &kp_pol,
+        "node-mut",
+        6,
+        "",
+        (small_now - 1_000, small_now + 60_000),
+        true,
+    );
+    let zero_ts_small_now = mk_bg(
+        &bg_small,
+        "/role/operator/alice",
+        "op-alice",
+        "INC-1",
+        0,
+        &kp1,
+    );
+    assert!(
+        verify_single_break_glass_approval(
+            &zero_ts_small_now,
+            &bg_small,
+            &anchors,
+            "ibitus.internal",
+            "node-mut",
+            small_now,
+        )
+        .is_none()
+    );
+
+    // 7. verify_and_compile_policy_for_rpc: normal bundle succeeds (kills ! deletion on line 781).
+    let state = Arc::new(
+        NodeState::new_synthetic(
+            "node-mut",
+            "ibitus.internal",
+            SagaRunner::new(Arc::new(InMemorySagaStore::new())),
+        )
+        .unwrap()
+        .with_state_dir(&state_dir)
+        .with_policy_trust_anchors(anchors),
+    );
+    let real_now = now_unix_ms();
+    let rpc_normal = sign_bundle(
+        "pol-root",
+        &kp_pol,
+        "node-mut",
+        10,
+        "",
+        (real_now - 1_000, real_now + 60_000),
+        false,
+    );
+    let ext = tonic::Extensions::new();
+    let (_, verified_bg) = verify_and_compile_policy_for_rpc(&state, &ext, &rpc_normal, true)
+        .await
+        .unwrap();
+    assert!(verified_bg.is_empty());
+}

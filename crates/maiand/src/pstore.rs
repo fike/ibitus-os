@@ -26,6 +26,9 @@ pub const MAX_PSTORE_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of `pstore` entries collected per pass and retained in `index.json`.
 pub const MAX_PSTORE_ENTRIES: usize = 64;
 
+/// Maximum cumulative bytes retained across archived `pstore` files (`16 MiB`).
+pub const MAX_PSTORE_ARCHIVE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
 /// Maximum cumulative bytes exported from archived `pstore` dumps (`16 MiB`, newest-first).
 pub const MAX_PSTORE_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -78,6 +81,16 @@ struct ArchivedCrashRecord {
     collected_unix_ms: u64,
     size_bytes: u64,
     sha256_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_ino: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_mtime: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_mtime_nsec: Option<u64>,
 }
 
 impl From<&ArchivedCrashRecord> for PstoreCrashEntry {
@@ -130,8 +143,29 @@ pub fn collect_pstore_crashes(
     let index_path = archive_dir.join("index.json");
     let mut index = load_index(&index_path)?;
     let mut newly_collected = Vec::new();
+    sweep_orphan_archive_files(&archive_dir, arch_dirfd.as_fd(), &index);
 
     for source_name in source_names {
+        let src_stat = statat_nofollow(pstore_dirfd.as_fd(), OsStr::new(&source_name)).ok();
+        if !clear_after_archive
+            && let Some(ref st) = src_stat
+            && FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+            && let Some(existing) = index.entries.iter().find(|e| {
+                e.source_name == source_name
+                    && e.source_dev == Some(st.st_dev)
+                    && e.source_ino == Some(st.st_ino)
+                    && e.source_size == Some(u64::try_from(st.st_size.max(0)).unwrap_or(u64::MAX))
+                    && e.source_mtime == Some(st.st_mtime)
+                    && e.source_mtime_nsec == Some(st.st_mtime_nsec)
+            })
+            && is_safe_entry_name(&existing.entry_name)
+            && matches!(
+                statat_nofollow(arch_dirfd.as_fd(), OsStr::new(&existing.entry_name)),
+                Ok(arch_st) if FileType::from_raw_mode(arch_st.st_mode) == FileType::RegularFile
+            )
+        {
+            continue;
+        }
         let Some((raw_bytes, src_id)) = read_regular_at_nofollow(
             pstore_dirfd.as_fd(),
             OsStr::new(&source_name),
@@ -189,6 +223,13 @@ pub fn collect_pstore_crashes(
             collected_unix_ms,
             size_bytes: u64::try_from(sanitized_bytes.len()).unwrap_or(u64::MAX),
             sha256_digest: sha256_digest.clone(),
+            source_dev: src_stat.as_ref().map(|s| s.st_dev),
+            source_ino: src_stat.as_ref().map(|s| s.st_ino),
+            source_size: src_stat
+                .as_ref()
+                .map(|s| u64::try_from(s.st_size.max(0)).unwrap_or(u64::MAX)),
+            source_mtime: src_stat.as_ref().map(|s| s.st_mtime),
+            source_mtime_nsec: src_stat.as_ref().map(|s| s.st_mtime_nsec),
         };
         newly_collected.push(PstoreCrashEntry::from(&rec));
         index.entries.push(rec);
@@ -237,17 +278,57 @@ fn list_pstore_sources_by_mtime(
     Ok(keyed.into_iter().map(|(_, _, name)| name).collect())
 }
 
+fn sweep_orphan_archive_files(archive_dir: &Path, arch_dirfd: BorrowedFd<'_>, index: &PstoreIndex) {
+    let referenced: HashSet<&str> = index
+        .entries
+        .iter()
+        .map(|e| e.entry_name.as_str())
+        .collect();
+    let Ok(entries) = fs::read_dir(archive_dir) else {
+        return;
+    };
+    let mut removed_any = false;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if name == "index.json" || name.starts_with(".tmp-") || referenced.contains(name) {
+            continue;
+        }
+        let Ok(st) = statat_nofollow(arch_dirfd, OsStr::new(name)) else {
+            continue;
+        };
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            continue;
+        }
+        if unlinkat_in_dir(arch_dirfd, OsStr::new(name), false).is_ok() {
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        let _ = fsync_dir(arch_dirfd);
+    }
+}
+
 fn evict_excess_entries(
     arch_dirfd: BorrowedFd<'_>,
     index: &mut PstoreIndex,
     index_path: &Path,
 ) -> Result<(), PstoreError> {
-    let evicted: Vec<ArchivedCrashRecord> = if index.entries.len() > MAX_PSTORE_ENTRIES {
-        let excess = index.entries.len().saturating_sub(MAX_PSTORE_ENTRIES);
-        index.entries.drain(..excess).collect()
-    } else {
-        Vec::new()
-    };
+    let max_total = u64::try_from(MAX_PSTORE_ARCHIVE_TOTAL_BYTES).unwrap_or(u64::MAX);
+    let mut total_bytes: u64 = index
+        .entries
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
+    let mut evicted: Vec<ArchivedCrashRecord> = Vec::new();
+    while index.entries.len() > MAX_PSTORE_ENTRIES
+        || (total_bytes > max_total && index.entries.len() > 1)
+    {
+        let old = index.entries.remove(0);
+        total_bytes = total_bytes.saturating_sub(old.size_bytes);
+        evicted.push(old);
+    }
 
     // Persist updated index.json BEFORE unlinking evicted archive files.
     let index_bytes = serde_json::to_vec_pretty(index)?;
@@ -910,5 +991,30 @@ mod tests {
         .unwrap();
         assert_eq!(streamed.len(), 1);
         assert_eq!(streamed[0].0, "a-newest.txt");
+
+        // Orphan file removed; unchanged source skipped when clear_after_archive = false.
+        let orphan_path = mtime_state.join("maiand/crashes/orphan-leftover.txt");
+        fs::write(&orphan_path, b"stale orphan").unwrap();
+        let second = collect_pstore_crashes(&mtime_dir, &mtime_state, false).unwrap();
+        assert!(second.is_empty());
+        assert!(!orphan_path.exists());
+
+        // Total archive byte quota evicts oldest records beyond 16 MiB.
+        let quota_pstore = dir.path().join("quota_pstore");
+        fs::create_dir_all(&quota_pstore).unwrap();
+        let quota_state = dir.path().join("quota_state");
+        let payload = vec![b'q'; 4 * 1024 * 1024];
+        for i in 0..5 {
+            let mut f = File::create(quota_pstore.join(format!("big-{i}"))).unwrap();
+            f.write_all(&payload).unwrap();
+            f.set_modified(base_time + std::time::Duration::from_secs(100 + i as u64))
+                .unwrap();
+        }
+        let _ = collect_pstore_crashes(&quota_pstore, &quota_state, false).unwrap();
+        let archived = list_archived_pstore_crashes(&quota_state).unwrap();
+        let total_retained: u64 = archived.iter().map(|e| e.size_bytes).sum();
+        assert!(total_retained <= u64::try_from(MAX_PSTORE_ARCHIVE_TOTAL_BYTES).unwrap());
+        assert_eq!(archived.len(), 4);
+        assert!(!archived.iter().any(|e| e.entry_name == "big-0.txt"));
     }
 }

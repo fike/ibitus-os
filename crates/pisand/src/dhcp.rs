@@ -704,6 +704,15 @@ impl DhcpTransport for MockDhcpTransport {
     }
 }
 
+#[derive(Clone)]
+struct AppliedDhcpState {
+    ifindex: u32,
+    ipv4_addr: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Option<Ipv4Addr>,
+    netlink: Arc<dyn NetlinkDriver>,
+}
+
 /// Manages bounded initial DHCPv4 acquisition and cancellable background renewal tasks per
 /// interface, persisting active leases in `<state_dir>/pisan/dhcp-leases.json`.
 #[derive(Debug)]
@@ -711,6 +720,7 @@ pub struct DhcpManager {
     state_dir: PathBuf,
     tasks: Mutex<HashMap<String, JoinHandle<()>>>,
     iface_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    applied: Arc<Mutex<HashMap<String, AppliedDhcpState>>>,
     lease_lock: Mutex<()>,
 }
 
@@ -750,6 +760,7 @@ impl DhcpManager {
             state_dir: state_dir.into(),
             tasks: Mutex::new(HashMap::new()),
             iface_locks: Mutex::new(HashMap::new()),
+            applied: Arc::new(Mutex::new(HashMap::new())),
             lease_lock: Mutex::new(()),
         }
     }
@@ -823,6 +834,26 @@ impl DhcpManager {
             &dns,
         )
         .await?;
+        let prev_applied = self.applied.lock().ok().and_then(|mut g| g.remove(&iface));
+        if let Some(ref next_lease) = acquired {
+            if let Some(ref old) = prev_applied {
+                remove_stale_dhcp_delta(old, Some(next_lease)).await;
+            }
+            if let Ok(mut g) = self.applied.lock() {
+                g.insert(
+                    iface.clone(),
+                    AppliedDhcpState {
+                        ifindex,
+                        ipv4_addr: next_lease.ipv4_addr,
+                        prefix_len: next_lease.prefix_len,
+                        gateway: next_lease.gateway,
+                        netlink: Arc::clone(&netlink),
+                    },
+                );
+            }
+        } else if let Some(ref old) = prev_applied {
+            remove_stale_dhcp_delta(old, None).await;
+        }
         if let Some(lease_to_save) = acquired.clone() {
             let mgr_save = Arc::clone(self);
             tokio::task::spawn_blocking(move || mgr_save.upsert_lease(&lease_to_save))
@@ -843,6 +874,16 @@ impl DhcpManager {
                 tokio::time::sleep(wait_dur).await;
 
                 if let Some(existing) = current_lease.as_ref() {
+                    let expires_ms = existing
+                        .acquired_unix_ms
+                        .saturating_add(u64::from(existing.lease_secs).saturating_mul(1_000));
+                    if now_unix_ms() >= expires_ms {
+                        clear_lease_and_netlink(&mgr, &iface_bg, &dns).await;
+                        current_lease = None;
+                    }
+                }
+
+                if let Some(existing) = current_lease.as_ref() {
                     let xid = next_xid();
                     let req_params = DhcpRequestParams {
                         mac,
@@ -861,6 +902,26 @@ impl DhcpManager {
                                     .await
                                     .is_ok()
                             {
+                                let prev = mgr
+                                    .applied
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut g| g.remove(&iface_bg));
+                                if let Some(ref old) = prev {
+                                    remove_stale_dhcp_delta(old, Some(&next_lease)).await;
+                                }
+                                if let Ok(mut g) = mgr.applied.lock() {
+                                    g.insert(
+                                        iface_bg.clone(),
+                                        AppliedDhcpState {
+                                            ifindex,
+                                            ipv4_addr: next_lease.ipv4_addr,
+                                            prefix_len: next_lease.prefix_len,
+                                            gateway: next_lease.gateway,
+                                            netlink: Arc::clone(&netlink),
+                                        },
+                                    );
+                                }
                                 let mgr_save = Arc::clone(&mgr);
                                 let lease_save = next_lease.clone();
                                 let _ = tokio::task::spawn_blocking(move || {
@@ -873,14 +934,7 @@ impl DhcpManager {
                             }
                         }
                         Ok(Some(nak)) if nak.msg_type == DhcpMessageType::Nak => {
-                            let dns_clear = Arc::clone(&dns);
-                            let mgr_clear = Arc::clone(&mgr);
-                            let iface_clear = iface_bg.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = dns_clear.set_dhcp_v4(&iface_clear, &[]);
-                                let _ = mgr_clear.remove_lease(&iface_clear);
-                            })
-                            .await;
+                            clear_lease_and_netlink(&mgr, &iface_bg, &dns).await;
                             current_lease = None;
                         }
                         _ => {}
@@ -899,6 +953,26 @@ impl DhcpManager {
                 .await
                 {
                     Ok(Some(next_lease)) => {
+                        let prev = mgr
+                            .applied
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.remove(&iface_bg));
+                        if let Some(ref old) = prev {
+                            remove_stale_dhcp_delta(old, Some(&next_lease)).await;
+                        }
+                        if let Ok(mut g) = mgr.applied.lock() {
+                            g.insert(
+                                iface_bg.clone(),
+                                AppliedDhcpState {
+                                    ifindex,
+                                    ipv4_addr: next_lease.ipv4_addr,
+                                    prefix_len: next_lease.prefix_len,
+                                    gateway: next_lease.gateway,
+                                    netlink: Arc::clone(&netlink),
+                                },
+                            );
+                        }
                         let mgr_save = Arc::clone(&mgr);
                         let lease_save = next_lease.clone();
                         let _ =
@@ -924,8 +998,79 @@ impl DhcpManager {
         Ok(acquired)
     }
 
-    /// Cancels any active DHCPv4 task for `iface`, clears its dynamic DNS resolvers, and removes
-    /// its persisted lease entry off the Tokio async reactor thread.
+    /// Resumes background renewal loops for persisted DHCPv4 leases after daemon restart.
+    pub async fn resume_persisted_leases(
+        self: &Arc<Self>,
+        sys_net_root: &Path,
+        transport: &Arc<dyn DhcpTransport>,
+        netlink: &Arc<dyn NetlinkDriver>,
+        dns: &Arc<DnsManager>,
+        initial_timeout: Duration,
+    ) -> Result<usize, DhcpError> {
+        let leases = self.load_leases()?;
+        let mut resumed = 0usize;
+        for (iface, lease) in leases {
+            let nl = Arc::clone(netlink);
+            let iface_lookup = iface.clone();
+            let link_info = tokio::task::spawn_blocking(move || nl.get_link_info(&iface_lookup))
+                .await
+                .map_err(|e| {
+                    DhcpError::Apply(format!("DHCP resume link lookup join error: {e}"))
+                })?;
+            let ifindex = match link_info {
+                Ok(Some((idx, _))) => idx,
+                Ok(None) => {
+                    let sysfs_ifindex = sys_net_root.join(&iface).join("ifindex");
+                    let Ok(raw) = fs::read_to_string(&sysfs_ifindex) else {
+                        continue;
+                    };
+                    let Ok(parsed) = raw.trim().parse::<u32>() else {
+                        continue;
+                    };
+                    if parsed == 0 {
+                        continue;
+                    }
+                    parsed
+                }
+                Err(_) => continue,
+            };
+            let expires_ms = lease
+                .acquired_unix_ms
+                .saturating_add(u64::from(lease.lease_secs).saturating_mul(1_000));
+            if let Ok(mut g) = self.applied.lock() {
+                g.insert(
+                    iface.clone(),
+                    AppliedDhcpState {
+                        ifindex,
+                        ipv4_addr: lease.ipv4_addr,
+                        prefix_len: lease.prefix_len,
+                        gateway: lease.gateway,
+                        netlink: Arc::clone(netlink),
+                    },
+                );
+            }
+            if now_unix_ms() >= expires_ms {
+                clear_lease_and_netlink(self, &iface, dns).await;
+            }
+            let mac = read_interface_mac(sys_net_root, &iface);
+            let _ = self
+                .start_or_reconfigure(DhcpStartConfig {
+                    iface,
+                    ifindex,
+                    mac,
+                    initial_timeout,
+                    transport: Arc::clone(transport),
+                    netlink: Arc::clone(netlink),
+                    dns: Arc::clone(dns),
+                })
+                .await?;
+            resumed = resumed.saturating_add(1);
+        }
+        Ok(resumed)
+    }
+
+    /// Cancels any active DHCPv4 task for `iface`, removes its tracked address/default route,
+    /// clears its dynamic DNS resolvers, and removes its persisted lease entry off the Tokio reactor.
     pub async fn stop_interface(
         self: &Arc<Self>,
         iface: &str,
@@ -934,17 +1079,7 @@ impl DhcpManager {
         let iface_mutex = self.interface_lock(iface);
         let _iface_guard = iface_mutex.lock().await;
         self.cancel_task(iface).await;
-        let dns_bg = Arc::clone(dns);
-        let iface_dns = iface.to_owned();
-        tokio::task::spawn_blocking(move || dns_bg.set_dhcp_v4(&iface_dns, &[]))
-            .await
-            .map_err(|e| DhcpError::Apply(format!("DHCP DNS clear join error: {e}")))?
-            .map_err(|e| DhcpError::Apply(e.to_string()))?;
-        let mgr_rm = Arc::clone(self);
-        let iface_rm = iface.to_owned();
-        tokio::task::spawn_blocking(move || mgr_rm.remove_lease(&iface_rm))
-            .await
-            .map_err(|e| DhcpError::Apply(format!("DHCP lease remove join error: {e}")))??;
+        clear_lease_and_netlink(self, iface, dns).await;
         drop(_iface_guard);
         if let Ok(mut guard) = self.iface_locks.lock()
             && guard
@@ -1116,6 +1251,61 @@ impl DhcpManager {
         fsync_dir(dir_fd.as_fd())?;
         Ok(())
     }
+}
+
+impl std::fmt::Debug for AppliedDhcpState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppliedDhcpState")
+            .field("ifindex", &self.ifindex)
+            .field("ipv4_addr", &self.ipv4_addr)
+            .field("prefix_len", &self.prefix_len)
+            .field("gateway", &self.gateway)
+            .finish()
+    }
+}
+
+async fn remove_stale_dhcp_delta(old: &AppliedDhcpState, next: Option<&DhcpLease>) {
+    let remove_gw = match (old.gateway, next.and_then(|l| l.gateway)) {
+        (Some(old_gw), Some(new_gw)) if old_gw == new_gw => None,
+        (Some(old_gw), _) => Some(old_gw),
+        (None, _) => None,
+    };
+    let remove_addr = match next {
+        Some(n) if n.ipv4_addr == old.ipv4_addr && n.prefix_len == old.prefix_len => None,
+        _ => Some((IpAddr::V4(old.ipv4_addr), old.prefix_len)),
+    };
+    if remove_gw.is_none() && remove_addr.is_none() {
+        return;
+    }
+    let nl = Arc::clone(&old.netlink);
+    let ifindex = old.ifindex;
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(gw) = remove_gw {
+            let _ = nl.remove_routes(
+                ifindex,
+                &[(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, IpAddr::V4(gw), 100)],
+            );
+        }
+        if let Some(addr) = remove_addr {
+            let _ = nl.remove_addrs(ifindex, &[addr]);
+        }
+    })
+    .await;
+}
+
+async fn clear_lease_and_netlink(mgr: &Arc<DhcpManager>, iface: &str, dns: &Arc<DnsManager>) {
+    let prev = mgr.applied.lock().ok().and_then(|mut g| g.remove(iface));
+    if let Some(ref old) = prev {
+        remove_stale_dhcp_delta(old, None).await;
+    }
+    let dns_clear = Arc::clone(dns);
+    let mgr_clear = Arc::clone(mgr);
+    let iface_clear = iface.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = dns_clear.set_dhcp_v4(&iface_clear, &[]);
+        let _ = mgr_clear.remove_lease(&iface_clear);
+    })
+    .await;
 }
 
 async fn acquire_once(
@@ -2074,5 +2264,82 @@ mod tests {
                 .is_none()
         );
         spoof_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dhcp_stop_clears_netlink_state_and_resume_restarts_persisted_leases() {
+        let dir = tempdir().unwrap();
+        let mgr = Arc::new(DhcpManager::new(dir.path()));
+        let nl = Arc::new(crate::netlink::RecordingNetlinkDriver::default());
+        let dns = Arc::new(DnsManager::new(dir.path().join("resolv.conf")));
+        let tr: Arc<dyn DhcpTransport> = Arc::new(MockDhcpTransport::default());
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x42];
+
+        let lease = mgr
+            .start_or_reconfigure(DhcpStartConfig {
+                iface: "eth0".to_owned(),
+                ifindex: 7,
+                mac,
+                initial_timeout: Duration::from_millis(100),
+                transport: Arc::clone(&tr),
+                netlink: Arc::clone(&nl) as Arc<dyn NetlinkDriver>,
+                dns: Arc::clone(&dns),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.ipv4_addr, Ipv4Addr::new(10, 88, 0, 50));
+        assert!(
+            nl.dump_addrs()
+                .unwrap()
+                .get(&7)
+                .is_some_and(|v| !v.is_empty())
+        );
+        assert!(!nl.routes.lock().unwrap().is_empty());
+
+        mgr.stop_interface("eth0", &dns).await.unwrap();
+        assert!(
+            nl.dump_addrs()
+                .unwrap()
+                .get(&7)
+                .is_none_or(std::vec::Vec::is_empty),
+            "stop_interface must delete DHCPv4 address from netlink"
+        );
+        assert!(
+            nl.routes.lock().unwrap().is_empty(),
+            "stop_interface must delete DHCPv4 default route from netlink"
+        );
+
+        // Persist a lease and confirm resume_persisted_leases re-spawns renewal task on restart.
+        fs::create_dir_all(dir.path().join("eth0")).unwrap();
+        fs::write(dir.path().join("eth0/ifindex"), b"7\n").unwrap();
+        nl.addrs.lock().unwrap().insert(7, vec![]);
+        let persisted = DhcpLease {
+            interface_name: "eth0".to_owned(),
+            ipv4_addr: Ipv4Addr::new(10, 88, 0, 50),
+            prefix_len: 24,
+            gateway: Some(Ipv4Addr::new(10, 88, 0, 1)),
+            dns_servers: vec![Ipv4Addr::new(10, 88, 0, 2)],
+            server_id: Some(Ipv4Addr::new(10, 88, 0, 1)),
+            lease_secs: 3600,
+            t1_secs: 1800,
+            t2_secs: 3000,
+            acquired_unix_ms: now_unix_ms(),
+        };
+        mgr.upsert_lease(&persisted).unwrap();
+        let mgr2 = Arc::new(DhcpManager::new(dir.path()));
+        let resumed = mgr2
+            .resume_persisted_leases(
+                dir.path(),
+                &tr,
+                &(Arc::clone(&nl) as Arc<dyn NetlinkDriver>),
+                &dns,
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed, 1);
+        assert_eq!(mgr2.active_task_count(), 1);
+        mgr2.shutdown_all().await;
     }
 }

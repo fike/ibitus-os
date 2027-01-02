@@ -73,22 +73,54 @@ fn attested_header(
         .map_err(|_| Status::internal("failed encoding attested caller identity"))
 }
 
+struct DropAbortStream<S> {
+    inner: S,
+    handle: tokio::task::AbortHandle,
+}
+
+impl<S: Stream + Unpin> Stream for DropAbortStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+impl<S> Drop for DropAbortStream<S> {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 fn forward_bidi_stream<T: Send + 'static>(
     first: T,
     mut inbound: Streaming<T>,
-) -> ReceiverStream<T> {
+) -> (ReceiverStream<T>, tokio::task::AbortHandle) {
     let (tx, rx) = mpsc::channel(32);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         if tx.send(first).await.is_err() {
             return;
         }
-        while let Ok(Some(msg)) = inbound.message().await {
-            if tx.send(msg).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                () = tx.closed() => break,
+                msg = inbound.message() => {
+                    match msg {
+                        Ok(Some(item)) => {
+                            if tx.send(item).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
             }
         }
     });
-    ReceiverStream::new(rx)
+    (ReceiverStream::new(rx), task.abort_handle())
 }
 
 /// Authorizes `Action::CotisExec` on the target workload and proxies `ExecCotis` to `ocad`.
@@ -114,11 +146,21 @@ pub async fn proxy_exec_cotis(
     let peer = authz_cotis_exec(state, &ext, &open.cotis_id)?;
     validate_workload_command(&open.command)
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
-    let mut fwd = Request::new(forward_bidi_stream(first, in_stream));
+    let (fwd_stream, fwd_abort) = forward_bidi_stream(first, in_stream);
+    let mut fwd = Request::new(fwd_stream);
     fwd.metadata_mut()
         .insert("x-ibitus-attested-caller", attested_header(&peer)?);
-    let upstream = ocad_client(state)?.exec_cotis(fwd).await?.into_inner();
-    Ok(Box::pin(upstream))
+    let upstream = match ocad_client(state)?.exec_cotis(fwd).await {
+        Ok(resp) => resp.into_inner(),
+        Err(err) => {
+            fwd_abort.abort();
+            return Err(err);
+        }
+    };
+    Ok(Box::pin(DropAbortStream {
+        inner: upstream,
+        handle: fwd_abort,
+    }))
 }
 
 /// Authorizes `Action::CotisExec` on the target workload and proxies `AttachCotis` to `ocad`.
@@ -142,11 +184,21 @@ pub async fn proxy_attach_cotis(
         }
     };
     let peer = authz_cotis_exec(state, &ext, &open.cotis_id)?;
-    let mut fwd = Request::new(forward_bidi_stream(first, in_stream));
+    let (fwd_stream, fwd_abort) = forward_bidi_stream(first, in_stream);
+    let mut fwd = Request::new(fwd_stream);
     fwd.metadata_mut()
         .insert("x-ibitus-attested-caller", attested_header(&peer)?);
-    let upstream = ocad_client(state)?.attach_cotis(fwd).await?.into_inner();
-    Ok(Box::pin(upstream))
+    let upstream = match ocad_client(state)?.attach_cotis(fwd).await {
+        Ok(resp) => resp.into_inner(),
+        Err(err) => {
+            fwd_abort.abort();
+            return Err(err);
+        }
+    };
+    Ok(Box::pin(DropAbortStream {
+        inner: upstream,
+        handle: fwd_abort,
+    }))
 }
 
 /// Authorizes `Action::CotisExec` on the target workload and proxies `StreamCotisLogs` to `ocad`.
@@ -186,14 +238,21 @@ pub async fn proxy_port_forward_cotis(
     };
     let peer = authz_cotis_exec(state, &ext, &open.cotis_id)?;
     let _ = validate_port(open.target_port).map_err(|e| Status::invalid_argument(e.to_string()))?;
-    let mut fwd = Request::new(forward_bidi_stream(first, in_stream));
+    let (fwd_stream, fwd_abort) = forward_bidi_stream(first, in_stream);
+    let mut fwd = Request::new(fwd_stream);
     fwd.metadata_mut()
         .insert("x-ibitus-attested-caller", attested_header(&peer)?);
-    let upstream = ocad_client(state)?
-        .port_forward_cotis(fwd)
-        .await?
-        .into_inner();
-    Ok(Box::pin(upstream))
+    let upstream = match ocad_client(state)?.port_forward_cotis(fwd).await {
+        Ok(resp) => resp.into_inner(),
+        Err(err) => {
+            fwd_abort.abort();
+            return Err(err);
+        }
+    };
+    Ok(Box::pin(DropAbortStream {
+        inner: upstream,
+        handle: fwd_abort,
+    }))
 }
 
 #[cfg(test)]

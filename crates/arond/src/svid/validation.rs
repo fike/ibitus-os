@@ -12,8 +12,13 @@ pub fn inspect_leaf_validity(cert_pem: &[u8]) -> Result<(u64, u64), SvidError> {
         .next()
         .ok_or_else(|| SvidError::Validation("PEM contains no certificate".to_owned()))?
         .map_err(|e| SvidError::Validation(format!("parse leaf PEM: {e}")))?;
-    let (_, cert) = parse_x509_certificate(leaf.as_ref())
+    let (rem, cert) = parse_x509_certificate(leaf.as_ref())
         .map_err(|e| SvidError::Validation(format!("parse leaf X.509 DER: {e}")))?;
+    if !rem.is_empty() {
+        return Err(SvidError::Validation(
+            "leaf X.509 DER contains trailing bytes".to_owned(),
+        ));
+    }
     let not_before = u64::try_from(cert.validity().not_before.timestamp())
         .map_err(|_| SvidError::Validation("leaf notBefore before Unix epoch".to_owned()))?;
     let not_after = u64::try_from(cert.validity().not_after.timestamp())
@@ -99,16 +104,26 @@ pub fn validate_renewed_bundle_strict(
 
     let mut parsed_cas: Vec<X509Certificate<'_>> = Vec::with_capacity(ca_certs.len());
     for ca in &ca_certs {
-        let (_, parsed_ca) = parse_x509_certificate(ca.as_ref())
+        let (rem, parsed_ca) = parse_x509_certificate(ca.as_ref())
             .map_err(|e| SvidError::Validation(format!("invalid CA X.509 DER: {e}")))?;
+        if !rem.is_empty() {
+            return Err(SvidError::Validation(
+                "CA X.509 DER contains trailing bytes".to_owned(),
+            ));
+        }
         validate_ca_cert_constraints(&parsed_ca, now_secs)?;
         parsed_cas.push(parsed_ca);
     }
 
     let mut parsed_chain: Vec<X509Certificate<'_>> = Vec::with_capacity(certs.len());
     for der in &certs {
-        let (_, parsed) = parse_x509_certificate(der.as_ref())
+        let (rem, parsed) = parse_x509_certificate(der.as_ref())
             .map_err(|e| SvidError::Validation(format!("parse renewed chain X.509 DER: {e}")))?;
+        if !rem.is_empty() {
+            return Err(SvidError::Validation(
+                "renewed chain X.509 DER contains trailing bytes".to_owned(),
+            ));
+        }
         parsed_chain.push(parsed);
     }
     let parsed_leaf = parsed_chain
@@ -334,8 +349,13 @@ pub fn validate_renewed_bundle_strict(
         }
         let mut old_parsed = Vec::with_capacity(old_der.len());
         for d in &old_der {
-            let (_, c) = parse_x509_certificate(d.as_ref())
+            let (rem, c) = parse_x509_certificate(d.as_ref())
                 .map_err(|e| SvidError::Validation(format!("parse existing CA DER: {e}")))?;
+            if !rem.is_empty() {
+                return Err(SvidError::Validation(
+                    "existing CA X.509 DER contains trailing bytes".to_owned(),
+                ));
+            }
             old_parsed.push(c);
         }
         for (new_der, new_ca) in ca_certs.iter().zip(parsed_cas.iter()) {
