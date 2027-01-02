@@ -1,0 +1,388 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-8vnQX7+vHcAt3ELB02aOu4MJIM+256eIdW2+xkLr5ac=' 'sha256-BuChz52GVMz8nc76A+SoFZTTc+l8J0PvArPG3PF9GAE=' 'sha256-hUieISHgkH9L9TvFL56OaYGRIotlrUT+99yGhnYAXdE=' 'sha256-ibXps1oghJmN9ryreKgE0sW4LqwdziCl0b4QWX4lCLs=' 'sha256-kECWrMvG5kapwr77v/9yl1DiRn9RxNb1rgJjRw8PzLc=' 'sha256-py4+oByLQSTMOSR/we01nny2hVdBki2EI8DoRk2CqR4=' 'sha256-tfEJ/YfqYjU9aZS6UEEgiJaDf5e22x26b18fPaUXGuM='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+        <title>PoC Gates &amp; Measured Status - IbitusOS Documentation</title>
+
+
+        <!-- Custom HTML head -->
+        <!-- SPDX-License-Identifier: Apache-2.0 -->
+        <meta name="color-scheme" content="light dark">
+        <link rel="preload" href="../../assets/fonts/bricolage-grotesque-latin.woff2" as="font" type="font/woff2" crossorigin>
+        <link rel="preload" href="../../assets/fonts/work-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+        <link rel="preload" href="../../assets/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+        <script>
+        try {
+          const scheme = localStorage.getItem("color-scheme");
+          const meta = document.querySelector('meta[name="color-scheme"]');
+          if (scheme === "light" || scheme === "dark") {
+            if (meta) meta.setAttribute("content", scheme);
+            localStorage.setItem("mdbook-theme", scheme === "dark" ? "coal" : "light");
+          } else {
+            const saved = localStorage.getItem("mdbook-theme");
+            if (saved === "light" || saved === "rust") {
+              if (meta) meta.setAttribute("content", "light");
+              localStorage.setItem("mdbook-theme", "light");
+              localStorage.setItem("color-scheme", "light");
+            } else if (saved === "coal" || saved === "navy" || saved === "ayu") {
+              if (meta) meta.setAttribute("content", "dark");
+              localStorage.setItem("mdbook-theme", "coal");
+              localStorage.setItem("color-scheme", "dark");
+            } else {
+              if (meta) meta.setAttribute("content", "light dark");
+              localStorage.removeItem("mdbook-theme");
+            }
+          }
+        } catch {}
+        </script>
+
+        <meta name="description" content="IbitusOS Diátaxis documentation: zero-root API-first server OS, Quatiara gRPC/WIT/Cedar contracts, QEMU/KVM PoC-1 bring-up, and security assurance.">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-f6d325d6.svg">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../css/chrome-d279d366.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+<!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../theme/ibitus-book-9f3e866a.css?v=9f3e866a8917">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "light";
+            const default_dark_theme = "coal";
+            window.path_to_searchindex_js = "../searchindex-9f6e5ff2.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-80a9791e.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+            <a class="ibitus-skip-link" href="#mdbook-content">Skip to main content</a>
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label role="button" tabindex="0" id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="ibitus-theme-toggle" class="icon-button ibitus-theme-toggle" type="button"><span class="icon-to-dark"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg><span class="ibitus-sr-only">Switch to dark color scheme</span></span><span class="icon-to-light"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg><span class="ibitus-sr-only">Switch to light color scheme</span></span></button>
+                        <button hidden id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul hidden id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <p class="menu-title">IbitusOS<span class="ibitus-title-suffix"> Documentation</span></p>
+
+                    <div class="right-buttons">
+                        <a class="ibitus-home-link" href="../../"><span class="ibitus-home-label"><span aria-hidden="true">&#x2190; </span><span class="ibitus-home-full">IbitusOS </span>Home</span></a>
+                        
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/ibitus-os" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/ibitus-os/edit/main/docs/reference/poc-gates-and-status.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input aria-label="Search documentation" type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="mdbook-searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content" tabindex="-1">
+                    <main>
+                        <h1 id="poc-gates-poc-1-to-poc-5--measured-status"><a class="header" href="#poc-gates-poc-1-to-poc-5--measured-status">PoC Gates (PoC-1 to PoC-5) &amp; Measured Status</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>IbitusOS gates every major capability on falsifiable hypotheses (<strong>H1–H5</strong>) tested through five incremental Proofs of Concept defined in the architectural study and codified in <code>monangar/benchmarks/poc1-gate.toml</code>.</p>
+<h2 id="wave-8j-verification-snapshot-v030"><a class="header" href="#wave-8j-verification-snapshot-v030">Wave 8J Verification Snapshot (<code>v0.3.0</code>)</a></h2>
+<p>Latest bare-metal QEMU/KVM results collected on clean <code>main</code> (<code>quatiara@84abc15</code>, <code>ibitus-os@f4d2356</code>, <code>boasaba@79621ec</code>, <code>monangar@1159e53</code>) under the strict default <code>&lt; 10.0 s</code> boot gate:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Gate</th><th style="text-align: left">Threshold</th><th style="text-align: left">Wave 8J Measured Result</th><th style="text-align: left">Status</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Strict prod cold boot</strong></td><td style="text-align: left"><code>&lt; 10.0 s</code></td><td style="text-align: left"><strong><code>3.042 s</code></strong> (<code>ipisd</code> RSS <strong><code>2.83 MiB</code></strong>, custom non-snakeoil Secure Boot, <code>IBTPMv3</code> LUKS2, deferred watchdog, <code>ibctl doctor --profile prod</code> <strong><code>7/7 PASS (0 WAIVED)</code></strong>, untrusted UKI rejected)</td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong>PoC-1 &amp; 7-Cotis Dogfood</strong></td><td style="text-align: left"><code>&lt; 10.0 s</code> / <code>&lt; 8 MiB</code></td><td style="text-align: left">PoC-1 <strong><code>7.969 s</code></strong> / <strong><code>2.00 MiB</code></strong> · Dogfood <strong><code>7.644 s</code></strong> / <strong><code>2.48 MiB</code></strong> (<code>7/7</code> Cotes)</td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong>Remaining 7 QEMU/KVM E2Es</strong></td><td style="text-align: left">All green</td><td style="text-align: left"><code>v020-substrate</code> (<code>20.379 s</code> fallback), <code>luks2</code> (<code>42 s</code>, <code>luks2 &lt; watchdog &lt; cotes</code>, <code>ResetNode</code> wipe), <code>maintenance</code> (<code>15 s</code>), <code>installer</code> (<code>27 s</code>), <code>kernel-caps</code> (<code>3049 ms</code>), <code>sysext --require-qemu</code> (<code>16 s</code>), <code>ab-dr</code> (<code>60 s</code>, <code>v0.2.0 &lt;-&gt; v0.3.0</code> + offline <code>IBESC1\0</code> DR)</td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong>Release ISO (<code>--require-release-keys</code>)</strong></td><td style="text-align: left"><code>11/11</code> + Boot 1/2</td><td style="text-align: left"><code>build-release-images.sh --tag v0.2.0 --offline --require-release-keys</code> + Boot 1 <code>COMPLETE</code> + Boot 2 (<code>swtpm</code> restarted, LUKS2 TPM-unseal + watchdog + 7 Cotes)</td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong>PoC-1 Soak (<code>accelerated</code>)</strong></td><td style="text-align: left"><code>100k</code> RPCs / <code>1k</code> restarts / <code>17,280</code> TLS</td><td style="text-align: left"><strong><code>60,320 rps</code> (<code>0</code> err, <code>p99=459 µs</code>, <code>p99.9=842 µs</code>)</strong> · <strong><code>1,000</code> restarts (<code>0</code> fail)</strong> · <strong><code>17,280</code> TLS rotations (<code>0</code> err)</strong> <em>(optional literal 24h burn-in deferred to <code>v0.4.0</code>)</em></td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong>Live <code>swtpm</code>, coverage &amp; <code>critest</code></strong></td><td style="text-align: left"><code>&gt;= 80%</code> lines</td><td style="text-align: left"><strong><code>4/4</code> <code>live_swtpm</code></strong> · <code>ibitus-os</code> <strong><code>80.75%</code></strong> · <code>boasaba</code> <strong><code>87.59%</code></strong> · <code>quatiara</code> <strong><code>95.71%</code></strong> · <code>critest v1.32.0</code> Runtime info <strong><code>2/2</code></strong> <em>(unpinned pulls intentionally rejected)</em> · <code>30/30</code> Chrome 159 CDP (<code>maxCLS=0.0001</code>) · <code>0</code> <code>uirapia</code> findings</td><td style="text-align: left"><strong>PASS</strong></td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="historical-v020-baseline-measurements-reference"><a class="header" href="#historical-v020-baseline-measurements-reference">Historical <code>v0.2.0</code> Baseline Measurements (Reference)</a></h2>
+<p>Executed via <code>monangar/scripts/run-poc1-functional.sh</code> on Ubuntu <code>x86_64</code> with QEMU/KVM (<code>q35,smm=on,accel=kvm</code>), OVMF UEFI, and <code>swtpm</code> TPM 2.0 CRB:</p>
+<figure class="ibitus-chart-figure"><button type="button" class="ibitus-chart-trigger" aria-label="Zoom diagram: IbitusOS PoC-1 Empirical Gates"><img src="../assets/poc1-empirical-gates.svg" alt="IbitusOS PoC-1 Empirical Gates" width="1120" height="560" decoding="async"></button><figcaption class="ibitus-chart-bar"><span>IbitusOS PoC-1 Empirical Gates</span><span class="ibitus-chart-hint">+ Click to zoom</span></figcaption></figure>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">PoC-1 Criterion</th><th style="text-align: left">Threshold Gate</th><th style="text-align: left">Measured Result</th><th style="text-align: left">Verification Mechanism</th><th style="text-align: left">Status</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Cold boot to PQ-mTLS RPC</strong></td><td style="text-align: left"><code>&lt; 10.0 s</code></td><td style="text-align: left"><strong><code>5.723 s</code></strong> (PoC-1) · <strong><code>5.475 s</code></strong> (Dogfood 6-Cotis) <em>(rerun: <code>5.488 s</code> / <code>5.555 s</code>)</em></td><td style="text-align: left">Timed monotonic clock from QEMU launch until <code>ibctl node info</code> TLS 1.3 handshake + RPC reply (see <a href="#understanding-boot-time-actual-vm-startup-vs-automated-test-timer">phase breakdown</a>)</td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong><code>ipisd</code> PID 1 memory (<code>VmRSS</code>)</strong></td><td style="text-align: left"><code>&lt; 8.00 MiB</code></td><td style="text-align: left"><strong><code>1.28 MiB</code></strong> (PoC-1) · <strong><code>1.39 MiB</code></strong> (Dogfood 6-Cotis) <em>(rerun: <code>1.38–1.40 MiB</code>)</em></td><td style="text-align: left">Live <code>/proc/1/status</code> read reported via <code>ibctl node health</code> (<code>ipisd_rss_bytes</code>)</td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong>Hardened KSPP kernel substrate</strong></td><td style="text-align: left">Linux <code>6.12+</code>, KSPP, zero DRM/SND/Cgroup v1</td><td style="text-align: left"><strong><code>6.12.121</code> (<code>x86_64</code>)</strong></td><td style="text-align: left">Built from kernel.org SHA-256 verified tarball + verified <code>.config</code> &amp; zero panics</td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong>Read-only EROFS + <code>dm-verity</code></strong></td><td style="text-align: left"><code>dm_verity_enforced = true</code>, zero shells/SUID</td><td style="text-align: left"><strong><code>true</code></strong> (<code>verity-root</code> <code>/dev/dm-0</code>)</td><td style="text-align: left"><code>mountinfo</code> + <code>/sys/block/dm-0/{dev,ro,dm/name}</code> + <code>mkfs.erofs</code> pre-flight check</td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong>TPM 2.0 CRB availability</strong></td><td style="text-align: left"><code>tpm_ready = true</code></td><td style="text-align: left"><strong><code>true</code></strong> (<code>/dev/tpmrm0</code>)</td><td style="text-align: left">Live <code>/dev/tpmrm0</code> probe inside <code>oquenad</code></td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong>Default-deny Cedar over mTLS</strong></td><td style="text-align: left">Untrusted SPIFFE SAN denied</td><td style="text-align: left"><strong><code>PermissionDenied</code></strong></td><td style="text-align: left">Live call with <code>spiffe://ibitus.internal/workload/untrusted</code> client cert</td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong>Supervisor fault containment</strong></td><td style="text-align: left"><code>1,000</code> forced <code>oquenad</code> restarts, bounded heap</td><td style="text-align: left"><strong><code>1,000</code> restarts, <code>256</code> ring cap, <code>0</code> peer drops</strong></td><td style="text-align: left">In-process <code>ipisd</code> supervisor unit test</td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong>TLS hot cert rotation</strong></td><td style="text-align: left">Zero failed handshakes across continuous rotation</td><td style="text-align: left"><strong><code>100</code> consecutive rotations (<code>0</code> errors)</strong></td><td style="text-align: left"><code>oquenad</code> integration test with atomic <code>ReloadableCertResolver</code></td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong>6-Cotis Dogfood + cross-reboot <code>ext4</code> + Tier 1 Cotis</strong></td><td style="text-align: left">All 6 System Cotes live; persistent state across <code>ibctl node reboot</code>; Tier 1 execution &amp; support bundle</td><td style="text-align: left"><strong><code>6/6</code> Cotes, <code>tier1_pid=110</code>, <code>dogfood-vol</code> + <code>boot_confirmed=true</code> post-reboot</strong></td><td style="text-align: left"><code>monangar/scripts/run-dogfood-e2e.sh</code> on <code>/dev/vda6</code> (<code>ext4</code>) + live <code>ibctl</code> suite</td><td style="text-align: left"><strong>PASS</strong></td></tr>
+<tr><td style="text-align: left"><strong>100k RPC soak + 24 h TLS rotation + UEFI 3-fail TUF rollback</strong></td><td style="text-align: left">100,000 RPC soak + 24 h zero FD/heap growth; TUF A/B UEFI fallback</td><td style="text-align: left"><em>(3-fail UEFI auto-fallback verified at <code>21.448–28.662 s</code> in <code>run-v020-substrate-e2e.sh</code>; <code>run-sysext-e2e.sh --require-qemu</code> PASS; <code>pisasud</code> durable <code>slots.json</code> + WAL active; remote TUF repo &amp; 24 h soak open)</em></td><td style="text-align: left"><code>tecus</code> migrations/snapshots, <code>pisasud</code> warm-reboot slots, <code>run-v020-substrate-e2e.sh</code> &amp; <code>run-sysext-e2e.sh</code> verified</td><td style="text-align: left"><strong>In Progress</strong></td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="understanding-boot-time-actual-vm-startup-vs-automated-test-timer"><a class="header" href="#understanding-boot-time-actual-vm-startup-vs-automated-test-timer">Understanding Boot Time: Actual VM Startup vs. Automated Test Timer</a></h2>
+<p>If you are reading these numbers for the first time, it helps to separate <strong>two different things</strong>:</p>
+<ol>
+<li><strong>How fast IbitusOS itself starts:</strong> Once Linux mounts the verified root filesystem, <code>ipisd</code> (PID 1) launches all 6 System Cotes in under <strong><code>0.2 s</code></strong> (<code>0.182 s</code> measured from <code>ipisd: mounts ready</code> to <code>arond: ready</code>). On an idle host, a warm reboot back to all 6 System Cotes takes about <strong><code>2.3 s</code></strong>.</li>
+<li><strong>What the automated test script reports (<code>~5.5 s</code>):</strong> The PoC-1 and Dogfood scripts launch QEMU and immediately start polling <code>ibctl node info</code> from <code>t = 0</code>. Because QEMU's virtual port forwarding (<code>hostfwd</code>) accepts TCP connections <em>before</em> the guest finishes booting, the very first <code>ibctl</code> call waits out its default <strong><code>5.0 s</code> TLS handshake timeout</strong> (<code>quatiara::transport::TransportTimeouts::default().tls_handshake</code>) before retrying and succeeding immediately.</li>
+</ol>
+<p>That creates a <strong>5-second staircase effect</strong>: if the virtual machine finishes booting before <code>5 s</code>, the script reports <code>~5.5 s</code>; if a busy host pushes real VM boot slightly past <code>5 s</code> (for example <code>7.2 s</code>), the script catches a second <code>5 s</code> wait and reports <code>~10.7 s</code> — even though the VM itself still booted in under <code>10 s</code>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Host Load Regime</th><th style="text-align: left">Early Kernel Init (<code>kvm_intel</code>)</th><th style="text-align: left">Actual Guest Ready (<code>oquenad: ready</code>)</th><th style="text-align: left">First Encrypted API Reply (No Retry Wait)</th><th style="text-align: left">Polled Harness Timer (<code>run-*.sh</code>)</th><th style="text-align: left">Key Observation</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Idle (<code>load ~0.23</code>)</strong></td><td style="text-align: left"><code>0.22–0.27 s</code></td><td style="text-align: left">Ready ~<code>3.5 s</code> before the first <code>5.0 s</code> timeout</td><td style="text-align: left">—</td><td style="text-align: left"><strong><code>5.488–5.723 s</code></strong> (<code>5.475–5.555 s</code> Dogfood)</td><td style="text-align: left">Warm reboot to <code>6/6</code> Cotes: <strong><code>~2.3 s</code></strong> (<code>ipisd</code> <code>1.38 MiB</code> RSS)</td></tr>
+<tr><td style="text-align: left"><strong>Light load (<code>load 0.48–1.24</code>)</strong></td><td style="text-align: left"><code>3.67 s</code> <em>(probe)</em></td><td style="text-align: left"><strong><code>5.593–5.803 s</code></strong></td><td style="text-align: left"><strong><code>5.835 s</code></strong></td><td style="text-align: left">—</td><td style="text-align: left"><code>ipisd: mounts ready</code> → <code>6/6</code> Cotes in <strong><code>0.18 s</code></strong> (<code>182 ms</code>, <code>1.40 MiB</code> RSS)</td></tr>
+<tr><td style="text-align: left"><strong>Busy CI contention (<code>load 6.0–7.4</code>)</strong></td><td style="text-align: left"><code>5.27–6.82 s</code></td><td style="text-align: left"><strong><code>7.238 s</code></strong></td><td style="text-align: left"><strong><code>7.502 s</code></strong></td><td style="text-align: left"><strong><code>10.710–10.793 s</code></strong> <em>(+5 s step)</em></td><td style="text-align: left">Concurrent <code>sumex-worker</code>/Kata VMs triggered a second <code>5.0 s</code> <code>hostfwd</code> retry</td></tr>
+<tr><td style="text-align: left"><strong>Heavy burst (<code>load 10.80</code>)</strong></td><td style="text-align: left"><code>4.48 s</code></td><td style="text-align: left"><strong><code>9.118 s</code></strong> (<code>arond</code>: <code>9.147 s</code>)</td><td style="text-align: left">—</td><td style="text-align: left">—</td><td style="text-align: left"><code>dm-verity</code> + EROFS + <code>ext4</code> recovery finished in <strong><code>0.27 s</code></strong> — still <strong><code>&lt; 10.0 s</code></strong></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="why--100-s-remains-the-right-acceptance-gate"><a class="header" href="#why--100-s-remains-the-right-acceptance-gate">Why <code>&lt; 10.0 s</code> Remains the Right Acceptance Gate</a></h3>
+<ul>
+<li><strong>It measures the full verified chain:</strong> UEFI Secure Boot, <code>systemd-boot</code>, signed UKI, read-only <code>dm-verity</code> root (no initramfs), <code>ext4</code> state mount, TPM 2.0 readiness, all 6 System Cotes, and the first post-quantum mTLS + Cedar-checked API reply.</li>
+<li><strong>IbitusOS itself is not the bottleneck:</strong> <code>ipisd</code> and all 6 System Cotes add under <strong><code>0.2 s</code></strong>, while firmware POST (<code>1.05–2.55 s</code>) and host-load-sensitive kernel startup dominate cold-boot time.</li>
+<li><strong>It leaves honest headroom for production:</strong> Real servers add <code>LUKS2</code> TPM 2.0 unsealing, <code>ntpd-rs</code> NTS clock synchronization, and bare-metal firmware initialization.</li>
+<li><strong>It tolerates shared CI noise better than a razor-thin cap</strong> — as long as readers check serial readiness (<code>oquenad: ready</code>) when diagnosing a <code>~10.7 s</code> jump under heavy CPU load.</li>
+</ul>
+<h2 id="post-release-v020-end-to-end--live-day-2-verification"><a class="header" href="#post-release-v020-end-to-end--live-day-2-verification">Post-Release <code>v0.2.0</code> End-to-End &amp; Live Day-2 Verification</a></h2>
+<p>In addition to the release baseline above, a full post-release <code>v0.2.0</code> smoke verification across all four repositories (<code>quatiara</code> <code>22/22</code>, <code>boasaba</code> <code>10/10</code>, <code>monangar/image/verify-manifest.sh</code>, and freshly rebuilt <code>ibctl 0.2.0</code> + static-pie <code>musl</code> daemons) passed every live QEMU/KVM check:</p>
+<ul>
+<li><strong>All 4 official <code>monangar</code> QEMU/KVM E2E suites PASS:</strong>
+<ul>
+<li><code>run-poc1-functional.sh</code>: <strong><code>5.488 s</code></strong> idle boot, <strong><code>1.38 MiB</code></strong> <code>ipisd</code> RSS, Cedar default-deny, and 1-byte <code>root-a</code> <code>dm-verity</code> corruption aborting fail-closed.</li>
+<li><code>run-dogfood-e2e.sh</code>: <strong><code>5.555 s</code></strong> idle boot, <strong><code>1.38 MiB</code></strong> <code>ipisd</code> RSS, <code>6/6</code> non-root Cotes, <code>tier1_pid=112</code>, <code>lsm_denials=4</code>, cross-reboot <code>ext4</code> persistence, and offline <code>debugfs</code> TPM custody check (<code>jwt-signer.sealed</code> present, <code>jwt-signer.pkcs8</code> absent, <code>server.key</code> on state partition only).</li>
+<li><code>run-v020-substrate-e2e.sh</code>: <strong><code>21.448 s</code></strong> 3-fail UEFI rollback (<code>uefi_attempts=4</code>, <code>ibitus-slot-b+0-3.efi</code>, <code>verity_errors_logged=11</code>, <code>ntpd-rs 1.9.0</code>, rootless LUKS2 v2 <code>aes-xts-plain64</code>).</li>
+<li><code>run-sysext-e2e.sh --require-qemu</code>: <strong>PASS (<code>14 s</code>)</strong>, negative pre-pack audits, reproducibility, CMS <code>.ko</code>/<code>.ko.zst</code>, read-only EROFS + <code>dm-verity</code> mount, and 1-byte tamper fail-closed rejection.</li>
+</ul>
+</li>
+<li><strong>10/10 live <code>v0.2.0</code> Day-2 operator checks PASS</strong> (against the booted 6-Cotis Dogfood VM):
+<ol>
+<li><code>ibctl completions</code> (<code>bash</code>, <code>zsh</code>, <code>fish</code>).</li>
+<li><code>ibctl context</code> (<code>0600</code> <code>contexts.toml</code>, active context) + <code>--nodes</code> bounded fan-out partial-failure reporting.</li>
+<li><code>ibctl doctor</code>: returns <strong><code>4/7 PASS</code></strong> (<code>rc=1</code>) as expected on the non-LUKS/non-NTS Dogfood image (<code>mtls_node_info</code>, <code>node_health</code>, <code>pisasu_slot</code>, <code>system_cotes</code> PASS; <code>clock_readiness</code>, <code>aron_attestation</code> without <code>--svid-cert</code>, and <code>state_partition</code> fail closed).</li>
+<li><code>ibctl node day0-status</code>: valid JSON (<code>seed_present: false</code> on Dogfood image).</li>
+<li><code>ibctl aron quote</code>: live <code>swtpm</code> TPM 2.0 <code>ecdsa-p256-sha256</code> quote (PCRs 7, 11, 12) verified offline, <code>--expected-pcr</code> mismatch rejected, and booting the Dogfood disk without its paired <code>swtpm</code> state kept <code>arond</code> fail-closed.</li>
+<li><code>ibctl inspect</code>: <code>hardware</code>, <code>telemetry-config</code>, <code>metrics --format openmetrics --raw</code> (50 <code>ibitus_*</code> lines + <code># EOF</code>), and <code>watch --tail 25</code> capturing a live <code>CEDAR_DENIAL</code>.</li>
+<li><code>ibctl pisasu sysext list</code> (<code>0</code> extensions registered).</li>
+<li>Declarative <code>NodeConfig</code>: <code>diff</code> (drift) → <code>apply --dry-run</code> (no mutation) → <code>apply</code> (saga committed, <code>smoke-v020-vol</code> created) → <code>diff</code> (<code>in_sync=true</code>).</li>
+<li>Negative <code>v0.2.0</code> guardrails: <code>storage escrow-key</code> refused <code>table</code> mode without <code>--out</code>, invalid <code>SignedPolicyBundle</code> rejected, and wrong <code>node reset --confirm-token</code> rejected with the node remaining healthy.</li>
+<li><code>ibctl cotis debug</code>: attached ephemeral Debug Cotis (<code>dbg-smoke-probe-*</code>) to a Tier 1 Workload Cotis and cleaned up via <code>stop</code>/<code>free</code>.</li>
+</ol>
+</li>
+</ul>
+<h2 id="planned--partially-exercised-poc-2-to-poc-5-matrix"><a class="header" href="#planned--partially-exercised-poc-2-to-poc-5-matrix">Planned &amp; Partially Exercised PoC-2 to PoC-5 Matrix</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">ID</th><th style="text-align: left">Target Component(s)</th><th style="text-align: left">Hypotheses</th><th style="text-align: left">Core Go / No-Go Gates</th><th style="text-align: left">Status</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>PoC-2</strong></td><td style="text-align: left"><code>arond</code> (<code>/dev/tpmrm0</code> CRB, ECDH-encrypted HMAC unseal, <code>GetAttestationQuote</code>, <code>ntp-ctl</code> producer, auto SVID rotation &amp; offline-expired re-enrollment live; dual-SPIRE HA <code>v0.4.0</code>)</td><td style="text-align: left">H2, H3</td><td style="text-align: left">Zero-SSH dual-SPIRE HA attestation (<code>0</code> handshake errors on Server A kill/wipe), <code>clock skew</code> fail-closed gate, UDS <code>SO_PEERCRED</code> vs mTLS benchmark</td><td style="text-align: left"><strong>Local <code>v0.3.0</code> PASS · Dual-SPIRE HA Planned (<code>v0.4.0</code>)</strong></td></tr>
+<tr><td style="text-align: left"><strong>PoC-3</strong></td><td style="text-align: left"><code>ocad</code> Multi-Tier (default-deny seccomp allowlist, Landlock W^X, <code>overlayfs</code>, Nested Cotes, <code>openat2</code> <code>ustar</code>, hardened <code>ExecCotis</code> &amp; Debug PTY live; Firecracker, CH, Wasmtime <code>v0.4.0</code>)</td><td style="text-align: left">H1, POSIX Conciliation</td><td style="text-align: left">Firecracker wake <code>&lt; 100 ms</code> with <code>Writeback</code> disk cache + clock resync; Cloud Hypervisor <code>p99 &lt; 25 ms</code> under contention; WASI 0.3 zero ambient filesystem access</td><td style="text-align: left"><strong>Tier 1 W^X + Nested Cotes PASS · VMMs &amp; WASI Planned (<code>v0.4.0</code>)</strong></td></tr>
+<tr><td style="text-align: left"><strong>PoC-4</strong></td><td style="text-align: left"><code>pisand</code> (<code>NETLINK_ROUTE</code>, LACP/VLAN/bridge/VRF with rollback, WireGuard, DHCPv4/SLAAC/DNS live) + <code>raicus</code> eBPF + <code>asoium</code></td><td style="text-align: left">H3, H4</td><td style="text-align: left"><code>&gt;= 30%</code> local TCP latency drop via authorized intra-tenant <code>sockmap</code>; <code>&lt;= 15%</code> p99 overhead on <code>asoium</code> at 3,200 RPS; <code>virtio-fs</code> DAX <code>&gt; 10x</code> over 9P2000.L; <code>iceoryx2</code> <code>&lt; 1 µs</code></td><td style="text-align: left"><strong><code>pisand</code> <code>v0.3.0</code> PASS · <code>raicus</code>/<code>asoium</code> Planned (<code>v0.4.0</code>)</strong></td></tr>
+<tr><td style="text-align: left"><strong>PoC-5</strong></td><td style="text-align: left"><code>maiand</code> (<code>InspectService</code>, bounded <code>pstore</code>, Ed25519 <code>policy-bundle.json</code>, NVMe/EDAC/thermal, <code>WatchEvents</code>, OpenMetrics/OTLP, <code>ustar</code> bundles live) + Debug PTY + <code>raicus</code> KRSI eBPF</td><td style="text-align: left">H5</td><td style="text-align: left">Diagnose 3 injected faults in <code>&lt; 5 min</code> without SSH; automatic Debug Cotis TTL expiry; <code>EPERM</code> + KRSI audit event on <code>io_uring_setup</code> escape attempt</td><td style="text-align: left"><strong>Zero-SSH <code>v0.3.0</code> PASS · KRSI eBPF Planned (<code>v0.4.0</code>)</strong></td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="next-steps"><a class="header" href="#next-steps">Next Steps</a></h2>
+<ul>
+<li><a href="../explanation/roadmap.html">Phased Engineering Roadmap</a></li>
+<li><a href="../explanation/benchmarks-and-precedents.html">Empirical Precedents &amp; Benchmark Protocol</a></li>
+<li><a href="../tutorials/quickstart-poc1.html">Quickstart: PoC-1 in QEMU/KVM</a></li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../reference/taxonomy-and-repositories.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../explanation/concepts-and-glossary.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../reference/taxonomy-and-repositories.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../explanation/concepts-and-glossary.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../theme/ibitus-book-adf52921.js?v=adf52921eae0"></script>
+
+
+
+    </div>
+    </body>
+</html>

@@ -1,0 +1,240 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" role="img" aria-labelledby="tier1-tramp-title tier1-tramp-desc">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="tier1-tramp-title">Unsafe-Free Isolation: Tier 1 Trampoline (ocad) &amp; Privilege Drop (ipisd)</title>
+  <desc id="tier1-tramp-desc">Two unsafe-free isolation pipelines: ocad&#x27;s two-stage Tier 1 and Debug PTY trampoline (6 Linux namespaces, pivot_root, non-zero UID/GID, 51-syscall x86_64 seccomp-BPF plus clone CLONE_NEW* and x32 ABI rejection) and ipisd&#x27;s --cotis-exec privilege dropper reading /proc/sys/kernel/cap_last_cap (bounded to 63) against a 12-capability allowlist including CAP_SYS_TIME.</desc>
+  <style>
+    :root {
+      --bg: #f4f3ef;
+      --surface: #fcfbf8;
+      --surface-alt: #e8e6df;
+      --ink: #14181f;
+      --ink-muted: #3f4956;
+      --rule: #c8c6bd;
+      --control: #646f7e;
+      --rule-strong: #18202c;
+      --accent: #0d5c75;
+      --accent-tint: #dff1f7;
+      --signal: #a63a14;
+      --signal-tint: #f8e5dc;
+      --badge-ink: #ffffff;
+      --track: #dfddd5;
+      --grid: #dcd9cf;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0f14;
+        --surface: #141922;
+        --surface-alt: #1b2230;
+        --ink: #edf0f5;
+        --ink-muted: #9aa7b8;
+        --rule: #273142;
+        --control: #63738a;
+        --rule-strong: #ced6e2;
+        --accent: #48c6e8;
+        --accent-tint: #0e2a36;
+        --signal: #f59669;
+        --signal-tint: #2e1912;
+        --badge-ink: #06161d;
+        --track: #202837;
+        --grid: #1d2534;
+      }
+    }
+    .canvas { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.5; }
+    .hdr-bg { fill: var(--surface-alt); }
+    .ftr-bg { fill: var(--surface-alt); }
+    .band { fill: var(--bg); stroke: var(--rule); stroke-width: 1; }
+    .band-grid { fill: url(#bp-grid); }
+    .band-planned { fill: var(--bg); stroke: var(--control); stroke-width: 1.1; stroke-dasharray: 5 3; }
+    .card { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.25; }
+    .card-accent { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.4; }
+    .card-signal { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1.4; }
+    .card-planned { fill: var(--surface); stroke: var(--control); stroke-width: 1.25; stroke-dasharray: 5 3; }
+    .card-sub { fill: var(--surface-alt); stroke: var(--rule); stroke-width: 1; }
+    .stripe-accent { fill: var(--accent); }
+    .stripe-signal { fill: var(--signal); }
+    .stripe-muted { fill: var(--control); }
+    .chip-accent { fill: var(--accent); }
+    .chip-signal { fill: var(--signal); }
+    .chip-muted { fill: var(--surface-alt); stroke: var(--control); stroke-width: 1; }
+    .pill-bg-accent { fill: var(--accent); }
+    .pill-bg-signal { fill: var(--signal); }
+    .pill-bg-wash { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1; }
+    .pill-bg-sigwash { fill: var(--signal-tint); stroke: var(--signal); stroke-width: 1; }
+    .pill-bg-plan { fill: var(--surface); stroke: var(--control); stroke-width: 1; stroke-dasharray: 3 2; }
+    .pill-wire { fill: var(--surface); stroke: var(--rule); stroke-width: 1; }
+    .title { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 16.5px; font-weight: 700; fill: var(--ink); letter-spacing: -0.015em; }
+    .subtitle { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11px; font-weight: 400; fill: var(--ink-muted); }
+    .sec { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--accent); }
+    .sec-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--signal); }
+    .sec-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; fill: var(--ink-muted); }
+    .ct { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 12.5px; font-weight: 700; fill: var(--ink); }
+    .ct-sm { font-family: 'Bricolage Grotesque', 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 11.5px; font-weight: 700; fill: var(--ink); }
+    .role { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--accent); }
+    .role-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--signal); }
+    .role-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--ink-muted); }
+    .body { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 10px; fill: var(--ink-muted); }
+    .body-ink { font-family: 'Work Sans', ui-sans-serif, system-ui, sans-serif; font-size: 10px; font-weight: 600; fill: var(--ink); }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; fill: var(--ink-muted); font-variant-numeric: tabular-nums; }
+    .mono-ink { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--ink); font-variant-numeric: tabular-nums; }
+    .mono-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--accent); font-variant-numeric: tabular-nums; }
+    .mono-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.2px; font-weight: 600; fill: var(--signal); font-variant-numeric: tabular-nums; }
+    .metric-big { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; font-weight: 700; fill: var(--ink); font-variant-numeric: tabular-nums; }
+    .pill-txt { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--badge-ink); }
+    .pill-txt-acc { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--accent); }
+    .pill-txt-sig { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--signal); }
+    .pill-txt-mut { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 8.5px; font-weight: 700; letter-spacing: 0.05em; fill: var(--ink-muted); }
+    .rule { stroke: var(--rule); stroke-width: 1; }
+    .rule-strong { stroke: var(--rule-strong); stroke-width: 1.25; }
+    .w-acc { stroke: var(--accent); stroke-width: 1.5; fill: none; }
+    .w-sig { stroke: var(--signal); stroke-width: 1.5; fill: none; }
+    .w-ink { stroke: var(--rule-strong); stroke-width: 1.35; fill: none; }
+    .w-mut { stroke: var(--control); stroke-width: 1.3; fill: none; stroke-dasharray: 4 3; }
+    .w-sig-d { stroke: var(--signal); stroke-width: 1.4; fill: none; stroke-dasharray: 4 3; }
+    .track { fill: var(--track); }
+    .bar-acc { fill: var(--accent); }
+    .bar-sig { fill: var(--signal); }
+    .gate { stroke: var(--signal); stroke-width: 1.8; stroke-dasharray: 4 3; }
+    .ic { fill: none; stroke: var(--accent); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
+    .ic-sig { fill: none; stroke: var(--signal); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
+    .ic-mut { fill: none; stroke: var(--control); stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
+  </style>
+  <defs>
+    <pattern id="bp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.7" fill="var(--grid)"/>
+    </pattern>
+    <marker id="arr-acc" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="arr-sig" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--signal)"/>
+    </marker>
+    <marker id="arr-ink" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--rule-strong)"/>
+    </marker>
+    <marker id="arr-mut" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="7.5" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.6 L9.4,4 L0,7.4 L2,4 Z" fill="var(--control)"/>
+    </marker>
+  </defs>
+  <rect x="0.75" y="0.75" width="1118.5" height="558.5" class="canvas"/>
+  <rect x="1.5" y="1.5" width="1117" height="55" class="hdr-bg"/>
+  <rect x="1.5" y="1.5" width="4" height="55" class="stripe-accent"/>
+  <line x1="1.5" y1="56.5" x2="1118.5" y2="56.5" class="rule"/>
+  <text x="22" y="26" class="title">Unsafe-Free Isolation: Tier 1 Trampoline (ocad) &amp; Privilege Drop (ipisd)</text>
+  <text x="22" y="44" class="subtitle">How IbitusOS isolates workloads and OS daemons in pure Rust without unsafe pre_exec hooks or external container shims</text>
+  <rect x="980.0" y="19" width="116.0" height="20" class="pill-bg-accent"/>
+  <text x="1038.0" y="32" text-anchor="middle" class="pill-txt">v0.2.0 VERIFIED</text>
+  <rect x="24" y="72" width="1072" height="222" class="band"/>
+  <rect x="25" y="73" width="1070" height="220" class="band-grid"/>
+  <text x="38" y="90" class="sec">01 · OCAD (WORKLOAD RUNTIME) · TWO-STAGE TIER 1 &amp; DEBUG TRAMPOLINE · #![forbid(unsafe_code)]</text>
+  <rect x="40" y="102" width="236" height="144" class="card"/>
+  <rect x="40" y="102" width="3" height="144" class="stripe-accent"/>
+  <rect x="52" y="111" width="22" height="15" class="chip-accent"/>
+  <text x="63" y="121.5" text-anchor="middle" class="pill-txt">01</text>
+  <text x="80" y="124" class="ct-sm">Policy &amp; Config</text>
+  <text x="52" y="137.5" class="role">ocad::policy</text>
+  <line x1="52" y1="143.5" x2="264" y2="143.5" class="rule"/>
+  <text x="52" y="157.0" class="body">Rejects shells, UID 0, io_uring</text>
+  <text x="52" y="171.5" class="body">Ed25519 trust_attestation v2</text>
+  <text x="52" y="186.0" class="body">Env denylist · clear env</text>
+  <text x="52" y="200.5" class="body">TrampolineConfig &lt;=64 KiB</text>
+  <path d="M276 174 H306" class="w-acc" marker-end="url(#arr-acc)"/>
+  <rect x="308" y="102" width="236" height="144" class="card"/>
+  <rect x="308" y="102" width="3" height="144" class="stripe-accent"/>
+  <rect x="320" y="111" width="22" height="15" class="chip-accent"/>
+  <text x="331" y="121.5" text-anchor="middle" class="pill-txt">02</text>
+  <text x="348" y="124" class="ct-sm">Stage 1 (Pre-PID)</text>
+  <text x="320" y="137.5" class="role">--cotis-trampoline</text>
+  <line x1="320" y1="143.5" x2="532" y2="143.5" class="rule"/>
+  <text x="320" y="157.0" class="body">Asserts empty parent env</text>
+  <text x="320" y="171.5" class="body">Joins /workloads/&lt;id&gt; cgroup</text>
+  <text x="320" y="186.0" class="body">unshare(6 NS [+ NEWUSER])</text>
+  <text x="320" y="200.5" class="body">Self-re-execs into Stage 2</text>
+  <path d="M544 174 H574" class="w-acc" marker-end="url(#arr-acc)"/>
+  <rect x="576" y="102" width="236" height="144" class="card"/>
+  <rect x="576" y="102" width="3" height="144" class="stripe-accent"/>
+  <rect x="588" y="111" width="22" height="15" class="chip-accent"/>
+  <text x="599" y="121.5" text-anchor="middle" class="pill-txt">03</text>
+  <text x="616" y="124" class="ct-sm">Stage 2 (NS PID 1)</text>
+  <text x="588" y="137.5" class="role">Root &amp; Caps Drop</text>
+  <line x1="588" y1="143.5" x2="800" y2="143.5" class="rule"/>
+  <text x="588" y="157.0" class="body">Allowlisted RO/RW binds</text>
+  <text x="588" y="171.5" class="body">pivot_root + umount old /</text>
+  <text x="588" y="186.0" class="body">Non-zero UID/GID + masked /proc</text>
+  <text x="588" y="200.5" class="body">Caps = 0 · NO_NEW_PRIVS = 1</text>
+  <path d="M812 174 H842" class="w-acc" marker-end="url(#arr-acc)"/>
+  <rect x="844" y="102" width="236" height="144" class="card"/>
+  <rect x="844" y="102" width="3" height="144" class="stripe-signal"/>
+  <rect x="856" y="111" width="22" height="15" class="chip-signal"/>
+  <text x="867" y="121.5" text-anchor="middle" class="pill-txt">04</text>
+  <text x="884" y="124" class="ct-sm">Seccomp + execve</text>
+  <text x="856" y="137.5" class="role-sig">Final Kernel Filter</text>
+  <line x1="856" y1="143.5" x2="1068" y2="143.5" class="rule"/>
+  <text x="856" y="157.0" class="body">51 syscalls -&gt; EPERM (x86_64)</text>
+  <text x="856" y="171.5" class="body">Blocks clone CLONE_NEW* + x32</text>
+  <text x="856" y="186.0" class="body">Injects safe env -&gt; execve</text>
+  <text x="856" y="200.5" class="body">Debug PTY reuses pivot_root</text>
+  <rect x="40" y="256" width="1040" height="26" class="card-sub"/>
+  <text x="560" y="272.5" text-anchor="middle" class="mono-ink">6 Namespaces: NEWPID · NEWNET · NEWCGROUP · NEWIPC · NEWUTS · NEWNS (+ optional CLONE_NEWUSER rootless) · binds: /var/lib/ibitus/{vol,img,shr}</text>
+  <rect x="24" y="308" width="1072" height="204" class="band"/>
+  <rect x="25" y="309" width="1070" height="202" class="band-grid"/>
+  <text x="38" y="326" class="sec">02 · IPISD (PID 1 SUPERVISOR) · SYSTEM COTIS PRIVILEGE DROP (--cotis-exec) · #![forbid(unsafe_code)]</text>
+  <rect x="40" y="338" width="236" height="126" class="card"/>
+  <rect x="40" y="338" width="3" height="126" class="stripe-accent"/>
+  <rect x="52" y="347" width="22" height="15" class="chip-accent"/>
+  <text x="63" y="357.5" text-anchor="middle" class="pill-txt">01</text>
+  <text x="80" y="360" class="ct-sm">Manifest Check</text>
+  <text x="52" y="373.5" class="role">system-cotes.toml v1</text>
+  <line x1="52" y1="379.5" x2="264" y2="379.5" class="rule"/>
+  <text x="52" y="393.0" class="body">Rejects shells &amp; bad paths</text>
+  <text x="52" y="407.5" class="body">Joins /system/&lt;name&gt; cgroup</text>
+  <text x="52" y="422.0" class="body">Validates 12-cap allowlist</text>
+  <path d="M276 401 H306" class="w-acc" marker-end="url(#arr-acc)"/>
+  <rect x="308" y="338" width="236" height="126" class="card"/>
+  <rect x="308" y="338" width="3" height="126" class="stripe-accent"/>
+  <rect x="320" y="347" width="22" height="15" class="chip-accent"/>
+  <text x="331" y="357.5" text-anchor="middle" class="pill-txt">02</text>
+  <text x="348" y="360" class="ct-sm">Cap Scrub</text>
+  <text x="320" y="373.5" class="role">cap_last_cap &lt;= 63</text>
+  <line x1="320" y1="379.5" x2="532" y2="379.5" class="rule"/>
+  <text x="320" y="393.0" class="body">Clears ambient cap set</text>
+  <text x="320" y="407.5" class="body">Reads /proc/sys/kernel/</text>
+  <text x="320" y="422.0" class="body">cap_last_cap; drops extras</text>
+  <path d="M544 401 H574" class="w-acc" marker-end="url(#arr-acc)"/>
+  <rect x="576" y="338" width="236" height="126" class="card"/>
+  <rect x="576" y="338" width="3" height="126" class="stripe-accent"/>
+  <rect x="588" y="347" width="22" height="15" class="chip-accent"/>
+  <text x="599" y="357.5" text-anchor="middle" class="pill-txt">03</text>
+  <text x="616" y="360" class="ct-sm">UID / GID Drop</text>
+  <text x="588" y="373.5" class="role">PR_SET_KEEPCAPS</text>
+  <line x1="588" y1="379.5" x2="800" y2="379.5" class="rule"/>
+  <text x="588" y="393.0" class="body">KEEPCAPS=1 if caps &gt; 0</text>
+  <text x="588" y="407.5" class="body">setgroups · setresgid</text>
+  <text x="588" y="422.0" class="body">setresuid · KEEPCAPS=0</text>
+  <path d="M812 401 H842" class="w-acc" marker-end="url(#arr-acc)"/>
+  <rect x="844" y="338" width="236" height="126" class="card"/>
+  <rect x="844" y="338" width="3" height="126" class="stripe-signal"/>
+  <rect x="856" y="347" width="22" height="15" class="chip-signal"/>
+  <text x="867" y="357.5" text-anchor="middle" class="pill-txt">04</text>
+  <text x="884" y="360" class="ct-sm">Caps + execve</text>
+  <text x="856" y="373.5" class="role-sig">Least Privilege</text>
+  <line x1="856" y1="379.5" x2="1068" y2="379.5" class="rule"/>
+  <text x="856" y="393.0" class="body">capset eff/perm/inh exact</text>
+  <text x="856" y="407.5" class="body">Raises ambient allowlist</text>
+  <text x="856" y="422.0" class="body">NO_NEW_PRIVS=1 -&gt; execve</text>
+  <rect x="40" y="474" width="1040" height="26" class="card-sub"/>
+  <text x="560" y="490.5" text-anchor="middle" class="mono-ink">12-Cap Allowlist: NET_ADMIN · NET_BIND_SERVICE · SYS_ADMIN · DAC_READ_SEARCH · SYSLOG · KILL · SETUID/GID/PCAP · CHOWN · FOWNER · SYS_TIME</text>
+  <rect x="1.5" y="525" width="1117" height="33.5" class="ftr-bg"/>
+  <line x1="1.5" y1="525" x2="1118.5" y2="525" class="rule"/>
+  <rect x="22" y="536" width="14" height="10" class="card-accent"/>
+  <rect x="22" y="536" width="3" height="10" class="stripe-accent"/>
+  <text x="43" y="545" class="body">Shipped v0.2.0 · verified</text>
+  <rect x="192" y="536" width="14" height="10" class="card-signal"/>
+  <rect x="192" y="536" width="3" height="10" class="stripe-signal"/>
+  <text x="213" y="545" class="body">PID 1 / security boundary / gate</text>
+  <rect x="408" y="536" width="14" height="10" class="card-planned"/>
+  <text x="429" y="545" class="body">Planned (Phases 2–4)</text>
+  <rect x="556" y="535" width="18" height="12" class="chip-accent"/>
+  <text x="565" y="544" text-anchor="middle" class="pill-txt">01</text>
+  <text x="581" y="545" class="body">Step sequence</text>
+  <text x="1096" y="545" text-anchor="end" class="mono">Both pipelines drop privileges with zero unsafe pre_exec Rust closures</text>
+</svg>
