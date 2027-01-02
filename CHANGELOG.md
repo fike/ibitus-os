@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
+### Added
+
+- **`IBTPMv3` `PolicyAuthorize` A/B OTA Continuity (`#191`)**: Added `TPM2_PolicyAuthorize` sealing over ECDH-salted AES-128-CFB sessions (`pcr-policy.json`, RFC 6979) so LUKS2 auto-unlock survives signed A/B OTA PCR 11 transitions.
+- **Day-0 Maintenance Mode & Unattended Bare-Metal Installer (`#194`)**: Added TPM-EK-attested Day-0 Maintenance Mode and unattended bare-metal installer support.
+- **Offline-Expired X.509-SVID Re-Enrollment (`#193`)**: Added offline-expired X.509-SVID re-enrollment in `arond` via UDS or PQ-TLS 1.3 + TPM-AK `TPM2_Quote`.
+- **Datacenter Bonding, Bridge, VRF & Typed `sysctl` Allowlist (`#190`)**: Added `NETLINK_ROUTE` LACP `802.3ad` bonding, VLAN trunking, bridges, VRF with rollback, and a typed `sysctl` allowlist in `pisand`.
+- **PID 1 `epoll`/`pidfd`, Default-Deny `seccomp-BPF` & Landlock LSM W^X (`#188`, `#189`)**: Migrated `ipisd` PID 1 to event-driven `epoll`/`pidfd`/`signalfd`/`timerfd`, mounted `/sys/fs/bpf` and CNI paths, and enforced Tier-1 default-deny `seccomp-BPF` allowlists and Landlock LSM W^X confinement across `ipisd` and `ocad`.
+- **OCI `overlayfs`, CRI Streaming/Stats, `ImageGC`, `RemoveImage` & Hardware Inventory (`#195`, `#214`)**: Implemented OCI `overlayfs`, CRI v1 streaming/stats/`ImageGC`, `RemoveImage`, and NUMA/PCIe/GPU/SR-IOV hardware inventory/topology across `ocad`, `pisasud`, `oquenad`, and `pisand`.
+- **Hierarchical Nested Cotes (`#196`)**: Added `sandbox.scope` cgroup v2 delegation in `ocad` so multi-container pods share `net`/`ipc` with bottom-up teardown.
+- **Soak Harness, Fuzzing, Compatibility & DR Verification (`#197`, `#198`, `#200`)**: Added `poc1-gate.toml` PQ-mTLS RPC/restart/TLS-rotation soak harness, 11 new parser fuzz targets, mutation gap closure (`tecus`, contexts, escrow), `v0.2.0 <-> v0.3.0` skew tests, `tecus` rollback migration tests, and `IBESC1\0` LUKS2 DR runbooks.
+- **Topological Release Orchestrator & Shared Script Parity (`#199`, `#205`, `#206`, `#220`)**: Added `scripts/cut-release.sh`, unified shared scripts across all 4 repositories, and scheduled fuzz/mutation gates.
+
+### Fixed
+
+- **Wave 8 Deep-Audit Hardening (`#214`, `#215`, `#216`, `#217`, `#218`, `#219`)**:
+  - **Foundations (`#214`)**: Added TPM 2.0 transient retries, streaming PCR 11 hashing, `tecus` WAL `sync_data`/ENOSPC safety, HTTP/1.1 framing caps, and `RemoveImage`.
+  - **`ipisd` (`#215`)**: Deferred hardware watchdog arming until after LUKS2/TPM2 mount with retry backoff, tightened Landlock W^X/DAC confinement, added LUKS2 secondary header handling, and encrypted `seal_pcr_bound_v2`.
+  - **`ocad` (`#216`)**: Enforced fail-closed `ExecCotis`, `openat2` `ustar` extraction, W^X confinement, trust parity, and hardened CRI streaming.
+  - **`pisasud` (`#217`)**: Hardened rollback snapshot restoration, fail-closed `ImageGC`, digest migrations, OTA validation, and `sysext` guards.
+  - **`oquenad`, `arond`, `pisand`, `maiand` (`#218`)**: Hardened control-plane, identity, network, and telemetry edge cases across all 4 daemons.
+  - **`ibctl`, Portal & CI (`#219`)**: Fixed `ibitus-cryptsetup` stdin guard (preventing PTY hangs), completed CLI parity (`-o wide`, `-ojson` errors, completion aliases), and hardened `site/` accessibility and CLS.
+- **Pre-Wave Hardening & Performance Fixes (`#183`–`#187`, `#201`–`#204`)**: Hardened `maiand` bounded streaming/dirfd confinement, `ibctl` UX/attestation pinning, `ipisd`/`ocad` cgroup delegation/NTS paths/read-only `adjtimex`, `oquenad` `TCP_NODELAY`/FD draining/`efivars` caching, `pisasud` `next_boot_slot` fallback reconciliation, and `tecus` WAL recovery hygiene.
+
+### Changed
+
+- **Pinned `quatiara v0.3.0` & Dependency Refresh (`#192`)**: Pinned `quatiara` to `tag = "v0.3.0"` in `Cargo.toml` and `fuzz/Cargo.toml` and refreshed root and fuzz lockfiles.
+- **Unified Documentation & GitHub Pages Portal (`#221`)**: Refreshed `README.md`, `docs/`, and `site/` for `v0.3.0` with unified narrative and zero broken links.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

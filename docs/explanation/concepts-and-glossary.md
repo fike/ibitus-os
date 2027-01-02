@@ -12,7 +12,7 @@ This guide explains the core systems, security, and durability concepts behind *
 
 A **Cotis** is the atomic unit of resource allocation, private namespaces, cgroup v2 limits, and cryptographic identity in IbitusOS (adapting **Aurae**'s *Cells* concept under Old Tupi *koty*, while splitting Aurae's monolithic `auraed` daemon into synchronous PID 1 `ipisd` plus six isolated System Cotes). Rather than treating every process equally under a global root user, IbitusOS separates compartments into three distinct kinds:
 
-| Cotis Kind | Supervisor | Cgroup v2 Path | Privilege Level | Lifetime | Current Isolation (`v0.3.0` pre-tag) |
+| Cotis Kind | Supervisor | Cgroup v2 Path | Privilege Level | Lifetime | Current Isolation (`v0.3.0`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **System Cotis** (`oquenad`, `arond`, `pisasud`, `pisand`, `ocad`, `maiand`, `ntp-daemon`) | `ipisd` (PID 1) | `/sys/fs/cgroup/system/<name>` | Dropped UID/GID + explicit subset of **12 allowlisted caps** (`cap_last_cap <= 63`) via `--cotis-exec` | Long-lived (restarted with exponential backoff) | Dedicated process, cgroup v2 caps, Landlock W^X + seccomp, `PR_SET_NO_NEW_PRIVS`, hardened UDS (`SO_PEERCRED`) |
 | **Workload Cotis & Nested Cotes** (Tiers 1, 2A, 2B, 3) | `ocad` | `/sys/fs/cgroup/workloads/<cotis-id>` (`sandbox.scope` for Nested Cotes) | Non-zero UID/GID (`0` rejected in Tier 1); zero ambient host authority | Operator / orchestrator managed | **Tier 1 Active:** 2-stage trampoline (6 NS + `pivot_root` + `overlayfs` + **default-deny seccomp allowlist** + **Landlock W^X** + `openat2` `ustar`); **Tiers 2–3 Planned (`v0.4.0+`)** |
@@ -169,9 +169,9 @@ Strictly alphabetical glossary expanding acronyms used across IbitusOS documenta
 | **`dm-verity`** | Kernel block-layer SHA-256 Merkle integrity check enforcing immutable read-only `/dev/dm-0` EROFS root and `sysext` mounts. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
 | **eBPF `sockmap` (`raicus`)** | Planned Phase 2–3 kernel-space intra-node TCP short-circuiting and LSM/KRSI audit hooks built with `aya`. | [Roadmap](./roadmap.md) |
 | **EDAC** | Error Detection and Correction kernel telemetry reporting corrected/uncorrected RAM ECC faults via `maiand`. | [CLI & Daemons](../reference/cli-and-daemons.md) |
-| **`boasaba-cri`** | Standalone Kubernetes CRI v1 UDS daemon in `boasaba` bridging `RuntimeService`/`ImageService` + loopback streaming to `oquenad` (`v0.3.0` pre-tag). | [External Orchestrators](../how-to/external-orchestrators-boasaba.md) |
-| **`Day-0 Maintenance Mode`** | Ephemeral PQ-TLS 1.3 bootstrap state attested by TPM-EK fingerprint before `NodeConfig` provisioning (`v0.3.0` pre-tag). | [Day-0 & DR Runbooks](../how-to/day0-dr-and-reset-runbooks.md) |
-| **EK/AK + `IBTPMv3` (`PolicyAuthorize`)** | TPM Endorsement/Attestation Key identity plus signed PCR 11 policy sealing allowing LUKS2 auto-unlock across A/B OTAs (`v0.3.0` pre-tag). | [Lifecycle & Trust Model](./lifecycle-trust-and-operations-model.md) |
+| **`boasaba-cri`** | Standalone Kubernetes CRI v1 UDS daemon in `boasaba` bridging `RuntimeService`/`ImageService` + loopback streaming to `oquenad` (`v0.3.0`). | [External Orchestrators](../how-to/external-orchestrators-boasaba.md) |
+| **`Day-0 Maintenance Mode`** | Ephemeral PQ-TLS 1.3 bootstrap state attested by TPM-EK fingerprint before `NodeConfig` provisioning (`v0.3.0`). | [Day-0 & DR Runbooks](../how-to/day0-dr-and-reset-runbooks.md) |
+| **EK/AK + `IBTPMv3` (`PolicyAuthorize`)** | TPM Endorsement/Attestation Key identity plus signed PCR 11 policy sealing allowing LUKS2 auto-unlock across A/B OTAs (`v0.3.0`). | [Lifecycle & Trust Model](./lifecycle-trust-and-operations-model.md) |
 | **EROFS** | Enhanced Read-Only File System compressed with `zstd` and packed deterministically using fixed `SOURCE_DATE_EPOCH`. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
 | **Factotum Custody** | Plan 9 pattern keeping private keys and TPM access confined inside `arond`; workloads receive only short-lived tokens. | [`arond` deep-dive](./components-deep-dive.md#arond-arõ--watch-guard--factotum-identity--tpm-20-custody) |
 | **Framekernel (`OSTD`)** | Rust kernel design isolating `unsafe` MMU/IOMMU primitives inside a compact framework crate (Horizon 2 research). | [Horizon 2 Guide](./horizon-2-framekernel.md) |
@@ -182,13 +182,13 @@ Strictly alphabetical glossary expanding acronyms used across IbitusOS documenta
 | **JWKS** | JSON Web Key Set serving public ES256 verification keys at optional `arond` endpoint `GET /.well-known/jwks.json`. | [`arond` reference](../reference/cli-and-daemons.md) |
 | **KRSI** | Kernel Runtime Security Instrumentation — eBPF hooks attached to Linux LSM points for runtime audit/enforcement (Ph. 3). | [Threat Model](../security/threat-model.md) |
 | **KSPP** | Kernel Self Protection Project hardening configuration baseline merged into Linux `6.12.121` by `monangar`. | [UKI & EROFS Guide](../how-to/reproducible-uki-erofs-images.md) |
-| **Landlock LSM** | Unprivileged Linux path/port confinement enforced W^X (no `Execute`/`MakeChar`/`MakeBlock` on `rw_paths`) in `ipisd` and `ocad` (`v0.3.0` pre-tag). | [Component Architecture](./components-deep-dive.md) |
+| **Landlock LSM** | Unprivileged Linux path/port confinement enforced W^X (no `Execute`/`MakeChar`/`MakeBlock` on `rw_paths`) in `ipisd` and `ocad` (`v0.3.0`). | [Component Architecture](./components-deep-dive.md) |
 | **Least Awareness** | Rule ensuring nodes never store cluster-scheduler schemas; external orchestration lives strictly in `boasaba`. | [Taxonomy & Repos](../reference/taxonomy-and-repositories.md) |
 | **LSM** | Linux Security Module framework enforcing mandatory access control (Landlock, BPF LSM, lockdown). | [Threat Model](../security/threat-model.md) |
 | **LUKS2 / `IBESC1\0`** | Linux Unified Key Setup v2 encryption for `/var/lib/ibitus` plus EC P-256 wrapped offline recovery key escrow format. | [Day-2 Operations](../how-to/day2-node-operations.md) |
 | **`memfd_secret`** | Planned **`v0.4.0`** Linux kernel-isolated RAM region for `arond` Factotum sign-only IPC keeping keys out of workload memory. | [Roadmap](./roadmap.md) |
 | **ML-KEM (`--require-pq`)** | Module-Lattice Key Encapsulation Mechanism — hybrid post-quantum TLS 1.3 key exchange (`X25519MLKEM768`, `SECP256R1MLKEM768`). | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
-| **Nested Cotes** | Hierarchical `sandbox.scope` cgroup v2 delegation in `ocad` allowing multi-container pods to share `net`/`ipc` with bottom-up teardown (`v0.3.0` pre-tag). | [Component Architecture](./components-deep-dive.md) |
+| **Nested Cotes** | Hierarchical `sandbox.scope` cgroup v2 delegation in `ocad` allowing multi-container pods to share `net`/`ipc` with bottom-up teardown (`v0.3.0`). | [Component Architecture](./components-deep-dive.md) |
 | **`NETLINK_ROUTE`** | Linux kernel socket interface used directly by `pisand` for links, routes, CIDRs, and VLANs without shelling out to `ip`. | [`pisand` reference](../reference/cli-and-daemons.md) |
 | **`NodeConfig`** | Declarative node configuration (`schema_version = 1`, 11 allowlisted sysctls) reconciled via `ibctl diff` / `apply`. | [Day-2 Operations](../how-to/day2-node-operations.md#2-apply-declarative-nodeconfig-changes-diff--apply) |
 | **`ntpd-rs` NTS Gate** | Static `musl` Network Time Security (authenticated NTP over TLS) daemon feeding `arond`'s clock verification (`--require-nts`). | [`arond` reference](../reference/cli-and-daemons.md) |
@@ -208,7 +208,7 @@ Strictly alphabetical glossary expanding acronyms used across IbitusOS documenta
 | **SAN** | Subject Alternative Name — X.509 certificate extension carrying the peer's single required `spiffe://` URI identity. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md) |
 | **Schematic ID (Image Factory)** | Planned **`v0.4.0`** deterministic hash identifying an immutable image recipe (kernel, `sysext` set, and platform variant). | [Roadmap](./roadmap.md) |
 | **Protocol Skew (`v0.2.0 <-> v0.3.0`)** | Graceful `Unimplemented` degradation when `boasaba-cri`/`ibctl` calls newer `v0.3.0` RPCs against a `v0.2.0` `oquenad` peer. | [External Orchestrators](../how-to/external-orchestrators-boasaba.md) |
-| **`seccomp-BPF`** | Linux default-deny syscall allowlist filter compiled by `seccompiler` inside `ocad`'s Tier 1 trampoline (`v0.3.0` pre-tag). | [Component Architecture](./components-deep-dive.md) |
+| **`seccomp-BPF`** | Linux default-deny syscall allowlist filter compiled by `seccompiler` inside `ocad`'s Tier 1 trampoline (`v0.3.0`). | [Component Architecture](./components-deep-dive.md) |
 | **`SignedPolicyBundle`** | Ed25519-signed Cedar `permit` policy update (`<= 256 KiB`, monotonic `revision`) merged live with `immutable-forbid.cedar`. | [PQ-mTLS & Cedar](../how-to/cedar-spiffe-authorization.md#authoring-custom-cedar-policies--signedpolicybundles) |
 | **SLAAC** | Stateless Address Autoconfiguration (RFC 4861/4862) for IPv6 interface addressing managed directly by `pisand`. | [`pisand` reference](../reference/cli-and-daemons.md) |
 | **SLSA** | Supply-chain Levels for Software Artifacts — signed build provenance attached to `v0.2.0` GitHub Releases. | [Release & Governance](../how-to/open-source-release-and-governance.md) |

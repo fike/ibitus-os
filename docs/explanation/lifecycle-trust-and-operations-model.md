@@ -4,7 +4,7 @@
 
 This guide ties together six cross-cutting concepts that span all four IbitusOS repositories (`quatiara`, `ibitus-os`, `monangar`, and `boasaba`): who signs and verifies each artifact, where state lives (and how to recover it), how a node moves from Day-0 to decommissioning, how networking works across tiers, when to use `sysext`, and how API versioning and continuous docs publishing behave.
 
-> **Implementation honesty (`v0.3.0` verified on `main`, pre-tag):** Controls marked **`v0.2.0`** or **`v0.3.0` (pre-tag)** are verified in code and live QEMU/KVM suites (`10/10` E2Es + Release ISO Boot 1/2). Items labeled **Planned (`v0.4.0+` / `v1.0.0`)** link directly to [Phased Engineering Roadmap](./roadmap.md).
+> **Implementation honesty (`v0.3.0`):** Controls marked **`v0.2.0`** or **`v0.3.0`** are verified in code and live QEMU/KVM suites (`10/10` E2Es + Release ISO Boot 1/2). Items labeled **Planned (`v0.4.0+` / `v1.0.0`)** link directly to [Phased Engineering Roadmap](./roadmap.md).
 
 ---
 
@@ -19,9 +19,9 @@ Instead of one monolithic root key, IbitusOS separates signing authority by laye
 | **OCI v2 workload images** | Sigstore Cosign keyless (Fulcio CA + Rekor SET) or pinned static pubkey | `--fulcio-ca-bundle` + `--rekor-pubkey` (or `--cosign-pubkey`) | `pisasud::oci` (`PullImage`) | `v0.2.0` |
 | **Day-0 seed (`day0-seed.json`)** | Ed25519 envelope (`SMBIOS_OEM`, `EFI_COMPANION`, `NOCLOUD_VERIFIED`) | `ipisd --day0-anchors` | `ipisd` early boot | `v0.2.0` |
 | **System extensions (`sysext`)** | Ed25519 canonical `ibitus-sysext-v1` signature | `pisasud --sysext-trust-anchors` | `pisasud::sysext` + `monangar/scripts/build-sysext.sh` | `v0.2.0` |
-| **LUKS2 A/B auto-unlock (`IBTPMv3`)** | `TPM2_PolicyAuthorize` over ECDH-salted AES-128-CFB session (`pcr-policy.json`, RFC 6979) | PCR policy EC P-256 signing key | `ipisd` + `ibitus-tpm2-wire` | `v0.3.0` (pre-tag) |
+| **LUKS2 A/B auto-unlock (`IBTPMv3`)** | `TPM2_PolicyAuthorize` over ECDH-salted AES-128-CFB session (`pcr-policy.json`, RFC 6979) | PCR policy EC P-256 signing key | `ipisd` + `ibitus-tpm2-wire` | `v0.3.0` |
 | **Dynamic Cedar policy & break-glass** | Ed25519 `SignedPolicyBundle` & M-of-N `BreakGlassOverride` (`quorum >= 2`) | `oquenad --policy-trust-anchors` & `--break-glass-trust-anchors` | `oquenad` + `maiand` (`policy-bundle.json`) | `v0.2.0` / `v0.3.0` |
-| **Release artifacts (2 planes)** | Plane 1 keyed `COSIGN_KEY`; Plane 2 keyless Sigstore OIDC + SLSA `gh attestation verify` | Institutional `UEFI`/`PCR` keys (`--require-release-keys`) + GitHub OIDC | `package-release.sh` / operators | `v0.3.0` (pre-tag) |
+| **Release artifacts (2 planes)** | Plane 1 keyed `COSIGN_KEY`; Plane 2 keyless Sigstore OIDC + SLSA `gh attestation verify` | Institutional `UEFI`/`PCR` keys (`--require-release-keys`) + GitHub OIDC | `package-release.sh` / operators | `v0.3.0` |
 | **Trusted Tier 1 workload admission** | Ed25519 `CotisSpec.trust_attestation` v2 (`TRUST_ATTESTATION_DOMAIN_V2`) | `ocad --trust-attestation-anchors` | `boasaba::cri` + `ocad` | `v0.2.0` |
 | **Kernel modules (`.ko` / `.ko.zst`)** | CMS / PKCS#7 signature | `--kernel-cert` at pack time + kernel module sig check | `monangar/scripts/build-sysext.sh` + Linux kernel | `v0.2.0` |
 | **Control-plane RPCs & local IPC** | PQ-TLS 1.3 mTLS (`X25519MLKEM768` / `SECP256R1MLKEM768`) + single `spiffe://` SAN; `SO_PEERCRED` on UDS | SPIFFE CA bundle (`ca.pem`) + kernel peer UID/cgroup | `oquenad` + `ibitus-cotis-rt` (`arond` Factotum custody) | `v0.2.0` |
@@ -54,8 +54,8 @@ Before destructive A/B upgrades, `tecus` writes a CRC32C-verified `StateSnapshot
 
 ## 3. Node Lifecycle: Day-0 Bootstrap to Decommissioning
 
-1. **Day-0 Bootstrap (`v0.3.0` pre-tag):** Unattended `ibitus-installer.{iso,efi,ipxe}` partitions blank NVMe into 6-partition GPT A/B with `IBTPMv3` LUKS2, and `ipisd` enters TPM-EK-attested **Day-0 Maintenance Mode** (or verifies an Ed25519-signed seed via `SMBIOS_OEM`, `EFI_COMPANION`, or `NOCLOUD_VERIFIED`). Check live status via `ibctl node day0-status`.
-2. **Time & Identity Readiness (`v0.3.0` pre-tag):** Static `musl` `ntp-daemon` (`ntpd-rs v1.9.0`, 7th System Cotis) syncs wall-clock via NTS while `arond` polls `ntp-ctl` to lift its fail-closed `adjtimex(2)` gate (`--require-nts`) before minting JWT-SVIDs or renewing X.509-SVIDs (with offline-expired SVID re-enrollment via UDS or PQ-TLS 1.3 + TPM-AK `TPM2_Quote`).
+1. **Day-0 Bootstrap (`v0.3.0`):** Unattended `ibitus-installer.{iso,efi,ipxe}` partitions blank NVMe into 6-partition GPT A/B with `IBTPMv3` LUKS2, and `ipisd` enters TPM-EK-attested **Day-0 Maintenance Mode** (or verifies an Ed25519-signed seed via `SMBIOS_OEM`, `EFI_COMPANION`, or `NOCLOUD_VERIFIED`). Check live status via `ibctl node day0-status`.
+2. **Time & Identity Readiness (`v0.3.0`):** Static `musl` `ntp-daemon` (`ntpd-rs v1.9.0`, 7th System Cotis) syncs wall-clock via NTS while `arond` polls `ntp-ctl` to lift its fail-closed `adjtimex(2)` gate (`--require-nts`) before minting JWT-SVIDs or renewing X.509-SVIDs (with offline-expired SVID re-enrollment via UDS or PQ-TLS 1.3 + TPM-AK `TPM2_Quote`).
 3. **Zero-Downtime Certificate & Anchor Rotation (`v0.2.0`):**
    - **Leaf X.509-SVIDs:** `arond` polls `--acme-endpoint` at 1/3 lifetime, verifies the new CA chain atomically with rollback on failure, and `oquenad` reloads server certs cleanly on `SIGHUP` (verified across `100` consecutive rotations with `0` dropped handshakes).
    - **Policy & break-glass anchors:** Stage new Ed25519 verifying keys in overlapping bundles before retiring old `key_id` values so operators never lock themselves out. Always keep at least two distinct break-glass approver keys active.
@@ -68,8 +68,8 @@ Before destructive A/B upgrades, `tecus` writes a CRC32C-verified `StateSnapshot
 
 - **Early Network Bring-Up (Before `NodeConfig`):** `pisand` speaks `NETLINK_ROUTE`, DHCPv4, RFC 4861 IPv6 SLAAC, and DNS directly inside Rust without shelling out to `ip` or `dhclient`. Declarative `NodeConfig` (`ibctl apply --file ...`) then reconciles static routes, VLANs, MTU, and WireGuard peers atomically.
 - **WireGuard & SPIFFE Trust Domains:** WireGuard Generic Netlink encrypts node-to-node transport, while SPIFFE X.509-SVIDs authenticate identities at the application/RPC layer (`oquenad`). Transport reachability alone never grants Cedar permissions.
-- **Workload Networking (`v0.3.0` pre-tag) vs. Planned (`v0.4.0`):**
-  - **Verified on `main` (`v0.3.0` pre-tag):** Tier 1 workloads enter a private network namespace (`CLONE_NEWNET`, shared across children in **Nested Cotes**); `pisand` manages datacenter **LACP `802.3ad` bonding, VLAN trunking, bridges, and VRF** with netlink rollback; kernel `6.12.121` enables `/sys/fs/bpf` and CNI/kubelet runtime mounts for Cilium/CSI.
+- **Workload Networking (`v0.3.0`) vs. Planned (`v0.4.0`):**
+  - **Verified on `main` (`v0.3.0`):** Tier 1 workloads enter a private network namespace (`CLONE_NEWNET`, shared across children in **Nested Cotes**); `pisand` manages datacenter **LACP `802.3ad` bonding, VLAN trunking, bridges, and VRF** with netlink rollback; kernel `6.12.121` enables `/sys/fs/bpf` and CNI/kubelet runtime mounts for Cilium/CSI.
   - **Planned `v0.4.0`:** `raicus` (`aya` eBPF `sockmap`/`connect*`) and `asoium` transparent per-node L4 TLS 1.3 mTLS proxy (`ibitus-os#24`).
 - **Choosing `ibctl --nodes` vs. `boasaba`:** Use `ibctl --nodes a,b,c` for direct human/operator Day-2 commands across a small fleet of sovereign nodes (no cluster scheduler required). Use `boasaba` when integrating an external cluster orchestrator (Kubernetes CRI / Nomad) so scheduler schemas never enter `quatiara` or `ibitus-os`.
 

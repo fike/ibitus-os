@@ -11,7 +11,7 @@ Welcome to the canonical **IbitusOS** engineering documentation: an immutable, z
 - **Operating a node day to day:** Jump to [Day-2 Node Operations](./how-to/day2-node-operations.md) and [CLI, PID 1 & All 7 System Cotes](./reference/cli-and-daemons.md).
 - **Connecting Kubernetes/Nomad or auditing security:** Go to [Boasaba](./how-to/external-orchestrators-boasaba.md), [Security Assurance Case](./security/assurance-case.md), or [Threat Model](./security/threat-model.md).
 
-> **Implementation honesty (`v0.3.0` verified on `main`, pre-tag):**
+> **Implementation honesty (`v0.3.0`):**
 > - **Verified on `main`:** `quatiara` (71 RPCs, 25 Actions, 5 roles incl. `orchestrator`), all **11 `ibitus-os` crates** (`ipisd` `epoll`/`pidfd` PID 1, `ibitus-cotis-rt`, `ibitus-tpm2-wire` `IBTPMv3`, `tecus`, `oquenad`, `pisasud`, `arond` + `ntp-ctl` producer & offline SVID re-enrollment, `pisand` LACP/VLAN/bridge/VRF, `ocad` default-deny seccomp + Landlock W^X + `overlayfs` + Nested Cotes, `maiand`, `ibctl`), **`boasaba` + `boasaba-cri` CRI v1 daemon**, and `monangar` (10/10 QEMU/KVM E2Es, `ibctl doctor --profile prod 7/7 PASS`, unattended NVMe ISO/PXE installer, Day-0 Maintenance Mode, 11 deterministic release assets, C11 hardened `storage-utils`).
 > - **Planned (`v0.4.0+` / Phases 2–4):** Hardware hypervisors (`Firecracker`, `Cloud Hypervisor`), `Wasmtime` WASI 0.3, `raicus` eBPF programs, `asoium` L4 proxy, dual-SPIRE HA server clusters, full remote TUF orchestration, literal 24h wall-clock soak (`monangar#45`), and Horizon 2 Asterinas/OSTD research.
 

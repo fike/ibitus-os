@@ -20,7 +20,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
@@ -40,11 +40,11 @@ dbg_macro = "deny"
 todo = "warn"
 
 [workspace.dependencies]
-quatiara = { git = "https://github.com/fike/quatiara", rev = "0f2f1c45001c88b032fd706458e36d5eedb26ac8", version = "0.2.0", default-features = false, features = ["grpc-transport"] }
-ibitus-cotis-rt = { path = "crates/ibitus-cotis-rt", version = "0.2.0" }
-ibitus-tpm2-wire = { path = "crates/ibitus-tpm2-wire", version = "0.2.0" }
-tecus = { path = "crates/tecus", version = "0.2.0" }
-oquenad = { path = "crates/oquenad", version = "0.2.0" }
+quatiara = { git = "https://github.com/fike/quatiara", tag = "v0.3.0", version = "0.3.0", default-features = false, features = ["grpc-transport"] }
+ibitus-cotis-rt = { path = "crates/ibitus-cotis-rt", version = "0.3.0" }
+ibitus-tpm2-wire = { path = "crates/ibitus-tpm2-wire", version = "0.3.0" }
+tecus = { path = "crates/tecus", version = "0.3.0" }
+oquenad = { path = "crates/oquenad", version = "0.3.0" }
 
 aws-lc-rs = "1.20"
 base64 = "0.23"

@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-This reference documents the exact implemented flags, environment variables, manifest fields, shared runtime constants, and runtime invariants verified directly against `ibitus-os/crates/` (`v0.3.0` pre-tag on `main`). For architectural rationale, read [Component Architecture: What Each Component Does](../explanation/components-deep-dive.md).
+This reference documents the exact implemented flags, environment variables, manifest fields, shared runtime constants, and runtime invariants verified directly against `ibitus-os/crates/` (`v0.3.0`). For architectural rationale, read [Component Architecture: What Each Component Does](../explanation/components-deep-dive.md).
 
 ---
 

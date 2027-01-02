@@ -11,17 +11,17 @@
   <meta name="description" content="IbitusOS unites Aurae's Rust API-first control plane and SPIFFE PQ-mTLS security with Plan 9 private namespaces and multi-tier isolation over EROFS + dm-verity.">
   <link rel="canonical" href="https://fike.github.io/ibitus-os/">
   <meta property="og:title" content="IbitusOS | API-First Immutable Server OS">
-  <meta property="og:description" content="Synchronous Rust PID 1 (1.28-1.39 MiB RSS), 6 compartmentalized System Cotes, PQ-TLS 1.3 mTLS + Cedar PEP, durable ext4 slots, and UKI + EROFS dm-verity (5.723 s PoC-1 / 5.475 s Dogfood boot).">
+  <meta property="og:description" content="Event-driven Rust PID 1 (2.00-2.83 MiB RSS), 7 compartmentalized System Cotes, PQ-TLS 1.3 mTLS + Cedar PEP, IBTPMv3 LUKS2, and UKI + EROFS dm-verity (3.042 s strict prod boot, 60.3k rps / p99 459 us).">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://fike.github.io/ibitus-os/">
   <meta property="og:image" content="https://fike.github.io/ibitus-os/assets/og-card.png">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="IbitusOS v0.2.0 architecture card: remote ibctl and boasaba over PQ-TLS 1.3 mTLS to oquenad + tecus and ipisd PID 1 (1.39 MiB RSS) above Linux 6.12.121 EROFS + dm-verity.">
+  <meta property="og:image:alt" content="IbitusOS v0.3.0 architecture card: remote ibctl and boasaba-cri over PQ-TLS 1.3 mTLS to oquenad + tecus and ipisd PID 1 (2.00-2.83 MiB RSS, 7 System Cotes) above Linux 6.12.121 EROFS + dm-verity (3.042 s strict prod boot, 60.3k rps / p99 459 us).">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="IbitusOS | API-First Immutable Server OS">
-  <meta name="twitter:description" content="Synchronous Rust PID 1 (1.28-1.39 MiB RSS), 6 compartmentalized System Cotes, PQ-TLS 1.3 mTLS + Cedar PEP, durable ext4 slots, and UKI + EROFS dm-verity.">
+  <meta name="twitter:description" content="Event-driven Rust PID 1 (2.00-2.83 MiB RSS), 7 compartmentalized System Cotes, PQ-TLS 1.3 mTLS + Cedar PEP, IBTPMv3 LUKS2, and UKI + EROFS dm-verity (3.042 s strict prod boot, 60.3k rps / p99 459 us).">
   <meta name="twitter:image" content="https://fike.github.io/ibitus-os/assets/og-card.png">
   <link rel="preload" href="./assets/fonts/bricolage-grotesque-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="./assets/fonts/work-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
@@ -38,7 +38,7 @@
       <a class="site-logo" href="./">
         <img src="./assets/favicon.svg" alt="" width="28" height="28">
         <span>IbitusOS</span>
-        <span class="logo-version">v0.2.0</span>
+        <span class="logo-version">v0.3.0</span>
       </a>
 
       <div class="header-controls">
@@ -150,7 +150,7 @@
         <aside class="calibration-plate" aria-label="Compartmentalized node control plane schematic">
           <div class="plate-header">
             <span class="plate-title">COMPARTMENTALIZED NODE STACK</span>
-            <span class="plate-status">v0.3.0-dev · MAIN VERIFIED</span>
+            <span class="plate-status">v0.3.0 · VERIFIED</span>
           </div>
 
           <div class="plate-schematic">
@@ -602,7 +602,7 @@
             </thead>
             <tbody>
               <tr class="row-baseline">
-                <th scope="row">PoC-1 + Prod (<code>v0.3.0</code> pre-tag)</th>
+                <th scope="row">PoC-1 + Prod (<code>v0.3.0</code>)</th>
                 <td data-label="Components"><code>monangar</code> + <code>ipisd</code> + 7 System Cotes + <code>tecus</code> + <code>ibctl</code></td>
                 <td data-label="Gate" class="mono delta-good">Prod 3.042 s / 2.83 MiB &middot; 100k RPCs 60,320 rps (p99 459 &micro;s)</td>
                 <td data-label="Status"><span class="delta-good">10/10 KVM E2Es, doctor 7/7, ISO Boot 1/2 &amp; Soak PASS</span> &middot; <span class="delta-warn">24h burn-in v0.4.0</span></td>

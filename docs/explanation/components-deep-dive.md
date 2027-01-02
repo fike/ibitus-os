@@ -4,7 +4,7 @@
 
 IbitusOS replaces the traditional monolithic server OS stack (mutable package manager, `systemd`-sized PID 1, SSH daemon, interactive shells, global `root`) with small, single-purpose Rust components backed by strict contracts in [`quatiara`](../reference/contracts-quatiara.md). Every daemon runs inside its own cgroup v2 leaf, communicates over typed gRPC/Protobuf, and drops privileges before serving requests.
 
-> **Implementation honesty (`v0.3.0` verified on `main`, pre-tag):**
+> **Implementation honesty (`v0.3.0`):**
 > - **Verified on `main`:** All **11 `ibitus-os` crates** (`ipisd`, `ibitus-cotis-rt`, `ibitus-tpm2-wire`, `tecus`, `oquenad`, `arond`, `pisasud`, `pisand`, `ocad`, `maiand`, `ibctl`), **7 System Cotes** (incl. `ntp-daemon`), `quatiara` (`71` RPCs, `25` Actions, `5` roles), `monangar` (`10/10` KVM E2Es, `ibctl doctor --profile prod 7/7 PASS`, unattended NVMe ISO/PXE installer, hardened `storage-utils`), and `boasaba` + **`boasaba-cri`** CRI v1 daemon.
 > - **Planned (`v0.4.0+` / Phases 2–4):** Dual-SPIRE HA, `raicus` eBPF, `asoium` L4 proxy, Tier 2 Firecracker/Cloud Hypervisor VMMs, `ocad-guest`, Tier 3 Wasmtime WASI 0.3, remote TUF metadata repo orchestration, and Horizon 2 Asterinas/OSTD.
 

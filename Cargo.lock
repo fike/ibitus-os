@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "arond"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "ibctl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arond",
  "aws-lc-rs",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "ibitus-cotis-rt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hyper-util",
  "libc",
@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "ibitus-tpm2-wire"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "rustix",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "ipisd"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "maiand"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "clap",
@@ -1577,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "ocad"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1626,7 +1626,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oquenad"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arond",
  "aws-lc-rs",
@@ -1753,7 +1753,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pisand"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1778,7 +1778,7 @@ dependencies = [
 
 [[package]]
 name = "pisasud"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1966,8 +1966,8 @@ dependencies = [
 
 [[package]]
 name = "quatiara"
-version = "0.2.0"
-source = "git+https://github.com/fike/quatiara?rev=0f2f1c45001c88b032fd706458e36d5eedb26ac8#0f2f1c45001c88b032fd706458e36d5eedb26ac8"
+version = "0.3.0"
+source = "git+https://github.com/fike/quatiara?tag=v0.3.0#b3eeda0bad81ab7b61301d08a2499390bf8c914f"
 dependencies = [
  "cedar-policy",
  "hyper-util",
@@ -2498,7 +2498,7 @@ dependencies = [
 
 [[package]]
 name = "tecus"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rustix",
  "serde",
