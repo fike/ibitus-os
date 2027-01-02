@@ -194,6 +194,15 @@ impl CotisService for OcadServiceImpl {
                     "Cotis '{cotis_id}' is already allocated"
                 )));
             }
+            if !spec.parent_cotis_id.is_empty()
+                && let Some(parent) = map.get(&spec.parent_cotis_id)
+                && parent.starting
+            {
+                return Err(Status::failed_precondition(format!(
+                    "parent Cotis '{}' is transitioning",
+                    spec.parent_cotis_id
+                )));
+            }
             if let Err(err) = crate::nested::validate_nested_allocation(&spec, &map) {
                 append_audit_event(
                     self.runtime.audit_log_path.as_deref(),
@@ -320,22 +329,36 @@ impl CotisService for OcadServiceImpl {
                 .workloads
                 .lock()
                 .map_err(|e| Status::internal(e.to_string()))?;
+            let parent_id = {
+                let entry = map
+                    .get_mut(&cotis_id)
+                    .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
+                OcadRuntime::refresh_liveness(entry);
+                ensure_not_transitioning(entry, &cotis_id)?;
+                if matches!(entry.state, CotisState::Running | CotisState::Frozen) {
+                    return Err(Status::failed_precondition(format!(
+                        "Cotis '{cotis_id}' is already active"
+                    )));
+                }
+                let tier = CotisTier::try_from(entry.spec.tier).unwrap_or(CotisTier::Unspecified);
+                if tier != CotisTier::Oci {
+                    return Err(Status::unimplemented(format!(
+                        "Tier '{tier:?}' execution requires Phase 3 Firecracker/Cloud Hypervisor/Wasmtime backend"
+                    )));
+                }
+                entry.spec.parent_cotis_id.clone()
+            };
+            if !parent_id.is_empty()
+                && let Some(parent) = map.get(&parent_id)
+                && parent.starting
+            {
+                return Err(Status::failed_precondition(format!(
+                    "parent Cotis '{parent_id}' is transitioning"
+                )));
+            }
             let entry = map
                 .get_mut(&cotis_id)
                 .ok_or_else(|| Status::not_found(format!("unknown Cotis '{cotis_id}'")))?;
-            OcadRuntime::refresh_liveness(entry);
-            ensure_not_transitioning(entry, &cotis_id)?;
-            if matches!(entry.state, CotisState::Running | CotisState::Frozen) {
-                return Err(Status::failed_precondition(format!(
-                    "Cotis '{cotis_id}' is already active"
-                )));
-            }
-            let tier = CotisTier::try_from(entry.spec.tier).unwrap_or(CotisTier::Unspecified);
-            if tier != CotisTier::Oci {
-                return Err(Status::unimplemented(format!(
-                    "Tier '{tier:?}' execution requires Phase 3 Firecracker/Cloud Hypervisor/Wasmtime backend"
-                )));
-            }
             entry.starting = true;
             entry.spec.clone()
         };
@@ -965,6 +988,9 @@ impl CotisService for OcadServiceImpl {
         }
 
         let now = current_unix_ms();
+        let ttl = Duration::from_secs(u64::from(req.ttl_seconds));
+        let now_mono = tokio::time::Instant::now();
+        let expires_monotonic = now_mono + ttl;
         let debug_id = format!("dbg-{}-{}", req.target_cotis_id, ulid::Ulid::generate());
         let expires_unix_ms = now.saturating_add(u64::from(req.ttl_seconds).saturating_mul(1000));
         let session = DebugSession {
@@ -972,6 +998,7 @@ impl CotisService for OcadServiceImpl {
             target_cotis_id: req.target_cotis_id.clone(),
             debug_image_ref: req.debug_image_ref.clone(),
             expires_unix_ms,
+            expires_monotonic,
             creator_spiffe_id: caller_spiffe.clone(),
             attached: false,
         };
@@ -988,10 +1015,10 @@ impl CotisService for OcadServiceImpl {
                 .lock()
                 .map_err(|e| Status::internal(e.to_string()))?;
 
-            // Purge any already-expired debug sessions before enforcing caps.
+            // Purge any already-expired debug sessions before enforcing caps (monotonic clock).
             let expired: Vec<String> = sessions
                 .iter()
-                .filter(|(_, s)| s.expires_unix_ms <= now)
+                .filter(|(_, s)| now_mono >= s.expires_monotonic)
                 .map(|(k, _)| k.clone())
                 .collect();
             for id in expired {

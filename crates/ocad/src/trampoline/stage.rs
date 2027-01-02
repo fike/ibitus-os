@@ -168,8 +168,19 @@ pub(super) fn run_trampoline_stage1_from_bytes(raw: &[u8]) -> Result<(), String>
 }
 
 pub(super) fn join_parent_pod_namespaces(parent_pid: u32) -> Result<(), String> {
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
     use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
     use std::os::fd::AsFd as _;
+
+    let raw_pid = i32::try_from(parent_pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| format!("invalid parent sandbox PID {parent_pid}"))?;
+    let pid =
+        Pid::from_raw(raw_pid).ok_or_else(|| format!("invalid parent sandbox PID {parent_pid}"))?;
+    // Pin parent task via pidfd before opening /proc/<pid>/ns/* to prevent PID-reuse races.
+    let pidfd = pidfd_open(pid, PidfdFlags::empty())
+        .map_err(|e| format!("pidfd_open parent sandbox {parent_pid}: {e}"))?;
 
     let targets = [
         (
@@ -181,6 +192,7 @@ pub(super) fn join_parent_pod_namespaces(parent_pid: u32) -> Result<(), String> 
             LinkNameSpaceType::InterProcessCommunication,
         ),
     ];
+    let mut opened = Vec::with_capacity(targets.len());
     for (path, ns_type) in targets {
         let fd = rustix::fs::open(
             path.as_str(),
@@ -188,6 +200,25 @@ pub(super) fn join_parent_pod_namespaces(parent_pid: u32) -> Result<(), String> 
             Mode::empty(),
         )
         .map_err(|e| format!("open parent namespace '{path}': {e}"))?;
+        opened.push((path, fd, ns_type));
+    }
+    // Verify pinned parent is still alive (poll with 0ms timeout: IN means exited).
+    {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let mut pfd = [PollFd::new(&pidfd, PollFlags::IN)];
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if poll(&mut pfd, Some(&zero))
+            .is_ok_and(|n| n > 0 && pfd[0].revents().contains(PollFlags::IN))
+        {
+            return Err(format!(
+                "parent sandbox PID {parent_pid} exited before joining namespaces"
+            ));
+        }
+    }
+    for (path, fd, ns_type) in opened {
         move_into_link_name_space(fd.as_fd(), Some(ns_type))
             .map_err(|e| format!("join parent namespace '{path}': {e}"))?;
     }

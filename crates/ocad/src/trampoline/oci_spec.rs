@@ -3,12 +3,18 @@
 //! and `overlayfs` mount-option validation (`#20`).
 
 use std::ffi::CString;
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+use aws_lc_rs::digest;
 use quatiara::v0::{CotisSpec, CotisState};
+use rustix::fs::{
+    AtFlags, FileType, Mode, OFlags, ResolveFlags, fchmod, fstat, mkdirat, open, openat2,
+    symlinkat, unlinkat,
+};
 use serde::{Deserialize, Serialize};
 
 /// OCI Runtime Spec version emitted for Tier 1 bundles.
@@ -379,8 +385,47 @@ fn is_safe_relative_symlink(link_target: &str, entry_rel: &Path) -> bool {
     true
 }
 
-/// Safely extracts an uncompressed POSIX `ustar` OCI layer into `dest_dir`, stripping SUID/SGID
-/// bits and rejecting path traversal, escaping symlinks/hardlinks, device nodes, and FIFOs.
+const RESOLVE_STRICT_LAYER: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS);
+
+fn ensure_dir_fd_strict(root_fd: &OwnedFd, rel_dir: &Path) -> Result<OwnedFd, String> {
+    let mut cur = openat2(
+        root_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        RESOLVE_STRICT_LAYER,
+    )
+    .map_err(|e| format!("reopen layer root dirfd: {e}"))?;
+    for comp in rel_dir.components() {
+        let Component::Normal(name) = comp else {
+            return Err(format!(
+                "invalid layer path component in '{}'",
+                rel_dir.display()
+            ));
+        };
+        match mkdirat(&cur, name, Mode::from_raw_mode(0o755)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(err) => {
+                return Err(format!("tar mkdirat '{}': {err}", name.to_string_lossy()));
+            }
+        }
+        cur = openat2(
+            &cur,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            RESOLVE_STRICT_LAYER,
+        )
+        .map_err(|e| format!("tar openat2 dir '{}': {e}", name.to_string_lossy()))?;
+    }
+    Ok(cur)
+}
+
+/// Safely extracts an uncompressed POSIX `ustar` OCI layer into `dest_dir` strictly anchored via
+/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`, stripping SUID/SGID
+/// bits and rejecting path traversal, chained symlink escapes, hardlinks, device nodes, and FIFOs.
 pub fn extract_ustar_layer(
     tar_bytes: &[u8],
     dest_dir: &Path,
@@ -389,6 +434,12 @@ pub fn extract_ustar_layer(
 ) -> Result<(), String> {
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("create layer dir '{}': {e}", dest_dir.display()))?;
+    let root_fd = open(
+        dest_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open layer root '{}': {e}", dest_dir.display()))?;
     let mut offset = 0usize;
     let mut files_seen = 0usize;
     let mut bytes_seen = 0u64;
@@ -430,47 +481,72 @@ pub fn extract_ustar_layer(
         if files_seen > max_files {
             return Err(format!("tar layer exceeds max_files ({max_files})"));
         }
-        let target = dest_dir.join(&rel);
+        let Some(leaf) = rel.file_name() else {
+            return Err(format!("tar entry missing leaf filename: '{full_raw}'"));
+        };
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
         match typeflag {
             b'5' => {
-                fs::create_dir_all(&target)
-                    .map_err(|e| format!("tar mkdir '{}': {e}", target.display()))?;
-                fs::set_permissions(&target, Permissions::from_mode(mode))
-                    .map_err(|e| format!("tar chmod dir '{}': {e}", target.display()))?;
+                let dir_fd = ensure_dir_fd_strict(&root_fd, &rel)?;
+                fchmod(&dir_fd, Mode::from_raw_mode(mode))
+                    .map_err(|e| format!("tar fchmod dir '{full_raw}': {e}"))?;
             }
             0 | b'0' => {
                 bytes_seen = bytes_seen.saturating_add(size);
                 if bytes_seen > max_bytes {
                     return Err(format!("tar layer exceeds max_bytes ({max_bytes})"));
                 }
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("tar mkdir parent '{}': {e}", parent.display()))?;
-                }
-                let mut f = OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .mode(mode)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(&target)
-                    .map_err(|e| format!("tar open '{}': {e}", target.display()))?;
+                let parent_fd = ensure_dir_fd_strict(&root_fd, parent_rel)?;
+                let file_fd = match openat2(
+                    &parent_fd,
+                    leaf,
+                    OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::WRONLY
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(mode),
+                    RESOLVE_STRICT_LAYER,
+                ) {
+                    Ok(fd) => fd,
+                    Err(rustix::io::Errno::EXIST) => {
+                        let st = rustix::fs::statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW)
+                            .map_err(|e| format!("tar stat existing '{full_raw}': {e}"))?;
+                        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                            return Err(format!(
+                                "tar refuses to overwrite non-regular entry '{full_raw}'"
+                            ));
+                        }
+                        unlinkat(&parent_fd, leaf, AtFlags::empty())
+                            .map_err(|e| format!("tar unlink existing '{full_raw}': {e}"))?;
+                        openat2(
+                            &parent_fd,
+                            leaf,
+                            OFlags::CREATE
+                                | OFlags::EXCL
+                                | OFlags::WRONLY
+                                | OFlags::NOFOLLOW
+                                | OFlags::CLOEXEC,
+                            Mode::from_raw_mode(mode),
+                            RESOLVE_STRICT_LAYER,
+                        )
+                        .map_err(|e| format!("tar openat2 '{full_raw}': {e}"))?
+                    }
+                    Err(err) => return Err(format!("tar openat2 '{full_raw}': {err}")),
+                };
+                fchmod(&file_fd, Mode::from_raw_mode(mode))
+                    .map_err(|e| format!("tar fchmod '{full_raw}': {e}"))?;
+                let mut f = File::from(file_fd);
                 f.write_all(payload)
-                    .map_err(|e| format!("tar write '{}': {e}", target.display()))?;
-                drop(f);
-                fs::set_permissions(&target, Permissions::from_mode(mode))
-                    .map_err(|e| format!("tar chmod '{}': {e}", target.display()))?;
+                    .map_err(|e| format!("tar write '{full_raw}': {e}"))?;
             }
             b'2' => {
                 if !is_safe_relative_symlink(&linkname, &rel) {
                     return Err(format!("escaping tar symlink '{full_raw}' -> '{linkname}'"));
                 }
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("tar mkdir symlink parent: {e}"))?;
-                }
-                std::os::unix::fs::symlink(&linkname, &target)
-                    .map_err(|e| format!("tar symlink '{}': {e}", target.display()))?;
+                let parent_fd = ensure_dir_fd_strict(&root_fd, parent_rel)?;
+                symlinkat(linkname.as_str(), &parent_fd, leaf)
+                    .map_err(|e| format!("tar symlinkat '{full_raw}': {e}"))?;
             }
             other => {
                 return Err(format!(
@@ -481,6 +557,64 @@ pub fn extract_ustar_layer(
         }
     }
     Ok(())
+}
+
+fn read_and_verify_layer_blob(blob_path: &Path, expected_hex: &str) -> Result<Vec<u8>, String> {
+    let fd = open(
+        blob_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open layer blob '{}': {e}", blob_path.display()))?;
+    let st = fstat(&fd).map_err(|e| format!("stat layer blob '{}': {e}", blob_path.display()))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(format!(
+            "layer blob '{}' is not a regular file",
+            blob_path.display()
+        ));
+    }
+    let file_len = u64::try_from(st.st_size).unwrap_or(u64::MAX);
+    if file_len > MAX_LAYER_BYTES {
+        return Err(format!(
+            "layer blob '{}' size {file_len} exceeds {MAX_LAYER_BYTES} byte limit",
+            blob_path.display()
+        ));
+    }
+    let mut reader = File::from(fd);
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("read layer blob '{}': {e}", blob_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let next_len = u64::try_from(out.len().saturating_add(n)).unwrap_or(u64::MAX);
+        if next_len > MAX_LAYER_BYTES {
+            return Err(format!(
+                "layer blob '{}' exceeded {MAX_LAYER_BYTES} byte limit while streaming",
+                blob_path.display()
+            ));
+        }
+        let slice = buf.get(..n).unwrap_or(&[]);
+        ctx.update(slice);
+        out.extend_from_slice(slice);
+    }
+    let actual_hex: String = ctx
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual_hex != expected_hex {
+        return Err(format!(
+            "layer blob SHA-256 mismatch for '{}': expected {expected_hex}, got {actual_hex}",
+            blob_path.display()
+        ));
+    }
+    Ok(out)
 }
 
 fn validate_hex_digest(raw: &str) -> Option<String> {
@@ -535,14 +669,18 @@ pub fn resolve_overlay_lower_dirs(
         let unpacked = layers_root.join(&hex);
         if !unpacked.is_dir() {
             let blob_path = blobs_dir.join(&hex);
-            let Ok(blob_bytes) = fs::read(&blob_path) else {
-                continue;
-            };
+            let blob_bytes = read_and_verify_layer_blob(&blob_path, &hex)?;
             let stage = layers_root.join(format!(".{hex}.tmp.{}", std::process::id()));
             let _ = fs::remove_dir_all(&stage);
-            extract_ustar_layer(&blob_bytes, &stage, MAX_LAYER_FILES, MAX_LAYER_BYTES)?;
-            fs::rename(&stage, &unpacked)
-                .map_err(|e| format!("finalize layer dir '{}': {e}", unpacked.display()))?;
+            let res = (|| -> Result<(), String> {
+                extract_ustar_layer(&blob_bytes, &stage, MAX_LAYER_FILES, MAX_LAYER_BYTES)?;
+                fs::rename(&stage, &unpacked)
+                    .map_err(|e| format!("finalize layer dir '{}': {e}", unpacked.display()))
+            })();
+            if let Err(err) = res {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(err);
+            }
         }
         dirs.push(unpacked);
     }
@@ -679,13 +817,30 @@ mod tests {
             assert!(extract_ustar_layer(&bad_tar, &dir.path().join("bad"), 16, 4096).is_err());
         }
 
-        // Resolve overlay lower dirs end-to-end from registry + blob store.
-        let h1 = "1".repeat(64);
-        let h2 = "2".repeat(64);
+        // Chained symlink escape must be rejected fail-closed by openat2(RESOLVE_NO_SYMLINKS).
+        let mut chain_tar = Vec::new();
+        append_tar_entry(&mut chain_tar, "a", 0o777, b'2', "sub", &[]);
+        append_tar_entry(&mut chain_tar, "a/pwn", 0o644, b'0', "", b"escape");
+        chain_tar.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
+        assert!(extract_ustar_layer(&chain_tar, &dir.path().join("chain"), 16, 4096).is_err());
+
+        // Resolve overlay lower dirs end-to-end with verified SHA-256 blobs.
+        let mut tar2 = tar.clone();
+        append_tar_entry(&mut tar2, "bin/extra", 0o644, b'0', "", b"layer2");
+        tar2.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
+        let sha_hex = |data: &[u8]| -> String {
+            digest::digest(&digest::SHA256, data)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let h1 = sha_hex(&tar);
+        let h2 = sha_hex(&tar2);
         let blobs = dir.path().join("images/blobs/sha256");
         fs::create_dir_all(&blobs).unwrap();
         fs::write(blobs.join(&h1), &tar).unwrap();
-        fs::write(blobs.join(&h2), &tar).unwrap();
+        fs::write(blobs.join(&h2), &tar2).unwrap();
         fs::write(
             dir.path().join("images/registry.json"),
             serde_json::json!({
@@ -703,6 +858,17 @@ mod tests {
         assert_eq!(lowers.len(), 2);
         assert!(lowers[0].ends_with(&h2), "top-most layer must come first");
         assert!(lowers[1].ends_with(&h1));
+
+        // Tampered blob SHA-256 and oversized blob fail closed.
+        let bad_hex = "f".repeat(64);
+        fs::write(blobs.join(&bad_hex), b"tampered").unwrap();
+        assert!(read_and_verify_layer_blob(&blobs.join(&bad_hex), &bad_hex).is_err());
+        let huge_path = blobs.join("huge.blob");
+        let huge_f = File::create(&huge_path).unwrap();
+        huge_f.set_len(MAX_LAYER_BYTES + 1).unwrap();
+        drop(huge_f);
+        assert!(read_and_verify_layer_blob(&huge_path, &bad_hex).is_err());
+
         assert!(
             resolve_overlay_lower_dirs(dir.path(), "oci://local/missing:1")
                 .unwrap()

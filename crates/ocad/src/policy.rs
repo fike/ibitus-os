@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed `CotisSpec` validation and LSM/policy denial audit logging (`ocad`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::Engine as _;
@@ -25,6 +26,7 @@ pub const TRUST_ATTESTATION_ENVELOPE_VERSION: u8 = 2;
 /// Domain-separation prefix for `CotisSpec`-verifiable Tier-1 provenance attestation envelopes.
 pub const TRUST_ATTESTATION_DOMAIN_V2: &[u8] = b"ibitus.cotis.trust-attestation.v2\0";
 
+const MAX_SEEN_NONCES: usize = 4_096;
 /// Default maximum permitted envelope TTL (`expires_unix_ms - issued_unix_ms`, 5 minutes).
 pub const DEFAULT_MAX_ATTESTATION_TTL_MS: u64 = 300_000;
 
@@ -239,6 +241,7 @@ pub fn canonical_cotis_spec_trust_payload(
         push_len_prefixed(&mut payload, mount.destination.as_bytes())?;
         payload.push(u8::from(mount.read_only));
         payload.push(u8::from(mount.virtio_fs_dax));
+        payload.extend_from_slice(&mount.propagation.to_le_bytes());
     }
 
     payload.extend_from_slice(&limits.memory_max_bytes.to_le_bytes());
@@ -248,17 +251,30 @@ pub fn canonical_cotis_spec_trust_payload(
     payload.extend_from_slice(&limits.io_weight.to_le_bytes());
     payload.push(u8::from(spec.requires_io_uring));
     payload.extend_from_slice(&spec.disk_cache_mode.to_le_bytes());
+    push_len_prefixed(&mut payload, spec.parent_cotis_id.as_bytes())?;
     Ok(payload)
 }
 
 /// Verifies signed Ed25519 Tier-1 provenance envelopes embedded in `CotisSpec.trust_attestation`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CotisTrustAttestationVerifier {
     keys: BTreeMap<String, [u8; 32]>,
     expected_scope: Option<String>,
     max_ttl_ms: u64,
     max_clock_skew_ms: u64,
+    seen_nonces: Arc<Mutex<HashMap<String, u64>>>,
 }
+
+impl PartialEq for CotisTrustAttestationVerifier {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys == other.keys
+            && self.expected_scope == other.expected_scope
+            && self.max_ttl_ms == other.max_ttl_ms
+            && self.max_clock_skew_ms == other.max_clock_skew_ms
+    }
+}
+
+impl Eq for CotisTrustAttestationVerifier {}
 
 impl CotisTrustAttestationVerifier {
     /// Constructs a verifier from a non-empty `kid -> raw 32-byte Ed25519 pubkey` map.
@@ -280,6 +296,7 @@ impl CotisTrustAttestationVerifier {
             expected_scope: None,
             max_ttl_ms: DEFAULT_MAX_ATTESTATION_TTL_MS,
             max_clock_skew_ms: DEFAULT_MAX_CLOCK_SKEW_MS,
+            seen_nonces: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -522,7 +539,28 @@ impl CotisTrustAttestationVerifier {
                 PolicyValidationError::InvalidTrustAttestation(
                     "Ed25519 attestation signature verification failed".to_owned(),
                 )
-            })
+            })?;
+        // Bounded TTL nonce replay cache keyed by "<kid>:<nonce>".
+        let cache_key = format!("{}:{}", env.kid, env.nonce);
+        let mut seen = self.seen_nonces.lock().map_err(|_| {
+            PolicyValidationError::InvalidTrustAttestation("nonce cache lock poisoned".to_owned())
+        })?;
+        seen.retain(|_, exp| *exp > now_ms);
+        if seen.contains_key(&cache_key) {
+            return Err(PolicyValidationError::InvalidTrustAttestation(
+                "replayed attestation nonce rejected".to_owned(),
+            ));
+        }
+        if seen.len() >= MAX_SEEN_NONCES
+            && let Some(evict_key) = seen
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+        {
+            seen.remove(&evict_key);
+        }
+        seen.insert(cache_key, env.expires_unix_ms);
+        Ok(())
     }
 }
 
@@ -1282,12 +1320,52 @@ mod tests {
             .with_expected_scope("node-a")
             .unwrap();
         assert!(verifier.verify_spec_at(&spec, now_ms).is_ok());
+        // Replaying the same valid signed envelope must fail closed.
+        assert!(verifier.verify_spec_at(&spec, now_ms).is_err());
 
         // Expiry and future clock skew fail closed.
         assert!(verifier.verify_spec_at(&spec, expires).is_err());
         assert!(verifier.verify_spec_at(&spec, issued - 60_000).is_err());
 
-        // Tampering with command, env, mounts, limits, or image_ref invalidates signature.
+        // Tampering with command, env, mounts, propagation, parent_cotis_id, limits, or image_ref invalidates signature.
+        let mut bad_parent = spec.clone();
+        bad_parent.parent_cotis_id = "pod-parent-evil".to_owned();
+        assert!(verifier.verify_spec_at(&bad_parent, now_ms).is_err());
+
+        let mut mount_spec = valid_oci_spec();
+        mount_spec.image_ref = spec.image_ref.clone();
+        mount_spec.mounts.push(PrivateMount {
+            source: "/var/lib/ibitus/volumes/v1".to_owned(),
+            destination: "/data".to_owned(),
+            read_only: false,
+            virtio_fs_dax: false,
+            propagation: quatiara::v0::MountPropagation::Private as i32,
+        });
+        let m_nonce = "11223344556677889900aabbccddeeff".to_owned();
+        let m_payload = canonical_cotis_spec_trust_payload(
+            &mount_spec,
+            "k1",
+            "node-a",
+            issued,
+            expires,
+            &m_nonce,
+        )
+        .unwrap();
+        let m_sig = kp.sign(&m_payload);
+        mount_spec.trust_attestation = serde_json::to_vec(&TrustAttestationEnvelope {
+            version: TRUST_ATTESTATION_ENVELOPE_VERSION,
+            kid: "k1".to_owned(),
+            scope: "node-a".to_owned(),
+            issued_unix_ms: issued,
+            expires_unix_ms: expires,
+            nonce: m_nonce,
+            signature_b64: STANDARD.encode(m_sig.as_ref()),
+        })
+        .unwrap();
+        let mut tampered_prop = mount_spec.clone();
+        tampered_prop.mounts[0].propagation = quatiara::v0::MountPropagation::Rshared as i32;
+        assert!(verifier.verify_spec_at(&tampered_prop, now_ms).is_err());
+        assert!(verifier.verify_spec_at(&mount_spec, now_ms).is_ok());
         let mut bad_img = spec.clone();
         bad_img.image_ref = format!(
             "ghcr.io/fike/other@sha256:{}",
