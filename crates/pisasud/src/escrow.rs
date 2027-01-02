@@ -194,6 +194,11 @@ impl RecoveryKeyEnroller for LinuxLuksKeyslotEnroller {
             )));
         }
 
+        // Serialize FD_CLOEXEC clearing across all pisasud subprocess spawns so sibling
+        // helpers never inherit the LUKS2 device or unlock keyfile descriptors.
+        let _spawn_guard = crate::SUBPROCESS_SPAWN_GUARD
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         fcntl_setfd(&dev_file, FdFlags::empty()).map_err(|e| {
             StateError::Io(format!(
                 "clear CLOEXEC on LUKS2 device fd: {}",
@@ -201,6 +206,7 @@ impl RecoveryKeyEnroller for LinuxLuksKeyslotEnroller {
             ))
         })?;
         fcntl_setfd(&kf_fd, FdFlags::empty()).map_err(|e| {
+            let _ = fcntl_setfd(&dev_file, FdFlags::CLOEXEC);
             StateError::Io(format!(
                 "clear CLOEXEC on keyfile fd: {}",
                 std::io::Error::from_raw_os_error(e.raw_os_error())
@@ -238,6 +244,7 @@ impl RecoveryKeyEnroller for LinuxLuksKeyslotEnroller {
         let spawn_res = cmd.spawn();
         drop(kf_fd);
         drop(dev_file);
+        drop(_spawn_guard);
         let mut child =
             spawn_res.map_err(|e| StateError::Io(format!("spawn cryptsetup luksAddKey: {e}")))?;
 

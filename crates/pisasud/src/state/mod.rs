@@ -47,6 +47,8 @@ pub use validation::{
 
 use validation::*;
 
+pub(crate) type MigrationBackupEntry = (PathBuf, Option<Vec<u8>>);
+
 pub(super) const MAX_LOCAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) fn default_schema_version_v1() -> u32 {
@@ -144,6 +146,13 @@ pub struct SlotState {
     /// Monotonic minimum security epoch enforced on incoming OTA manifests.
     #[serde(default)]
     pub min_security_epoch: u64,
+    /// Preserved forward-schema extensions across rollback/re-upgrade cycles (`tecus`).
+    #[serde(
+        rename = "_ibitus_forward_extensions",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub forward_extensions: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Persisted OCI image index stored under `<state_dir>/images/registry.json`.
@@ -154,6 +163,13 @@ pub struct ImageRegistry {
     pub schema_version: u32,
     /// Registered local image entries.
     pub images: Vec<ImageEntry>,
+    /// Preserved forward-schema extensions across rollback/re-upgrade cycles (`tecus`).
+    #[serde(
+        rename = "_ibitus_forward_extensions",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub forward_extensions: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl Default for ImageRegistry {
@@ -161,6 +177,7 @@ impl Default for ImageRegistry {
         Self {
             schema_version: IMAGES_SCHEMA_VERSION,
             images: Vec::new(),
+            forward_extensions: None,
         }
     }
 }
@@ -220,6 +237,13 @@ pub struct StoredVolume {
     pub mount_path: String,
     /// Whether the underlying state partition is backed by verified LUKS/`dm-crypt`.
     pub encrypted: bool,
+    /// Preserved forward-schema extensions across rollback/re-upgrade cycles (`tecus`).
+    #[serde(
+        rename = "_ibitus_forward_extensions",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub forward_extensions: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl From<&StoredVolume> for VolumeRecord {
@@ -341,8 +365,36 @@ pub struct PisasuState {
     pub recovery_key_enroller: Arc<dyn crate::escrow::RecoveryKeyEnroller>,
     /// Daemon-pinned Fulcio CA bundle, Rekor keys, and minimum Cosign policy.
     pub cosign_trust: crate::oci::CosignTrustConfig,
+    /// Ref-counted active `PullImage` refs/digests protected from concurrent `ImageGC`.
+    pub in_flight_pulls: Arc<Mutex<HashMap<String, usize>>>,
+    /// Per-name serialization locks preventing concurrent `MountSysext`/`UnmountSysext` races.
+    sysext_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Detected kernel-booted `SlotId` (`0` = unset, `1` = Slot A, `2` = Slot B).
     booted_slot: AtomicI32,
+}
+
+/// RAII guard pinning active `PullImage` refs and digests against concurrent `ImageGC`.
+pub struct InFlightPullGuard {
+    map: Arc<Mutex<HashMap<String, usize>>>,
+    keys: Vec<String>,
+}
+
+impl Drop for InFlightPullGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in &self.keys {
+            if let Some(cnt) = guard.get_mut(key) {
+                if *cnt <= 1 {
+                    guard.remove(key);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
 }
 
 impl PisasuState {
@@ -357,6 +409,7 @@ impl PisasuState {
         for sub in ["pisasu", "volumes", "images", "tecus"] {
             fs::create_dir_all(state_dir.join(sub)).map_err(|e| StateError::Io(e.to_string()))?;
         }
+        crate::ota::sweep_orphan_ota_temps(&state_dir.join("pisasu/ota-staging"));
         let snapshots_dir = state_dir.join("pisasu/snapshots");
         if !snapshots_dir.exists() {
             let mut builder = fs::DirBuilder::new();
@@ -416,6 +469,7 @@ impl PisasuState {
                 state_snapshot_id: None,
                 rollback_schema_target: None,
                 min_security_epoch: 0,
+                forward_extensions: None,
             };
             atomic_write_json(&slots_path, &seeded)?;
             seeded
@@ -440,8 +494,53 @@ impl PisasuState {
             sysext_mounter: Arc::new(crate::sysext::LinuxSysextMounter::default()),
             recovery_key_enroller: Arc::new(crate::escrow::LinuxLuksKeyslotEnroller::unconfigured()),
             cosign_trust: crate::oci::CosignTrustConfig::default(),
+            in_flight_pulls: Arc::new(Mutex::new(HashMap::new())),
+            sysext_locks: Mutex::new(HashMap::new()),
             booted_slot: AtomicI32::new(0),
         })
+    }
+
+    /// Pins `image_ref` and normalized `expected_digest` for the lifetime of an active pull.
+    #[must_use]
+    pub fn pin_in_flight_pull(&self, image_ref: &str, expected_digest: &str) -> InFlightPullGuard {
+        let mut keys = Vec::new();
+        let trimmed_ref = image_ref.trim();
+        if !trimmed_ref.is_empty() {
+            keys.push(trimmed_ref.to_owned());
+        }
+        let trimmed_dig = expected_digest.trim();
+        if !trimmed_dig.is_empty() {
+            let norm = trimmed_dig
+                .strip_prefix("sha256:")
+                .unwrap_or(trimmed_dig)
+                .to_ascii_lowercase();
+            keys.push(format!("sha256:{norm}"));
+            keys.push(norm);
+        }
+        let mut guard = self
+            .in_flight_pulls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in &keys {
+            *guard.entry(key.clone()).or_insert(0) += 1;
+        }
+        drop(guard);
+        InFlightPullGuard {
+            map: Arc::clone(&self.in_flight_pulls),
+            keys,
+        }
+    }
+
+    pub(super) fn lock_sysext_name(&self, name: &str) -> Result<Arc<Mutex<()>>, StateError> {
+        let mut guard = self
+            .sysext_locks
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?;
+        Ok(Arc::clone(
+            guard
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        ))
     }
 
     /// Configures signed OTA manifest verification and slot/ESP targets.
@@ -708,11 +807,22 @@ impl PisasuState {
         snapshot_id: &str,
         target_version: u32,
     ) -> Result<RollbackMigrationReport, StateError> {
+        let (report, _backups) =
+            self.apply_backward_migration_for_rollback_with_backups(snapshot_id, target_version)?;
+        Ok(report)
+    }
+
+    pub(crate) fn apply_backward_migration_for_rollback_with_backups(
+        &self,
+        snapshot_id: &str,
+        target_version: u32,
+    ) -> Result<(RollbackMigrationReport, Vec<MigrationBackupEntry>), StateError> {
         validate_snapshot_id(snapshot_id)?;
         let snap_path = self.snapshots_dir().join(format!("{snapshot_id}.json"));
         let manifest = load_snapshot(&snap_path).map_err(|e| StateError::Io(e.to_string()))?;
 
         let mut downgraded_files = Vec::new();
+        let mut backups: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
         let _guard = self
             .storage_lock
             .lock()
@@ -726,24 +836,76 @@ impl PisasuState {
                 continue;
             };
             let dest = self.state_dir.join(&entry.relative_path);
-            let mut doc: serde_json::Value = if dest.exists() {
-                let raw = fs::read_to_string(&dest).map_err(|e| StateError::Io(e.to_string()))?;
-                serde_json::from_str(&raw).map_err(|e| StateError::Io(e.to_string()))?
+            let prev_bytes = if dest.exists() {
+                Some(fs::read(&dest).map_err(|e| StateError::Io(e.to_string()))?)
+            } else {
+                None
+            };
+            let mut doc: serde_json::Value = if let Some(ref raw_bytes) = prev_bytes {
+                let disk_doc: serde_json::Value =
+                    serde_json::from_slice(raw_bytes).map_err(|e| StateError::Io(e.to_string()))?;
+                let disk_ver = disk_doc
+                    .get("schema_version")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(1);
+                if disk_ver > reg.current_version() {
+                    // Rolled-back binary cannot understand a newer schema version; restore the
+                    // CRC32C-verified pre-upgrade snapshot payload instead of failing closed.
+                    entry.payload.clone()
+                } else {
+                    disk_doc
+                }
             } else {
                 entry.payload.clone()
             };
-            let _ = reg
-                .migrate_to(&mut doc, target_version)
-                .map_err(|e| StateError::Io(e.to_string()))?;
-            atomic_write_json(&dest, &doc)?;
+            let step_res = (|| -> Result<(), StateError> {
+                let _ = reg
+                    .migrate_to(&mut doc, target_version)
+                    .map_err(|e| StateError::Io(e.to_string()))?;
+                atomic_write_json(&dest, &doc)
+            })();
+            if let Err(err) = step_res {
+                Self::restore_migration_backups_unlocked(&backups);
+                return Err(err);
+            }
+            backups.push((dest, prev_bytes));
             downgraded_files.push(entry.relative_path.clone());
         }
 
-        Ok(RollbackMigrationReport {
-            snapshot_id: snapshot_id.to_owned(),
-            target_schema_version: target_version,
-            downgraded_files,
-        })
+        Ok((
+            RollbackMigrationReport {
+                snapshot_id: snapshot_id.to_owned(),
+                target_schema_version: target_version,
+                downgraded_files,
+            },
+            backups,
+        ))
+    }
+
+    pub(crate) fn restore_migration_backups(
+        &self,
+        backups: &[(PathBuf, Option<Vec<u8>>)],
+    ) -> Result<(), StateError> {
+        let _guard = self
+            .storage_lock
+            .lock()
+            .map_err(|e| StateError::Io(e.to_string()))?;
+        Self::restore_migration_backups_unlocked(backups);
+        Ok(())
+    }
+
+    fn restore_migration_backups_unlocked(backups: &[(PathBuf, Option<Vec<u8>>)]) {
+        for (path, prev) in backups.iter().rev() {
+            match prev {
+                Some(bytes) => {
+                    let _ = atomic_write_bytes(path, bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
     }
 
     /// Reconciles persisted `slots.json` against the actual kernel-booted `booted_slot`.

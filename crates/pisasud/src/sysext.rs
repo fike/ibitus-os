@@ -69,9 +69,13 @@ fn run_storage_helper(
     if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
         cmd.env("LLVM_PROFILE_FILE", profile_file);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| StateError::Io(format!("spawn {bin}: {e}")))?;
+    let mut child = {
+        let _spawn_guard = crate::SUBPROCESS_SPAWN_GUARD
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cmd.spawn()
+            .map_err(|e| StateError::Io(format!("spawn {bin}: {e}")))?
+    };
     let stdout_handle = child.stdout.take().map(|pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -313,8 +317,10 @@ impl SysextMounter for LinuxSysextMounter {
 
     fn unmount(&self, name: &str, mount_path: &Path) -> Result<(), StateError> {
         validate_identifier(name)?;
-        unmount(mount_path, UnmountFlags::empty())
-            .map_err(|e| StateError::Io(format!("unmount sysext: {e}")))?;
+        match unmount(mount_path, UnmountFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::INVAL) | Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(StateError::Io(format!("unmount sysext: {e}"))),
+        }
         let dm_name = format!("ibitus-sysext-{name}");
         // Discover backing loop devices BEFORE closing dm-verity, which removes sysfs slaves.
         let mut loop_devs: BTreeSet<String> =

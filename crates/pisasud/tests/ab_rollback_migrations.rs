@@ -227,8 +227,9 @@ fn v030_to_v020_and_v010_ab_rollback_preserves_forward_extensions_and_wal() {
     assert!(img_at_v2["images"][0].get("layer_digests").is_none());
     assert!(img_at_v2["images"][0].get("last_used_unix_ms").is_none());
     assert_eq!(
-        img_at_v2[FORWARD_EXTENSIONS_KEY]["entry_gc_metadata"]["oci://registry.ibitus.internal/app:v0.3.0"]
-            ["layer_digests"][0],
+        img_at_v2[FORWARD_EXTENSIONS_KEY]["entry_gc_metadata"]
+            [format!("oci://registry.ibitus.internal/app:v0.3.0@{expected_img_digest}")]["layer_digests"]
+            [0],
         layer_digest
     );
 
@@ -273,8 +274,13 @@ fn v030_to_v020_and_v010_ab_rollback_preserves_forward_extensions_and_wal() {
     assert!(img_v1["images"][0].get("signature_verified").is_none());
     assert_eq!(img_v1[FORWARD_EXTENSIONS_KEY]["policy_revision"], 9);
     assert_eq!(
-        img_v1[FORWARD_EXTENSIONS_KEY]["entry_gc_metadata"]["oci://registry.ibitus.internal/app:v0.3.0"]
-            ["last_used_unix_ms"],
+        img_v1[FORWARD_EXTENSIONS_KEY]["entry_signatures"]
+            [format!("oci://registry.ibitus.internal/app:v0.3.0@{expected_img_digest}")]["verified_signer"],
+        "release@ibitus.internal"
+    );
+    assert_eq!(
+        img_v1[FORWARD_EXTENSIONS_KEY]["entry_gc_metadata"]
+            [format!("oci://registry.ibitus.internal/app:v0.3.0@{expected_img_digest}")]["last_used_unix_ms"],
         1_765_700_012_345u64
     );
 

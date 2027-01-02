@@ -243,3 +243,51 @@ async fn covers_pisasud_update_and_storage_service_paths_and_error_maps() {
         Code::InvalidArgument
     );
 }
+
+#[tokio::test]
+async fn rollback_update_compensates_state_schema_when_slot_step_fails() {
+    let dir = tempdir().unwrap();
+    let (state, upd, _sto) = make_services(dir.path());
+    let img_path = dir.path().join("images/registry.json");
+    std::fs::write(
+        &img_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 2,
+            "images": [{
+                "image_ref": "oci://local/keep:v2",
+                "digest_sha256": format!("sha256:{}", "c".repeat(64)),
+                "size_bytes": 64,
+                "pulled_unix_ms": 100
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let snap_id = state
+        .capture_pre_upgrade_snapshot(SlotId::B as i32)
+        .unwrap();
+    {
+        let mut guard = state.slots.lock().unwrap();
+        guard.slots[1].bootable = false;
+        guard.next_boot_slot = None;
+        guard.staged_slot = 0;
+        guard.state_snapshot_id = Some(snap_id);
+        guard.rollback_schema_target = Some(1);
+    }
+
+    let err = upd
+        .rollback_update(Request::new(RollbackUpdateRequest {
+            reason: "slot-not-bootable".to_owned(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&img_path).unwrap()).unwrap();
+    assert_eq!(
+        after["schema_version"], 2,
+        "failed rollback_update must restore pre-rollback schema_version"
+    );
+}
